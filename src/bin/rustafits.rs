@@ -6,7 +6,7 @@ use std::process;
 fn print_usage(program: &str) {
     eprintln!("FITS/XISF to JPEG Converter");
     eprintln!();
-    eprintln!("Usage: {} <input> <output.jpg> [OPTIONS]", program);
+    eprintln!("Usage: {} <input> [output.jpg] [OPTIONS]", program);
     eprintln!();
     eprintln!("Supported input formats:");
     eprintln!("  .fits, .fit   - FITS (Flexible Image Transport System)");
@@ -18,8 +18,11 @@ fn print_usage(program: &str) {
     eprintln!("  --no-debayer         Disable Bayer pattern debayering");
     eprintln!("  --preview            Enable preview mode (2x2 binning for mono, faster)");
     eprintln!("  --annotate           Overlay star detection ellipses on the output image");
-    eprintln!("  --max-stars <N>      Max stars for annotation analysis (default: 200)");
+    eprintln!("  --max-stars <N>      Max stars for annotation analysis (default: 500)");
     eprintln!("  --measure-cap <N>    Max stars to PSF-fit (default: 2000, 0 = all)");
+    eprintln!("  --analyze-json       Analyze image quality and print JSON (output path optional)");
+    eprintln!("  --focal-length <mm>  Focal length in mm for arcsec metrics");
+    eprintln!("  --pixel-size <um>    Pixel size in microns for arcsec metrics");
     eprintln!("  --log                Show detailed conversion information");
     eprintln!();
     eprintln!("Examples:");
@@ -27,6 +30,22 @@ fn print_usage(program: &str) {
     eprintln!("  {} image.xisf image.jpg", program);
     eprintln!("  {} image.fits image.jpg --downscale 2 --quality 90", program);
     eprintln!("  {} raw.fits output.jpg --no-debayer --log", program);
+    eprintln!("  {} light.fits --analyze-json --focal-length 530 --pixel-size 3.76", program);
+}
+
+fn json_f32(v: f32) -> String {
+    if v.is_finite() {
+        format!("{:.4}", v)
+    } else {
+        "null".to_string()
+    }
+}
+
+fn json_opt_f32(v: Option<f32>) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{:.4}", x),
+        _ => "null".to_string(),
+    }
 }
 
 fn main() {
@@ -39,13 +58,18 @@ fn main() {
 fn run() -> Result<()> {
     let args: Vec<String> = env::args().collect();
 
-    if args.len() < 3 {
+    if args.len() < 2 {
         print_usage(&args[0]);
         return Err(anyhow::anyhow!("Missing required arguments"));
     }
 
+    if args[1] == "--help" || args[1] == "-h" {
+        print_usage(&args[0]);
+        return Ok(());
+    }
+
     let input_path = &args[1];
-    let output_path = &args[2];
+    let mut output_path: Option<&str> = None;
 
     // Parse optional arguments
     let mut downscale = 1;
@@ -53,11 +77,19 @@ fn run() -> Result<()> {
     let mut apply_debayer = true;
     let mut preview_mode = false;
     let mut annotate = false;
+    let mut analyze_json = false;
+    let mut focal_length: Option<f64> = None;
+    let mut pixel_size: Option<f64> = None;
     let mut max_stars: usize = 500;
     let mut measure_cap: usize = 2000;
     let mut log_enabled = false;
 
-    let mut i = 3;
+    let mut i = 2;
+    if i < args.len() && !args[i].starts_with("--") && args[i] != "-h" {
+        output_path = Some(&args[i]);
+        i += 1;
+    }
+
     while i < args.len() {
         match args[i].as_str() {
             "--downscale" => {
@@ -96,6 +128,32 @@ fn run() -> Result<()> {
                 annotate = true;
                 i += 1;
             }
+            "--analyze-json" => {
+                analyze_json = true;
+                i += 1;
+            }
+            "--focal-length" => {
+                if i + 1 >= args.len() {
+                    return Err(anyhow::anyhow!("--focal-length requires a value"));
+                }
+                focal_length = Some(
+                    args[i + 1]
+                        .parse::<f64>()
+                        .context("Invalid focal-length value")?,
+                );
+                i += 2;
+            }
+            "--pixel-size" => {
+                if i + 1 >= args.len() {
+                    return Err(anyhow::anyhow!("--pixel-size requires a value"));
+                }
+                pixel_size = Some(
+                    args[i + 1]
+                        .parse::<f64>()
+                        .context("Invalid pixel-size value")?,
+                );
+                i += 2;
+            }
             "--max-stars" => {
                 if i + 1 >= args.len() {
                     return Err(anyhow::anyhow!("--max-stars requires a value"));
@@ -130,6 +188,46 @@ fn run() -> Result<()> {
             }
         }
     }
+
+    if analyze_json {
+        let mut analyzer = ImageAnalyzer::new()
+            .with_max_stars(max_stars)
+            .with_measure_cap(measure_cap);
+        if !apply_debayer {
+            analyzer = analyzer.without_debayer();
+        }
+        if let (Some(fl), Some(px)) = (focal_length, pixel_size) {
+            if fl > 0.0 && px > 0.0 {
+                analyzer = analyzer.with_optics(fl, px);
+            }
+        }
+        let result = analyzer.analyze(input_path).context("Analysis failed")?;
+        println!(
+            "{{\"width\":{},\"height\":{},\"background\":{},\"noise\":{},\"stars_detected\":{},\"stars_measured\":{},\"median_fwhm\":{},\"median_fwhm_arcsec\":{},\"median_eccentricity\":{},\"median_hfr\":{},\"median_hfr_arcsec\":{},\"median_snr\":{},\"plate_scale\":{},\"trail_r_squared\":{},\"possibly_trailed\":{},\"total_ms\":{:.1}}}",
+            result.width,
+            result.height,
+            json_f32(result.background),
+            json_f32(result.noise),
+            result.stars_detected,
+            result.stars_measured,
+            json_f32(result.median_fwhm),
+            json_opt_f32(result.median_fwhm_arcsec),
+            json_f32(result.median_eccentricity),
+            json_f32(result.median_hfr),
+            json_opt_f32(result.median_hfr_arcsec),
+            json_f32(result.median_snr),
+            json_opt_f32(result.plate_scale),
+            json_f32(result.trail_r_squared),
+            result.possibly_trailed,
+            result.stage_timing.total_ms,
+        );
+        return Ok(());
+    }
+
+    let output_path = output_path.ok_or_else(|| {
+        print_usage(&args[0]);
+        anyhow::anyhow!("Missing required output path")
+    })?;
 
     if log_enabled {
         println!("Converting to JPEG...");
