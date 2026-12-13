@@ -30,10 +30,10 @@ rustafits image.fits output.jpg --annotate --downscale 2 --preview --quality 90
 use std::path::Path;
 use astroimage::{annotate_image_with, AnnotationConfig, ImageConverter, StarOverlay};
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 
 // 1. Measure the file (see usage.md)
-let mut frame = read_raw_frame(Path::new("light.fits"))?;
+let mut frame = read_measurement_frame(Path::new("light.fits"))?;
 frame.drop_unmeasured_planes();
 let opts = FrameOptions::default();
 let pm = measure_raw_frame(&frame, &opts, None);
@@ -304,10 +304,10 @@ use astroimage::{
     create_overlay_layer, AnnotationConfig, ImageConverter, StarOverlay,
 };
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 
 // Measure with a budget of 1000 stars, then render
-let mut frame = read_raw_frame(Path::new("light.fits"))?;
+let mut frame = read_measurement_frame(Path::new("light.fits"))?;
 frame.drop_unmeasured_planes();
 let mut opts = FrameOptions::default();
 opts.max_stars = 1000;
@@ -397,7 +397,7 @@ use astroimage::{
     ImageConverter, StarOverlay, ThreadPoolBuilder,
 };
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 
 let pool = Arc::new(ThreadPoolBuilder::new().num_threads(8).build()?);
 let config = AnnotationConfig::default();
@@ -408,7 +408,7 @@ for path in &fits_files {
         .with_thread_pool(pool.clone())
         .process(path)?;
 
-    let mut frame = read_raw_frame(path)?;
+    let mut frame = read_measurement_frame(path)?;
     frame.drop_unmeasured_planes();
     let pm = measure_raw_frame(&frame, &opts, Some(&pool));
     let summary = FrameSummary::from_measurement(&pm, &opts);

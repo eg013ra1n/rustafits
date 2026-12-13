@@ -21,9 +21,25 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   and `population` modules are removed. `FieldWidth` is crate-private.
 - **`fit_stars_at(plane, w, h, seeds, opts, pool)`** drops its `beta` argument and fits each seed with the one fit,
   outside the screen and the limit, then runs the post-fit steps (ring sky, aperture SNR, aperture correction, half-flux
-  radius). `FitStarsOptions` mirrors `MeasureOptions` (`domain`, `sat_level`, the gain) and loses `field_width`,
-  `diagnostics`, `defocus_verdict` and `trail_verdict`; `FitOutcome` loses `beta`, `beta_source`, `field_width`,
-  `diagnostics`, `defocused`, `defocus_donuts`, `trailed`, `trail_share` and `verdict_fit_failed` and gains `field_fwhm`.
+  radius). `FitStarsOptions` mirrors `MeasureOptions` (`domain`, `colour`, `scale_estimator`, `sat_level`, the gain) and
+  loses `field_width`, `diagnostics`, `defocus_verdict`, `trail_verdict` and `fit`; `FitOutcome` loses `beta`,
+  `beta_source`, `field_width`, `diagnostics`, `defocused`, `defocus_donuts`, `trailed`, `trail_share` and
+  `verdict_fit_failed` and gains `field_fwhm`.
+- **`fit_stars_at` and `correct_at_ring` take the plane NATIVE, in `opts.domain`** (a `Domain::Calibrated` plane is
+  read in `[0, 1]`, a `RawAdu` plane in ADU). Before, `fit_stars_at` converted the plane to the working units itself
+  while `correct_at_ring` and `full_scale` stayed in whatever units the caller held, so a caller that passed LN's
+  `[0, 1]` plane with `full_scale` 1.0 had its aperture correction screened out whole. Now both calls convert the plane,
+  `full_scale` (native) and the gain (working units) in one place; the gain is the caller's `gain_e_per_working_adu`,
+  else the frame's own as `measure_plane` reads it, in `correct_at_ring` as in `fit_stars_at`; a call without
+  `full_scale` reads the plane's own saturation plane in both. A caller that handed `correct_at_ring` a working-unit
+  plane hands it the native one.
+- **Removed or crate-private**: `fit::fit_stars` and `fit_stars_with_beta` (removed), `seeds::detect` and
+  `seeds::field_width_of` (crate-private), `frame::of*` (removed), `analysis_mode::Verdict` (removed; the judge is
+  `star_measure::verdict`), `MeasureOptions::default()` (removed; `MeasureOptions::with_limit(n)` is the constructor).
+  `StarFit::peak5` is NaN on every fit of the one path.
+- **`stars_refused` / `RefusalCounts::total()`** count the fits that were refused, as before: a seed no fit was made for
+  (`RefusalReason::Unfitted`: not visited by the star limit, not a candidate, or stopped by the screen) is not a refusal
+  and is counted apart (`RefusalCounts::unfitted()`; `accounted()` still adds up to every seed).
 - **`MeasureOptions`** has no `noise` and no `sky`; **`PlaneMeasurement`** gains the aperture and reported aperture
   figures, `clip_floor`, `clip_evidence`, `rho`, `shot_spread` and `gain_source`, and loses `detected` (a caller reads
   `stars[i].seed`); `seed_extended` is added; `FitDiagnostics.lm_iters` / `lm_evals` are gone; `green::native_seed` is
@@ -46,9 +62,14 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Added
 
-- The list entry (`analysis_mode::measure_raw_frame_and_list`) takes a map star's fit when it lies within the centre
-  offset of an accepted list position, fits an unmatched one once at its position, and keeps production's classes
-  (blend refusal, the near-clip class from the plane's measured clip floor, the aperture noise).
+- The list entry (`analysis_mode::measure_raw_frame_and_list`): a list position takes the fit of the nearest accepted
+  star of the measurement within the centre offset, and one with no such star is fitted once at its position. The list
+  keeps production's classes as the released list had them: the saturation verdict's three clauses (the fitted amplitude
+  beyond the plane's range, a plateau at the clip, the near-clip class from the plane's measured clip floor), the blend
+  refusal, the duplicate drop (two positions on one star keep one fit; the other is refused `Duplicate`) and the
+  aperture noise of the measurement. A frame that is not measured (under 10 voters) measures no list:
+  `ListMeasurement::refusal` is `ListRefusal::NotMeasured` (`"not_measured"`) and `fits` is empty.
+- `star_measure::verdict` (the bad-frame judge): `julian_date_iso` returns `None` for text with a non-ASCII character.
 
 ## [1.10.0] — 2026-11-24
 

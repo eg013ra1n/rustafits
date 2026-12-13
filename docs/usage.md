@@ -15,9 +15,9 @@ configured by a builder: `FrameOptions` has three settings.
 ```rust
 use std::path::Path;
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 
-let mut frame = read_raw_frame(Path::new("light_001.fits"))?;
+let mut frame = read_measurement_frame(Path::new("light_001.fits"))?;
 frame.drop_unmeasured_planes();
 
 let opts = FrameOptions::default();               // 6.0 σ, Moffat 4, 500 stars
@@ -37,17 +37,21 @@ println!("Frame SNR:      {:.1}", s.frame_snr);
 `FrameSummary` are `#[non_exhaustive]`, so 1.x can add fields to them. The rest of
 `star_measure` is public but outside that promise.
 
-### 1. Read: `raw::read_raw_frame`
+### 1. Read: `raw::read_measurement_frame`
 
-`read_raw_frame(path)` reads a FITS or XISF file as a `RawFrame`:
+`read_measurement_frame(path)` reads a FITS or XISF light as a `RawFrame` and states its domain by the file's sample
+format: an integer file (FITS BITPIX 8, 16, 32; XISF UInt8, UInt16, UInt32) is the camera's own ADU
+(`Domain::RawAdu`, the clip from `DATAMAX` and the gain from `EGAIN`), a float file (BITPIX -32, -64; XISF Float32,
+Float64) is calibrated in the unit range (`Domain::Calibrated`, with the gain `EGAIN` states). A file with more than one
+channel is an error: a debayered colour file is not measured on this path. (`read_raw_frame` is the lower reader the integer case is
+built on; a host that measures calls `read_measurement_frame`.)
 
-- `planes`: one plane for a mono file, the mosaic plus its Bayer pattern for a
-  one-shot-color file, or three planes for a file that is already debayered. Values
-  are the file's own ADU, with no stretch and no debayer.
+- `planes`: one plane for a mono file, or the mosaic plus its Bayer pattern for a one-shot-color file. Values have no
+  stretch and no debayer.
 - `w`, `h`: the size of the stored image. A mosaic keeps its full size.
 - `flip_vertical`: the file is bottom-up. The rows are still in file order.
-- `domain`: the full scale, the clip from `DATAMAX` and the gain from `EGAIN`.
-- `channels`: 1 for mono and mosaic, 3 for a debayered file.
+- `domain`: as above.
+- `channels`: 1.
 
 The header facts are read by Athenaeum's own rules, so a malformed value gives the
 same number here as in the Analysis tab. A file that cannot be read is an error that

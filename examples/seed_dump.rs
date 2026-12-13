@@ -22,57 +22,23 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use astroimage::star_measure::green::measure_green_sites;
-use astroimage::star_measure::raw::{read_raw_frame, RawPlanes};
+use astroimage::star_measure::raw::{read_measurement_frame, RawPlanes};
 use astroimage::star_measure::{measure_plane, Domain, MeasureOptions, PixelNoise};
-use astroimage::{BayerPattern, ImageConverter, PixelData};
+use astroimage::BayerPattern;
 
-/// A frame's pixels and domain, read as the lab's probe reads it (`--egain-cal 1`).
+/// A frame's pixels and domain, read as a host measures a file (`read_measurement_frame`: an integer file is raw ADU, a
+/// float file is calibrated).
 enum Frame {
     Mono(Vec<f32>),
     Cfa(Vec<f32>, BayerPattern),
 }
 
 fn read_frame(path: &Path) -> Result<(Frame, usize, usize, Domain)> {
-    let (meta, pixels) =
-        ImageConverter::read_raw(path).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
-    let (w, h) = (meta.width, meta.height);
-    let xisf = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("xisf"));
-    if meta.channels != 1 {
-        bail!("{} channels", meta.channels);
-    }
-    match pixels {
-        PixelData::Float32(v) => {
-            if meta.bayer_pattern != BayerPattern::None {
-                let f = read_raw_frame(path)?;
-                return match f.planes {
-                    RawPlanes::Cfa { mosaic, pattern } => Ok((Frame::Cfa(mosaic, pattern), w, h, f.domain)),
-                    _ => bail!("a Bayer float file read as a plane"),
-                };
-            }
-            let v: Vec<f32> = if xisf {
-                v.iter().map(|x| x / 65535.0).collect()
-            } else {
-                v
-            };
-            // a calibrated [0, 1] file's EGAIN (e- per ADU of the 16-bit camera) in the data's units
-            let gain_e_per_unit = astroimage::header::read_header_key_map(path)
-                .ok()
-                .and_then(|m| m.number("EGAIN"))
-                .filter(|g| g.is_finite() && *g > 0.0)
-                .map(|g| g * 65535.0);
-            Ok((Frame::Mono(v), w, h, Domain::Calibrated { gain_e_per_unit }))
-        }
-        PixelData::Uint16(_) => {
-            let f = read_raw_frame(path)?;
-            match f.planes {
-                RawPlanes::Mono(v) => Ok((Frame::Mono(v), w, h, f.domain)),
-                RawPlanes::Cfa { mosaic, pattern } => Ok((Frame::Cfa(mosaic, pattern), w, h, f.domain)),
-                RawPlanes::Rgb(_) => bail!("a debayered file"),
-            }
-        }
+    let f = read_measurement_frame(path)?;
+    match f.planes {
+        RawPlanes::Mono(v) => Ok((Frame::Mono(v), f.w, f.h, f.domain)),
+        RawPlanes::Cfa { mosaic, pattern } => Ok((Frame::Cfa(mosaic, pattern), f.w, f.h, f.domain)),
+        RawPlanes::Rgb(_) => bail!("a debayered file"),
     }
 }
 

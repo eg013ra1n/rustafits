@@ -143,8 +143,8 @@ file that cannot be read gives a `{"file": …, "error": …}` line.
 Per-frame quality for culling subs. `analyze` measures a frame the way
 Athenaeum's Analysis tab does (`star_measure::analysis_mode`): a matched filter
 lists the stars at 6.0 σ, each gets the fit of record, and the figures are
-medians over the voters (the brightest 1000, the limit rule's block, and a
-spread sample of the rest). A file reads the same here as in the tab. Only the
+medians over the voters (the limit rule's block, the brightest half of the limit
+(500 at the default 1000), and a spread sample of the rest). A file reads the same here as in the tab. Only the
 flags you give change that.
 
 ```bash
@@ -271,15 +271,15 @@ depend on the thread count or on where a band boundary falls.
 ### Image analysis
 
 Measure a frame the way Athenaeum's Analysis tab does. Three calls: read the
-file as a raw frame, measure it, summarise the result.
+file as a measurement frame, measure it, summarise the result.
 
 ```rust
 use std::path::Path;
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 
-// 1. Read: the file's own ADU values, in file row order. A Bayer mosaic stays a mosaic.
-let mut frame = read_raw_frame(Path::new("light.fits"))?;
+// 1. Read: the file's own ADU values and facts (gain, saturation), in file row order. A Bayer mosaic stays a mosaic.
+let mut frame = read_measurement_frame(Path::new("light.fits"))?;
 frame.drop_unmeasured_planes();   // frees the R and B planes of a debayered file
 
 // 2. Measure. The defaults are the Analysis tab's: 6.0 σ, 1000 voters.
@@ -470,10 +470,10 @@ Draw color-coded ellipses showing PSF shape and quality. The stars come from a
 use std::path::Path;
 use astroimage::{annotate_image_with, AnnotationConfig, ColorScheme, ImageConverter, StarOverlay};
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 
 // Measure (see Image analysis), then render the same file.
-let mut frame = read_raw_frame(Path::new("light.fits"))?;
+let mut frame = read_measurement_frame(Path::new("light.fits"))?;
 frame.drop_unmeasured_planes();
 let opts = FrameOptions::default();
 let pm = measure_raw_frame(&frame, &opts, None);

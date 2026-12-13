@@ -92,7 +92,7 @@ has `pub use astroimage::star_measure`, and every measurement it makes goes thro
 module:
 
 - the **Analysis tab, Blink and the plate-solve input gate** call `analysis_mode`:
-  `raw::read_raw_frame`, `measure_raw_frame`, `FrameSummary`. Athenaeum keeps only the
+  `raw::read_measurement_frame`, `measure_raw_frame`, `FrameSummary`. Athenaeum keeps only the
   row mapping (the per-star rows, the ids, `config_hash`, `analyzed_at`) and builds a
   `FrameOptions` from its own `AnalysisConfig`;
 - **stacking and LN** call the module's other entry points (CLAUDE.md, "Downstream
@@ -101,9 +101,9 @@ module:
 
 ```rust
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 
-let mut frame = read_raw_frame(path)?;
+let mut frame = read_measurement_frame(path)?;
 frame.drop_unmeasured_planes();
 
 let opts = FrameOptions::default();              // 6.0 σ, Moffat 4, 500 stars
