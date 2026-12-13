@@ -445,6 +445,20 @@ mod tests {
         }
     }
 
+    /// Z1: the green-site path's accepted fits carry `peak5` (the one fit fills it), above their own sky.
+    #[test]
+    fn a_mosaics_accepted_fits_carry_peak5() {
+        let p = LAYOUTS[0];
+        let stars = field_stars((100.3, 80.7), 256, 256, 11);
+        let m = mosaic_integrated(p, 256, 256, &stars, 5);
+        let pm = measure_green_sites(&m, 256, 256, p, &base(), None);
+        let fits = accepted(&pm);
+        assert!(!fits.is_empty(), "no accepted fit; refused {:?}", pm.refused);
+        for f in fits {
+            assert!(f.peak5.is_finite() && f.peak5 > f.background, "peak5 {} background {}", f.peak5, f.background);
+        }
+    }
+
     #[test]
     fn the_cfa_sky_and_noise_read_only_green_sites() {
         let p = BayerPattern::Rggb;

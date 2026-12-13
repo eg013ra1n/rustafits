@@ -2610,7 +2610,6 @@ mod tests {
         let (_, top) = gather_region(&data, None, w, 32, 32, 5, &mut px);
         let got = top.iter().sum::<f64>() / 5.0;
         assert!((got - expected).abs() < 1e-9, "peak5 {got} vs {expected}");
-        // (The one fit leaves `StarFit::peak5` NaN: it reads its own window and never fills the field; see the report.)
     }
 
     /// R8 (round 3): the ring `(R − ½, R + ½]`. At R = 1.5 its bounds are the integers 1 and 2; a pixel-centred

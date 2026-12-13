@@ -36,7 +36,6 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 - **Removed or crate-private**: `fit::fit_stars` and `fit_stars_with_beta` (removed), `seeds::detect` and
   `seeds::field_width_of` (crate-private), `frame::of*` (removed), `analysis_mode::Verdict` (removed; the judge is
   `star_measure::verdict`), `MeasureOptions::default()` (removed; `MeasureOptions::with_limit(n)` is the constructor).
-  `StarFit::peak5` is NaN on every fit of the one path.
 - **`stars_refused` / `RefusalCounts::total()`** count the fits that were refused, as before: a seed no fit was made for
   (`RefusalReason::Unfitted`: not visited by the star limit, not a candidate, or stopped by the screen) is not a refusal
   and is counted apart (`RefusalCounts::unfitted()`; `accounted()` still adds up to every seed).
@@ -70,6 +69,12 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   fields stay NaN / 0. A refused or unfitted seed keeps the blanks. Every other field, the frame figures and the
   forced list are unchanged (the fixture digests over every other field are the ones recorded before; the full
   digests are re-pinned).
+- **`StarFit::peak5` is filled again on the one path.** Every accepted fit (the list's, `fit_stars_at`'s, the green-site
+  and forced-list ones) carries the mean of the five brightest present pixels of the window the fit gathers, in working
+  units like every other fit field (a calibrated plane times `ADU_SCALE`): the peak LN's SNR cut reads. A pixel a brighter
+  neighbour's mask covers is not counted; a clipped pixel is. It rides the window's own gather (no new pixel pass), a
+  refused or unfitted seed keeps NaN, it is not persisted (NaN on a decoded fit), and no other field moves (the fixture
+  digests over every field but `peak5` are the ones recorded before; the full digests are re-pinned).
 - The list entry (`analysis_mode::measure_raw_frame_and_list`): a list position takes the fit of the nearest accepted
   star of the measurement within the centre offset, and one with no such star is fitted once at its position. The list
   keeps production's classes as the released list had them: the saturation verdict's three clauses (the fitted amplitude

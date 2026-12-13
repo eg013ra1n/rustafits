@@ -1791,11 +1791,87 @@ mod tests {
             ("fwhm_x", a.fwhm_x, b.fwhm_x),
             ("fwhm_y", a.fwhm_y, b.fwhm_y),
             ("beta", a.beta, b.beta),
+            ("peak5", a.peak5, b.peak5),
         ] {
             assert_eq!(x.to_bits(), y.to_bits(), "{name}: {x} against {y}");
         }
         // the post-fit steps ran: a ring sky, an SNR and a half-flux radius
         assert!(a.sky_ring.is_finite() && a.snr.is_finite() && a.hfr.is_finite(), "{:?}", (a.sky_ring, a.snr, a.hfr));
+    }
+
+    /// Z1: the five-brightest mean of the pixels a fit gathers, in working units: the window's disc (`half + 1/2`) about
+    /// the seed's pixel, every present pixel in it (a lone star: no neighbour's pixel is left out).
+    fn region_peak5(working: &[f32], cx: i64, cy: i64, half: usize) -> f64 {
+        let r2 = (half as f64 + 0.5).powi(2);
+        let mut v = Vec::new();
+        for dy in -(half as i64)..=half as i64 {
+            for dx in -(half as i64)..=half as i64 {
+                if ((dx * dx + dy * dy) as f64) <= r2 {
+                    v.push(working[((cy + dy) as usize) * W + (cx + dx) as usize] as f64);
+                }
+            }
+        }
+        v.sort_by(|a, b| b.total_cmp(a));
+        v[..5].iter().sum::<f64>() / 5.0
+    }
+
+    /// Z1: an accepted fit of the list carries `peak5`, the mean of the five brightest pixels of its window, in working
+    /// units: raw ADU as they are, a calibrated plane times `ADU_SCALE`.
+    #[test]
+    fn an_accepted_fit_carries_the_five_brightest_mean_of_its_window_in_working_units() {
+        let stars = [star(150.3, 120.6, 3000.0, 4.0)];
+        let mut adu = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut adu, NOISE, 41);
+        let cal: Vec<f32> = adu.iter().map(|v| v / 65535.0).collect();
+        let cal_domain = Domain::Calibrated { gain_e_per_unit: Some(65535.0) };
+        for (plane, domain) in [(adu, raw()), (cal, cal_domain)] {
+            let o = MeasureOptions { domain: domain.clone(), ..MeasureOptions::with_limit(9000) };
+            let pm = measure_plane(&plane, W, H, &o, None);
+            let s = pm
+                .stars
+                .iter()
+                .find(|s| s.reason.is_none() && (s.seed.x - 150.3).abs() < 1.5 && (s.seed.y - 120.6).abs() < 1.5)
+                .expect("the star is fitted");
+            let working = domain::to_working_units(&plane, &domain);
+            let want = region_peak5(&working, s.seed.x.round() as i64, s.seed.y.round() as i64, s.half);
+            let got = s.fit.peak5;
+            assert!(got.is_finite(), "peak5 {got}");
+            assert!((got - want).abs() <= 1e-9 * want.abs(), "{domain:?}: peak5 {got} vs {want}");
+            // the star's peak is far above the sky: peak5 is in the same units as the background
+            assert!(got > s.fit.background, "peak5 {got} background {}", s.fit.background);
+        }
+    }
+
+    /// Z1: only an accepted fit carries `peak5`; a seed refused after its fit, one the screen left unfitted and a seed
+    /// refused at the border keep NaN.
+    #[test]
+    fn a_refused_or_unfitted_seed_keeps_peak5_nan() {
+        let d = scene(40, |k| if k < 20 { 3000.0 } else { 30.0 }, 13);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        let (mut accepted, mut refused) = (0, 0);
+        for s in &pm.stars {
+            if s.reason.is_none() && s.fitted {
+                accepted += 1;
+                assert!(s.fit.peak5.is_finite(), "accepted fit without peak5: {:?}", s.fit);
+            } else {
+                refused += 1;
+                assert!(s.fit.peak5.is_nan(), "{:?}: peak5 {}", s.reason, s.fit.peak5);
+            }
+        }
+        assert!(accepted >= 15 && refused >= 5, "accepted {accepted}, refused {refused}");
+    }
+
+    /// Z1: `peak5` is not persisted: a fit written and read back keeps every persisted field and has NaN there.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_decoded_fit_has_peak5_nan() {
+        let d = scene(24, |k| 800.0 + 30.0 * k as f64, 31);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        let s = pm.stars.iter().find(|s| s.reason.is_none()).expect("an accepted fit");
+        assert!(s.fit.peak5.is_finite());
+        let back: StarFit = serde_json::from_str(&serde_json::to_string(&s.fit).unwrap()).unwrap();
+        assert!(back.peak5.is_nan());
+        assert_eq!(back.x.to_bits(), s.fit.x.to_bits());
     }
 
     /// A given position is fitted as asked: a seed the screen left `Unfitted`, one the limit did not visit and one whose

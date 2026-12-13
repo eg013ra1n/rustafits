@@ -306,6 +306,36 @@ fn unsettled(par: &[f64; 8], converged: bool) -> bool {
     !par.iter().all(|v| v.is_finite()) || !converged
 }
 
+/// The five largest values pushed, kept ascending: the fit's `peak5` (spec 2026-10-04 L-12, which LN's peak-SNR cut
+/// reads) is their mean. It rides the window's own gather: one comparison per present pixel, no pass of its own. Fewer
+/// than five values give NaN (the released path's `top` kept `-inf` slots there, and so averaged to `-inf`); a fit holds
+/// at least [`MIN_PIXELS`] pixels, so an accepted fit never sees it.
+struct Top5 {
+    v: [f64; 5],
+    n: usize,
+}
+
+impl Top5 {
+    fn new() -> Top5 {
+        Top5 { v: [f64::NEG_INFINITY; 5], n: 0 }
+    }
+
+    fn push(&mut self, x: f64) {
+        self.n += 1;
+        if x > self.v[0] {
+            self.v[0] = x;
+            self.v.sort_by(f64::total_cmp);
+        }
+    }
+
+    fn mean(&self) -> f64 {
+        if self.n < 5 {
+            return f64::NAN;
+        }
+        self.v.iter().sum::<f64>() / 5.0
+    }
+}
+
 /// What the loop learned about the star, which the vote reads.
 #[derive(Default)]
 struct Notes {
@@ -385,6 +415,9 @@ fn fit_in(
     let mut n_ring;
     let mut conv;
     let mut exit: Option<BoundExit>;
+    // the five brightest present pixels of the window the loop ended in (every pixel the gather visits, a clipped one
+    // included; a pixel a brighter neighbour's mask covers is not this star's)
+    let mut peak5;
     loop {
         let hw = half as f64;
         let r_in2 = (hw + 0.5).powi(2);
@@ -392,6 +425,7 @@ fn fit_in(
         brighter_nb(seeds, grid, i, 2.0 * (hw + 1.5), true, nb);
         let (mut pos, mut d) = (Vec::new(), Vec::new());
         let mut saturated = false;
+        let mut top = Top5::new();
         n_ring = 0usize;
         for dy in -half..=half {
             let y = (cy + dy) as usize;
@@ -405,6 +439,7 @@ fn fit_in(
                     continue;
                 }
                 let v = plane[idx] as f64;
+                top.push(v);
                 if v >= sat_level {
                     saturated = true;
                     continue;
@@ -421,6 +456,7 @@ fn fit_in(
             out.evals = evals;
             return out.refuse(RefusalReason::TooFewPixels);
         }
+        peak5 = top.mean();
         let n = d.len();
         out.n_pix = n;
         out.half = half as usize;
@@ -752,6 +788,8 @@ fn fit_in(
             return out.refuse(RefusalReason::Blend);
         }
     }
+    // an accepted fit carries the window's peak5 (a refused one keeps NaN)
+    out.fit.peak5 = peak5;
     // the vote: the aperture SNR over r = max(1.5 FWHM_geo, 3) px (Howell 1989)
     let (flux, n_ap) = aperture(&s, &model, &par);
     out.ap_flux = flux;
@@ -960,6 +998,32 @@ mod tests {
     use crate::star_measure::domain::{Domain, NoiseSource, SkyLevel};
     use crate::star_measure::gain::{frame_gain, GainSource};
     use crate::test_support::{add_noise, integrated_field, IntegratedProfile};
+
+    /// Z1: the mean of the five largest values pushed, in any order; fewer than five values is NaN (the released
+    /// path's `top` kept `-inf` slots there and so averaged to `-inf`; this fit never sees it, a fit needs 24 pixels).
+    #[test]
+    fn top5_is_the_mean_of_the_five_largest_and_nan_under_five() {
+        let mut t = Top5::new();
+        for v in [3.0, 9.0, 1.0, 7.0] {
+            t.push(v);
+        }
+        assert!(t.mean().is_nan(), "four values");
+        for v in [5.0, 8.0, -2.0, 7.0, 0.5, 9.0] {
+            t.push(v);
+        }
+        // 9, 9, 8, 7, 7
+        assert_eq!(t.mean().to_bits(), ((9.0 + 9.0 + 8.0 + 7.0 + 7.0) / 5.0f64).to_bits());
+        let mut ties = Top5::new();
+        for _ in 0..8 {
+            ties.push(2.5);
+        }
+        assert_eq!(ties.mean(), 2.5);
+        let mut one = Top5::new();
+        for v in [1.0, 2.0, 3.0, 4.0, 5.0] {
+            one.push(v);
+        }
+        assert_eq!(one.mean(), 3.0);
+    }
 
     const SIGMA: f64 = 5.0;
     const BG: f32 = 200.0;

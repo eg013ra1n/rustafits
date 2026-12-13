@@ -233,17 +233,37 @@ fn fit_bits(f: &StarFit) -> Vec<String> {
 }
 
 /// The fit of a list star with the seven fields the ring pass fills (`signal`, `area`, `sky_ring`, `sky_ring_sigma`,
-/// `sky_ring_n`, `ap_sum`, `hfr`) set to what the one path's fit leaves in them. The digest of the fixtures over this view is
-/// the digest of every OTHER field: it did not move when the list's fits began to carry the ring pass's fields (Task 8y).
+/// `sky_ring_n`, `ap_sum`, `hfr`) set to what the one path's fit leaves in them, and `peak5` (Task 8z) set to NaN, what it
+/// was when the row was recorded. The digest of the fixtures over this view is the digest of every OTHER field: it did not
+/// move when the list's fits began to carry the ring pass's fields (Task 8y), nor when they began to carry `peak5` (8z).
 fn without_ring_fields(f: &StarFit) -> StarFit {
-    StarFit { signal: 0.0, area: 0.0, sky_ring: f64::NAN, sky_ring_sigma: f64::NAN, sky_ring_n: 0, ap_sum: f64::NAN, hfr: f64::NAN, ..*f }
+    StarFit {
+        signal: 0.0,
+        area: 0.0,
+        sky_ring: f64::NAN,
+        sky_ring_sigma: f64::NAN,
+        sky_ring_n: 0,
+        ap_sum: f64::NAN,
+        hfr: f64::NAN,
+        peak5: f64::NAN,
+        ..*f
+    }
 }
 
-fn outcome_bits(o: &SeedOutcome) -> Vec<String> {
-    outcome_bits_of(o, false)
+/// The fit with `peak5` set to NaN, what the one path's fit left in it before Task 8z. The digest over this view is the
+/// digest of every OTHER field of the fixtures.
+fn without_peak5(f: &StarFit) -> StarFit {
+    StarFit { peak5: f64::NAN, ..*f }
 }
 
-fn outcome_bits_of(o: &SeedOutcome, blank_ring: bool) -> Vec<String> {
+/// A view of a fit: what a digest reads of it.
+type View = fn(&StarFit) -> StarFit;
+
+fn whole(f: &StarFit) -> StarFit {
+    *f
+}
+
+fn outcome_bits_of(o: &SeedOutcome, view: View) -> Vec<String> {
     let SeedOutcome {
         seed,
         reason,
@@ -265,7 +285,7 @@ fn outcome_bits_of(o: &SeedOutcome, blank_ring: bool) -> Vec<String> {
     let Seed { x, y, peak, flux } = *seed;
     let mut out: Vec<String> = [x, y, peak, flux, *s_half, *theta_solved, *chi2, *chi2_pearson, *dchi2].into_iter().map(bits).collect();
     out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals}"));
-    out.extend(fit_bits(&if blank_ring { without_ring_fields(fit) } else { *fit }));
+    out.extend(fit_bits(&view(fit)));
     out
 }
 
@@ -308,11 +328,11 @@ fn frame_bits(f: &FrameAggregates) -> Vec<String> {
 /// its `Debug` text, which prints every field of it and a float as its shortest round-trip digits (its own bits, a NaN's
 /// payload apart).
 fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
-    bits_of_with(pm, false)
+    bits_of_with(pm, whole)
 }
 
-/// [`bits_of`], with every list fit's ring-pass fields blanked when `blank_ring` is set.
-fn bits_of_with(pm: &PlaneMeasurement, blank_ring: bool) -> Vec<String> {
+/// [`bits_of`], with every list fit read through `view`.
+fn bits_of_with(pm: &PlaneMeasurement, view: View) -> Vec<String> {
     let PlaneMeasurement {
         stars,
         frame,
@@ -342,7 +362,7 @@ fn bits_of_with(pm: &PlaneMeasurement, blank_ring: bool) -> Vec<String> {
         rho,
         shot_spread,
     } = pm;
-    let mut out: Vec<String> = stars.iter().flat_map(|o| outcome_bits_of(o, blank_ring)).collect();
+    let mut out: Vec<String> = stars.iter().flat_map(|o| outcome_bits_of(o, view)).collect();
     out.extend(frame_bits(frame));
     let NoiseModel { sigma, source, m_star, n_star } = *noise;
     out.extend([sigma, m_star, n_star].map(bits));
@@ -381,15 +401,21 @@ fn digests() -> Vec<u64> {
 
 /// The same digests over every field but the seven the ring pass fills ([`without_ring_fields`]).
 fn digests_but_ring() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&measure(s, n).pm, true)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&measure(s, n).pm, without_ring_fields)))).collect()
+}
+
+/// The same digests over every field but `peak5` ([`without_peak5`]).
+fn digests_but_peak5() -> Vec<u64> {
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&measure(s, n).pm, without_peak5)))).collect()
 }
 
 /// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9). The aarch64-macos row was
-/// re-pinned in Task 8y: the list's fits carry the ring pass's seven fields (`pinned_but_ring` holds the row before it).
+/// re-pinned in Task 8y (the list's fits carry the ring pass's seven fields; `pinned_but_ring` holds the row before it) and
+/// again in Task 8z (the one fit fills `peak5`; `pinned_but_peak5` holds the row before it).
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([(
         "aarch64-macos",
-        [0xbab397fa7fa9e4f9, 0xcbfbdf88f2386ef5, 0xd0044b5b27b44b05, 0x9d18dcfb88b80236, 0xbaf4b62ddce471c6, 0x25838f9ceda36b90],
+        [0xa24ca5e44282ea03, 0x47c7e26ae720ba73, 0x2d975569a92053ba, 0xf7b5dbcadc2fc3da, 0x3556bf4df0b336ea, 0x587da3d80c8f5fdf],
     )])
 }
 
@@ -401,6 +427,47 @@ fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
         "aarch64-macos",
         [0xe5550d502770fc45, 0xa7586116612b63fd, 0x0779e461fa63d473, 0x2605bf75cec652b9, 0xbd7bc02050ed733d, 0xbb5ef046347e9eb5],
     )])
+}
+
+/// The pinned rows of the digests over every field but `peak5` (Task 8z). They are the `pinned` row recorded in Task 8y,
+/// on the tree BEFORE the one fit filled `peak5` (rustafits e930056, where `peak5` was NaN in every fit, so the digest over
+/// every field and the one with `peak5` set to NaN are the same number), and are the same after it.
+fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
+    HashMap::from([(
+        "aarch64-macos",
+        [0xbab397fa7fa9e4f9, 0xcbfbdf88f2386ef5, 0xd0044b5b27b44b05, 0x9d18dcfb88b80236, 0xbaf4b62ddce471c6, 0x25838f9ceda36b90],
+    )])
+}
+
+#[test]
+fn the_fixture_bits_but_peak5_did_not_move() {
+    let key = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let got = digests_but_peak5();
+    let row: Vec<String> = got.iter().map(|d| format!("0x{d:016x}")).collect();
+    println!("row but peak5 for {key}: [{}]", row.join(", "));
+    match pinned_but_peak5().get(key.as_str()) {
+        Some(want) => assert_eq!(&got[..], &want[..], "a field other than peak5 moved on {key}; the row it would record: [{}]", row.join(", ")),
+        None => assert_eq!(got, digests_but_peak5(), "two runs on {key} disagree"),
+    }
+}
+
+/// Task 8z: every accepted list fit of the fixtures carries `peak5` above its own background, every other seed keeps NaN.
+#[test]
+fn the_fixtures_accepted_fits_carry_peak5() {
+    for set in SETS {
+        let pm = measure(set, 1_000_000).pm;
+        let (mut accepted, mut other) = (0, 0);
+        for o in &pm.stars {
+            if o.reason.is_none() && o.fitted {
+                accepted += 1;
+                assert!(o.fit.peak5.is_finite() && o.fit.peak5 > o.fit.background, "{set}: peak5 {} background {}", o.fit.peak5, o.fit.background);
+            } else {
+                other += 1;
+                assert!(o.fit.peak5.is_nan(), "{set}: {:?} has peak5 {}", o.reason, o.fit.peak5);
+            }
+        }
+        assert!(accepted > 20, "{set}: {accepted} accepted, {other} other");
+    }
 }
 
 #[test]

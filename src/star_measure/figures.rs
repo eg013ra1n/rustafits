@@ -137,7 +137,7 @@ pub(crate) fn psf_signal(peak: f64, noise: f64) -> Option<f64> {
 }
 
 /// The one path's fit as a production fit before its ring, SNR, `c`, signal and HFR are read: centre, background,
-/// amplitude, the two widths, angle and β are the fit's own; a Gaussian-limit star takes β [`GAUSS_BETA`], the Moffat's
+/// amplitude, the two widths, angle, β and `peak5` are the fit's own; a Gaussian-limit star takes β [`GAUSS_BETA`], the Moffat's
 /// limit, so its model flux is the Gaussian's; the FWTMs follow from the widths and β. `theta` is the angle as the solver
 /// left it ([`SeedOutcome::theta_solved`]), not [`StarFit::theta`] folded: the record's `to_fit` takes the unfolded one.
 pub(crate) fn production_fit(f: &StarFit, theta: f64) -> StarFit {
@@ -165,7 +165,7 @@ pub(crate) fn production_fit(f: &StarFit, theta: f64) -> StarFit {
         residual: f64::NAN,
         signal: 0.0,
         area: std::f64::consts::PI * 0.25 * fwtm_x * fwtm_y,
-        peak5: f64::NAN,
+        peak5: f.peak5,
         sky_ring: f64::NAN,
         sky_ring_sigma: f64::NAN,
         sky_ring_n: 0,
