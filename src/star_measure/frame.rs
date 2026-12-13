@@ -228,14 +228,19 @@ pub struct FrameAggregates {
     /// The shape voters, and how many of them took the covariance's σ_d (Task 7s).
     pub shape_n: usize,
     pub shape_cov: usize,
-    /// The median half-flux radius, aperture SNR and flux, and the median peak, of the voters (Task 7v).
+    /// The median half-flux radius, aperture SNR and flux, and the median peak, of the voters (Task 7v). Each is `None`
+    /// where no voter has a finite value (and always on a frame that is not measured): a figure that cannot be computed
+    /// is not measured, never `0` (controller ruling 2026-12-13, task 7y; the record writes `0` there, the port does not).
     pub hfr_median: Option<f64>,
     pub snr_median: Option<f64>,
     pub flux_median: Option<f64>,
     pub peak_median: Option<f64>,
     /// `snr_weight` = (median flux)² / (noise² · background) and `psf_signal` = median peak / noise, in the plane's
     /// working units throughout (Task 7v); `None` where the flux or peak is absent or the noise or background is not
-    /// a positive number.
+    /// a positive number: a measured frame whose noise or sky median is 0 or negative (a calibrated light with its sky
+    /// subtracted) carries `None`, where the record's `finite_or_zero` wrote `0`. A value that cannot be computed is "not
+    /// measured", and a `0` would read as the worst frame and weigh it out silently (controller ruling 2026-12-13, task
+    /// 7y; spec §5.2). A host must treat `None` here as not measured (Tasks 11a, 18, 19).
     pub snr_weight: Option<f64>,
     pub psf_signal: Option<f64>,
     /// How many of the plane's seeds the detection flagged extended, and their share of all its seeds (a verdict

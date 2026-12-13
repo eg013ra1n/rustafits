@@ -41,6 +41,10 @@ use super::photometry::{model_flux_in_fwtm, ApertureNoise};
 use super::plane::{Inputs, SeedOutcome};
 use super::{fwtm_from_alpha, BetaSource, FieldWidth, SaturationPlane, StarFit, StarFlags};
 
+/// The Moffat's limit a Gaussian-limit star carries as its β in the production steps (the record's `GAUSS_BETA`): its model
+/// flux is then the Gaussian's.
+const GAUSS_BETA: f64 = 1e4;
+
 /// The medians of the voters' per-star quantities.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct VoterFigures {
@@ -52,6 +56,32 @@ pub(crate) struct VoterFigures {
     pub flux: Option<f64>,
     /// The peak (the fitted amplitude), working units.
     pub peak: Option<f64>,
+}
+
+/// The plane's aperture correction `c` as the voter figures' pass measured it (the same call and the same `c` the flux
+/// figure carries): the three numbers of the released measurement ([`super::ReleasedMeasurement`]'s `aperture_*`) and,
+/// for a mosaic's green sites, the reported one.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Aperture {
+    /// `c`, applied to every voter's flux; `None` at floor (fewer than 5 qualifying stars: `c = 1` was used), on a mosaic
+    /// (its `c` is reported, never applied) and when the frame is not measured (no pass ran).
+    pub correction: Option<f64>,
+    /// The qualifying stars `c` is the median over (5 to 64); `Some` exactly when `correction` is.
+    pub stars: Option<usize>,
+    /// The standard error of `c`; `Some` exactly when `correction` is.
+    pub se: Option<f64>,
+    /// A mosaic's `c` measured on its green sites, reported and not applied; `None` off a mosaic and under 5 qualifiers.
+    pub reported_correction: Option<f64>,
+    /// The stars the reported `c` is over (the qualifier count, 1 to 4, when it is `None`); 0 off a mosaic.
+    pub reported_stars: usize,
+    /// The standard error of the reported `c`.
+    pub reported_se: Option<f64>,
+}
+
+/// The voters after production's post-fit steps, and the aperture correction those steps measured.
+pub(crate) struct Corrected {
+    pub voters: Vec<StarFit>,
+    pub aperture: Aperture,
 }
 
 /// What the figures read besides the plane's inputs.
@@ -100,10 +130,11 @@ pub(crate) fn psf_signal(peak: f64, noise: f64) -> Option<f64> {
 }
 
 /// The one path's fit as a production fit before its ring, SNR, `c`, signal and HFR are read: centre, background,
-/// amplitude, the two widths, angle and β are the fit's own; a Gaussian-limit star takes β 1e4, the Moffat's limit, so
-/// its model flux is the Gaussian's; the FWTMs follow from the widths and β.
-fn production_fit(f: &StarFit) -> StarFit {
-    let beta = if f.beta.is_finite() { f.beta } else { 1e4 };
+/// amplitude, the two widths, angle and β are the fit's own; a Gaussian-limit star takes β [`GAUSS_BETA`], the Moffat's
+/// limit, so its model flux is the Gaussian's; the FWTMs follow from the widths and β. `theta` is the angle as the solver
+/// left it ([`SeedOutcome::theta_solved`]), not [`StarFit::theta`] folded: the record's `to_fit` takes the unfolded one.
+fn production_fit(f: &StarFit, theta: f64) -> StarFit {
+    let beta = if f.beta.is_finite() { f.beta } else { GAUSS_BETA };
     let per_alpha = 2.0 * (2f64.powf(1.0 / beta) - 1.0).sqrt();
     let (ax, ay) = (f.fwhm_x / per_alpha, f.fwhm_y / per_alpha);
     let (fwtm_x, fwtm_y) = (fwtm_from_alpha(ax, beta), fwtm_from_alpha(ay, beta));
@@ -122,7 +153,7 @@ fn production_fit(f: &StarFit) -> StarFit {
         fwhm_y: f.fwhm_y,
         fwtm_x,
         fwtm_y,
-        theta: f.theta,
+        theta,
         beta,
         residual: f64::NAN,
         signal: 0.0,
@@ -152,11 +183,11 @@ pub(crate) fn corrected_voters(
     ctx: &Context,
     stars: &[SeedOutcome],
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> Option<Vec<StarFit>> {
+) -> Option<Corrected> {
     // the kept fits: the accepted ones, in seed order
     let idx: Vec<usize> = (0..stars.len()).filter(|&si| stars[si].accepted()).collect();
     let mut outcome = FitOutcome {
-        fits: idx.iter().map(|&si| production_fit(&stars[si].fit)).collect(),
+        fits: idx.iter().map(|&si| production_fit(&stars[si].fit, stars[si].theta_solved)).collect(),
         beta: f64::NAN,
         beta_source: BetaSource::Fixed,
         seeds: inp.seeds.len(),
@@ -192,11 +223,22 @@ pub(crate) fn corrected_voters(
         tracing::error!(fits = outcome.fits.len(), expected = idx.len(), "voter figures: the ring pass changed the fit count");
         return None;
     }
-    Some(idx.iter().zip(outcome.fits).filter(|(&si, _)| stars[si].voter()).map(|(_, f)| f).collect())
+    let c = outcome.aperture_correction;
+    let aperture = Aperture {
+        correction: c,
+        stars: c.map(|_| outcome.aperture_stars),
+        se: c.and(outcome.aperture_se),
+        reported_correction: outcome.reported_aperture.correction,
+        reported_stars: outcome.reported_aperture.stars,
+        reported_se: outcome.reported_aperture.se,
+    };
+    let voters = idx.iter().zip(outcome.fits).filter(|(&si, _)| stars[si].voter()).map(|(_, f)| f).collect();
+    Some(Corrected { voters, aperture })
 }
 
 /// Fill `frame`'s voter figures from the plane's star list. Nothing is read of a frame that is not measured (under
-/// [`super::MIN_VOTERS`] voters). `sky_median` is the plane's sky median in its native units.
+/// [`super::MIN_VOTERS`] voters: its aperture is the default, `None`). `sky_median` is the plane's sky median in its native
+/// units. Returns the aperture correction the pass measured.
 pub(crate) fn fill(
     frame: &mut FrameAggregates,
     inp: &Inputs,
@@ -204,12 +246,12 @@ pub(crate) fn fill(
     stars: &[SeedOutcome],
     sky_median: f64,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) {
+) -> Aperture {
     if !frame.measured() {
-        return;
+        return Aperture::default();
     }
-    let Some(voters) = corrected_voters(inp, ctx, stars, pool) else {
-        return;
+    let Some(Corrected { voters, aperture }) = corrected_voters(inp, ctx, stars, pool) else {
+        return Aperture::default();
     };
     let v = voter_figures(&voters.iter().collect::<Vec<_>>());
     frame.hfr_median = v.hfr;
@@ -220,6 +262,7 @@ pub(crate) fn fill(
     let background = sky_median * ctx.working_scale;
     frame.snr_weight = v.flux.and_then(|fl| snr_weight(fl, noise, background));
     frame.psf_signal = v.peak.and_then(|p| psf_signal(p, noise));
+    aperture
 }
 
 #[cfg(test)]
@@ -290,9 +333,12 @@ mod tests {
     fn snr_weight_and_psf_signal_need_a_positive_noise_and_background() {
         assert_eq!(snr_weight(10.0, 2.0, 5.0), Some(5.0));
         assert_eq!(snr_weight(10.0, 0.0, 5.0), None);
+        assert_eq!(snr_weight(10.0, -2.0, 5.0), None);
+        assert_eq!(snr_weight(10.0, 2.0, -5.0), None);
         assert_eq!(snr_weight(10.0, 2.0, 0.0), None);
         assert_eq!(snr_weight(f64::NAN, 2.0, 5.0), None);
         assert_eq!(psf_signal(10.0, 4.0), Some(2.5));
         assert_eq!(psf_signal(10.0, 0.0), None);
+        assert_eq!(psf_signal(10.0, -4.0), None);
     }
 }

@@ -133,6 +133,17 @@ fn read_inner(path: &Path) -> Result<RawFrame> {
     let facts = header_facts(path, xisf)?;
     let (meta, pixels) =
         ImageConverter::read_raw(path).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+    raw_frame_from(path, xisf, &facts, meta, pixels)
+}
+
+/// The raw frame of pixels already read from `path` ([`read_inner`]'s second half).
+fn raw_frame_from(
+    path: &Path,
+    xisf: bool,
+    facts: &HeaderFacts,
+    meta: crate::ImageMetadata,
+    pixels: PixelData,
+) -> Result<RawFrame> {
     let (w, h, channels) = (meta.width, meta.height, meta.channels);
     let n = w * h * channels;
 
@@ -233,6 +244,75 @@ fn read_inner(path: &Path) -> Result<RawFrame> {
         flip_vertical: meta.flip_vertical,
         channels,
     })
+}
+
+/// Read `path` as a light frame the way the lab's probe (`oy_probe-3aaab3a`, the record the one star path is held to) reads
+/// it, and state its [`Domain`]: the one place a file's domain is decided for a measurement (controller ruling
+/// 2026-12-13, task 7y).
+///
+/// The rule is the pixel reader's own split, on the kind of pixel data `ImageConverter::read_raw` returns, not on a
+/// header or a flag:
+///
+/// - **`PixelData::Uint16` is [`Domain::RawAdu`]**: FITS `BITPIX` 8 and 16. The planes, the clip, the full scale and the
+///   header's `EGAIN` (e- per ADU, as the file says it) are [`read_raw_frame`]'s.
+/// - **`PixelData::Float32` is [`Domain::Calibrated`]**: FITS `BITPIX` 32, -32 and -64, and every XISF (the XISF reader
+///   returns every sample format, integer ones included, as float in the ADU range, so an XISF is divided back by 65535
+///   into the unit range). The stated gain is the header's `EGAIN` in the data's units: e- per ADU of the 16-bit camera
+///   times 65535 e- per unit, `None` when the header has none or it is not a positive number.
+///
+/// A file that says more than one channel is an error (a colour file is not measured on this path), as is a Bayer pattern
+/// on a debayered file; a Bayer mosaic of either kind comes back as [`RawPlanes::Cfa`].
+///
+/// A host that calibrated the plane itself (a stack's calibrated light) states `Calibrated` with its own gain and does
+/// not call this; a host that did not calibrate it calls this, whatever the file's name.
+///
+/// # Errors
+/// The file cannot be read or decoded, or it has other than one channel.
+pub fn read_measurement_frame(path: &Path) -> Result<RawFrame> {
+    read_measurement_inner(path).map_err(|e| {
+        tracing::error!(path = %path.display(), error = %format!("{e:#}"), "measurement frame read failed");
+        e
+    })
+}
+
+fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
+    let (meta, pixels) =
+        ImageConverter::read_raw(path).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+    if meta.channels != 1 {
+        bail!("{}: {} channels, a measurement frame has one", path.display(), meta.channels);
+    }
+    let (w, h) = (meta.width, meta.height);
+    let xisf = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("xisf"));
+    match pixels {
+        PixelData::Float32(v) => {
+            // an XISF float arrives in the u16-like ADU range: back to the unit range the calibrated domain states
+            let v: Vec<f32> = if xisf { v.iter().map(|x| x / UNIT_SCALE).collect() } else { v };
+            let gain_e_per_unit = read_header_key_map(path)
+                .ok()
+                .and_then(|m| m.number("EGAIN"))
+                .filter(|g| g.is_finite() && *g > 0.0)
+                .map(|g| g * f64::from(UNIT_SCALE));
+            let planes = match meta.bayer_pattern {
+                BayerPattern::None => RawPlanes::Mono(v),
+                pattern => RawPlanes::Cfa { mosaic: v, pattern },
+            };
+            Ok(RawFrame {
+                planes,
+                w,
+                h,
+                domain: Domain::Calibrated { gain_e_per_unit },
+                flip_vertical: meta.flip_vertical,
+                channels: 1,
+            })
+        }
+        raw @ PixelData::Uint16(_) => {
+            let header = ImageConverter::read_header(path)
+                .map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+            let xisf_format = header.format == FileFormat::Xisf;
+            let facts = header_facts(path, xisf_format)?;
+            raw_frame_from(path, xisf_format, &facts, meta, raw)
+        }
+    }
 }
 
 /// Full scale of a float-valued plane: 65535 when its finite maximum fits, else that maximum with one `warn!`.
@@ -931,6 +1011,161 @@ mod tests {
                 p.display()
             );
         }
+    }
+
+    /// The domain `read_measurement_frame` states, as `(is_raw, gain)`: `RawAdu`'s `gain_e_per_adu` or `Calibrated`'s
+    /// `gain_e_per_unit`.
+    fn domain_of(f: &RawFrame) -> (bool, Option<f64>) {
+        match f.domain {
+            Domain::RawAdu { gain_e_per_adu, .. } => (true, gain_e_per_adu),
+            Domain::Calibrated { gain_e_per_unit } => (false, gain_e_per_unit),
+        }
+    }
+
+    fn be32(v: &[i32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_be_bytes()).collect()
+    }
+    fn bef64(v: &[f64]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_be_bytes()).collect()
+    }
+    fn le32(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+    fn lef64(v: &[f64]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// A FITS file of every sample type the reader knows, with `EGAIN` 0.8 (when `egain` is set): its measurement frame.
+    fn fits_frame(bitpix: i32, data: &[u8], egain: Option<&str>) -> RawFrame {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.fits");
+        let extra: Vec<(&str, String)> = egain.map(|g| ("EGAIN", g.to_string())).into_iter().collect();
+        write_fits(&p, bitpix, &[2, 2], &extra, data);
+        read_measurement_frame(&p).unwrap()
+    }
+
+    /// The probe's rule on a FITS file: the pixel reader's integer kind (BITPIX 8 and 16, which it returns as `Uint16`) is a
+    /// raw frame in its ADU with the header's gain as it is; the file's own full scale and clip are `read_raw_frame`'s.
+    #[test]
+    fn the_domain_of_an_8_or_16_bit_fits_is_raw_adu() {
+        let f16 = fits_frame(16, &be16(&[10, 20, 30, 40]), Some("0.8"));
+        assert_eq!(domain_of(&f16), (true, Some(0.8)));
+        assert_eq!(mono(&f16), &[10.0, 20.0, 30.0, 40.0], "the file's ADU, not scaled");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.fits");
+        write_fits(&p, 16, &[2, 2], &[("EGAIN", "0.8".into())], &be16(&[10, 20, 30, 40]));
+        let want = read_raw_frame(&p).unwrap();
+        assert_eq!(f16.domain, want.domain, "the clip and the full scale are read_raw_frame's");
+        assert_eq!((f16.flip_vertical, f16.channels), (want.flip_vertical, want.channels));
+        // BITPIX 8: the reader puts it in the u16 plane x256, and the frame is back in its own ADU
+        let f8 = fits_frame(8, &[10, 20, 30, 40], None);
+        assert_eq!(domain_of(&f8), (true, None));
+        assert_eq!(mono(&f8), &[10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(raw(&f8).1, 255.0);
+    }
+
+    /// The probe's rule on a FITS file, the other half: the reader's float kind (BITPIX -32 and -64, and 32, which it also
+    /// returns as `Float32`) is a calibrated frame in the values the file holds, with the header's gain in e- per unit
+    /// (EGAIN x 65535): a 32-bit INTEGER file is a calibrated one too, whatever its values.
+    #[test]
+    fn the_domain_of_a_32_bit_integer_or_a_float_fits_is_calibrated() {
+        let want_gain = Some(0.8 * 65535.0);
+        let f = fits_frame(-32, &bef32(&[0.0, 0.25, 0.5, 1.0]), Some("0.8"));
+        assert_eq!(domain_of(&f), (false, want_gain));
+        assert_eq!(mono(&f), &[0.0, 0.25, 0.5, 1.0], "a FITS float is not rescaled");
+        let f = fits_frame(-64, &bef64(&[0.0, 0.25, 0.5, 1.0]), Some("0.8"));
+        assert_eq!(domain_of(&f), (false, want_gain));
+        assert_eq!(mono(&f), &[0.0, 0.25, 0.5, 1.0]);
+        let f = fits_frame(32, &be32(&[0, 1, 2, 3]), Some("0.8"));
+        assert_eq!(domain_of(&f), (false, want_gain), "the reader returns BITPIX 32 as float: calibrated");
+        assert_eq!(mono(&f), &[0.0, 1.0, 2.0, 3.0]);
+        // read_raw_frame calls the same file a raw frame (the Analysis way): the two rules are not the same function
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.fits");
+        write_fits(&p, -32, &[2, 2], &[("EGAIN", "0.8".into())], &bef32(&[0.0, 0.25, 0.5, 1.0]));
+        assert!(matches!(read_raw_frame(&p).unwrap().domain, Domain::RawAdu { .. }));
+    }
+
+    /// The gain of the calibrated domain is the header's EGAIN in the data's units; one that is absent, zero, negative or
+    /// no number states none (the frame's own estimate answers then).
+    #[test]
+    fn the_stated_gain_of_a_calibrated_frame_is_egain_in_the_data_units() {
+        let data = bef32(&[0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(domain_of(&fits_frame(-32, &data, Some("1.5"))).1, Some(1.5 * 65535.0));
+        for bad in [None, Some("0.0"), Some("-1.0"), Some("NaN")] {
+            assert_eq!(domain_of(&fits_frame(-32, &data, bad)), (false, None), "{bad:?}");
+        }
+        // a raw frame's is the header's number as the file says it, in e- per ADU
+        assert_eq!(domain_of(&fits_frame(16, &be16(&[1, 2, 3, 4]), Some("1.5"))), (true, Some(1.5)));
+    }
+
+    /// The probe's rule on an XISF file: the reader returns every sample format as float in the u16-like ADU range, so
+    /// every one, the integer formats included, is a calibrated frame back in the unit range (divided by 65535).
+    #[test]
+    fn every_xisf_is_calibrated_in_the_unit_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let egain = keyword("EGAIN", "0.8");
+        let cases: [(&str, Vec<u8>); 5] = [
+            ("UInt8", vec![0, 10, 100, 255]),
+            ("UInt16", le16(&[0, 1000, 40000, 65535])),
+            ("UInt32", le32(&[0, 1000, 40000, 65535])),
+            ("Float32", lef32(&[0.0, 0.25, 0.5, 1.0])),
+            ("Float64", lef64(&[0.0, 0.25, 0.5, 1.0])),
+        ];
+        for (format, data) in cases {
+            let p = dir.path().join(format!("{format}.xisf"));
+            write_xisf(&p, "2:2:1", format, &egain, &data);
+            let (_, pixels) = ImageConverter::read_raw(&p).unwrap();
+            let PixelData::Float32(read) = pixels else { panic!("{format}: the XISF reader returns float") };
+            let f = read_measurement_frame(&p).unwrap();
+            assert_eq!(domain_of(&f), (false, Some(0.8 * 65535.0)), "{format}");
+            let want: Vec<f32> = read.iter().map(|x| x / 65535.0).collect();
+            assert_eq!(mono(&f), &want[..], "{format}");
+        }
+        // the same file without a stated gain: none
+        let p = dir.path().join("none.xisf");
+        write_xisf(&p, "2:2:1", "UInt16", "", &le16(&[1, 2, 3, 4]));
+        assert_eq!(domain_of(&read_measurement_frame(&p).unwrap()), (false, None));
+    }
+
+    /// A Bayer float file is a calibrated mosaic in the same domain; an integer one is a raw mosaic; the pattern rides along.
+    #[test]
+    fn a_bayer_file_keeps_its_domain_and_comes_back_as_a_mosaic() {
+        let dir = tempfile::tempdir().unwrap();
+        let bayer = [("BAYERPAT", "'RGGB    '".to_string())];
+        let pf = dir.path().join("f.fits");
+        write_fits(&pf, -32, &[4, 2], &bayer, &bef32(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]));
+        let f = read_measurement_frame(&pf).unwrap();
+        assert_eq!(domain_of(&f), (false, None));
+        match &f.planes {
+            RawPlanes::Cfa { mosaic, pattern } => {
+                assert_eq!(*pattern, BayerPattern::Rggb);
+                assert_eq!(mosaic.len(), 8);
+            }
+            other => panic!("expected Cfa, got {other:?}"),
+        }
+        let pi = dir.path().join("i.fits");
+        write_fits(&pi, 16, &[4, 2], &bayer, &be16(&[1, 2, 3, 4, 5, 6, 7, 8]));
+        let f = read_measurement_frame(&pi).unwrap();
+        assert_eq!(domain_of(&f), (true, None));
+        assert!(matches!(f.planes, RawPlanes::Cfa { pattern: BayerPattern::Rggb, .. }));
+        // an XISF mosaic is calibrated too
+        let px = dir.path().join("m.xisf");
+        let cfa = r#"<ColorFilterArray pattern="RGGB" width="2" height="2"/>"#;
+        write_xisf(&px, "4:2:1", "UInt16", cfa, &le16(&[1, 2, 3, 4, 5, 6, 7, 8]));
+        let f = read_measurement_frame(&px).unwrap();
+        assert_eq!(domain_of(&f), (false, None));
+        assert!(matches!(f.planes, RawPlanes::Cfa { pattern: BayerPattern::Rggb, .. }));
+    }
+
+    /// A colour file is not measured on this path.
+    #[test]
+    fn a_colour_file_is_an_error_not_a_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.fits");
+        write_fits(&p, -32, &[2, 2, 3], &[], &bef32(&[0.5; 12]));
+        let e = read_measurement_frame(&p).unwrap_err();
+        assert!(format!("{e:#}").contains("3 channels"), "{e:#}");
     }
 
     #[test]

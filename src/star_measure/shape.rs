@@ -32,6 +32,10 @@
 //!   measurements. *Monthly Notices of the Royal Astronomical Society*, 425, 1951.
 //! - Melchior, P., & Viola, M. (2012). Means of confusion: how pixel noise affects shear estimates for weak
 //!   gravitational lensing. *Monthly Notices of the Royal Astronomical Society*, 424, 2757.
+//! - Rao, C. R. (1945). Information and the accuracy attainable in the estimation of statistical parameters. *Bulletin of
+//!   the Calcutta Mathematical Society*, 37, 81. (The bound behind [`C_D`].)
+//! - Cramér, H. (1946). *Mathematical Methods of Statistics*. Princeton University Press. (The information bound, ch. 32;
+//!   with Rao's, the Cramér–Rao bound [`C_D`] is the constant of.)
 //! - Trujillo, I., Aguerri, J. A. L., Cepa, J., & Gutiérrez, C. M. (2001). The effects of seeing on Sérsic profiles
 //!   II. The Moffat PSF. *Monthly Notices of the Royal Astronomical Society*, 328, 977. (The Moffat profile whose FWHM
 //!   range sets [`C_D`].)
@@ -248,20 +252,26 @@ mod tests {
         let mut v: Vec<StarFit> = (0..15)
             .map(|i| {
                 let mut f = voter(100.0 + i as f64);
-                f.beta = 2.0 + 0.1 * i as f64; // 2.0 .. 3.4, median 2.7
-                f.fwhm_y = 3.0 * (1.0 - 0.01 * i as f64);
+                f.beta = 2.0 + 0.1 * i as f64; // 2.0 .. 3.4, median 2.7 (index 7)
+                f.fwhm_y = 3.0 * (1.0 - 0.01 * i as f64); // the eccentricity rises with the index too
                 f.sigma_d = Some(0.001);
                 f
             })
             .collect();
         let before = figure(&refs(&v));
-        assert!((before.beta.unwrap() - 2.7).abs() < 1e-12);
-        // the rest's weights, of any size, do not move either figure
+        assert_eq!(before.beta, Some(v[7].beta));
+        assert_eq!(before.eccentricity, Some(star_ecc(&v[7]).0));
+        // the rest's weights, of any size, do not move either figure: the 7 highest beta (and eccentricity) carry weight 40,
+        // so a weighted median would land at index 11 (cumulative 8 + 40 k reaches half of 288 there), the plain one stays
         for (i, f) in v.iter_mut().enumerate() {
-            f.weight = if i % 2 == 0 { 1.0 } else { 37.5 + i as f64 };
+            f.weight = if i >= 8 { 40.0 } else { 1.0 };
         }
         let after = figure(&refs(&v));
         assert_eq!(after, before);
-        assert_eq!(after.beta.unwrap().to_bits(), before.beta.unwrap().to_bits());
+        assert_eq!(after.beta.unwrap().to_bits(), v[7].beta.to_bits());
+        assert_eq!(after.eccentricity.unwrap().to_bits(), star_ecc(&v[7]).0.to_bits());
+        // the weighted median of the same figures is elsewhere: the test could tell
+        let mut b: Vec<(f64, f64)> = v.iter().map(|f| (f.beta, f.weight)).collect();
+        assert_eq!(weighted_median(&mut b), Some(v[11].beta));
     }
 }

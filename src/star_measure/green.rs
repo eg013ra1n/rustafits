@@ -113,7 +113,9 @@ pub fn measure_green_sites(
     };
     let ctx = figures::Context {
         sat: &saturation,
-        field_fwhm: width.fwhm_px,
+        // the detection's width is in super-pixel units: doubled to native pixels, as the released path hands it (record
+        // 3aaab3a `seeds/e5f.rs` 295 `2.0 * width.fwhm_px`)
+        field_fwhm: 2.0 * width.fwhm_px,
         report_aperture: true,
         working_scale: figures::working_scale(&opts.domain),
     };
@@ -723,6 +725,42 @@ mod tests {
             let model = crate::star_measure::photometry::model_flux_in_fwtm(f);
             assert_eq!(f.signal.to_bits(), model.to_bits(), "signal is the bare model flux");
         }
+    }
+
+    /// The detection's width is in super-pixel units and the aperture correction's isolation radius (6 field widths) is in
+    /// native pixels: the field width is handed doubled (record 3aaab3a `seeds/e5f.rs` 295). Ten stars stand alone and
+    /// five pairs stand 18 px apart: at the native width (about 4 px: radius 24) a pair's stars are not isolated and `c` is
+    /// the ten loners'; at the super-pixel width (radius 12) the pairs would count too, 20 qualifiers.
+    #[test]
+    fn the_mosaics_isolation_radius_reads_the_field_width_in_native_pixels() {
+        let p = BayerPattern::Rggb;
+        let (w, h) = (620usize, 460usize);
+        let mut stars: Vec<MoffatStar> = Vec::new();
+        for k in 0..10 {
+            stars.push(star(90.0 + 110.0 * (k % 5) as f64, 90.0 + 100.0 * (k / 5) as f64, 1800.0 - 30.0 * k as f64, 4.0));
+        }
+        for k in 0..5 {
+            let (x, y) = (130.0 + 110.0 * k as f64, 320.0 + 20.0 * (k % 2) as f64);
+            stars.push(star(x, y, 1700.0, 4.0));
+            stars.push(star(x + 18.0, y, 1650.0, 4.0));
+        }
+        // one bright star sets the plane's clip range above all the others' amplitudes (it is itself screened out)
+        stars.push(star(580.0, 425.0, 9000.0, 4.0));
+        let m = mosaic(p, w, h, &stars, 14);
+        let opts = MeasureOptions {
+            domain: Domain::RawAdu { clip: 65535.0, full_scale: 65535.0, gain_e_per_adu: None },
+            ..MeasureOptions::with_limit(9000)
+        };
+        let pm = measure_green_sites(&m, w, h, p, &opts, None);
+        assert!(pm.frame.measured(), "voters {}", pm.frame.voters);
+        let wf = pm.frame.fwhm_px.unwrap();
+        assert!((3.0..5.5).contains(&wf), "the frame width is about the stars' 4 px: {wf}");
+        // the applied `c` of a mosaic is none; the reported one is over the loners alone
+        assert_eq!(pm.aperture_correction, None);
+        assert_eq!((pm.aperture_stars, pm.aperture_se), (None, None));
+        assert_eq!(pm.reported_aperture_stars, 10, "the pairs are inside the isolation radius of 6 native field widths");
+        assert!(pm.reported_aperture_correction.is_some_and(|c| c.is_finite() && c > 1.0 && c < 1.6));
+        assert!(pm.reported_aperture_se.is_some_and(|se| se.is_finite() && se >= 0.0));
     }
 
     /// A mosaic of pixel-integrated Moffat stars (β 2.5 wings): `(field, stars (x, y, amplitude))` on an RGGB mosaic with

@@ -205,6 +205,27 @@ pub struct PlaneMeasurement {
     /// The solver's iterations and model evaluations over the plane.
     pub lm_iters: usize,
     pub lm_evals: usize,
+    /// The plane's aperture correction `c`: the median growth-curve ratio over its isolated, unsaturated stars (Plan A
+    /// Task 10), the factor every voter's flux of the frame figure carries. The numbers are the ones the voter figures'
+    /// pass measured, the same call and the same `c`, read once for the whole plane (accepted fits, not only voters).
+    /// `None` when the plane has no `c` of its own to apply: fewer than 5 stars qualified (floor: `c = 1` was used),
+    /// a mosaic (its `c` is [`Self::reported_aperture_correction`], never applied), or a frame under
+    /// [`MIN_VOTERS`] voters, whose voter figures the driver does not read (no ring, no growth).
+    pub aperture_correction: Option<f64>,
+    /// The standard error of [`Self::aperture_correction`], `1.2533 · 1.4826 · MAD / sqrt(n)` of its ratios; `Some`
+    /// exactly when `aperture_correction` is.
+    pub aperture_se: Option<f64>,
+    /// The qualifying stars [`Self::aperture_correction`] is the median over (5 to 64); `Some` exactly when
+    /// `aperture_correction` is.
+    pub aperture_stars: Option<usize>,
+    /// A mosaic's `c` measured on its green sites (the growth read on them alone), reported and never applied: the
+    /// fits' signals do not carry it. `None` off a mosaic, under 5 qualifiers and on a frame that is not measured.
+    pub reported_aperture_correction: Option<f64>,
+    /// The stars [`Self::reported_aperture_correction`] is the median over; the qualifier count (1 to 4) when that is
+    /// `None`; 0 off a mosaic.
+    pub reported_aperture_stars: usize,
+    /// The standard error of [`Self::reported_aperture_correction`].
+    pub reported_aperture_se: Option<f64>,
 }
 
 impl PlaneMeasurement {
@@ -526,7 +547,7 @@ pub(crate) fn assemble(
     let seed_extended: Vec<bool> = (0..inp.seeds.len()).map(|i| inp.extended.get(i).copied().unwrap_or(false)).collect();
     let mut frame = fitted.frame;
     // the voters' HFR, SNR, flux and peak, and the frame's snr_weight and psf_signal (Task 7v)
-    figures::fill(&mut frame, inp, figures_ctx, &fitted.stars, sky.median, pool);
+    let aperture = figures::fill(&mut frame, inp, figures_ctx, &fitted.stars, sky.median, pool);
     let extended_seeds = frame.extended_seeds;
     PlaneMeasurement {
         stars: fitted.stars,
@@ -546,6 +567,12 @@ pub(crate) fn assemble(
         refused: fitted.refused,
         lm_iters: fitted.lm_iters,
         lm_evals: fitted.lm_evals,
+        aperture_correction: aperture.correction,
+        aperture_se: aperture.se,
+        aperture_stars: aperture.stars,
+        reported_aperture_correction: aperture.reported_correction,
+        reported_aperture_stars: aperture.reported_stars,
+        reported_aperture_se: aperture.reported_se,
     }
 }
 
@@ -699,6 +726,49 @@ mod tests {
         assert_eq!((f.beta, f.eccentricity, f.shape_n, f.shape_cov), (None, None, 0, 0));
     }
 
+    /// The trail evidence reads the angle as the solver left it (`theta_solved`), never the fit's folded `theta`: folding
+    /// by pi leaves exp(2 i theta) the same number and not the same bits, so the real fits cannot tell the two apart (the
+    /// record's sums are over the solver's angle). Here the solver's angle is set to one direction for every voter (the
+    /// fitted angles are left as they are) and the frame's chi must be the sum over those.
+    #[test]
+    fn chi_reads_the_solved_angle_not_the_folded_one() {
+        let d = scene(48, |k| 800.0 + 30.0 * k as f64, 24);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        assert!(pm.frame.measured());
+        let mut stars = pm.stars.clone();
+        let mut k = 0usize;
+        for s in stars.iter_mut().filter(|s| s.voter()) {
+            // an elongated axis ratio, so the angle is a number the modulus reads
+            s.fit.fwhm_y = 0.6 * s.fit.fwhm_x;
+            // the solver's angle: one direction for all (a trailed field), unfolded by pi on every other voter
+            s.theta_solved = 0.4 + std::f64::consts::PI * (k % 2) as f64;
+            k += 1;
+        }
+        let f = frame_of(&stars, &pm.seed_extended);
+        // by hand, over the shape voters (the 10 of highest SNR below 90, else those at 90 or more), the solver's angle
+        let voters: Vec<&SeedOutcome> = stars.iter().filter(|s| s.voter()).collect();
+        let fits: Vec<&StarFit> = voters.iter().map(|s| &s.fit).collect();
+        let shape = shape::shape_voters(&fits);
+        assert!(shape.len() >= signals::MIN_CHI);
+        let chi_with = |angle: &dyn Fn(&SeedOutcome) -> f64| {
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for &i in &shape {
+                let (a2, b2) = (voters[i].fit.fwhm_x.powi(2), voters[i].fit.fwhm_y.powi(2));
+                let e = (a2 - b2) / (a2 + b2);
+                re += e * (2.0 * angle(voters[i])).cos();
+                im += e * (2.0 * angle(voters[i])).sin();
+            }
+            let n = shape.len() as f64;
+            (re / n).hypot(im / n)
+        };
+        let solved = chi_with(&|s| s.theta_solved);
+        let folded = chi_with(&|s| s.fit.theta);
+        assert!((solved - folded).abs() > 0.05, "the two readings must differ for the test to tell: {solved} vs {folded}");
+        assert_eq!(f.chi_n, shape.len());
+        let chi = f.chi.expect("chi over the shape voters");
+        assert!((chi - solved).abs() < 1e-12, "chi {chi} follows the solver's angle {solved}, not the folded {folded}");
+    }
+
     #[test]
     fn the_frame_figure_is_the_median_of_the_voters_effective_widths() {
         let d = scene(48, |k| 800.0 + 30.0 * k as f64, 11);
@@ -730,13 +800,26 @@ mod tests {
     /// The inputs and context the figures of `pm` (measured on `d` in `domain`) were read with, up to the saturation
     /// test and the detection's field width (the figures' tests compare at a tolerance, or two reruns with each other).
     fn rerun<R>(pm: &PlaneMeasurement, d: &[f32], domain: &Domain, gain: f64, stars: &[SeedOutcome], f: impl FnOnce(&Inputs, &figures::Context, &[SeedOutcome]) -> R) -> R {
+        rerun_at(pm, d, (W, H), domain, gain, stars, f)
+    }
+
+    /// [`rerun`] on a plane of another size.
+    fn rerun_at<R>(
+        pm: &PlaneMeasurement,
+        d: &[f32],
+        (w, h): (usize, usize),
+        domain: &Domain,
+        gain: f64,
+        stars: &[SeedOutcome],
+        f: impl FnOnce(&Inputs, &figures::Context, &[SeedOutcome]) -> R,
+    ) -> R {
         let working = domain::to_working_units(d, domain);
         let seeds = seeds_of(pm);
         let inp = Inputs {
             data: &working,
             mask: None,
-            w: W,
-            h: H,
+            w,
+            h,
             seeds: &seeds,
             extended: &pm.seed_extended,
             noise: &pm.noise,
@@ -770,7 +853,7 @@ mod tests {
         for (k, s) in stars.iter_mut().enumerate() {
             s.fit.weight = if k == first { 1.0e6 } else { 1.0 };
         }
-        let voters = rerun(&pm, &d, &raw(), pm.gain, &stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap();
+        let voters = rerun(&pm, &d, &raw(), pm.gain, &stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap().voters;
         assert_eq!(voters.len(), n, "every voter, the extended one included");
         let ext = voters.iter().find(|f| f.flags.extended()).expect("the extended voter is in the list");
         let fig = figures::voter_figures(&voters.iter().collect::<Vec<_>>());
@@ -789,7 +872,7 @@ mod tests {
         let pm = measure_plane(&d, W, H, &opts(), None);
         assert!(pm.gain.is_finite() && pm.gain > 0.0);
         let snr_at = |g: f64| {
-            let v = rerun(&pm, &d, &raw(), g, &pm.stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap();
+            let v = rerun(&pm, &d, &raw(), g, &pm.stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap().voters;
             figures::voter_figures(&v.iter().collect::<Vec<_>>()).snr.unwrap()
         };
         let (at_fit, at_4x, at_quarter) = (snr_at(pm.gain), snr_at(4.0 * pm.gain), snr_at(0.25 * pm.gain));
@@ -798,6 +881,91 @@ mod tests {
         let own = pm.frame.snr_median.unwrap();
         assert!((own - at_fit).abs() < 0.02 * own, "{own} vs {at_fit}");
         assert!((own - at_4x).abs() > 0.02 * own, "the figure is not the 4x gain's");
+    }
+
+    /// A raw frame of Poisson electrons (gain 2 e- per ADU) whose sky climbs from 150 to 1500 ADU corner to corner, with
+    /// 48 bright stars on it (the shot term of a star outweighs its sky's): 768 px square holds the 64 background cells the photon-transfer slope needs.
+    fn poisson_scene(seed: u64) -> (Vec<f32>, usize) {
+        const N: usize = 768;
+        let stars: Vec<MoffatStar> = (0..48)
+            .map(|k| star(60.0 + 90.0 * (k % 8) as f64, 60.0 + 100.0 * (k / 8) as f64, 8000.0 + 150.0 * k as f64, 4.0))
+            .collect();
+        let field = moffat_field(N, N, &stars, 4.0, 0.0);
+        let mut rng = crate::geometry::ransac::SplitMix64(seed);
+        let mut normal = move || {
+            let (u1, u2) = (rng.next_f64().max(1e-12), rng.next_f64());
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let gain = 2.0;
+        let d = (0..N * N)
+            .map(|i| {
+                let (x, y) = ((i % N) as f64, (i / N) as f64);
+                let level = 150.0 + 1350.0 * (x + y) / (2.0 * N as f64) + f64::from(field[i]);
+                let e = level * gain;
+                ((e + e.sqrt() * normal()) / gain).round() as f32
+            })
+            .collect();
+        (d, N)
+    }
+
+    /// The star SNR's shot term reads the gain the fits used, whichever source gave it (R7a, not R7: the domain's stated
+    /// gain only). A frame with no header gain has the photon-transfer slope for its gain; R7 would read no shot term there.
+    #[test]
+    fn the_star_snr_reads_the_cell_gain_of_a_frame_without_a_header_gain() {
+        let (d, n) = poisson_scene(31);
+        let domain = Domain::RawAdu { clip: 65535.0, full_scale: 65535.0, gain_e_per_adu: None };
+        let o = MeasureOptions { domain: domain.clone(), ..MeasureOptions::with_limit(9000) };
+        let pm = measure_plane(&d, n, n, &o, None);
+        assert_eq!(pm.gain_source, GainSource::Cells, "gain {}", pm.gain);
+        assert!((pm.gain - 2.0).abs() < 0.2, "the slope reads the Poisson frame's gain 2: {}", pm.gain);
+        assert!(pm.frame.measured(), "voters {}", pm.frame.voters);
+        let snr_at = |g: f64| {
+            let v = rerun_at(&pm, &d, (n, n), &domain, g, &pm.stars, |i, c, st| figures::corrected_voters(i, c, st, None))
+                .unwrap()
+                .voters;
+            figures::voter_figures(&v.iter().collect::<Vec<_>>()).snr.unwrap()
+        };
+        // the domain states no gain, so a reading of it gives the fit no shot term at all (an unusable gain: none)
+        let (at_fit, no_shot) = (snr_at(pm.gain), snr_at(f64::NAN));
+        assert!(no_shot > 1.15 * at_fit, "a missing shot term reads far above the true SNR: {no_shot} vs {at_fit}");
+        let own = pm.frame.snr_median.unwrap();
+        assert!((own - at_fit).abs() < 1e-9 * own, "the frame's figure is the cell gain's: {own} vs {at_fit}");
+        assert!((own - no_shot).abs() > 0.1 * own, "and not the figure without a shot term: {own} vs {no_shot}");
+    }
+
+    /// A measured frame whose noise or sky median is 0 or negative has no `snr_weight` and no `psf_signal`: `None`, not the
+    /// record's `0` (ruling 2026-12-13, task 7y; a value that cannot be computed is not measured). The other figures stay.
+    #[test]
+    fn a_measured_frame_with_no_positive_noise_or_sky_has_none_not_zero() {
+        let d = scene(48, |k| 800.0 + 30.0 * k as f64, 25);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        assert!(pm.frame.measured());
+        let (w0, p0) = (pm.frame.snr_weight.unwrap(), pm.frame.psf_signal.unwrap());
+        assert!(w0 > 0.0 && p0 > 0.0);
+        let filled = |noise: f64, sky: f64| {
+            let mut z = pm.clone();
+            z.noise.sigma = noise;
+            let mut frame = pm.frame.clone();
+            rerun(&z, &d, &raw(), z.gain, &z.stars, |i, c, st| figures::fill(&mut frame, i, c, st, sky, None));
+            frame
+        };
+        // the same inputs: the same figures (the rerun's ring pass reads no saturation test: the flux within 1 %)
+        let same = filled(pm.noise.sigma, pm.sky.median);
+        assert!((same.snr_weight.unwrap() - w0).abs() < 0.01 * w0, "{:?} vs {w0}", same.snr_weight);
+        assert_eq!(same.psf_signal, Some(p0));
+        // a sky median of 0 or below: no snr_weight, the peak's signal stays
+        for sky in [0.0, -25.0] {
+            let f = filled(pm.noise.sigma, sky);
+            assert_eq!(f.snr_weight, None, "sky {sky}");
+            assert_eq!(f.psf_signal, Some(p0), "sky {sky}");
+            assert!(f.flux_median.is_some() && f.snr_median.is_some() && f.hfr_median.is_some());
+        }
+        // a noise of 0 or below: neither
+        for noise in [0.0, -1.0] {
+            let f = filled(noise, pm.sky.median);
+            assert_eq!((f.snr_weight, f.psf_signal), (None, None), "noise {noise}");
+            assert!(f.flux_median.is_some() && f.peak_median.is_some());
+        }
     }
 
     #[test]
@@ -1135,6 +1303,8 @@ mod tests {
         let mut out: Vec<String> = pm.stars.iter().flat_map(outcome_bits).collect();
         out.extend(frame_bits(&pm.frame));
         out.push(format!("{} {} {}", pm.candidates, pm.visited, pm.whole));
+        out.extend([pm.aperture_correction, pm.aperture_se, pm.reported_aperture_correction, pm.reported_aperture_se].map(opt_bits));
+        out.push(format!("{:?} {}", pm.aperture_stars, pm.reported_aperture_stars));
         out
     }
 

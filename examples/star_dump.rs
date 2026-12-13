@@ -5,15 +5,18 @@
 //!
 //!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE]
 //!
-//! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path); a float file is a
-//! calibrated light (an XISF float is divided back by 65535), an integer file a raw frame in its ADU; a colour file is
-//! skipped with a line on stderr. `--max-stars N` is required (no default): the host's star limit, counted in voters.
+//! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path); a file's domain is the
+//! probe's, decided by the library (`astroimage::star_measure::raw::read_measurement_frame`): the pixel reader's integer
+//! kind (FITS BITPIX 8 and 16) is a raw frame in its ADU, its float kind (FITS 32, -32 and -64, and every XISF, divided
+//! back by 65535) a calibrated light; a colour file is skipped with a line on stderr. `--max-stars N` is required (no default): the host's star limit, counted in voters.
 //! `OUTDIR/<config>__<safe label>__<plane>.tsv`, `config` defaulting to `cli`, the label with every character that is
 //! not a letter, a digit, `-` or `_` replaced by `_`, the plane `mono` or `cfa-green`.
 //!
-//! `theta` is the angle as the solver left it (`SeedOutcome::theta_solved`, not folded), as the probe writes it. The extra
-//! last column `block` is the port's BLOCK flag (the probe has no such bit; the contract compares it with the
-//! reference's visited-at-weight-1 rows).
+//! `theta` is the angle as the solver left it (`SeedOutcome::theta_solved`, not folded), as the probe writes it.
+//! `sig_cov` (the probe's last column under `--shape 1`) is the star's σ_d from the fit's covariance
+//! (`StarFit::sigma_d`) in `{:e}`, full precision, `NaN` where the fit gave none; the contract compares it on the accepted
+//! voter rows. The extra last column `block` is the port's BLOCK flag (the probe has no such bit; the contract compares it
+//! with the reference's visited-at-weight-1 rows).
 //!
 //! `--figures FILE` also writes the frame table, one row per frame in the probe's summary TSV's key columns
 //! (`config label plane`, the label as the list gives it) and the shape figures `oy_beta oy_ecc oy_shape_n oy_shape_cov`
@@ -22,8 +25,7 @@
 //! header's time and site `v1_dateobs v1_exptime v1_lat v1_lon v1_elev` (Task 7v; the probe's `{:e}` spelling, `none` for an
 //! absent value), the table `cmp_port.py --cols` reads against the reference's.
 //!
-//! Columns the port does not compute (the shape figure's `sig_cov`) are not written. The `flags` column
-//! carries the probe's bits for what the port knows: 1 saturated start window, 16 voter, 512 Gaussian limit; the probe's
+//! The `flags` column carries the probe's bits for what the port knows: 1 saturated start window, 16 voter, 512 Gaussian limit; the probe's
 //! diagnostic bits (grown, β fixed, the two sky tests, the Gaussian-limit refusals) are not reproduced, and neither
 //! is the probe's `s_half` / `half` on a refused row's later windows (they are not part of the contract).
 
@@ -32,57 +34,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use astroimage::star_measure::green::measure_green_sites;
-use astroimage::star_measure::raw::{read_raw_frame, RawPlanes};
-use astroimage::star_measure::{measure_plane, Domain, MeasureOptions, PixelNoise, PlaneMeasurement};
-use astroimage::{BayerPattern, ImageConverter, PixelData};
-
-/// A frame's pixels and domain, read as the lab's probe reads it (`--egain-cal 1`).
-enum Frame {
-    Mono(Vec<f32>),
-    Cfa(Vec<f32>, BayerPattern),
-}
-
-fn read_frame(path: &Path) -> Result<(Frame, usize, usize, Domain)> {
-    let (meta, pixels) =
-        ImageConverter::read_raw(path).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
-    let (w, h) = (meta.width, meta.height);
-    let xisf = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("xisf"));
-    if meta.channels != 1 {
-        bail!("{} channels", meta.channels);
-    }
-    match pixels {
-        PixelData::Float32(v) => {
-            let v: Vec<f32> = if xisf {
-                v.iter().map(|x| x / 65535.0).collect()
-            } else {
-                v
-            };
-            // a calibrated [0, 1] file's EGAIN (e- per ADU of the 16-bit camera) in the data's units
-            let gain_e_per_unit = astroimage::header::read_header_key_map(path)
-                .ok()
-                .and_then(|m| m.number("EGAIN"))
-                .filter(|g| g.is_finite() && *g > 0.0)
-                .map(|g| g * 65535.0);
-            // a Bayer float file is a calibrated mosaic in the same domain, as the probe reads it
-            if meta.bayer_pattern != BayerPattern::None {
-                Ok((Frame::Cfa(v, meta.bayer_pattern), w, h, Domain::Calibrated { gain_e_per_unit }))
-            } else {
-                Ok((Frame::Mono(v), w, h, Domain::Calibrated { gain_e_per_unit }))
-            }
-        }
-        PixelData::Uint16(_) => {
-            let f = read_raw_frame(path)?;
-            match f.planes {
-                RawPlanes::Mono(v) => Ok((Frame::Mono(v), w, h, f.domain)),
-                RawPlanes::Cfa { mosaic, pattern } => Ok((Frame::Cfa(mosaic, pattern), w, h, f.domain)),
-                RawPlanes::Rgb(_) => bail!("a debayered file"),
-            }
-        }
-    }
-}
+use astroimage::star_measure::raw::{read_measurement_frame, RawPlanes};
+use astroimage::star_measure::{measure_plane, MeasureOptions, PixelNoise, PlaneMeasurement};
 
 /// The probe's reason name: `ok` for an accepted fit, else the reason's name with its first letter in capitals.
 fn reason_name(r: Option<astroimage::star_measure::RefusalReason>) -> String {
@@ -99,7 +52,7 @@ fn reason_name(r: Option<astroimage::star_measure::RefusalReason>) -> String {
 /// The dump of one measurement, in the probe's format.
 fn dump(pm: &PlaneMeasurement) -> String {
     let mut s = String::from(
-        "x\ty\tseed_x\tseed_y\tfwhm_maj\tfwhm_min\ttheta\tbeta\tamp\tbg\tsnr\ts_half\thalf\tn_pix\tn_clipped\titers\tchi2\tflags\treason\tfeff\tchi2n\tdchi\tpre_snr\tweight\tcand\tfmaj_x\tfmin_x\tbeta_x\tfeff_x\tblock\n",
+        "x\ty\tseed_x\tseed_y\tfwhm_maj\tfwhm_min\ttheta\tbeta\tamp\tbg\tsnr\ts_half\thalf\tn_pix\tn_clipped\titers\tchi2\tflags\treason\tfeff\tchi2n\tdchi\tpre_snr\tweight\tcand\tfmaj_x\tfmin_x\tbeta_x\tfeff_x\tsig_cov\tblock\n",
     );
     for q in &pm.stars {
         let f = &q.fit;
@@ -117,10 +70,10 @@ fn dump(pm: &PlaneMeasurement) -> String {
         let pre = f.pre_snr.unwrap_or(f64::NAN);
         let weight = f.weight;
         s.push_str(&format!(
-            "{:.3}\t{:.3}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{:.4}\t{:.3}\t{:.5e}\t{:.5e}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:.3}\t{:.3}\t{:.4}\t{}\t{:e}\t{:e}\t{:e}\t{:e}\t{}\n",
+            "{:.3}\t{:.3}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{:.4}\t{:.3}\t{:.5e}\t{:.5e}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:.3}\t{:.3}\t{:.4}\t{}\t{:e}\t{:e}\t{:e}\t{:e}\t{:e}\t{}\n",
             f.x, f.y, q.seed.x, q.seed.y, f.fwhm_x, f.fwhm_y, q.theta_solved, f.beta, f.amplitude, f.background, f.snr,
             q.s_half, q.half, q.n_pix, q.n_clipped, q.lm_iters, q.chi2, flags, reason_name(q.reason), feff,
-            q.chi2_pearson, q.dchi2, pre, weight, u8::from(q.visited), f.fwhm_x, f.fwhm_y, f.beta, feff, u8::from(f.flags.block())
+            q.chi2_pearson, q.dchi2, pre, weight, u8::from(q.visited), f.fwhm_x, f.fwhm_y, f.beta, feff, f.sigma_d.unwrap_or(f64::NAN), u8::from(f.flags.block())
         ));
     }
     s
@@ -138,7 +91,8 @@ struct Facts {
 }
 
 /// An angle in degrees written as a number or sexagesimally (`+34 55 59.9`, `34:55:59.9`, `-032d55m`): degrees, minutes and
-/// seconds with one sign.
+/// seconds with one sign. The record's own reader, kept here because the library has none yet; the verdict module's
+/// `ephemeris::parse_angle` (Task V) replaces this copy.
 fn parse_angle(text: &str) -> Option<f64> {
     let s = text.trim().trim_matches('\'').trim();
     if s.is_empty() {
@@ -218,7 +172,7 @@ fn main() -> Result<()> {
     let three = |v: Option<f64>| v.map_or("none".to_string(), |x| format!("{x:.3}"));
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (label, path) = line.split_once('\t').unwrap_or((line, line));
-        let (frame, w, h, domain) = match read_frame(Path::new(path)) {
+        let frame = match read_measurement_frame(Path::new(path)) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("skip\t{label}\t{e:#}");
@@ -226,13 +180,19 @@ fn main() -> Result<()> {
                 continue;
             }
         };
-        if cfa_only && matches!(frame, Frame::Mono(_)) {
+        let (w, h) = (frame.w, frame.h);
+        if cfa_only && matches!(frame.planes, RawPlanes::Mono(_)) {
             continue;
         }
-        let opts = MeasureOptions { domain, pixel_noise: PixelNoise::White, ..MeasureOptions::with_limit(max_stars) };
-        let (pm, plane) = match &frame {
-            Frame::Mono(p) => (measure_plane(p, w, h, &opts, None), "mono"),
-            Frame::Cfa(m, pattern) => (measure_green_sites(m, w, h, *pattern, &opts, None), "cfa-green"),
+        let opts = MeasureOptions { domain: frame.domain, pixel_noise: PixelNoise::White, ..MeasureOptions::with_limit(max_stars) };
+        let (pm, plane) = match &frame.planes {
+            RawPlanes::Mono(p) => (measure_plane(p, w, h, &opts, None), "mono"),
+            RawPlanes::Cfa { mosaic, pattern } => (measure_green_sites(mosaic, w, h, *pattern, &opts, None), "cfa-green"),
+            RawPlanes::Rgb(_) => {
+                eprintln!("skip\t{label}\ta debayered file");
+                skipped += 1;
+                continue;
+            }
         };
         let safe: String = label
             .chars()
