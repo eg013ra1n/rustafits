@@ -210,8 +210,8 @@ pub const MIN_VOTERS: usize = 10;
 /// seeds vote (R6 is reverted), so the voters are selected by that bit and never by
 /// [`super::StarFlags::in_statistic`], which drops [`super::StarFlags::EXTENDED`].
 ///
-/// Task 7a fills `voters`, `fwhm_px`, `fwhm_prepixel_px`, `extended_seeds` and `extended_share`; Tasks 7s and 7v fill
-/// the rest, which read `None` / 0 until then.
+/// Task 7a fills `voters`, `fwhm_px`, `fwhm_prepixel_px`, `extended_seeds` and `extended_share`, Task 7s the shape
+/// figures, Task 7v the voter figures and the verdict signals.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FrameAggregates {
     /// The fits that vote.
@@ -233,12 +233,18 @@ pub struct FrameAggregates {
     pub snr_median: Option<f64>,
     pub flux_median: Option<f64>,
     pub peak_median: Option<f64>,
+    /// `snr_weight` = (median flux)² / (noise² · background) and `psf_signal` = median peak / noise, in the plane's
+    /// working units throughout (Task 7v); `None` where the flux or peak is absent or the noise or background is not
+    /// a positive number.
+    pub snr_weight: Option<f64>,
+    pub psf_signal: Option<f64>,
     /// How many of the plane's seeds the detection flagged extended, and their share of all its seeds (a verdict
     /// signal, not a vote rule).
     pub extended_seeds: usize,
     pub extended_share: f64,
-    /// The trail evidence |⟨χ⟩| over the voters and the voters it read; the lone axis ratio over the brightest seeds
-    /// and the seeds it read (Task 7v).
+    /// The trail evidence |⟨χ⟩| over the shape voters and the voters it read (`None` under 3); the lone axis ratio
+    /// over the 200 seeds of highest pre-fit SNR and the seeds it read (Task 7v). Both are read whether or not the
+    /// frame is measured.
     pub chi: Option<f64>,
     pub chi_n: usize,
     pub top_axis: Option<f64>,

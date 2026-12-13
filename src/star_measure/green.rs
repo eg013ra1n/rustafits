@@ -26,6 +26,7 @@ use crate::BayerPattern;
 use tracing::error;
 
 use crate::star_measure::gain::{frame_gain};
+use crate::star_measure::figures;
 use crate::star_measure::plane::{self, Inputs, MeasureOptions, PlaneMeasurement};
 use crate::star_measure::FieldWidth;
 use crate::star_measure::{
@@ -95,7 +96,7 @@ pub fn measure_green_sites(
         super::saturation_plane(&working, Some(&gmask), &noise, &sky, &opts.domain, false);
     let sat_level = if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY };
     // the list is never cut: the detection is asked for every seed it finds
-    let (native, _width, report) =
+    let (native, width, report) =
         seeds::detect_osc(&working, w, h, opts.detection_threshold, usize::MAX, pool);
     let extended = report.extended.clone();
     let inp = Inputs {
@@ -110,7 +111,13 @@ pub fn measure_green_sites(
         sat_level,
         max_stars: opts.max_stars,
     };
-    plane::assemble(&inp, gain_source, sky, Some(report), pool)
+    let ctx = figures::Context {
+        sat: &saturation,
+        field_fwhm: width.fwhm_px,
+        report_aperture: true,
+        working_scale: figures::working_scale(&opts.domain),
+    };
+    plane::assemble(&inp, &ctx, gain_source, sky, Some(report), pool)
 }
 
 /// [`measure_green_released`] that also hands back the native seeds it handed the fit (every detected seed, `extended`

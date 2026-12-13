@@ -50,6 +50,7 @@ pub mod budget;
 pub mod diagnostics;
 pub mod domain;
 pub mod fit;
+mod figures;
 pub mod frame;
 // Task 6a of the one-yardstick port: the frame gain lands beside the released path; nothing calls it until Task 6b.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -63,6 +64,7 @@ pub mod population;
 pub mod raw;
 pub mod robust;
 mod shape;
+mod signals;
 pub mod seeds;
 pub mod substeps;
 pub mod trail;

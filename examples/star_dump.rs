@@ -17,8 +17,10 @@
 //!
 //! `--figures FILE` also writes the frame table, one row per frame in the probe's summary TSV's key columns
 //! (`config label plane`, the label as the list gives it) and the shape figures `oy_beta oy_ecc oy_shape_n oy_shape_cov`
-//! (Task 7s; `3` decimals and `none` for an absent figure, as the probe prints them), the table `cmp_port.py --cols` reads
-//! against the reference's.
+//! (Task 7s; `3` decimals and `none` for an absent figure, as the probe prints them), the voter figures `oy_hfr oy_snr
+//! oy_snr_weight oy_psf_signal`, the verdict signals `v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share` and the
+//! header's time and site `v1_dateobs v1_exptime v1_lat v1_lon v1_elev` (Task 7v; the probe's `{:e}` spelling, `none` for an
+//! absent value), the table `cmp_port.py --cols` reads against the reference's.
 //!
 //! Columns the port does not compute (the shape figure's `sig_cov`) are not written. The `flags` column
 //! carries the probe's bits for what the port knows: 1 saturated start window, 16 voter, 512 Gaussian limit; the probe's
@@ -53,13 +55,6 @@ fn read_frame(path: &Path) -> Result<(Frame, usize, usize, Domain)> {
     }
     match pixels {
         PixelData::Float32(v) => {
-            if meta.bayer_pattern != BayerPattern::None {
-                let f = read_raw_frame(path)?;
-                return match f.planes {
-                    RawPlanes::Cfa { mosaic, pattern } => Ok((Frame::Cfa(mosaic, pattern), w, h, f.domain)),
-                    _ => bail!("a Bayer float file read as a plane"),
-                };
-            }
             let v: Vec<f32> = if xisf {
                 v.iter().map(|x| x / 65535.0).collect()
             } else {
@@ -71,7 +66,12 @@ fn read_frame(path: &Path) -> Result<(Frame, usize, usize, Domain)> {
                 .and_then(|m| m.number("EGAIN"))
                 .filter(|g| g.is_finite() && *g > 0.0)
                 .map(|g| g * 65535.0);
-            Ok((Frame::Mono(v), w, h, Domain::Calibrated { gain_e_per_unit }))
+            // a Bayer float file is a calibrated mosaic in the same domain, as the probe reads it
+            if meta.bayer_pattern != BayerPattern::None {
+                Ok((Frame::Cfa(v, meta.bayer_pattern), w, h, Domain::Calibrated { gain_e_per_unit }))
+            } else {
+                Ok((Frame::Mono(v), w, h, Domain::Calibrated { gain_e_per_unit }))
+            }
         }
         PixelData::Uint16(_) => {
             let f = read_raw_frame(path)?;
@@ -126,6 +126,66 @@ fn dump(pm: &PlaneMeasurement) -> String {
     s
 }
 
+/// A frame's time and site from its header, as the probe's `v1_*` columns read them: `DATE-OBS` as written, `EXPTIME` (else
+/// `EXPOSURE`) in seconds, `SITELAT` / `SITELONG` (else `OBSGEO-B` / `OBSGEO-L`, east positive) in degrees as a number or
+/// sexagesimal, `SITEELEV` (else `OBSGEO-H`) in metres.
+struct Facts {
+    dateobs: Option<String>,
+    exptime: Option<f64>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    elev: Option<f64>,
+}
+
+/// An angle in degrees written as a number or sexagesimally (`+34 55 59.9`, `34:55:59.9`, `-032d55m`): degrees, minutes and
+/// seconds with one sign.
+fn parse_angle(text: &str) -> Option<f64> {
+    let s = text.trim().trim_matches('\'').trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        return v.is_finite().then_some(v);
+    }
+    let neg = s.starts_with('-');
+    let body = s.trim_start_matches(['+', '-']);
+    let parts: Vec<f64> = body
+        .split(|c: char| matches!(c, ' ' | ':' | 'd' | 'm' | 's' | '\'' | '"'))
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<f64>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let v = parts.iter().zip([1.0, 60.0, 3_600.0]).map(|(p, d)| p / d).sum::<f64>();
+    let v = if neg { -v } else { v };
+    v.is_finite().then_some(v)
+}
+
+impl Facts {
+    fn read(path: &Path) -> Facts {
+        let map = match astroimage::header::read_header_key_map(path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("facts\t{}\tno header ({e:#}); time and site unknown", path.display());
+                return Facts { dateobs: None, exptime: None, lat: None, lon: None, elev: None };
+            }
+        };
+        let text = |k: &str| map.get(k).map(|v| v.trim().trim_matches('\'').trim().to_string()).filter(|v| !v.is_empty());
+        let angle = |a: &str, b: &str| text(a).and_then(|v| parse_angle(&v)).or_else(|| text(b).and_then(|v| parse_angle(&v)));
+        let number = |a: &str, b: &str| map.number(a).or_else(|| map.number(b)).filter(|v| v.is_finite());
+        Facts {
+            // a tab or a newline in the value would break the row
+            dateobs: text("DATE-OBS").map(|v| v.replace(['\t', '\n', '\r'], " ")),
+            exptime: number("EXPTIME", "EXPOSURE"),
+            lat: angle("SITELAT", "OBSGEO-B"),
+            lon: angle("SITELONG", "OBSGEO-L"),
+            elev: number("SITEELEV", "OBSGEO-H"),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(list), Some(out)) = (args.next(), args.next()) else {
@@ -151,7 +211,10 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&out).with_context(|| out.display().to_string())?;
     let text = std::fs::read_to_string(&list).with_context(|| list.clone())?;
     let (mut written, mut skipped) = (0usize, 0usize);
-    let mut table = String::from("config\tlabel\tplane\toy_beta\toy_ecc\toy_shape_n\toy_shape_cov\n");
+    let mut table = String::from(
+        "config\tlabel\tplane\toy_beta\toy_ecc\toy_shape_n\toy_shape_cov\toy_hfr\toy_snr\toy_snr_weight\toy_psf_signal\tv1_chi\tv1_chi_n\tv1_top_axis\tv1_top_n\tv1_ext_seeds\tv1_ext_share\tv1_dateobs\tv1_exptime\tv1_lat\tv1_lon\tv1_elev\n",
+    );
+    let full = |v: Option<f64>| v.map_or("none".to_string(), |x| format!("{x:e}"));
     let three = |v: Option<f64>| v.map_or("none".to_string(), |x| format!("{x:.3}"));
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (label, path) = line.split_once('\t').unwrap_or((line, line));
@@ -179,12 +242,29 @@ fn main() -> Result<()> {
         std::fs::File::create(&file)
             .and_then(|mut f| f.write_all(dump(&pm).as_bytes()))
             .with_context(|| file.display().to_string())?;
+        let facts = Facts::read(Path::new(path));
+        let fr = &pm.frame;
         table.push_str(&format!(
-            "{config}\t{label}\t{plane}\t{}\t{}\t{}\t{}\n",
-            three(pm.frame.beta),
-            three(pm.frame.eccentricity),
-            pm.frame.shape_n,
-            pm.frame.shape_cov
+            "{config}\t{label}\t{plane}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{}\t{}\t{}\t{}\t{}\n",
+            three(fr.beta),
+            three(fr.eccentricity),
+            fr.shape_n,
+            fr.shape_cov,
+            full(fr.hfr_median),
+            full(fr.snr_median),
+            full(fr.snr_weight),
+            full(fr.psf_signal),
+            full(fr.chi),
+            fr.chi_n,
+            full(fr.top_axis),
+            fr.top_n,
+            fr.extended_seeds,
+            fr.extended_share,
+            facts.dateobs.as_deref().unwrap_or("none"),
+            full(facts.exptime),
+            full(facts.lat),
+            full(facts.lon),
+            full(facts.elev),
         ));
         eprintln!(
             "ok\t{label}\t{}\tvoters {}\tvisited {}\twhole {}\tfwhm_px {}",

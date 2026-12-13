@@ -35,6 +35,7 @@ use super::frame::{FrameAggregates, MIN_VOTERS};
 use super::gain::{frame_gain, GainSource};
 use super::seeds::DetectionReport;
 use super::shape;
+use super::{figures, signals};
 use super::{install_in_span, limit, saturation_plane, seeds, PixelNoise, DEFAULT_THRESHOLD};
 use crate::stats::ScaleEstimator;
 
@@ -491,6 +492,19 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
         f.shape_n = shape.n;
         f.shape_cov = shape.cov;
     }
+    // the verdict signals read the voters and the whole list, measured frame or not (spec §5.9)
+    let chi_voters: Vec<&SeedOutcome> = stars
+        .iter()
+        .filter(|s| {
+            let v = &s.fit;
+            s.voter() && v.theta.is_finite() && v.fwhm_x.is_finite() && v.fwhm_y.is_finite() && v.fwhm_x > 0.0
+        })
+        .collect();
+    let chi_fits: Vec<&StarFit> = chi_voters.iter().map(|s| &s.fit).collect();
+    let chi_shape: Vec<(&StarFit, f64)> =
+        shape::shape_voters(&chi_fits).into_iter().map(|i| (chi_fits[i], chi_voters[i].theta_solved)).collect();
+    (f.chi, f.chi_n) = signals::mean_chi(&chi_shape);
+    (f.top_axis, f.top_n) = signals::top_axis(stars.iter().map(|s| &s.fit));
     f
 }
 
@@ -499,6 +513,7 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble(
     inp: &Inputs,
+    figures_ctx: &figures::Context,
     gain_source: GainSource,
     sky: SkyLevel,
     detection: Option<DetectionReport>,
@@ -508,6 +523,8 @@ pub(crate) fn assemble(
     let seed_extended: Vec<bool> = (0..inp.seeds.len()).map(|i| inp.extended.get(i).copied().unwrap_or(false)).collect();
     let mut frame = fitted.frame;
     frame.extended_seeds = seed_extended.iter().filter(|&&e| e).count();
+    // the voters' HFR, SNR, flux and peak, and the frame's snr_weight and psf_signal (Task 7v)
+    figures::fill(&mut frame, inp, figures_ctx, &fitted.stars, sky.median, pool);
     PlaneMeasurement {
         stars: fitted.stars,
         frame,
@@ -566,11 +583,11 @@ pub fn measure_plane(
         None => domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator),
     };
     let saturation = install_in_span(pool, || saturation_plane(&working, mask, &noise, &sky, &opts.domain, opts.colour));
-    let (found, extended, detection) = if mask_bad {
-        (Vec::new(), Vec::new(), None)
+    let (found, field_fwhm, extended, detection) = if mask_bad {
+        (Vec::new(), f64::NAN, Vec::new(), None)
     } else {
         // the list is never cut: the detection is asked for every seed it finds
-        let (found, _width, report) = seeds::detect_with(
+        let (found, width, report) = seeds::detect_with(
             &working,
             w,
             h,
@@ -587,7 +604,7 @@ pub fn measure_plane(
             pixel_noise == PixelNoise::White,
         );
         let extended = report.extended.clone();
-        (found, extended, Some(report))
+        (found, width.fwhm_px, extended, Some(report))
     };
     if noise.source == NoiseSource::None && !found.is_empty() {
         tracing::warn!(count = found.len(), "measure: no noise estimate; the saturation test's threshold is the sky median");
@@ -606,7 +623,13 @@ pub fn measure_plane(
         sat_level,
         max_stars: opts.max_stars,
     };
-    assemble(&inp, gain_source, sky, detection, pool)
+    let ctx = figures::Context {
+        sat: &saturation,
+        field_fwhm,
+        report_aperture: false,
+        working_scale: figures::working_scale(&opts.domain),
+    };
+    assemble(&inp, &ctx, gain_source, sky, detection, pool)
 }
 
 #[cfg(test)]
@@ -701,6 +724,117 @@ mod tests {
         assert!(!pm.frame.measured());
         assert!(pm.frame.fwhm_px.is_none() && pm.frame.fwhm_prepixel_px.is_none());
         assert!(pm.voters().all(|v| v.fit.fwhm_eff.is_some()), "each voter keeps its own width");
+    }
+
+    /// The inputs and context the figures of `pm` (measured on `d` in `domain`) were read with, up to the saturation
+    /// test and the detection's field width (the figures' tests compare at a tolerance, or two reruns with each other).
+    fn rerun<R>(pm: &PlaneMeasurement, d: &[f32], domain: &Domain, gain: f64, stars: &[SeedOutcome], f: impl FnOnce(&Inputs, &figures::Context, &[SeedOutcome]) -> R) -> R {
+        let working = domain::to_working_units(d, domain);
+        let inp = Inputs {
+            data: &working,
+            mask: None,
+            w: W,
+            h: H,
+            seeds: &pm.detected,
+            extended: &pm.seed_extended,
+            noise: &pm.noise,
+            gain,
+            sat_level: f64::INFINITY,
+            max_stars: 9000,
+        };
+        let ctx = figures::Context {
+            sat: &crate::star_measure::SaturationPlane::UNTESTED,
+            field_fwhm: pm.frame.fwhm_px.unwrap_or(4.0),
+            report_aperture: false,
+            working_scale: figures::working_scale(domain),
+        };
+        f(&inp, &ctx, stars)
+    }
+
+    #[test]
+    fn extended_voters_are_in_the_voter_figures() {
+        let d = scene(48, |k| 800.0 + 30.0 * k as f64, 21);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        assert!(pm.frame.measured());
+        let n = pm.frame.voters;
+        assert!(pm.frame.hfr_median.is_some_and(|v| v.is_finite() && v > 0.0));
+        assert!(pm.frame.snr_median.is_some_and(|v| v > 20.0));
+        assert!(pm.frame.flux_median.is_some_and(|v| v > 0.0) && pm.frame.peak_median.is_some_and(|v| v > 0.0));
+        // one voter's seed is flagged extended and given the whole weight: it is a voter of the figures (selected by the VOTER
+        // bit), so the medians are its own values; the released in_statistic() would have dropped it
+        let first = pm.stars.iter().position(|s| s.voter()).unwrap();
+        let mut stars = pm.stars.clone();
+        stars[first].fit.flags |= StarFlags::EXTENDED;
+        for (k, s) in stars.iter_mut().enumerate() {
+            s.fit.weight = if k == first { 1.0e6 } else { 1.0 };
+        }
+        let voters = rerun(&pm, &d, &raw(), pm.gain, &stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap();
+        assert_eq!(voters.len(), n, "every voter, the extended one included");
+        let ext = voters.iter().find(|f| f.flags.extended()).expect("the extended voter is in the list");
+        let fig = figures::voter_figures(&voters.iter().collect::<Vec<_>>());
+        assert_eq!(fig.hfr, Some(ext.hfr));
+        assert_eq!(fig.snr, Some(ext.snr));
+        assert_eq!(fig.flux, Some(ext.signal));
+        assert_eq!(fig.peak, Some(ext.amplitude));
+        // and the frame's counts: the extended seed is a voter
+        let f = frame_of(&stars, &pm.seed_extended);
+        assert_eq!(f.voters, n);
+    }
+
+    #[test]
+    fn the_star_snr_shot_term_reads_the_fits_gain() {
+        let d = scene(48, |k| 800.0 + 30.0 * k as f64, 22);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        assert!(pm.gain.is_finite() && pm.gain > 0.0);
+        let snr_at = |g: f64| {
+            let v = rerun(&pm, &d, &raw(), g, &pm.stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap();
+            figures::voter_figures(&v.iter().collect::<Vec<_>>()).snr.unwrap()
+        };
+        let (at_fit, at_4x, at_quarter) = (snr_at(pm.gain), snr_at(4.0 * pm.gain), snr_at(0.25 * pm.gain));
+        // more e- per ADU, less shot noise per ADU: a higher SNR; and the frame's own figure is the fit's gain's
+        assert!(at_4x > at_fit && at_fit > at_quarter, "{at_4x} {at_fit} {at_quarter}");
+        let own = pm.frame.snr_median.unwrap();
+        assert!((own - at_fit).abs() < 0.02 * own, "{own} vs {at_fit}");
+        assert!((own - at_4x).abs() > 0.02 * own, "the figure is not the 4x gain's");
+    }
+
+    #[test]
+    fn snr_weight_is_in_one_unit_system() {
+        // a calibrated frame: the plane's values are in [0, 1]; flux, noise and background meet in the working units
+        let adu = scene(48, |k| 800.0 + 30.0 * k as f64, 23);
+        let cal: Vec<f32> = adu.iter().map(|v| v / 65535.0).collect();
+        let domain = Domain::Calibrated { gain_e_per_unit: Some(1.0 * 65535.0) };
+        let o = MeasureOptions { domain: domain.clone(), ..MeasureOptions::with_limit(9000) };
+        let pm = measure_plane(&cal, W, H, &o, None);
+        assert!(pm.frame.measured());
+        assert!(pm.sky.median < 1.0, "the sky median is native: {}", pm.sky.median);
+        let (flux, peak) = (pm.frame.flux_median.unwrap(), pm.frame.peak_median.unwrap());
+        let scale = crate::star_measure::ADU_SCALE as f64;
+        let bg = pm.sky.median * scale;
+        assert!(pm.noise.sigma > 1.0, "the noise is in working units: {}", pm.noise.sigma);
+        let want = flux * flux / (pm.noise.sigma * pm.noise.sigma * bg);
+        assert_eq!(pm.frame.snr_weight.unwrap().to_bits(), want.to_bits());
+        assert_eq!(pm.frame.psf_signal.unwrap().to_bits(), (peak / pm.noise.sigma).to_bits());
+        // the mixed-unit number (a native sky) would be 65535 times larger
+        let mixed = flux * flux / (pm.noise.sigma * pm.noise.sigma * pm.sky.median);
+        assert!((mixed / pm.frame.snr_weight.unwrap() - scale).abs() < 1e-6 * scale);
+        // the same scene as raw ADU: snr_weight is the same physical figure, the calibrated one within the unit's rounding
+        let raw_pm = measure_plane(&adu, W, H, &opts(), None);
+        let (a, b) = (raw_pm.frame.snr_weight.unwrap(), pm.frame.snr_weight.unwrap());
+        assert!((a - b).abs() < 0.05 * a, "raw {a} vs calibrated {b}");
+    }
+
+    #[test]
+    fn a_frame_under_ten_voters_has_no_voter_figures_but_keeps_its_signals() {
+        let d = scene(9, |_| 3000.0, 24);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        assert!(!pm.frame.measured());
+        let f = &pm.frame;
+        assert_eq!((f.hfr_median, f.snr_median, f.flux_median, f.peak_median, f.snr_weight, f.psf_signal), (None, None, None, None, None, None));
+        // the signals read the whole list: top_axis the brightest seeds, chi the 9 voters (all of them are shape voters)
+        assert!(f.top_n >= 9 && f.top_axis.is_some_and(|a| a > 0.5 && a <= 1.0), "{:?} {}", f.top_axis, f.top_n);
+        assert_eq!(f.chi_n, 9);
+        assert!(f.chi.is_some_and(|c| c < 0.1), "{:?}", f.chi);
     }
 
     #[test]
