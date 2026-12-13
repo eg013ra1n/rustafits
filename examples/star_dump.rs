@@ -24,13 +24,13 @@
 //! effective one), the voting / accepted / fitted / seeds / found counts, `oy_beta oy_ecc` (`3` decimals, `none` for an
 //! absent figure), `lm_iters lm_evals`, `gain gain_src` (`header`, `cells`, `sky-ratio` or `fallback`), every refusal count
 //! `r_<Reason>` in the probe's order, `oy_shape_n oy_shape_cov`, the voter figures `oy_hfr oy_snr oy_snr_weight
-//! oy_psf_signal`, `oy_stars_detected oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c`, and every `v1_*` column
+//! oy_psf_signal`, `oy_stars_detected oy_trail_r2 oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c`, and every `v1_*` column
 //! (`v1_measured v1_voters`, the verdict signals `v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share
 //! v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc`, `v1_domain v1_gain` and the header's time and site `v1_dateobs v1_exptime
 //! v1_lat v1_lon v1_elev`; the probe's `{:e}` spelling, `none` for an absent value). No timing column and no `prod_*` column is
 //! written unless `--runs N` is given: the measurement is then run N times (N >= 1; the table and dumps are the last run's)
-//! and the column `oy_ms` carries the median wall time of one run in ms. The probe's `oy_trail_r2`, `oy_trail_r2w` and `oy_s6_hfr_n` are
-//! not written: the port has no trail R^2 (|<chi>| over the shape voters replaces it, spec section 5.1) and keeps no count of the voters with a finite HFR, and the probe's
+//! and the column `oy_ms` carries the median wall time of one run in ms. The probe's `oy_trail_r2w` and `oy_s6_hfr_n` are
+//! not written (`oy_trail_r2` is: the voters' trail R^2, Task 8; the weighted one is the probe's own variant), the port keeps no count of the voters with a finite HFR, and the probe's
 //! per-stage times and its production-path columns (`prod_*`) have no counterpart on the one path. `v1_ext_withdrawn` is `0`
 //! on every frame: the port withdraws no extended seed's vote (the record's `--v1-ext-vote 1`).
 //!
@@ -168,7 +168,7 @@ pub fn table_header(timed: bool) -> String {
     );
     head.extend(REASONS.iter().map(|r| format!("r_{r}")));
     head.extend(
-        ("oy_shape_n oy_shape_cov oy_hfr oy_snr oy_snr_weight oy_psf_signal oy_stars_detected oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c \
+        ("oy_shape_n oy_shape_cov oy_hfr oy_snr oy_snr_weight oy_psf_signal oy_stars_detected oy_trail_r2 oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c \
           v1_measured v1_voters v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc v1_domain v1_gain \
           v1_dateobs v1_exptime v1_lat v1_lon v1_elev")
             .split(' ')
@@ -262,6 +262,13 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
         GainSource::Fallback => "fallback",
     };
     let point_like = pm.seeds.saturating_sub(pm.extended_seeds).to_string();
+    // the voters' trail R^2 (the probe's `oy_trail_r2`, S6): `trail_r_squared` of the voters' angles as the solver left them (the production fit's, unfolded) at the frame figure, 0 when it is
+    // not a number (the probe's `finite_or_zero`); a frame that is not measured has no voters in the probe's table either
+    let trail_r2 = {
+        let thetas: Vec<f64> = pm.stars.iter().filter(|q| q.voter()).map(|q| q.theta_solved).collect();
+        let r = astroimage::star_measure::trail::trail_r_squared(&thetas, fr.fwhm_px.unwrap_or(0.0));
+        if r.is_finite() { r } else { 0.0 }
+    };
     let mut cells: Vec<String> = vec![config.to_string(), label.to_string(), plane.to_string(), w.to_string(), h.to_string()];
     if runs.is_some() {
         times.sort_by(f64::total_cmp);
@@ -291,6 +298,7 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
         full(fr.snr_weight),
         full(fr.psf_signal),
         point_like.clone(),
+        full(Some(trail_r2)),
         u8::from(pm.whole).to_string(),
         voters.to_string(),
         ext_voters.to_string(),

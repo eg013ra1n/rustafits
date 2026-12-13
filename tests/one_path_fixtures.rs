@@ -52,7 +52,7 @@ fn col(head: &[String], name: &str) -> usize {
 
 /// The probe's columns the port does not write (the timings and the production path's, trail R^2 and the finite-HFR count).
 fn not_written(c: &str) -> bool {
-    c.starts_with("prod_") || c.starts_with("ms_") || matches!(c, "oy_ms" | "ratio" | "oy_trail_r2" | "oy_trail_r2w" | "oy_s6_hfr_n")
+    c.starts_with("prod_") || c.starts_with("ms_") || matches!(c, "oy_ms" | "ratio" | "oy_trail_r2w" | "oy_s6_hfr_n")
 }
 
 const F_SAT: u32 = 1;
