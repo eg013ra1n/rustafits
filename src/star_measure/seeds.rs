@@ -1068,7 +1068,7 @@ fn background<'m>(
 /// truncated to `max_stars`. A `NoiseModel` with `source ==
 /// NoiseSource::None` returns no seeds and one `warn!` (Review Focus 4). Public; a Bayer mosaic's four-site super-pixel
 /// plane is detected by `detect_osc`, which runs the native event mask first. Standalone it has no saturation plane,
-/// so no seed is exempt from the knot tests as near the clip; [`super::measure_plane_released`] hands its own.
+/// so no seed is exempt from the knot tests as near the clip; [`super::measure_plane`] and [`super::measure_plane_released`] hand their own.
 ///
 /// `pixel_noise` is the caller's statement of the noise's spatial correlation (ruling C-10): [`PixelNoise::White`]
 /// (sensor pixels: raw or calibrated mono, an undebayered CFA plane, Plan C's super-pixel plane) makes the
@@ -1078,7 +1078,7 @@ fn background<'m>(
 ///
 /// This function never runs the event mask (rule M, spec §4.2): it is [`detect_with`] with the mask off. Of the
 /// planes the module detects, only a mono plane stated [`PixelNoise::White`] through `prepare_head` (so
-/// [`super::measure_plane_released`]) is masked; a Bayer mosaic is masked on its native pixels before its super-pixel plane is
+/// [`super::measure_plane`] and [`super::measure_plane_released`]) is masked; a Bayer mosaic is masked on its native pixels before its super-pixel plane is
 /// made (`osc_plane`), and a plane detected here is not.
 ///
 /// The plane is in the module's working units (ADU-scaled); `mask[i] == false` marks pixel `i` absent like a
@@ -1116,7 +1116,7 @@ pub fn detect(
     )
 }
 
-/// [`detect`] on the plane's one background mesh when the caller already computed it ([`super::measure_plane_released`],
+/// [`detect`] on the plane's one background mesh when the caller already computed it ([`super::measure_plane`], [`super::measure_plane_released`],
 /// ruling Q4: [`domain::background_mesh`] over the same present pixels, with its noise map; moved in, so its
 /// background map is freed once the plane is background-subtracted) and with the plane's saturation inputs (the knot
 /// tests' near-clip exemption); `None` = the mesh computed here, no exemption.

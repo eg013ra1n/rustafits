@@ -39,6 +39,7 @@ use super::Seed;
 /// The least start-window half-size (`window::HALF_MIN`): a seed nearer than this to an edge is a `Border` window
 /// whatever its size.
 pub(crate) const MIN_HALF_PX: i64 = 5;
+const _: () = assert!(MIN_HALF_PX == super::fit::window::HALF_MIN as i64, "the candidate's border is the window's least half");
 
 /// Whether detection's own data leave seed `s` a chance to vote. `data` is the fit's plane (working units), `mask` its
 /// present pixels, `sat_level` the level from which a pixel is saturated (infinite: none, only the border counts).
@@ -117,7 +118,9 @@ pub(crate) fn visit<T: Send>(
         return (kept, 0);
     }
     for idx in order.chunks(CHUNK) {
-        for r in run(idx) {
+        let results = run(idx);
+        debug_assert_eq!(results.len(), idx.len(), "`run` returns one result per index, in order");
+        for r in results {
             let v = is_vote(&r);
             kept.push(r);
             if v {
@@ -338,6 +341,22 @@ mod tests {
         assert_eq!(block.iter().filter(|b| b.result % 3 == 0).count(), 10);
         // the rest follows the block's seeds, never one of them
         assert!(v.kept[28..].iter().all(|k| !k.block && k.seed >= 28));
+    }
+
+    #[test]
+    fn an_odd_n_takes_the_ceiling_of_half_for_the_block() {
+        // every second seed votes. N 5: ceil(5 / 2) = 3 block voters (seeds 0, 2, 4), so the block is seeds 0..=4 and the
+        // rest wants the other 2 voters; the floor would end the block at its 2nd voter, seed 2
+        let v = limited(100, 5, |i| i % 2 == 0);
+        let block: Vec<usize> = v.kept.iter().filter(|k| k.block).map(|k| k.seed).collect();
+        assert_eq!(block, vec![0, 1, 2, 3, 4]);
+        assert_eq!(v.kept.iter().filter(|k| !k.block && k.result % 2 == 0).count(), 2, "5 voters in all");
+        // N 3: 2 block voters (seeds 0, 2), 1 rest voter; the floor's block would be seed 0 alone
+        let v = limited(100, 3, |i| i % 2 == 0);
+        let block: Vec<usize> = v.kept.iter().filter(|k| k.block).map(|k| k.seed).collect();
+        assert_eq!(block, vec![0, 1, 2]);
+        assert_eq!(v.kept.iter().filter(|k| !k.block && k.result % 2 == 0).count(), 1, "3 voters in all");
+        assert!(!v.whole);
     }
 
     #[test]

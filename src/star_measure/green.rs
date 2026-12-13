@@ -65,8 +65,8 @@ pub fn measure_green_released(
 /// mask. The sky and the noise are the green phase's (one green site per 2 x 2 cell); the frame's gain is read on that
 /// phase plane too, with no mask and no saturation level (3aaab3a `oy.rs` 1269-1276), while the mosaic's own saturation
 /// level and the green mask go to the fits. The detection is the R + G1 + G2 + B super-pixel sum after the native event
-/// mask, its seeds in native pixels with their extended flag. `opts.mask`, `opts.noise`, `opts.sky`, `opts.colour` and
-/// `opts.pixel_noise` are not read (a mosaic's are its own).
+/// mask, its seeds in native pixels with their extended flag. `opts.mask`, `opts.colour` and `opts.pixel_noise` are
+/// not read (a mosaic's are its own).
 ///
 /// # Panics
 /// When `mosaic.len() != w * h` (the reader guarantees it).

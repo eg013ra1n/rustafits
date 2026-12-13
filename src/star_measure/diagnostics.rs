@@ -213,10 +213,6 @@ pub struct FitDiagnostics {
     /// E5, 2026-10-09; [`super::beta`]), whose median is the frame β. `None` for every other seed, for a sample star
     /// whose integrated fit failed, and wherever β was the caller's (`Moffat4`, `Fixed`, `fit_stars_at`).
     pub sample_beta: Option<f64>,
-    /// The solver's iterations and model evaluations over the seed's whole fit (the fit of record, `fit::one`; 0 on the
-    /// released path, which keeps its own count in `iterations`).
-    pub lm_iters: usize,
-    pub lm_evals: usize,
 }
 
 /// The refused seeds of one fit call, by reason, and the two Budget-mode outcomes (Task 12; 0 in `Mode::All`).

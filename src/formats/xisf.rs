@@ -722,7 +722,7 @@ fn parse_xisf_keywords(xml: &str) -> Result<Vec<HeaderKeyword>> {
 /// (`measure::ADU_SCALE`) and apply their OWN ×65535 internally — a caller
 /// (`measure_probe.rs`'s XISF branch, and the ORIGINAL `weight_audit.rs`
 /// skeleton) that passes this reader's ADU-domain Float32 straight into
-/// `measure_plane_released`/`measure_plane_with_seeds` without dividing by 65535
+/// `measure_plane`/`measure_plane_released`/`measure_plane_with_seeds` without dividing by 65535
 /// first double-scales every sample. The fix belongs at THOSE call sites
 /// (divide by 65535 before measuring, mirroring how they already divide a
 /// `Uint16` result), not in this reader.

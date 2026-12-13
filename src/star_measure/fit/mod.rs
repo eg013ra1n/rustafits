@@ -76,8 +76,8 @@ use super::seeds::{field_width_of, own_halfmax_width, FieldWidth};
 use crate::stats::{mad_about, median_in_place, MAD_TO_SIGMA};
 
 // Task 5 of the one-yardstick port: the fit's numerical core lands beside the released path (`fit_one` below keeps
-// the point model and `Sampling`), and Task 6a's window (`window`, with `super::gain`'s frame gain); nothing calls
-// them until `measure_plane_released` switches to the new driver (Tasks 6b and 7a), and Task 8 deletes the old path.
+// the point model and `Sampling`), and Task 6a's window (`window`, with `super::gain`'s frame gain); the one path's
+// driver (`measure_plane`, Tasks 6b and 7a) calls them, and the released path keeps its own fit until Task 8 deletes it.
 #[cfg_attr(not(test), allow(dead_code))]
 mod eff;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -199,11 +199,15 @@ pub struct StarFlags(pub u8);
 impl StarFlags {
     /// The star's core is clipped (F-3).
     pub const SATURATED: StarFlags = StarFlags(1);
-    /// The star was fitted at a fitted frame β that sits at a bound of [`super::beta::BETA_BOUNDS`] (F-4, Task 9):
-    /// set on every star of such a plane, never under a caller's fixed β.
+    /// The star's β sits at a bound of [`super::beta::BETA_BOUNDS`]. On the released path (F-4, Task 9) it is set on every
+    /// star fitted at a frame β that sits at a bound, never under a caller's fixed β; on the fit of record (`fit::one`)
+    /// it is set per star, when that star's own free β ended at a bound.
     pub const BETA_AT_CAP: StarFlags = StarFlags(2);
     /// The star's seed is not a point source (F-10, Task 10b ruling A3: the knot test's zero-sum ratio): it is fitted
-    /// and kept, but leaves the β sample, `c`'s qualifiers and the frame statistic, as a saturated star does (P3).
+    /// and kept. On the released path it also leaves the β sample, `c`'s qualifiers and the frame statistic, as a
+    /// saturated star does (P3). On the fit of record it leaves `c`'s qualifiers and the ring width only: an extended
+    /// seed that is accepted votes by the ordinary rule and is in the β, shape and frame figures (spec §4.5, R6 is
+    /// reverted).
     pub const EXTENDED: StarFlags = StarFlags(4);
     /// Set on an [`StarFlags::EXTENDED`] fit of a three-plane image that has a point-like seed of another plane within the
     /// point-source screen's radius (Plan D D2c, PD-30; PD-9's test, run on every extended kept fit): the knot flag took a
@@ -224,8 +228,9 @@ impl StarFlags {
     /// ν₀ and it carries none of saturated, faint, β fixed, Gaussian-limit refused or weak, β at the upper bound.
     /// Set by `fit::one`; the released path never sets it.
     pub const VOTER: StarFlags = StarFlags(32);
-    /// The fit is in the star limit's block (spec §4.6): the driver (Task 7b) sets it on every fit the block visited,
-    /// at weight 1, voter or not. Set by the driver, never by one star's fit.
+    /// The fit is in the star limit's block (spec §4.6): the driver sets it on every fit that RAN in the block
+    /// (a visited seed the screen or the window refused has none), at weight 1, voter or not. Set by the driver, never
+    /// by one star's fit.
     pub const BLOCK: StarFlags = StarFlags(64);
     /// The fit of record refit the star as a Gaussian, the Moffat's β → ∞ limit (spec §4.4): its β sat at the upper
     /// bound and the Gaussian limit was fitted (the flag is set at the switch, so it stays on a refit that is refused
@@ -410,7 +415,7 @@ pub struct StarFit {
     #[cfg_attr(feature = "serde", serde(skip))]
     pub fwhm_eff: Option<f64>,
     /// The aperture SNR the star's seed had before its fit (the screen's, spec §4.6); `None` (not measured) where no
-    /// screen ran. A measured value can be 0, negative or NaN (a screen with no sky), which is why it is no sentinel.
+    /// screen ran. A measured value can be 0, negative or NaN (a screen with no sky or ring estimate, or a saturated start window), which is why it is no sentinel.
     /// Not persisted.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub pre_snr: Option<f64>,
@@ -420,7 +425,7 @@ pub struct StarFit {
     /// for every fit that does not vote or was not fitted by the fit of record. Not persisted.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub sigma_d: Option<f64>,
-    /// The star's weight in the frame figure under the star limit (spec §4.6): 1 until the driver sets it (Task 7b).
+    /// The star's weight in the frame figure under the star limit (spec §4.6): 1 until the driver sets it (`plane`: 1 in the block, R / visited in the rest, 0 for a seed the limit did not visit).
     /// Not persisted.
     #[cfg_attr(feature = "serde", serde(skip, default = "unit_weight"))]
     pub weight: f64,
@@ -923,8 +928,6 @@ impl FitTrace {
             verdict,
             // A sample star's is set once the frame β's sample is fitted (`fit_after_passes`).
             sample_beta: None,
-            lm_iters: 0,
-            lm_evals: 0,
         }
     }
 }

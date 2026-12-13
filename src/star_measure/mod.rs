@@ -541,7 +541,7 @@ pub enum FluxCorrection {
     Given(f64),
 }
 
-/// One plane's measurement (PA-1: the stacking adapter keeps its own `stacking::measure::ReleasedMeasurement`). Energies
+/// One plane's measurement (PA-1: the stacking adapter keeps its own `stacking::measure::PlaneMeasurement`). Energies
 /// (`stars`, `frame`, `noise`) are in the module's working units; `sky` is in the plane's native units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReleasedMeasurement {
@@ -2204,8 +2204,6 @@ fn not_selected_record(seed: usize, at: &Seed) -> FitDiagnostics {
         converged: false,
         verdict: None,
         sample_beta: None,
-        lm_iters: 0,
-        lm_evals: 0,
     }
 }
 

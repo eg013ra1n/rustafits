@@ -115,7 +115,7 @@ fn dump(pm: &PlaneMeasurement) -> String {
         }
         let feff = f.fwhm_eff.unwrap_or(f64::NAN);
         let pre = f.pre_snr.unwrap_or(f64::NAN);
-        let weight = if q.visited { f.weight } else { 0.0 };
+        let weight = f.weight;
         s.push_str(&format!(
             "{:.3}\t{:.3}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{:.4}\t{:.3}\t{:.5e}\t{:.5e}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:.3}\t{:.3}\t{:.4}\t{}\t{:e}\t{:e}\t{:e}\t{:e}\t{}\n",
             f.x, f.y, q.seed.x, q.seed.y, f.fwhm_x, f.fwhm_y, q.theta_solved, f.beta, f.amplitude, f.background, f.snr,
