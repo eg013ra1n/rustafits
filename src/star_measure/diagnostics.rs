@@ -70,7 +70,7 @@ pub enum RefusalReason {
     /// The minor axis is under 0.3 of the major: a line, not a star (tested early, before a window is grown for it).
     Line,
     /// The window cannot hold the fitted star and cannot grow: its half-size is under twice the fitted FWHM, at the
-    /// half cap or the frame's edge.
+    /// half cap (a window that would cross the frame's edge is `Border`).
     Runaway,
     /// The reduced χ² against the fit's noise and its 3 % model-error floor is above 3.
     Quality,

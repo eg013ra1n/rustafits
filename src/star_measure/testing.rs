@@ -32,8 +32,8 @@ impl crate::star_measure::StarFit {
             snr: f64::NAN,
             hfr: f64::NAN,
             flags: crate::star_measure::StarFlags::default(),
-            fwhm_eff: 0.0,
-            pre_snr: 0.0,
+            fwhm_eff: None,
+            pre_snr: None,
             sigma_d: None,
             weight: 1.0,
         }

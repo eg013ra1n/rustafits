@@ -118,7 +118,8 @@ pub(crate) struct RingScratch {
     sum: Vec<f64>,
     cnt: Vec<u32>,
     tmp: Vec<f64>,
-    nb: Vec<(f64, f64, f64)>,
+    /// The brighter neighbours' buffer: `window_of` and the fit of record (`fit::one`) both reuse it.
+    pub(super) nb: Vec<(f64, f64, f64)>,
 }
 
 /// The median of `v` (the mean of the two middle values for an even count), reordering it.

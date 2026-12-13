@@ -40,27 +40,32 @@
 //!   doi:10.1080/01621459.1987.10478472
 //! - Wilks, S. S. (1938). The Large-Sample Distribution of the Likelihood Ratio for Testing Composite Hypotheses.
 //!   *The Annals of Mathematical Statistics*, 9, 60. doi:10.1214/aoms/1177732360
+//! - Rice, S. O. (1944-45). Mathematical Analysis of Random Noise. *Bell System Technical Journal*, 23, 282 and 24, 46.
+//!   (σ_d, the noise of the ellipticity a voter carries, is what the shape figures' Rice debiasing reads.)
+//! - Refregier, A., Kacprzak, T., Amara, A., Bridle, S., & Rowe, B. (2012). Noise bias in weak lensing shape
+//!   measurements. *Monthly Notices of the Royal Astronomical Society*, 425, 1951. (The noise bias of an ellipticity
+//!   estimated from a fit, and so the use of σ_d.)
 //! - Stetson, P. B. (1990). On the growth-curve method for calibrating stellar photometry with CCDs. *Publications of
 //!   the Astronomical Society of the Pacific*, 102, 932. doi:10.1086/132719 (the window's half-flux radius).
 
 use super::eff::eff_fwhm_at;
 use super::lm::{cholesky_solve, lm, lm_with, BoundExit, Conv, Kind};
 use super::samples::Samples;
-use super::window::{
-    brighter_nb, median, nb_masked, window_of, RingScratch, SeedGrid, WindowStatus, HALF_MAX,
-};
+use super::window::{brighter_nb, median, nb_masked, RingScratch, SeedGrid, Window, WindowStatus, HALF_MAX};
 use super::{canonical_theta, present, Seed, StarFit, StarFlags};
 use crate::star_measure::diagnostics::RefusalReason;
 use crate::star_measure::domain::NoiseModel;
 
 /// ν₀: an accepted fit votes from this aperture SNR.
 pub(crate) const NU0: f64 = 20.0;
-/// The bounds of β, as `ln β`.
+/// The bounds of β (spec Appendix A); the solve works in `ln β`.
+const BETA_LO: f64 = 1.5;
+const BETA_HI: f64 = 10.0;
 fn ln_beta_lo() -> f64 {
-    1.5f64.ln()
+    BETA_LO.ln()
 }
 fn ln_beta_hi() -> f64 {
-    10f64.ln()
+    BETA_HI.ln()
 }
 /// The first clip, on the start model: `pre_clip`.
 const PRE_CLIP: f64 = 6.0;
@@ -89,6 +94,9 @@ const GROW_BOUND: f64 = 1.5;
 const GROW_SNR: f64 = 5.0;
 /// The tight polish is for a fit with this aperture SNR (or one within `2 × NARROW_MIN` of the narrow test).
 const POLISH_SNR: f64 = 20.0;
+// Every voter is polished: a fit below `POLISH_SNR` has an aperture SNR under ν₀ and is `Faint`, so the matrix σ_d reads
+// (the last solve's, `StarOutcome`'s `normal`) is the polish's, as the record's recomputation at the end is.
+const _: () = assert!(POLISH_SNR <= NU0);
 /// The Gaussian limit: the reduced Pearson χ² must be within this many σ (`bhi_gauss`), Δχ² at least `GLIM_LRT`, the
 /// fit's SNR at least `GLIM_SNR`.
 const BHI_GAUSS: f64 = 3.0;
@@ -97,6 +105,8 @@ const GLIM_SNR: f64 = 37.0;
 /// The outer ring's scatter limit, in expected σ; its slope limit.
 const SKY_SCAT: f64 = 1.3;
 const SKY_SLOPE: f64 = 1.5;
+/// The reduced χ² (with the model-error floor) above which a fit is refused `Quality`.
+const QUALITY_CHI2_MAX: f64 = 3.0;
 /// Fewest pixels of a fit, and of its ring.
 const MIN_PIXELS: usize = 24;
 const MIN_RING: usize = 8;
@@ -112,7 +122,8 @@ pub(crate) enum NoVote {
     Saturated,
     /// Its aperture SNR is under ν₀.
     Faint,
-    /// Its β was held at 4 (a saturated window, or a growth with β at the upper bound).
+    /// Its β was held at 4 by a growth that began with β at the upper bound (a saturated window holds β at 4 too, but
+    /// its vote is withheld as `Saturated`).
     BetaFixed,
     /// The Gaussian limit's reduced Pearson χ² is beyond 3σ.
     GaussianRefused,
@@ -128,7 +139,8 @@ pub(crate) struct StarOutcome {
     /// The refusal, `None` for an accepted fit.
     pub(crate) reason: Option<RefusalReason>,
     /// The fit as it ended: whole for an accepted fit (`flags` carry SATURATED, BETA_AT_CAP, GAUSSIAN, VOTER; `snr` is
-    /// the aperture SNR; `fwhm_eff` is set for a voter); for a refused one what is known, NaN elsewhere.
+    /// the aperture SNR; `fwhm_eff` and `sigma_d` are set for a voter, `None` elsewhere); for a refused one what is
+    /// known, NaN elsewhere.
     pub(crate) fit: StarFit,
     /// Why an accepted fit does not vote.
     pub(crate) no_vote: Option<NoVote>,
@@ -178,8 +190,8 @@ impl StarOutcome {
             ap_sum: f64::NAN,
             hfr: f64::NAN,
             flags: StarFlags::default(),
-            fwhm_eff: 0.0,
-            pre_snr: 0.0,
+            fwhm_eff: None,
+            pre_snr: None,
             sigma_d: None,
             weight: 1.0,
         };
@@ -203,8 +215,10 @@ impl StarOutcome {
         }
     }
 
-    /// The detection flagged the seed extended: the flag is the detection's report and nothing else (spec §4.5, R6 is
-    /// reverted): the fit's vote is the ordinary rule's, whatever the flag says.
+    /// The detection flagged the seed extended. No vote rule reads the flag (spec §4.5, R6 is reverted): the fit's vote
+    /// is the ordinary rule's, whatever the flag says. Other readers do: `c`'s qualifiers and the ring width leave an
+    /// extended fit out (photometry.rs, as the record does), and on the released path so do
+    /// [`StarFlags::in_statistic`] and [`StarFlags::in_common_set`].
     pub(crate) fn mark_extended(&mut self) {
         self.fit.flags |= StarFlags::EXTENDED;
     }
@@ -284,6 +298,12 @@ fn fwtm_of(fwhm: f64, beta: Option<f64>) -> f64 {
     }
 }
 
+/// A solve that did not settle (the first refusal of the record's order): it ran out of iterations, or a parameter is
+/// not finite.
+fn unsettled(par: &[f64; 8], converged: bool) -> bool {
+    !par.iter().all(|v| v.is_finite()) || !converged
+}
+
 /// What the loop learned about the star, which the vote reads.
 #[derive(Default)]
 struct Notes {
@@ -292,10 +312,11 @@ struct Notes {
     glim: bool,
 }
 
-/// Fits seed `i` (spec §4.4, §4.5): the window, the fit, the refusals and the vote. `plane` is the working-unit plane,
-/// `noise` its noise, `gain` the frame's gain of record (e⁻ per working ADU; the weights' shot term and the SNR's),
-/// `sat_level` the level from which a pixel is left out and flags the star saturated (infinite when the plane has no
-/// clipped level).
+/// Fits seed `i` (spec §4.4, §4.5): the fit, the refusals and the vote, on the window `win` the caller built once for
+/// the seed (`window::window_of`; the caller's screen reads it first). `plane` is the working-unit plane, `noise` its
+/// noise, `gain` the frame's gain of record (e⁻ per working ADU; the weights' shot term and the SNR's), `sat_level` the
+/// level from which a pixel is left out and flags the star saturated (infinite when the plane has no clipped level), `sc`
+/// the caller's per-worker scratch, whose neighbour buffer the fit reuses.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_one(
     plane: &[f32],
@@ -305,15 +326,37 @@ pub(crate) fn fit_one(
     seeds: &[Seed],
     grid: &SeedGrid,
     i: usize,
+    win: &Window,
     noise: &NoiseModel,
     gain: f64,
     sat_level: f64,
+    sc: &mut RingScratch,
+) -> StarOutcome {
+    let mut nb = std::mem::take(&mut sc.nb);
+    let out = fit_in(plane, mask, w, h, seeds, grid, i, win, noise, gain, sat_level, &mut nb);
+    sc.nb = nb;
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_in(
+    plane: &[f32],
+    mask: Option<&[bool]>,
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    grid: &SeedGrid,
+    i: usize,
+    win: &Window,
+    noise: &NoiseModel,
+    gain: f64,
+    sat_level: f64,
+    nb: &mut Vec<(f64, f64, f64)>,
 ) -> StarOutcome {
     let sd = &seeds[i];
     let sigma = noise.sigma;
     let sig2 = sigma * sigma;
     let mut out = StarOutcome::blank();
-    let win = window_of(plane, mask, w, h, seeds, grid, i, sigma, &mut RingScratch::default());
     out.half = win.half;
     match win.status {
         WindowStatus::NoFlux => return out.refuse(RefusalReason::NoFlux),
@@ -334,7 +377,6 @@ pub(crate) fn fit_one(
     let mut warm: Option<[f64; 8]> = None;
     // the free fit at β's bound that the Gaussian limit replaced, and the window's half it was made in
     let mut glim_from: Option<([f64; 8], i64)> = None;
-    let mut nb: Vec<(f64, f64, f64)> = Vec::new();
     let (mut iters, mut evals) = (0usize, 0usize);
     let mut s;
     let mut par;
@@ -342,13 +384,13 @@ pub(crate) fn fit_one(
     let mut conv;
     let mut exit: Option<BoundExit>;
     // `A = JᵀWJ` of the last solve of the final pass (the polish when there is one): the voter's covariance (spec §4.5)
-    let mut normal = [[0.0f64; 8]; 8];
-    let mut np_fit = 0usize;
+    let mut normal: [[f64; 8]; 8];
+    let mut np_fit: usize;
     loop {
         let hw = half as f64;
         let r_in2 = (hw + 0.5).powi(2);
         let ring_r2 = (0.75 * hw).powi(2);
-        brighter_nb(seeds, grid, i, 2.0 * (hw + 1.5), true, &mut nb);
+        brighter_nb(seeds, grid, i, 2.0 * (hw + 1.5), true, nb);
         let (mut pos, mut d) = (Vec::new(), Vec::new());
         let mut saturated = false;
         n_ring = 0usize;
@@ -360,7 +402,7 @@ pub(crate) fn fit_one(
                     continue;
                 }
                 let idx = y * w + (cx + dx) as usize;
-                if !present(plane, mask, idx) || nb_masked(&nb, dx as f64 - off_x, dy as f64 - off_y) {
+                if !present(plane, mask, idx) || nb_masked(nb, dx as f64 - off_x, dy as f64 - off_y) {
                     continue;
                 }
                 let v = plane[idx] as f64;
@@ -392,7 +434,7 @@ pub(crate) fn fit_one(
             return out.refuse(RefusalReason::TooFewPixels);
         }
         // the Gaussian-limit refit reads every pixel integrated, so both χ² of its test do
-        let mut exact = notes.glim;
+        let exact = notes.glim;
         s = if exact { Samples::exact(&pos, &d, fwhm0) } else { Samples::loose(&pos, &d, (off_x, off_y), fwhm0) };
         // the acceptance limits are the bounds: a width at most half the window, the centre inside its rim
         let lo = [-f64::INFINITY, 1e-12, -(hw - 1.0), -(hw - 1.0), WIDTH_LO, WIDTH_LO, -10.0, lo_ln];
@@ -506,7 +548,6 @@ pub(crate) fn fit_one(
         if polish {
             if !exact {
                 s = s.to_exact(fwhm0);
-                exact = true;
             }
             let o = lm_with(&mut par, &lo, &hi, &s, kind, Conv::Tight);
             iters += o.iters;
@@ -515,7 +556,6 @@ pub(crate) fn fit_one(
             exit = o.exit;
             (normal, np_fit) = (o.normal, o.np);
         }
-        let _ = exact;
         // the window follows the star: a width that needs more than the window holds is refit once in a window grown
         // from it, and again while the width sits outside it
         let f1n = par[4].max(par[5]);
@@ -525,7 +565,7 @@ pub(crate) fn fit_one(
             // the axis ratio is already a line's, and growing can only lower it
             out.iters = iters;
             out.evals = evals;
-            fill_fit(&mut out, &s, kind, &par, cx, cy);
+            fill_fit(&mut out, kind, &par, cx, cy);
             return out.refuse(RefusalReason::Line);
         }
         if need {
@@ -583,7 +623,7 @@ pub(crate) fn fit_one(
     out.evals = evals;
     out.ring_pixels = n_ring;
     if let Some(r) = exit {
-        fill_fit(&mut out, &s, kind, &par, cx, cy);
+        fill_fit(&mut out, kind, &par, cx, cy);
         return out.refuse(match r {
             BoundExit::WidthHigh => RefusalReason::Runaway,
             BoundExit::WidthLow => RefusalReason::NarrowerThanPixel,
@@ -600,7 +640,7 @@ pub(crate) fn fit_one(
             (s.d[j] - model[j]).abs() > CLIP_T * sg
         })
         .collect();
-    fill_fit(&mut out, &s, kind, &par, cx, cy);
+    fill_fit(&mut out, kind, &par, cx, cy);
     let (f1, f2) = (par[4].max(par[5]), par[4].min(par[5]));
     if kind == Kind::MoffatFree && (par[7] >= hi_ln - 1e-9 || par[7] <= lo_ln + 1e-9) {
         out.fit.flags |= StarFlags::BETA_AT_CAP;
@@ -608,7 +648,7 @@ pub(crate) fn fit_one(
     let beta_hi = kind == Kind::MoffatFree && par[7] >= hi_ln - 1e-9;
 
     // ---- acceptance (spec §4.5): the first reason that holds
-    if !par.iter().all(|v| v.is_finite()) || !conv {
+    if unsettled(&par, conv) {
         return out.refuse(RefusalReason::NoConverge);
     }
     if par[1] <= 0.0 {
@@ -689,7 +729,7 @@ pub(crate) fn fit_one(
             glim_weak = true;
         }
     }
-    if out.chi2 > 3.0 {
+    if out.chi2 > QUALITY_CHI2_MAX {
         return out.refuse(RefusalReason::Quality);
     }
     if core_clip > 2.max(core_n / 20) {
@@ -734,7 +774,7 @@ pub(crate) fn fit_one(
     };
     if out.no_vote.is_none() && snr.is_finite() {
         out.fit.flags |= StarFlags::VOTER;
-        out.fit.fwhm_eff = eff_fwhm_at(par[4], par[5], par[6], beta_of(kind, &par));
+        out.fit.fwhm_eff = Some(eff_fwhm_at(par[4], par[5], par[6], beta_of(kind, &par)));
         out.fit.sigma_d = sigma_of_matrix(&normal, np_fit, par[4], par[5]);
     } else if out.no_vote.is_none() {
         out.no_vote = Some(NoVote::Faint);
@@ -742,9 +782,11 @@ pub(crate) fn fit_one(
     out
 }
 
-/// The fit's residual (spec §5.3): `sqrt(Σ (d - m)² / n) / A` over the `n` pixels the final fit weighs (a clipped
-/// pixel weighs 0), unweighted, with `d` the data, `m` the model at the solution and `A` the fitted amplitude: today's
-/// `sqrt(cost / n) / amplitude`. NaN when no pixel is left.
+/// The fit's residual (spec §5.3): `sqrt(Σ (d - m)² / n) / A` over the `n` pixels the quality step keeps (the
+/// complement of the post-fit clip, at the final fit's own σ, the pixels Quality reads; a pixel the clip round weighed 0
+/// but the polished model brings back within 3.5 σ counts, one it newly leaves out does not), unweighted, with `d` the
+/// data, `m` the model at the solution and `A` the fitted amplitude. Today's field name and formula, `sqrt(cost / n) /
+/// amplitude`, on the new pixel set; the solver's own `cost` is weighted. NaN when no pixel is left.
 fn residual_of(d: &[f64], model: &[f64], clip: &[bool], amp: f64) -> f64 {
     let (mut sum, mut n) = (0.0, 0usize);
     for j in 0..d.len() {
@@ -761,7 +803,8 @@ fn residual_of(d: &[f64], model: &[f64], clip: &[bool], amp: f64) -> f64 {
 
 /// σ_d (one component of the ellipticity χ = d·e^{2iθ}) from the normal matrix `a = JᵀWJ` of the final fit (`np`
 /// parameters; the widths at indices 4 and 5, the angle at 6) at the widths `fx`, `fy`: `√(v / 2)` with `v` from
-/// [`chi_variance`]. `None` when `v` is not finite or not positive (spec §4.5).
+/// [`chi_variance`]. `None` when `v` is not finite or not positive (spec §4.5). σ_d is the noise the shape figures'
+/// Rice debiasing reads (Rice 1944-45; the noise bias of a fitted ellipticity, Refregier et al. 2012).
 pub(crate) fn sigma_of_matrix(a: &[[f64; 8]; 8], np: usize, fx: f64, fy: f64) -> Option<f64> {
     let v = chi_variance(a, np, fx, fy);
     if v.is_finite() && v > 0.0 {
@@ -812,7 +855,7 @@ pub(crate) fn chi_variance(a: &[[f64; 8]; 8], np: usize, fx: f64, fy: f64) -> f6
 
 /// The solution into the outcome's fit: position (the seed pixel's plus the offsets), widths sorted major first with the
 /// angle of the major axis, β (NaN for the Gaussian), amplitude and sky.
-fn fill_fit(out: &mut StarOutcome, _s: &Samples, kind: Kind, par: &[f64; 8], cx: i64, cy: i64) {
+fn fill_fit(out: &mut StarOutcome, kind: Kind, par: &[f64; 8], cx: i64, cy: i64) {
     let (mut f1, mut f2, mut th) = (par[4], par[5], par[6]);
     if f2 > f1 {
         std::mem::swap(&mut f1, &mut f2);
@@ -908,6 +951,7 @@ fn sky_is_flat(
 
 #[cfg(test)]
 mod tests {
+    use super::super::window::window_of;
     use super::*;
     use crate::geometry::ransac::SplitMix64;
     use crate::star_measure::domain::{Domain, NoiseSource, SkyLevel};
@@ -938,9 +982,16 @@ mod tests {
         d
     }
 
-    fn run(d: &[f32], n: usize, seeds: &[Seed], i: usize, gain: f64) -> StarOutcome {
+    /// The window built once by the caller, then the fit: what the driver does.
+    fn fit_at(d: &[f32], n: usize, seeds: &[Seed], i: usize, nm: &NoiseModel, gain: f64, sat_level: f64) -> StarOutcome {
         let grid = SeedGrid::new(seeds, n, n);
-        fit_one(d, None, n, n, seeds, &grid, i, &noise(SIGMA), gain, f64::INFINITY)
+        let mut sc = RingScratch::default();
+        let win = window_of(d, None, n, n, seeds, &grid, i, nm.sigma, &mut sc);
+        fit_one(d, None, n, n, seeds, &grid, i, &win, nm, gain, sat_level, &mut sc)
+    }
+
+    fn run(d: &[f32], n: usize, seeds: &[Seed], i: usize, gain: f64) -> StarOutcome {
+        fit_at(d, n, seeds, i, &noise(SIGMA), gain, f64::INFINITY)
     }
 
     fn one(n: usize, x: f64, y: f64, amp: f64, profile: IntegratedProfile, rng: u64) -> StarOutcome {
@@ -995,8 +1046,7 @@ mod tests {
         assert_eq!(src, GainSource::Cells);
         assert!((g - 2.0).abs() < 0.1, "cell gain {g}");
         let seeds = [seed(x, y, 500.0)];
-        let grid = SeedGrid::new(&seeds, n, n);
-        let o = fit_one(&d, None, n, n, &seeds, &grid, 0, &nm, g, f64::INFINITY);
+        let o = fit_at(&d, n, &seeds, 0, &nm, g, f64::INFINITY);
         assert_eq!(o.reason, None, "{o:?}");
         let with_cells = howell(&o, 20.0, g);
         assert!((o.fit.snr - with_cells).abs() < 1e-9 * with_cells, "snr {} vs {with_cells}", o.fit.snr);
@@ -1014,7 +1064,8 @@ mod tests {
         assert!(o.fit.snr > 40.0 && o.fit.snr < 65.0, "snr {}", o.fit.snr);
         assert!((o.fit.fwhm_x / 4.5 - 1.0).abs() < 0.03, "fwhm {}", o.fit.fwhm_x);
         assert!(o.fit.beta > 2.2 && o.fit.beta < 4.0, "beta {}", o.fit.beta);
-        assert!(o.fit.fwhm_eff.is_finite() && (o.fit.fwhm_eff / 4.5 - 1.0).abs() < 0.06, "eff {}", o.fit.fwhm_eff);
+        let eff = o.fit.fwhm_eff.expect("a voter's effective width is measured");
+        assert!(eff.is_finite() && (eff / 4.5 - 1.0).abs() < 0.06, "eff {eff}");
         assert_eq!(o.fit.weight, 1.0);
     }
 
@@ -1047,11 +1098,13 @@ mod tests {
         let lo = one(128, 64.3, 63.6, 150.0, moffat(4.5, 1.15), 13);
         assert_eq!(lo.reason, None, "{lo:?}");
         assert!((lo.fit.beta - 1.5).abs() < 1e-6, "beta {}", lo.fit.beta);
+        assert!((lo.par[7] - 1.5f64.ln()).abs() < 1e-12, "ln beta {}", lo.par[7]);
         assert!(lo.fit.flags.beta_at_cap());
         // a Gaussian star: beta never passes 10 (the Gaussian refit takes over there)
         let hi = one(96, 48.3, 47.6, 250.0, IntegratedProfile::Gaussian { fwhm: 4.5 }, 5);
-        assert!(hi.par[7] <= 10f64.ln() + 1e-9 && hi.par[7] >= 1.5f64.ln() - 1e-9, "ln beta {}", hi.par[7]);
-        assert!(hi.fit.flags.gaussian() || hi.fit.beta <= 10.0 + 1e-9);
+        assert!(hi.fit.flags.gaussian(), "{:?}", hi.fit.flags);
+        // the free fit sat on the bound exactly, and the Gaussian refit kept that value: any other upper bound fails here
+        assert!((hi.par[7] - 10f64.ln()).abs() < 1e-12, "ln beta {} vs ln 10 {}", hi.par[7], 10f64.ln());
     }
 
     #[test]
@@ -1079,6 +1132,9 @@ mod tests {
             R::RegionTooSmall,
             R::BetaBound,
             R::Unfitted,
+            // no natural scene: a valid solve that runs out of MAX_ITER was met once in about 6000 random scenes
+            // (noisy or not, faint or bright, any start), a knife-edge across libm; its test is the predicate's
+            R::NoConverge,
         ];
         for r in R::ALL {
             assert!(made.contains(&r) != elsewhere.contains(&r), "{r:?} is in both lists or in neither");
@@ -1092,17 +1148,53 @@ mod tests {
         seeds: Vec<Seed>,
         i: usize,
         sat_level: f64,
+        /// The pixels the fit may read (a `false` is absent), all of them when `None`.
+        mask: Option<Vec<bool>>,
+        /// The window the caller hands in, the one `window_of` builds when `None`.
+        win: Option<Window>,
     }
 
     impl Scene {
         fn run(&self) -> StarOutcome {
             let grid = SeedGrid::new(&self.seeds, self.n, self.n);
-            fit_one(&self.d, None, self.n, self.n, &self.seeds, &grid, self.i, &noise(SIGMA), GAIN, self.sat_level)
+            let mut sc = RingScratch::default();
+            let mask = self.mask.as_deref();
+            let win = self.win.unwrap_or_else(|| {
+                window_of(&self.d, mask, self.n, self.n, &self.seeds, &grid, self.i, SIGMA, &mut sc)
+            });
+            fit_one(&self.d, mask, self.n, self.n, &self.seeds, &grid, self.i, &win, &noise(SIGMA), GAIN, self.sat_level, &mut sc)
         }
     }
 
     fn scene(d: Vec<f32>, n: usize, seeds: Vec<Seed>) -> Scene {
-        Scene { d, n, seeds, i: 0, sat_level: f64::INFINITY }
+        Scene { d, n, seeds, i: 0, sat_level: f64::INFINITY, mask: None, win: None }
+    }
+
+    /// A window the caller hands in: the fit's bounds follow its half-size (a centre within `half - 1`, a width within
+    /// `half / 2`).
+    fn window(half: usize) -> Window {
+        Window { s_half: 2.0, bg: BG as f64, half, status: WindowStatus::Ok }
+    }
+
+    /// A noiseless star of a flat-topped profile `exp(-ln 2 · 2^p · (r / fwhm)^p)` (a Gaussian at p = 2), integrated
+    /// over 3 x 3 sub-samples: a star that is not a Gaussian and not a Moffat.
+    fn flat_topped(n: usize, (x0, y0): (f64, f64), amp: f64, fwhm: f64, p: f64) -> Vec<f32> {
+        let mut d = vec![BG; n * n];
+        let k = std::f64::consts::LN_2 * 2f64.powf(p);
+        for py in 0..n {
+            for px in 0..n {
+                let mut acc = 0.0;
+                for iy in 0..3 {
+                    for ix in 0..3 {
+                        let dx = px as f64 + (ix as f64 + 0.5) / 3.0 - 0.5 - x0;
+                        let dy = py as f64 + (iy as f64 + 0.5) / 3.0 - 0.5 - y0;
+                        acc += (-k * ((dx * dx + dy * dy).sqrt() / fwhm).powf(p)).exp();
+                    }
+                }
+                d[py * n + px] += (amp * acc / 9.0) as f32;
+            }
+        }
+        d
     }
 
     /// An elliptical Gaussian star `(x, y, amp, fwhm_major, fwhm_minor, theta)`, integrated over 5 x 5 sub-samples.
@@ -1188,22 +1280,94 @@ mod tests {
         // a second seed on the same star
         let d = plane(96, &[(48.0, 48.0, 200.0)], g(4.0), 12);
         v.push((R::Blend, scene(d, 96, vec![seed(48.0, 48.0, 200.0), seed(49.0, 48.0, 100.0)])));
-        // a compact star beside a bright wide one that the seed list does not hold: the fit slides to the window's rim
-        let mut d = integrated_field(128, 128, &[(64.0, 64.0, 198.7)], g(2.13), 3, BG);
-        let (bx, by) = (64.0 + 9.93 * 2.172f64.cos(), 64.0 + 9.93 * 2.172f64.sin());
-        let big = integrated_field(128, 128, &[(bx, by, 1662.6)], g(8.41), 3, 0.0);
-        for (x, y) in d.iter_mut().zip(&big) {
-            *x += *y;
-        }
-        add_noise(&mut d, SIGMA as f32, 1472);
-        v.push((R::CentreAtRim, scene(d, 128, vec![seed(64.0, 64.0, 198.7)])));
+        // a compact bright star 0.8 px beyond the centre bound of the window the caller hands in (its half-size 10,
+        // the bound 9): the fit's centre runs to the rim and stays (noiseless: nothing in the refusal rides on noise)
+        v.push((R::CentreAtRim, rim_scene(9.8, 2.0)));
         // a faint wide patch: its window must grow twice and its aperture SNR is 3
         let d = plane(200, &[(100.2, 100.6, 2.0)], g(16.0), 1);
         v.push((R::WideFaint, scene(d, 200, vec![seed(100.2, 100.6, 2.0)])));
-        // a faint wide star whose solve runs out of iterations
-        let d = plane(200, &[(100.2, 100.6, 2.0)], moffat(14.0, 3.0), 5);
-        v.push((R::NoConverge, scene(d, 200, vec![seed(100.2, 100.6, 2.0)])));
         v
+    }
+
+    /// A compact Moffat star (FWHM `fwhm`, β 3, amplitude 2000) `dist` px right of the seed on a noiseless plane, and the
+    /// window of half-size 10 the caller hands in: the star's core lies in the window, past its centre bound (9).
+    fn rim_scene(dist: f64, fwhm: f64) -> Scene {
+        let d = integrated_field(128, 128, &[(64.0 + dist, 64.0, 2000.0)], moffat(fwhm, 3.0), 3, BG);
+        let mut sc = scene(d, 128, vec![seed(64.0, 64.0, 100.0)]);
+        sc.win = Some(window(10));
+        sc
+    }
+
+    #[test]
+    fn a_star_past_the_windows_centre_bound_ends_at_the_rim() {
+        // the bound is 9; the star is 0.4 to 1.2 px beyond it: the pull is one way, so the centre ends on the bound
+        for dist in [9.4, 9.8, 10.2] {
+            for fwhm in [1.8, 2.0] {
+                let o = rim_scene(dist, fwhm).run();
+                assert_eq!(o.reason, Some(RefusalReason::CentreAtRim), "dist {dist} fwhm {fwhm}: {o:?}");
+                let at = o.par[2].abs().max(o.par[3].abs());
+                assert!((at - 9.0).abs() < 1e-6, "dist {dist} fwhm {fwhm}: centre offset {at}");
+            }
+        }
+    }
+
+    /// The pixels a mask leaves: a 3 x 3 block about the seed, every pixel of the window's interior, and the first
+    /// `ring` pixels (in raster order) of its outer ring.
+    fn mask_with_ring(n: usize, half: usize, interior: bool, ring: usize) -> Vec<bool> {
+        let hw = half as f64;
+        let (ring_r2, r_in2) = ((0.75 * hw).powi(2), (hw + 0.5).powi(2));
+        let mut m = vec![false; n * n];
+        let mut taken = 0;
+        for y in 0..n {
+            for x in 0..n {
+                let (dx, dy) = (x as i64 - (n / 2) as i64, y as i64 - (n / 2) as i64);
+                let r2 = (dx * dx + dy * dy) as f64;
+                if dx.abs() <= 1 && dy.abs() <= 1 || (interior && r2 < ring_r2) {
+                    m[y * n + x] = true;
+                } else if r2 >= ring_r2 && r2 <= r_in2 && taken < ring {
+                    m[y * n + x] = true;
+                    taken += 1;
+                }
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn too_few_pixels_has_a_ring_test_and_a_pixel_count_test() {
+        let (n, half) = (128, 12);
+        let d = integrated_field(n, n, &[(64.0, 64.0, 200.0)], moffat(4.0, 3.0), 3, BG);
+        let build = |interior, ring| {
+            let mut sc = scene(d.clone(), n, vec![seed(64.0, 64.0, 200.0)]);
+            sc.win = Some(window(half));
+            sc.mask = Some(mask_with_ring(n, half, interior, ring));
+            sc
+        };
+        // plenty of pixels (the block and the interior), but 5 in the ring, under the 8 it needs
+        let o = build(true, 5).run();
+        assert_eq!(o.reason, Some(RefusalReason::TooFewPixels), "{o:?}");
+        assert!(o.n_pix == 0 && o.ring_pixels == 0, "refused before the pixels were counted: {o:?}");
+        // the ring is whole enough (12) but the block and the ring are 21 pixels, under the 24 a fit needs
+        let o = build(false, 12).run();
+        assert_eq!(o.reason, Some(RefusalReason::TooFewPixels), "{o:?}");
+        assert_eq!(o.n_pix, 21, "{o:?}");
+        // the controls: the same scene with the ring whole, and with 24 pixels
+        assert_eq!(build(true, 40).run().reason, None);
+        assert_ne!(build(false, 15).run().reason, Some(RefusalReason::TooFewPixels));
+    }
+
+    #[test]
+    fn a_solve_that_did_not_settle_is_refused_no_converge() {
+        let par = [200.0, 100.0, 0.1, -0.2, 4.0, 3.5, 0.3, 3.0f64.ln()];
+        assert!(!unsettled(&par, true));
+        assert!(unsettled(&par, false), "MAX_ITER ran out");
+        for q in 0..8 {
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut p = par;
+                p[q] = bad;
+                assert!(unsettled(&p, true), "parameter {q} = {bad}");
+            }
+        }
     }
 
     #[test]
@@ -1254,6 +1418,104 @@ mod tests {
         assert!(miss.reason.is_some() && miss.fit.residual.is_nan(), "{:?}", miss.reason);
     }
 
+    /// A noiseless plane: the vote's rule reads the model's sums, not the pixels' noise.
+    fn clean(profile: IntegratedProfile, amp: f64) -> StarOutcome {
+        let d = integrated_field(128, 128, &[(64.3, 63.6, amp)], profile, 5, BG);
+        run(&d, 128, &[seed(64.3, 63.6, amp)], 0, GAIN)
+    }
+
+    /// What an accepted fit that does not vote carries: no effective width, no σ_d, and not the voter flag.
+    fn assert_no_voter_figures(o: &StarOutcome) {
+        assert_eq!(o.reason, None, "{o:?}");
+        assert!(!o.fit.flags.voter(), "{:?}", o.fit.flags);
+        assert_eq!(o.fit.fwhm_eff, None, "an accepted non-voter has no effective width");
+        assert_eq!(o.fit.sigma_d, None, "an accepted non-voter has no sigma_d");
+        assert_eq!(o.fit.pre_snr, None, "the fit of record does not run the screen");
+    }
+
+    #[test]
+    fn a_saturated_star_is_accepted_and_does_not_vote() {
+        // a bright Moffat whose core pixels are at or above the level: they are left out, beta is held at 4
+        let amp = 150.0;
+        let d = integrated_field(128, 128, &[(64.3, 63.6, amp)], moffat(4.5, 3.0), 5, BG);
+        let o = fit_at(&d, 128, &[seed(64.3, 63.6, amp)], 0, &noise(SIGMA), GAIN, BG as f64 + 0.8 * amp);
+        assert_eq!(o.no_vote, Some(NoVote::Saturated), "{o:?}");
+        assert!(o.fit.flags.saturated(), "{:?}", o.fit.flags);
+        assert!(o.fit.snr >= NU0, "bright enough to vote on its SNR alone: {}", o.fit.snr);
+        assert_eq!(o.kind, Kind::MoffatFixed(4.0));
+        assert_no_voter_figures(&o);
+    }
+
+    #[test]
+    fn a_fit_at_the_upper_beta_bound_without_the_gaussian_limit_does_not_vote() {
+        // a noiseless Gaussian (the free fit goes to beta = 10 exactly) at an SNR of 20 to 37: it votes by its SNR but the
+        // Gaussian limit is tried from 37 only, so beta stays at its bound
+        let o = clean(IntegratedProfile::Gaussian { fwhm: 4.5 }, 90.0);
+        assert!(o.fit.snr > NU0 + 3.0 && o.fit.snr < GLIM_SNR - 3.0, "snr {}", o.fit.snr);
+        assert!((o.par[7] - 10f64.ln()).abs() < 1e-12, "ln beta {}", o.par[7]);
+        assert_eq!(o.no_vote, Some(NoVote::BetaAtUpperBound), "{o:?}");
+        assert!(o.fit.flags.beta_at_cap() && !o.fit.flags.gaussian(), "{:?}", o.fit.flags);
+        assert_no_voter_figures(&o);
+        // the same star bright enough for the Gaussian limit: it is refit and votes
+        let b = clean(IntegratedProfile::Gaussian { fwhm: 4.5 }, 150.0);
+        assert!(b.fit.flags.voter() && b.fit.flags.gaussian(), "{:?} {:?}", b.fit.flags, b.no_vote);
+    }
+
+    #[test]
+    fn a_growth_that_began_with_beta_at_the_bound_holds_beta_at_4_and_does_not_vote() {
+        // a flat-topped star whose FWHM is the window's half-size: the first fit pins beta at 10 and its width at the
+        // window's bound, the window grows, and beta is held at 4 from then on (notes.beta_fixed)
+        for half in [8usize, 10, 12] {
+            for ratio in [1.93, 1.97, 2.0] {
+                let fwhm = 0.5 * half as f64 * ratio;
+                let d = flat_topped(128, (64.3, 63.6), 100.0, fwhm, 3.5);
+                let mut sc = scene(d, 128, vec![seed(64.3, 63.6, 100.0)]);
+                sc.win = Some(window(half));
+                let o = sc.run();
+                let at = format!("half {half} ratio {ratio}: {o:?}");
+                assert_eq!(o.no_vote, Some(NoVote::BetaFixed), "{at}");
+                assert_eq!(o.kind, Kind::MoffatFixed(4.0), "{at}");
+                assert!(o.half > half, "the window grew: {at}");
+                assert!(o.fit.snr >= NU0, "bright enough to vote on its SNR alone: {at}");
+                assert_no_voter_figures(&o);
+            }
+        }
+    }
+
+    #[test]
+    fn a_flat_topped_star_is_refused_by_the_gaussian_limits_chi2() {
+        // exponent 4.5 is no Gaussian: the free fit goes to beta = 10, the Gaussian refit is tried (SNR above 37) and its
+        // reduced Pearson chi2 is beyond 3 sigma, so it does not vote, whatever the likelihood ratio says
+        for ratio in [1.2, 1.4, 1.6, 1.8] {
+            let fwhm = 6.0 * ratio;
+            let d = flat_topped(128, (64.3, 63.6), 150.0, fwhm, 4.5);
+            let mut sc = scene(d, 128, vec![seed(64.3, 63.6, 150.0)]);
+            sc.win = Some(window(12));
+            let o = sc.run();
+            let at = format!("ratio {ratio}: {o:?}");
+            assert_eq!(o.no_vote, Some(NoVote::GaussianRefused), "{at}");
+            assert!(o.fit.flags.gaussian() && o.kind == Kind::Gauss, "{at}");
+            assert!(o.fit.snr >= GLIM_SNR, "{at}");
+            let dof = o.n_pix.saturating_sub(o.n_clipped).saturating_sub(7).max(1) as f64;
+            assert!(o.chi2_pearson > 1.0 + BHI_GAUSS * (2.0 / dof).sqrt(), "chi2 {} {at}", o.chi2_pearson);
+            assert_no_voter_figures(&o);
+        }
+    }
+
+    #[test]
+    fn a_clipped_pixel_is_left_out_of_the_residual() {
+        // a noiseless star and one hot pixel 6 px away: the fit clips it everywhere, and the residual is over the others
+        let (n, amp) = (128, 135.0);
+        let mut d = integrated_field(n, n, &[(64.3, 63.6, amp)], moffat(4.5, 3.0), 5, BG);
+        d[64 * n + 70] += 3000.0;
+        let o = run(&d, n, &[seed(64.3, 63.6, amp)], 0, GAIN);
+        assert_eq!(o.reason, None, "{o:?}");
+        assert!(o.n_clipped >= 1, "the hot pixel is clipped: {o:?}");
+        // had the pixel been counted, the residual would be sqrt(3000² / n) / A
+        let counted = (3000.0f64.powi(2) / (o.n_pix - o.n_clipped) as f64).sqrt() / amp;
+        assert!(o.fit.residual < 0.02 * counted, "residual {} vs {counted} if counted", o.fit.residual);
+    }
+
     fn diag(vals: [f64; 7]) -> [[f64; 8]; 8] {
         let mut a = [[0.0; 8]; 8];
         for (q, v) in vals.iter().enumerate() {
@@ -1276,9 +1538,16 @@ mod tests {
         c[5][4] = 2e4;
         assert_eq!(sigma_of_matrix(&c, 7, 3.0, 2.0), None);
         assert!(chi_variance(&c, 7, 3.0, 2.0).is_nan());
-        // a round star at an exact zero variance gives no positive v
+        // an infinite diagonal is not finite: no variance
         let z = diag([1.0, 1.0, 1.0, 1.0, f64::INFINITY, f64::INFINITY, 1e2]);
+        assert!(chi_variance(&z, 7, 3.0, 3.0).is_nan());
         assert_eq!(sigma_of_matrix(&z, 7, 3.0, 3.0), None);
+        // a finite variance that is not positive: a round star (d = 0) whose widths are so well known and so large
+        // that the variance underflows to 0
+        let u = diag([1.0, 1.0, 1.0, 1.0, 1e300, 1e300, 1e2]);
+        let v = chi_variance(&u, 7, 1e100, 1e100);
+        assert!(v.is_finite() && v <= 0.0, "variance {v}");
+        assert_eq!(sigma_of_matrix(&u, 7, 1e100, 1e100), None);
     }
 
     #[test]
@@ -1305,9 +1574,15 @@ mod tests {
         let s = o.fit.sigma_d.expect("a voter's covariance is usable");
         // a round star of SNR about 50 reads an ellipticity noise of the order 1 / SNR
         assert!(s > 0.2 / o.fit.snr && s < 5.0 / o.fit.snr, "sigma_d {s} at snr {}", o.fit.snr);
-        // a refused fit and a non-voter carry none
+        assert!(o.fit.fwhm_eff.is_some());
+        // a refused fit carries none (nor an effective width)
         let miss = one(96, 48.3, 47.6, 0.0, moffat(4.5, 3.0), 3);
-        assert_eq!(miss.fit.sigma_d, None);
+        assert!(miss.reason.is_some());
+        assert_eq!((miss.fit.sigma_d, miss.fit.fwhm_eff, miss.fit.pre_snr), (None, None, None));
+        // an accepted fit that does not vote carries none either
+        let faint = clean(IntegratedProfile::Gaussian { fwhm: 4.5 }, 90.0);
+        assert!(faint.reason.is_none() && faint.no_vote.is_some());
+        assert_eq!(faint.fit.sigma_d, None);
     }
 
 }

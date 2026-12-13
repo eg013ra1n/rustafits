@@ -224,11 +224,12 @@ impl StarFlags {
     /// ν₀ and it carries none of saturated, faint, β fixed, Gaussian-limit refused or weak, β at the upper bound.
     /// Set by `fit::one`; the released path never sets it.
     pub const VOTER: StarFlags = StarFlags(32);
-    /// The star is one of the star limit's block: the ⌈N/2⌉ brightest voters, at weight 1 (spec §4.6). Set by the
-    /// driver (Task 7), never by one star's fit.
+    /// The fit is in the star limit's block (spec §4.6): the driver (Task 7b) sets it on every fit the block visited,
+    /// at weight 1, voter or not. Set by the driver, never by one star's fit.
     pub const BLOCK: StarFlags = StarFlags(64);
     /// The fit of record refit the star as a Gaussian, the Moffat's β → ∞ limit (spec §4.4): its β sat at the upper
-    /// bound and the Gaussian's refit passed its tests. Its [`StarFit::beta`] is NaN.
+    /// bound and the Gaussian limit was fitted (the flag is set at the switch, so it stays on a refit that is refused
+    /// or does not vote). Its [`StarFit::beta`] is NaN.
     pub const GAUSSIAN: StarFlags = StarFlags(128);
 
     pub const fn bits(self) -> u8 {
@@ -349,7 +350,9 @@ pub struct StarFit {
     /// `MEASURE_VERSION`.
     pub theta: f64,
     pub beta: f64,
-    /// Normalized fit residual, `sqrt(cost/n)/amplitude`.
+    /// Normalized fit residual. On the released path `sqrt(cost/n)/amplitude`; on the fit of record (`fit::one`) spec
+    /// §5.3's definition, `sqrt(Σ (d − m)² / n) / A`, unweighted, over the pixels the final fit's quality step keeps
+    /// (the cost the solver minimises there is the weighted one, so it is not this number).
     pub residual: f64,
     /// The star's flux (F-5, Task 10): the fitted model's flux inside its FWTM ellipse
     /// ([`super::photometry::model_flux_in_fwtm`]) times the plane's aperture correction
@@ -401,15 +404,16 @@ pub struct StarFit {
     #[cfg_attr(feature = "serde", serde(default))]
     pub flags: StarFlags,
     /// The effective FWHM of the fit's PSF: the model convolved with the 1 × 1 px box, the half maximum read along both
-    /// axes, their geometric mean (Anderson & King 2000; the fit of record, `fit::one`). 0 (not measured) unless the star
-    /// votes, and on every fit of the released path (0 keeps `StarFit`'s equality: a NaN is not equal to itself). Not
-    /// persisted.
+    /// axes, their geometric mean (Anderson & King 2000; the fit of record, `fit::one`). `None` (not measured) unless the
+    /// star votes, and on every fit of the released path (the record writes NaN there; `None` keeps `StarFit`'s equality,
+    /// a NaN is not equal to itself, and leaves no number that could be taken for a width). Not persisted.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub fwhm_eff: f64,
-    /// The aperture SNR the star's seed had before its fit (the screen's, spec §4.6); 0 (not measured) where no screen
-    /// ran. Not persisted.
+    pub fwhm_eff: Option<f64>,
+    /// The aperture SNR the star's seed had before its fit (the screen's, spec §4.6); `None` (not measured) where no
+    /// screen ran. A measured value can be 0, negative or NaN (a screen with no sky), which is why it is no sentinel.
+    /// Not persisted.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub pre_snr: f64,
+    pub pre_snr: Option<f64>,
     /// σ_d, the noise of one component of the star's ellipticity χ = d·e^{2iθ}, from the fit's own covariance at its
     /// solution (spec §4.5; `fit::one::sigma_of_matrix`). Set for a voter; `None` where the matrix cannot give one
     /// (a diagonal not finite or not positive, a failed Cholesky pivot, a variance not finite or not positive) and
@@ -1868,8 +1872,8 @@ fn accept(
         snr: f64::NAN,
         hfr: f64::NAN,
         flags: StarFlags::default(),
-        fwhm_eff: 0.0,
-        pre_snr: 0.0,
+        fwhm_eff: None,
+        pre_snr: None,
         sigma_d: None,
         weight: 1.0,
     })
@@ -5006,8 +5010,8 @@ mod tests {
                 snr: f64::NAN,
                 hfr: f64::NAN,
                 flags,
-                fwhm_eff: 0.0,
-                pre_snr: 0.0,
+                fwhm_eff: None,
+                pre_snr: None,
                 sigma_d: None,
                 weight: 1.0,
             };
