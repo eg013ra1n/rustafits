@@ -12,7 +12,7 @@ High-performance FITS/XISF to JPEG/PNG converter for astronomical images with au
 - **RGBA Output**: Optional RGBA pixel data for canvas/web display
 - **In-Memory API**: Get raw pixel data without file I/O — ideal for GUI apps
 - **Header Reader**: `astroimage::header` reads a FITS or XISF file's header text and key map and the facts of a frame (`read_frame_facts` → `FrameFacts`: size, frame type, exposure, filter, Bayer pattern and offsets, …) by Athenaeum's catalog rules, so a program that catalogs files and rustafits agree on every value; `rustafits info --facts` prints them as JSON
-- **Star Measurement**: the measurement behind Athenaeum's Analysis tab (`star_measure::analysis_mode`) — matched-filter detection, a Moffat fit per star, one beta per frame, FWHM/HFR/eccentricity/SNR medians, background and noise, and trail and defocus verdicts. `rustafits analyze` and `--annotate` run it. The older `ImageAnalyzer::analyze*` is deprecated since 1.8.0
+- **Star Measurement**: the measurement behind Athenaeum's Analysis tab (`star_measure`) — one path: a matched filter lists the stars, rule D's star limit picks the voters, each gets the fit of record (an elliptical Moffat, a Gaussian where the data say so), and the frame figures (FWHM, HFR, eccentricity, SNR, background, noise) are medians over the voters. `rustafits analyze` and `--annotate` run it. The older `ImageAnalyzer::analyze*` is deprecated since 1.8.0
 - **Plate-Solving Blocks**: quad pattern matching, RANSAC outlier rejection, gnomonic projection, affine/SIP transform fitting and a WCS you can write to a FITS header — building blocks, no catalogue and no orchestration (see [docs/platesolving.md](docs/platesolving.md))
 - **Fast Star Detection**: Lean single-pass detector that skips PSF fitting, SNR photometry, and trail detection — intended for pipelines that only need `(x, y, flux)` centroids (blind plate solving, quick previews). Runs in ~300–500 ms on a full-frame image vs. seconds for the legacy analyzer
 - **Pure-Rust JPEG Encoder**: SIMD-accelerated JPEG encoding (NEON on aarch64, AVX2/SSE2 on x86_64, scalar fallback elsewhere) — baseline 4:2:0, no C toolchain, no cmake/nasm
@@ -103,7 +103,7 @@ leaves no truncated images behind.
 | `--no-debayer` | off | Keep the raw Bayer mosaic |
 | `--vng` | off | Debayer at native resolution (VNG) instead of 2x2 super-pixel |
 | `-a, --annotate` | off | Overlay ellipses on the stars `analyze` measures (same numbers, same stars) |
-| `--max-stars <N>` | 500 | Star budget for `-a`: the brightest good stars measured and drawn, 10–2000 |
+| `--max-stars <N>` | 1000 | Star limit for `-a`: the voters the frame figures are read from, 10–1 000 000 |
 | `-v, --verbose` | off | Per-file details and timings on stderr (`--log` is an alias) |
 | `--quiet` | off | Errors only |
 
@@ -142,41 +142,36 @@ file that cannot be read gives a `{"file": …, "error": …}` line.
 
 Per-frame quality for culling subs. `analyze` measures a frame the way
 Athenaeum's Analysis tab does (`star_measure::analysis_mode`): a matched filter
-finds the stars at 6.0 σ, each gets a Moffat fit with beta fixed at 4, and the
-brightest 500 good ones give the frame's medians. A file reads the same here as
-in the tab. Only the flags you give change that.
+lists the stars at 6.0 σ, each gets the fit of record, and the figures are
+medians over the voters (the brightest 1000, the limit rule's block, and a
+spread sample of the rest). A file reads the same here as in the tab. Only the
+flags you give change that.
 
 ```bash
 $ rustafits analyze tests/mono.fits tests/osc.fits tests/test.xisf --sort fwhm
-FILE             STARS  FWHM   HFR    ECC   SNR  WEIGHT    BG  NOISE  VERDICT
-tests/mono.fits   4775  2.01  1.18  0.476  11.9   6.669   850   33.5  -
-tests/osc.fits     590  2.50  2.49  0.424   9.7   6.170  1272   61.8  -
-tests/test.xisf  24284  2.81  2.97  0.590  20.2   190.7   291   11.7  -
-
 rustafits analyze night1/ --csv > night1.csv              # full precision
 rustafits analyze night1/ --focal-length 448 --pixel-size 3.76   # + arcsec
-rustafits analyze night1/ --detection-threshold 4 --psf-model auto
+rustafits analyze night1/ --detection-threshold 4 --max-stars 9000
 ```
 
 What the columns mean:
 
-- `STARS` is the number of stars the detector found. The medians come from the
-  brightest good stars among them, at most `--max-stars`.
+- `STARS` is the number of stars the detector listed (extended objects left out).
+  The figures come from the voters among them, at most `--max-stars` of them.
 - `FWHM` and `HFR` are in pixels (with `--focal-length` and `--pixel-size`, two
   more columns give arcseconds). `ECC` is 0 for round stars. `SNR` is the
   median star SNR, `WEIGHT` the SNR weight for stacking, `BG` and `NOISE` are
   in ADU.
-- `VERDICT` is `-` for a usable frame. When the measurement judges a frame
-  `trailed`, `defocused` or `no stars`, the word shows here, the medians show
-  `-`, and `--sort` by a metric puts the frame after all the others.
+- A frame with fewer than 10 voters is not measured: its row reads `no_stars`
+  and every figure is empty, never 0. `--sort` by a metric puts it after all
+  the others.
 
 Options:
 
 | Option | Default | |
 |---|---|---|
 | `--detection-threshold <SIGMA>` | 6.0 | Detection threshold in σ above the noise, 2–20 |
-| `--psf-model moffat4\|auto` | moffat4 | `moffat4` fixes beta at 4; `auto` fits the frame's own beta (the `median_beta` column) |
-| `--max-stars <N>` | 500 | Star budget: the brightest good stars measured per frame, 10–2000 |
+| `--max-stars <N>` | 1000 | The star limit: how many voters the figures are read from, 10–1 000 000 |
 | `--focal-length <MM>`, `--pixel-size <UM>` | none | Both together add FWHM and HFR in arcseconds |
 | `-s, --sort stars\|fwhm\|hfr\|ecc\|snr\|weight\|name` | input order | Best first; `--reverse` for worst first |
 | `--json`, `--csv` | table | One object or row per frame, full precision |
@@ -184,21 +179,18 @@ Options:
 | `--threads <N>` | all cores | Threads for pixel work, shared by all jobs |
 | `-r, --recursive`, `--quiet` | off | Descend into directories; errors only |
 
-The CSV and JSON have 25 columns. The first 19 are the ones `analyze` had
-before 1.8.0, in the same order, so a script that reads by position keeps
-working. Six follow: `channels`, `stars_refused`, `frame_verdict`
-(`trailed`, `defocused`, `no_stars` or empty), `measure_version`,
-`detection_threshold` and `psf_model`. `median_beta` is empty unless you ask for
-`--psf-model auto`.
+The CSV and JSON have 23 columns (CLI 2.0; the `possibly_trailed` and
+`psf_model` columns are gone: the one path has no per-frame verdict and one
+profile fit). `median_beta` is the voters' median profile exponent, empty on a
+frame whose stars are Gaussian.
 
 A file the measurement cannot read is reported on stderr with its path, the
 other files carry on, and the exit code is 1.
 
-**Deprecated flags.** Scripts written for 1.7 still run. These flags are hidden
-from `--help`, print a warning on stderr and go in 2.0: `--sigma` (now
-`--detection-threshold`, for another detector: the default is 6.0, it was 5.0),
-`--measure-cap` (no effect: the budget is `--max-stars`) and `--no-debayer`
-(no effect: a mosaic is measured on its green sites).
+**Removed or ignored flags.** `--psf-model` is hidden and ignored with a warning
+(there is one fit). `--sigma` (now `--detection-threshold`), `--measure-cap` (no
+effect: the limit is `--max-stars`) and `--no-debayer` (no effect: a mosaic is
+measured on its green sites) print a warning and go in the next major release.
 
 ### Shell completion
 
@@ -290,51 +282,51 @@ use astroimage::star_measure::raw::read_raw_frame;
 let mut frame = read_raw_frame(Path::new("light.fits"))?;
 frame.drop_unmeasured_planes();   // frees the R and B planes of a debayered file
 
-// 2. Measure. The defaults are the Analysis tab's: 6.0 σ, Moffat 4, 500 stars.
+// 2. Measure. The defaults are the Analysis tab's: 6.0 σ, 1000 voters.
 let opts = FrameOptions::default();
 let pm = measure_raw_frame(&frame, &opts, None);   // None: rayon's global pool
 
 // 3. Summarise: the frame figures the Analysis tab shows.
 let s = FrameSummary::from_measurement(&pm, &opts);
-println!("Stars: {}  FWHM: {:.2} px  HFR: {:.2} px  Ecc: {:.3}  SNR: {:.1}",
-    s.stars_detected, s.median_fwhm, s.median_hfr, s.median_eccentricity, s.median_snr);
-if let Some(v) = s.verdict {
-    println!("Verdict: {v:?}");   // Trailed, Defocused or NoStars: the medians read 0.0
+if s.measured {
+    println!("Stars: {}  FWHM: {:.2} px  HFR: {:.2} px", s.stars_detected,
+        s.median_fwhm.unwrap(), s.median_hfr.unwrap());
 }
 ```
 
-`FrameOptions` has three settings. It is `#[non_exhaustive]`, so you set the
+`FrameOptions` has two settings. It is `#[non_exhaustive]`, so you set the
 fields on the default:
 
 ```rust
-use astroimage::star_measure::PsfModel;
-
 let mut opts = FrameOptions::default();
 opts.detection_threshold = 4.0;      // σ above the noise; Athenaeum accepts 2 to 20
-opts.psf_model = PsfModel::Auto;     // fit the frame's own beta instead of fixing it at 4
-opts.max_stars = 1000;               // the brightest good stars measured
+opts.max_stars = 9000;               // the star limit: how many voters (10 to 1 000 000)
 ```
 
 `FrameSummary` holds the frame figures. Sizes are in pixels, `background` and
-`noise` in ADU:
+`noise` in ADU. Every figure is an `Option`: `None` when the frame is not
+measured (fewer than 10 voters), never a 0 standing for "unknown".
 
 | Field | Meaning |
 |-------|---------|
-| `stars_detected` | Stars the matched filter found (extended objects left out) |
-| `median_fwhm`, `median_hfr`, `median_eccentricity`, `median_snr` | Medians over the measured stars; 0.0 when no fit stands in the statistic |
-| `median_beta` | The frame's fitted beta under `PsfModel::Auto`, else `None` |
+| `measured`, `voters`, `whole` | At least 10 voters; how many; the limit visited every candidate |
+| `stars_detected` | Stars the matched filter listed (extended objects left out) |
+| `median_fwhm`, `median_hfr`, `median_eccentricity`, `median_snr` | The frame figures over the voters |
+| `median_beta` | The voters' median profile exponent; `None` for a Gaussian-limit frame |
 | `snr_weight`, `psf_signal`, `frame_snr` | SNR weight for stacking, median amplitude over noise, background over noise |
 | `background`, `noise` | Sky level and noise σ |
-| `trail_r_squared` | Rayleigh statistic of the star angles: 0 = no direction, 1 = all aligned |
+| `trail_r_squared` | Rayleigh statistic of the voters' angles: 0 = no direction, 1 = all aligned |
+| `chi`, `top_axis`, `extended_share`, `gain_source` | The verdict signals a judge over many frames reads, and where the gain came from |
 | `stars_refused` | Stars the fit refused (the reasons are in the measurement) |
-| `verdict` | `Some(Trailed \| Defocused \| NoStars)` or `None` |
 
-The measurement `pm` also holds the star list (`pm.stars`), in file row order.
-`frame.flip_vertical` says whether a display must flip it. A Bayer mosaic is
-measured at its native size, on its green sites. `raw` and `analysis_mode` are
-the stable entry of `star_measure`: `FrameOptions` and `FrameSummary` are
-`#[non_exhaustive]`, so 1.x can add fields to them. The rest of `star_measure`
-is public but outside that promise.
+The measurement `pm` ([`PlaneMeasurement`](https://docs.rs/rustafits)) also holds the
+star list (`pm.stars`), in flux order. `frame.flip_vertical` says whether a
+display must flip it. A Bayer mosaic is measured at its native size, on its
+green sites. `raw` and `analysis_mode` are the stable entry of `star_measure`:
+`FrameOptions` and `FrameSummary` are `#[non_exhaustive]`. The rest of
+`star_measure` is public but outside that promise. `fit_stars_at` fits given
+positions with the same fit (outside the screen and the limit), `measure_plane`
+measures a plane, `measure_green_sites` a mosaic.
 
 For many frames, run one measurement per file on your own workers and pass one
 shared pool to each (`Some(&pool)`). `examples/analyze_batch.rs` does it.
@@ -804,6 +796,44 @@ rustafits/
 - [XISF Specification](https://pixinsight.com/xisf/)
 - Stetson, P.B. (1987) — DAOFIND star detection algorithm
 - SExtractor — Background estimation methodology
+- The star measurement (`star_measure`) cites these papers and books (each algorithm's module documents its own):
+  - Abramowitz, M., & Stegun, I. A. (1964). *Handbook of Mathematical Functions with Formulas, Graphs, and Mathematical Tables*. National Bureau of Standards, Applied Mathematics Series 55.
+  - Anderson, J., & King, I. R. (2000). Toward High-Precision Astrometry with WFPC2. I. Deriving an Accurate Point-Spread Function. *Publications of the Astronomical Society of the Pacific*, 112, 1360. doi:10.1086/316632
+  - Bernstein, G. M., & Jarvis, M. (2002). Shapes and Shears, Stars and Smears: Optimal Measurements for Weak Lensing. *The Astronomical Journal*, 123, 583.
+  - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics Supplement Series*, 117, 393. doi:10.1051/aas:1996164
+  - Bosch, J., Armstrong, R., Bickerton, S., Furusawa, H., et al. (2018). The Hyper Suprime-Cam software pipeline. *Publications of the Astronomical Society of Japan*, 70, S5. doi:10.1093/pasj/psx080
+  - Chernoff, H. (1954). On the Distribution of the Likelihood Ratio. *Annals of Mathematical Statistics*, 25, 573.
+  - Cramér, H. (1946). *Mathematical Methods of Statistics*. Princeton University Press.
+  - Haldane, J. B. S. (1945). On a method of estimating frequencies. *Biometrika*, 33, 222–225.
+  - Hoare, C. A. R. (1961). Algorithm 65: Find. *Communications of the ACM*, 4(7), 321.
+  - Holland, P. W., & Welsch, R. E. (1977). Robust regression using iteratively reweighted least-squares. *Communications in Statistics - Theory and Methods*, 6, 813. doi:10.1080/03610927708827533
+  - Holschneider, M., Kronland-Martinet, R., Morlet, J., & Tchamitchian, P. (1989). A real-time algorithm for signal analysis with the help of the wavelet transform. In J.-M. Combes, A. Grossmann, & P. Tchamitchian (Eds.), *Wavelets: Time-Frequency Methods and Phase Space* (pp. 286–297). Springer.
+  - Horvitz, D. G., & Thompson, D. J. (1952). A generalization of sampling without replacement from a finite universe. *Journal of the American Statistical Association*, 47, 663–685.
+  - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616. doi:10.1086/132477
+  - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press.
+  - Kanzow, C., Yamashita, N., & Fukushima, M. (2004). Levenberg–Marquardt methods with strong local convergence properties for solving nonlinear equations with convex constraints. *Journal of Computational and Applied Mathematics*, 172, 375.
+  - Keys, R. G. (1981). Cubic convolution interpolation for digital image processing. *IEEE Transactions on Acoustics, Speech, and Signal Processing*, 29(6), 1153–1160.
+  - Kuk, A. Y. C. (1988). Estimation of distribution functions and medians under sampling with unequal probabilities. *Biometrika*, 75, 97–103.
+  - Lauer, T. R. (1999). The Photometry of Undersampled Point-Spread Functions. *Publications of the Astronomical Society of the Pacific*, 111, 1434. doi:10.1086/316460
+  - Lindeberg, T. (1998). Feature Detection with Automatic Scale Selection. *International Journal of Computer Vision*, 30, 79. doi:10.1023/A:1008045108935
+  - Madsen, K., Nielsen, H. B., & Tingleff, O. (2004). *Methods for Non-Linear Least Squares Problems* (2nd ed.). Informatics and Mathematical Modelling, Technical University of Denmark. (§3.2; not checked.)
+  - Mardia, K. V., & Jupp, P. E. (2000). *Directional Statistics*. Wiley. (Axial data and the doubled angle: why the mean of exp(2 theta) is the right average of orientations, in `signals.rs`, which cites its section 6.3; the book and the section are as the code gives them, not checked in this pass (controller, 2026-12-13, SPEC7).)
+  - Marquardt, D. W. (1963). An Algorithm for Least-Squares Estimation of Nonlinear Parameters. *Journal of the Society for Industrial and Applied Mathematics*, 11, 431. doi:10.1137/0111030
+  - Melchior, P., & Viola, M. (2012). Means of confusion: how pixel noise affects shear estimates for weak gravitational lensing. *Monthly Notices of the Royal Astronomical Society*, 424, 2757.
+  - Merline, W. J., & Howell, S. B. (1995). A realistic model for point-sources imaged on array detectors: The model and initial results. *Experimental Astronomy*, 6, 163.
+  - Moffat, A. F. J. (1969). A Theoretical Investigation of Focal Stellar Images in the Photographic Emulsion and Application to Photographic Photometry. *Astronomy and Astrophysics*, 3, 455. (No DOI; R3 lists it as to be verified.)
+  - Nielsen, H. B. (1999). *Damping Parameter in Marquardt's Method*. Technical Report IMM-REP-1999-05, Technical University of Denmark.
+  - Rao, C. R. (1945). Information and the accuracy attainable in the estimation of statistical parameters. *Bulletin of the Calcutta Mathematical Society*, 37, 81–91. (Volume and pages unverified: the original is not in Crossref. The title is verified through the 1992 reprint in *Breakthroughs in Statistics*, 235–247, doi:10.1007/978-1-4612-0919-5_16; controller, 2026-12-11, F2 #13.)
+  - Refregier, A., Kacprzak, T., Amara, A., Bridle, S., & Rowe, B. (2012). Noise bias in weak lensing shape measurements. *Monthly Notices of the Royal Astronomical Society*, 425, 1951.
+  - Rice, S. O. (1944–45). Mathematical Analysis of Random Noise. *Bell System Technical Journal*, 23, 282 and 24, 46.
+  - Rousseeuw, P. J., & Croux, C. (1993). Alternatives to the Median Absolute Deviation. *Journal of the American Statistical Association*, 88, 1273–1283.
+  - Self, S. G., & Liang, K.-Y. (1987). Asymptotic Properties of Maximum Likelihood Estimators and Likelihood Ratio Tests Under Nonstandard Conditions. *Journal of the American Statistical Association*, 82, 605.
+  - Simmons, J. F. L., & Stewart, B. G. (1985). Point and interval estimation of the true unbiased degree of linear polarization in the presence of low signal-to-noise ratios. *Astronomy and Astrophysics*, 142(1), 100–106. (Verified from the bibliographic record (controller, 2026-12-11); F2 #13.) They recommend the maximum-likelihood estimator at low SNR and the "maximum" estimator at high SNR; shape voters sit at SNR ≥ 90, where the estimators converge.
+  - Starck, J.-L., & Murtagh, F. (1998). Automatic Noise Estimation from the Multiresolution Support. *Publications of the Astronomical Society of the Pacific*, 110, 193–199.
+  - Stetson, P. B. (1990). On the growth-curve method for calibrating stellar photometry with CCDs. *Publications of the Astronomical Society of the Pacific*, 102, 932. doi:10.1086/132719
+  - Trujillo, I., Aguerri, J. A. L., Cepa, J., & Gutiérrez, C. M. (2001). The effects of seeing on Sérsic profiles - II. The Moffat PSF. *Monthly Notices of the Royal Astronomical Society*, 328, 977. doi:10.1046/j.1365-8711.2001.04937.x
+  - Wardle, J. F. C., & Kronberg, P. P. (1974). The linear polarization of quasi-stellar radio sources at 3.71 and 11.1 centimeters. *The Astrophysical Journal*, 194, 249.
+  - Wilks, S. S. (1938). The Large-Sample Distribution of the Likelihood Ratio for Testing Composite Hypotheses. *Annals of Mathematical Statistics*, 9, 60.
 
 ## License
 

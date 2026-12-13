@@ -5,6 +5,51 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — the one yardstick (a breaking release: the major bump is made at release time)
+
+`MEASURE_VERSION` 9. Star measurement is ONE path: a matched filter lists the stars, rule D's star limit picks the voters,
+the fit of record runs on every seed, the frame figures are read off the voters. The released path (the frame beta and
+its sample, the plane-level defocus and trail verdicts, the budget and population modes, the cross-plane rule) is gone.
+Every number a fit, a frame or a list star carries is recomputed (the stage hashes and Analysis rows that read one with it).
+
+### Changed (breaking)
+
+- **`star_measure::measure_plane`** is the entry; `measure_plane_released`, `measure_green_released`, `ReleasedOptions`,
+  `ReleasedMeasurement`, `ReleasedFrame`, `Mode`, `SeedSpec`, `PsfModel`, `BetaSource`, `frame_beta`, `frame_shape`,
+  `fit_stars_with_model`, `prepare_plane` / `finish_plane` / `plane_beta` / `cross_plane_flags` / `sibling_seeds` /
+  `point_like_sibling_seeds`, `PlanePrep`, `Population*`, `BudgetReport`, `detect_width_hint` and the `beta`, `budget`
+  and `population` modules are removed. `FieldWidth` is crate-private.
+- **`fit_stars_at(plane, w, h, seeds, opts, pool)`** drops its `beta` argument and fits each seed with the one fit,
+  outside the screen and the limit, then runs the post-fit steps (ring sky, aperture SNR, aperture correction, half-flux
+  radius). `FitStarsOptions` mirrors `MeasureOptions` (`domain`, `sat_level`, the gain) and loses `field_width`,
+  `diagnostics`, `defocus_verdict` and `trail_verdict`; `FitOutcome` loses `beta`, `beta_source`, `field_width`,
+  `diagnostics`, `defocused`, `defocus_donuts`, `trailed`, `trail_share` and `verdict_fit_failed` and gains `field_fwhm`.
+- **`MeasureOptions`** has no `noise` and no `sky`; **`PlaneMeasurement`** gains the aperture and reported aperture
+  figures, `clip_floor`, `clip_evidence`, `rho`, `shot_spread` and `gain_source`, and loses `detected` (a caller reads
+  `stars[i].seed`); `seed_extended` is added; `FitDiagnostics.lm_iters` / `lm_evals` are gone; `green::native_seed` is
+  removed. `Domain` implements `Default`.
+- **`analysis_mode`**: `FrameOptions { detection_threshold, max_stars }` (`psf_model` is gone; `max_stars` defaults to
+  1000, `DEFAULT_STAR_LIMIT`, range 10 to 1 000 000). `FrameSummary` has no `verdict`; its figures are `Option`
+  (`None` when the frame is not measured, under 10 voters) and it gains `measured`, `voters`, `whole`, `chi`, `chi_n`,
+  `top_axis`, `top_n`, `extended_share` and `gain_source`. `median_beta` may be `None` on a measured frame.
+  `trail_r_squared` is the voters' Rayleigh R^2 at the pre-pixel width. `measure_raw_frame_with` is removed.
+- **CLI 2.0**: 23 columns (`possibly_trailed` and `psf_model` are gone); `--psf-model` is hidden and ignored with a
+  warning; `--max-stars` defaults to 1000 and accepts 10 to 1 000 000; a frame under 10 voters prints `no_stars` with
+  empty figures.
+- **Integer XISF** (UInt8, UInt32) is read in the file's ADU by the measurement readers (the display reader is
+  unchanged), so `EGAIN` and `DATAMAX`, which are in file units, apply to it.
+- **A BITPIX 32 file** whose header the catalog's parser rejects is now refused by the measurement reader (it was read
+  as calibrated).
+- Moffat-profile helpers the released path alone used are removed from `photometry` (`integrated_beta`, the sibling
+  and population arguments of `aperture_correction` and `ring_skies`, `NearIndex`, the point-source screen); the
+  sub-step timers keep only the detection and noise steps.
+
+### Added
+
+- The list entry (`analysis_mode::measure_raw_frame_and_list`) takes a map star's fit when it lies within the centre
+  offset of an accepted list position, fits an unmatched one once at its position, and keeps production's classes
+  (blend refusal, the near-clip class from the plane's measured clip floor, the aperture noise).
+
 ## [1.10.0] — 2026-11-24
 
 FITS files read from `.fits.gz`, `.fz` and extension HDUs (PR #5), a public header reader that follows Athenaeum's

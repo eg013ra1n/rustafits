@@ -40,7 +40,7 @@ mod rescue;
 #[cfg(test)]
 pub(crate) use osc_plane::super_sum;
 
-use super::beta::BETA_BOUNDS;
+use super::photometry::BETA_BOUNDS;
 use super::domain::{self, BackgroundMesh, NoiseModel, NoiseSource};
 use super::fit::{Seed, WIDTH_START_MIN_PEAK_SNR};
 use super::photometry::SaturationPlane;
@@ -121,7 +121,7 @@ pub struct MatchedFilter {
 /// `FitOutcome.field_width` for a given `FitStarsOptions.field_width`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct FieldWidth {
+pub(crate) struct FieldWidth {
     pub fwhm_px: f64,
     pub from_stars: usize,
 }
@@ -1068,17 +1068,17 @@ fn background<'m>(
 /// truncated to `max_stars`. A `NoiseModel` with `source ==
 /// NoiseSource::None` returns no seeds and one `warn!` (Review Focus 4). Public; a Bayer mosaic's four-site super-pixel
 /// plane is detected by `detect_osc`, which runs the native event mask first. Standalone it has no saturation plane,
-/// so no seed is exempt from the knot tests as near the clip; [`super::measure_plane`] and [`super::measure_plane_released`] hand their own.
+/// so no seed is exempt from the knot tests as near the clip; [`super::measure_plane`] hand their own.
 ///
 /// `pixel_noise` is the caller's statement of the noise's spatial correlation (ruling C-10): [`PixelNoise::White`]
 /// (sensor pixels: raw or calibrated mono, an undebayered CFA plane, Plan C's super-pixel plane) makes the
 /// propagated noise's gain 1 by derivation, nothing read from the plane; [`PixelNoise::Mixed`] (debayered,
 /// resampled, integrated) and [`PixelNoise::Unknown`] read the gain from the plane's own noise correlation. Every
-/// caller states its truth ([`super::ReleasedOptions::pixel_noise`]).
+/// caller states its truth (`MeasureOptions::pixel_noise`).
 ///
 /// This function never runs the event mask (rule M, spec §4.2): it is [`detect_with`] with the mask off. Of the
 /// planes the module detects, only a mono plane stated [`PixelNoise::White`] through `prepare_head` (so
-/// [`super::measure_plane`] and [`super::measure_plane_released`]) is masked; a Bayer mosaic is masked on its native pixels before its super-pixel plane is
+/// [`super::measure_plane`]) is masked; a Bayer mosaic is masked on its native pixels before its super-pixel plane is
 /// made (`osc_plane`), and a plane detected here is not.
 ///
 /// The plane is in the module's working units (ADU-scaled); `mask[i] == false` marks pixel `i` absent like a
@@ -1086,8 +1086,9 @@ fn background<'m>(
 /// checkerboard mask the cross-neighbours of a present pixel are all absent, so the diagonal ones stand in. The cap
 /// (`0.15` = [`HOT_PIXEL_NEIGHBOUR_RATIO`]) leaves a bright candidate (`c − background ≥ threshold·σ_plane/0.15`)
 /// under the uncapped `background + threshold·σ_plane`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn detect(
+pub(crate) fn detect(
     plane: &[f32],
     w: usize,
     h: usize,
@@ -1116,7 +1117,7 @@ pub fn detect(
     )
 }
 
-/// [`detect`] on the plane's one background mesh when the caller already computed it ([`super::measure_plane`], [`super::measure_plane_released`],
+/// [`detect`] on the plane's one background mesh when the caller already computed it ([`super::measure_plane`],
 /// ruling Q4: [`domain::background_mesh`] over the same present pixels, with its noise map; moved in, so its
 /// background map is freed once the plane is background-subtracted) and with the plane's saturation inputs (the knot
 /// tests' near-clip exemption); `None` = the mesh computed here, no exemption.
@@ -1940,19 +1941,6 @@ pub struct NoiseCorrelation {
 }
 
 impl NoiseCorrelation {
-    /// A hand-built correlation for the encoding pin (Plan A Task 11c): exact binary fractions, `c[dy][dx]` =
-    /// `(dy * side + dx) / 64`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn for_pin() -> NoiseCorrelation {
-        let mut c = [[0.0; NOISE_CORR_SIDE]; NOISE_CORR_SIDE];
-        for (dy, row) in c.iter_mut().enumerate() {
-            for (dx, v) in row.iter_mut().enumerate() {
-                *v = (dy * NOISE_CORR_SIDE + dx) as f64 / 64.0 + 1.0;
-            }
-        }
-        NoiseCorrelation { c }
-    }
-
     /// The correlation coefficients `rho(L) = C(L) / C(0)` at `|L|inf <= NOISE_CORR_REACH`, `rho[dy + R][dx + R]`
     /// (Task 11, ruling R11-1): what an aperture's `kappa(A)` sums. `rho[R][R]` is exactly 1.
     #[doc(hidden)]
@@ -2932,7 +2920,7 @@ fn half_sample_mode(v: &mut [f64]) -> f64 {
 /// seeds, Plan C's mosaic sites); the fit's width start reads the field width it returns (Task 6b). No readable read →
 /// `from_stars = 0` and the first pass's 3 px. The width may be [`FieldWidth::at_floor`]: a caller reading it carries
 /// the flag (`fieldWidthAtFloor`) with NO warn — the warn lives only in the detection path (`detect_on`).
-pub fn field_width_of(
+pub(crate) fn field_width_of(
     plane: &[f32],
     w: usize,
     h: usize,
@@ -2989,7 +2977,7 @@ mod tests {
     }
 
     /// `detect_on` as `detect_with` calls it for a mono plane (the mesh from the plane; the event mask on a plane stated
-    /// White, as `measure_plane_released` asks), on the calling thread.
+    /// White, as `measure_plane` asks), on the calling thread.
     fn detect_plane(
         scaled: &[f32],
         w: usize,
@@ -3732,7 +3720,7 @@ mod tests {
     }
 
     /// M5: the White digest with a few single-pixel events on the fixture, pinned at the fix head (route E, r1), with
-    /// the event mask off (`unmasked`), and the same plane with the event mask on, as `measure_plane_released` detects a White
+    /// the event mask off (`unmasked`), and the same plane with the event mask on, as `measure_plane` detects a White
     /// plane (rule M; `masked`): the events are in-painted before pass 2, the centroids and the knot tests read them.
     /// The unmasked row pins d_M's effect bit for bit, which the event-free `NEW_WHITE_DIGEST` cannot, and shows the
     /// mask off is the detector as it was. Rows are keyed `<arch>-<os>` (`std::env::consts`), the masked one pinned at
@@ -4822,56 +4810,6 @@ mod tests {
             "{read_seeds} vs {white_plane_seeds}"
         );
         assert!(flood >= read_seeds + 20, "flood {flood} vs {read_seeds}");
-    }
-
-    /// Ruling C-10 (b): the default states nothing, and nothing is the read.
-    #[test]
-    fn the_default_pixel_noise_is_unknown_and_reads_the_gain() {
-        assert_eq!(PixelNoise::default(), PixelNoise::Unknown);
-        assert_eq!(
-            crate::star_measure::ReleasedOptions::default().pixel_noise,
-            PixelNoise::Unknown
-        );
-        let (_, _, _, up, w, h) = upsampled_white_noise();
-        let m = crate::star_measure::measure_plane_released(
-            &up.iter().map(|v| v / ADU_SCALE).collect::<Vec<_>>(),
-            w,
-            h,
-            &crate::star_measure::ReleasedOptions {
-                seeds: crate::star_measure::SeedSpec::MatchedFilter {
-                    threshold: DEFAULT_THRESHOLD,
-                },
-                ..Default::default()
-            },
-            None,
-        );
-        let g = m.detection.as_ref().expect("detection report").noise_gain;
-        assert!(g >= 1.4 && g.is_finite(), "default reads the gain: {g}");
-    }
-
-    /// Ruling C-10 (c): `White` together with a debayered colour plane is a contradiction: the gain is read.
-    #[test]
-    fn white_stated_on_a_colour_plane_reads_the_gain() {
-        assert_eq!(PixelNoise::White.with_colour(true), PixelNoise::Mixed);
-        assert_eq!(PixelNoise::Unknown.with_colour(true), PixelNoise::Mixed);
-        assert_eq!(PixelNoise::White.with_colour(false), PixelNoise::White);
-        let (_, _, _, up, w, h) = upsampled_white_noise();
-        let m = crate::star_measure::measure_plane_released(
-            &up.iter().map(|v| v / ADU_SCALE).collect::<Vec<_>>(),
-            w,
-            h,
-            &crate::star_measure::ReleasedOptions {
-                seeds: crate::star_measure::SeedSpec::MatchedFilter {
-                    threshold: DEFAULT_THRESHOLD,
-                },
-                colour: true,
-                pixel_noise: PixelNoise::White,
-                ..Default::default()
-            },
-            None,
-        );
-        let g = m.detection.as_ref().expect("detection report").noise_gain;
-        assert!(g >= 1.4 && g.is_finite(), "contradiction reads: {g}");
     }
 
     /// Task 10c pin (R10c-10): the knot exemption's `near_clip` is the fixed 0.9·range band, read before any verdict;

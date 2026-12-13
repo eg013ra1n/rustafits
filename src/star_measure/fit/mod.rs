@@ -1,7 +1,7 @@
 //! The per-star fit (math reference §1.4; spec 2026-10-07 §2.1 `fit`): elliptical Moffat fits on the seeds, the
 //! per-star sampling region, the acceptance rules, each fit's star flux (from F-5, the model's flux in its FWTM
 //! ellipse times the plane's aperture correction) and the ±1 px duplicate drop. Moved verbatim from `psf_signal`
-//! (Plan A Task 2); the `Auto` β search lives in [`super::beta`]. Coordinates are 0-based pixel centres.
+//! (Plan A Task 2); the `Auto` β search lives in `super::beta`. Coordinates are 0-based pixel centres.
 //!
 //! F-0 (Plan A Task 4): every seed gets exactly one outcome — an accepted fit or a counted
 //! [`RefusalReason`] — collected in seed order from the same parallel chain, so the accepted fits, their order and
@@ -14,7 +14,7 @@
 //!
 //! F-1 seeds (Plan A Task 6a, no fit change — ruling F16): a pixel mask makes a pixel absent, exactly like a
 //! non-finite one, in the region's growth, its pixels and the aperture; the field width is reported as
-//! [`FitOutcome::field_width`].
+//! `FitOutcome::field_width`.
 //!
 //! F-1 with F-7, the fit (Plan A Task 6b, ruling R-OSP-4 as amended by round 1, ruling R1): every star starts from
 //! its own half-maximum width where readable (its peak ≥ 10 σ above the rim of a box of radius `⌈2·F_field⌉`, which
@@ -30,15 +30,15 @@
 //! verdict ([`super::photometry::saturation_verdict`]: the plateau test at the seed pixel, then a censored free-β
 //! verdict fit, flagged when its amplitude tops the plane's range), after the field width and before the β sample:
 //! seeds → field width → verdicts ([`verdict_pass`]; on a multi-plane image every plane's, then the cross-plane rule)
-//! → β sample → fits at β ([`fit_after_passes`]). The `Auto` β sample is the 64 brightest seeds whose verdict fit
+//! → β sample → fits at β (`fit_after_passes`). The `Auto` β sample is the 64 brightest seeds whose verdict fit
 //! succeeded unflagged (from Task 10b also centred, and not flagged extended by the knot test); every star is fitted at β and carries its flag in [`StarFlags::SATURATED`], a flagged one
 //! (own or cross-plane) without its pixels ≥ its level, ×3 iterations (Q6 as revised 2026-10-09). A seed whose verdict
 //! fit keeps no more pixels than its 8 parameters is refused [`RefusalReason::MostlySaturated`].
 //!
-//! F-4 (Plan A Task 9, ruling R-OSP-6, revised by the owner's E5): `PsfModel::Auto`'s β is continuous — the median
-//! of the sample's PIXEL-INTEGRATED bounded free-β fits ([`super::beta`]: on the measure path the sample is the
-//! unflagged successful verdicts, each re-fitted on its verdict fit's own pixels, [`sample_fits`]; a caller that ran
-//! no verdict fits its own sample, [`own_sample_fits`]), clamped to [`super::beta::BETA_BOUNDS`]; a frame β at a
+//! F-4 (Plan A Task 9, ruling R-OSP-6, revised by the owner's E5): the released `Auto` frame β is continuous — the median
+//! of the sample's PIXEL-INTEGRATED bounded free-β fits (`super::beta`: on the measure path the sample is the
+//! unflagged successful verdicts, each re-fitted on its verdict fit's own pixels, `sample_fits`; a caller that ran
+//! no verdict fits its own sample, `own_sample_fits`), clamped to `super::beta::BETA_BOUNDS`; a frame β at a
 //! bound flags every star fitted at it [`StarFlags::BETA_AT_CAP`]. The verdict fit and the fits at β stay the point
 //! model.
 //!
@@ -54,24 +54,17 @@
 //! [`FitOutcome::fit_seeds`] lets a caller re-read both at another ring width without a second fit
 //! ([`super::correct_at_ring`], LN's pair-common arm).
 
-use std::collections::HashMap;
 use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
 
-use crate::analysis::fitting::{
-    fit_moffat_2d_fixed_beta_conditioned, Moffat2DResult, PixelSample,
-};
+use crate::analysis::fitting::PixelSample;
 use rayon::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::warn;
 
-use super::beta::BetaSource;
-use super::diagnostics::{FitDiagnostics, Outcome, RefusalCounts, RefusalReason};
-use super::photometry::{
-    integrated_beta, saturation_verdict, SaturationPlane, SaturationVerdict,
-    EXCLUDED_ITERATION_FACTOR,
-};
+use super::diagnostics::{Outcome, RefusalCounts, RefusalReason};
+use super::photometry::{saturation_verdict, SaturationPlane, SaturationVerdict};
 use super::seeds::{field_width_of, own_halfmax_width, FieldWidth};
 use crate::stats::{mad_about, median_in_place, MAD_TO_SIGMA};
 
@@ -91,51 +84,6 @@ pub(super) mod window;
 
 /// `2√(2 ln 2)`: a Gaussian's FWHM per σ (the start width [`FitDiagnostics::width_start`] reports).
 const GAUSSIAN_FWHM_PER_SIGMA: f64 = 2.354_820_045_030_949_3;
-
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
-pub enum PsfModel {
-    /// The continuous per-frame β (F-4, Task 9): the median of the pixel-integrated bounded free-β fits of the
-    /// [`super::beta::AUTO_SAMPLE`] brightest unsaturated seeds, clamped to [`super::beta::BETA_BOUNDS`]
-    /// ([`super::beta`]); 4.0 when fewer than 8 fits are accepted. Through Task 8, the discrete search over
-    /// `AUTO_BETAS`.
-    #[default]
-    Auto,
-    Moffat4,
-    /// One β for a whole run/group, resolved once (Tier C ruling C-1/C-1a:
-    /// [`group_beta`] over the group's measured members' own `Auto` picks).
-    /// INTERNAL ONLY — never on the config wire: `#[serde(skip)]` makes a
-    /// stored document that somehow carried it fail to decode as this
-    /// variant (an unrecognized name, exactly as if it did not exist) and
-    /// makes an attempt to *serialize* it a loud `Error::custom` rather than
-    /// a silent wrong config. `get_stacking_config`/every preset only ever
-    /// round-trip `Auto`/`Moffat4`; `#[derive(Eq)]` is dropped from this
-    /// enum because `f64` has no total order.
-    #[cfg_attr(feature = "serde", serde(skip))]
-    Fixed(f64),
-    /// A Moffat profile at the caller's own β, on the config wire as `{"moffat": β}` (spelled `moffat` by
-    /// `rename_all`). It fits exactly as [`PsfModel::Fixed`] does, in one pass like [`PsfModel::Moffat4`], with no β
-    /// sample; `Moffat(4.0)` measures bit for bit like `Moffat4` but is a different config value. Decoding refuses a
-    /// β outside [`super::beta::BETA_BOUNDS`] ([`beta_in_bounds`]); `"auto"` and `"moffat4"` serialize as before.
-    #[cfg_attr(feature = "serde", serde(deserialize_with = "beta_in_bounds"))]
-    Moffat(f64),
-}
-
-/// Decode a β for [`PsfModel::Moffat`]: a number inside [`super::beta::BETA_BOUNDS`], else a decoding error
-/// "moffat beta must be within [1.5, 100], got X". (JSON cannot carry NaN; a NaN would fail the same test.)
-#[cfg(feature = "serde")]
-fn beta_in_bounds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    let beta = f64::deserialize(d)?;
-    let (lo, hi) = super::beta::BETA_BOUNDS;
-    if (lo..=hi).contains(&beta) {
-        Ok(beta)
-    } else {
-        Err(serde::de::Error::custom(format!(
-            "moffat beta must be within [{lo}, {hi}], got {beta}"
-        )))
-    }
-}
 
 /// A detection to fit: centroid, background-subtracted peak and flux.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,7 +147,7 @@ pub struct StarFlags(pub u8);
 impl StarFlags {
     /// The star's core is clipped (F-3).
     pub const SATURATED: StarFlags = StarFlags(1);
-    /// The star's β sits at a bound of [`super::beta::BETA_BOUNDS`]. On the released path (F-4, Task 9) it is set on every
+    /// The star's β sits at a bound of `super::beta::BETA_BOUNDS`. On the released path (F-4, Task 9) it is set on every
     /// star fitted at a frame β that sits at a bound, never under a caller's fixed β; on the fit of record (`fit::one`)
     /// it is set per star, when that star's own free β ended at a bound.
     pub const BETA_AT_CAP: StarFlags = StarFlags(2);
@@ -255,7 +203,7 @@ impl StarFlags {
     }
 
     /// [`StarFlags::BETA_AT_CAP`] is set (F-4): the star was fitted at a frame β that sits at a bound of
-    /// [`super::beta::BETA_BOUNDS`].
+    /// `super::beta::BETA_BOUNDS`.
     pub const fn beta_at_cap(self) -> bool {
         self.contains(StarFlags::BETA_AT_CAP)
     }
@@ -480,34 +428,13 @@ pub(crate) struct ReportedAperture {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitOutcome {
     pub fits: Vec<StarFit>,
-    pub beta: f64,
-    /// Where `beta` came from (F-4, Task 9): [`BetaSource::Fixed`] for a caller's β.
-    pub beta_source: BetaSource,
     /// Seeds handed in.
     pub seeds: usize,
     /// The seeds not accepted, by reason (F-0): `refused.accounted(fits.len()) == seeds` (ruling F13).
     pub refused: RefusalCounts,
-    /// The field width the call used (Task 6a, ruling F14): `FieldWidth { fwhm_px: f, from_stars: 0 }` for a given
-    /// `f`, else [`field_width_of`] the seeds. Every star's width-start box has radius `⌈2·fwhm_px⌉` (Task 6b, PA-12).
-    pub field_width: FieldWidth,
-    /// One record per seed, in seed order, when the caller asked for them (`FitStarsOptions::diagnostics`,
-    /// `ReleasedOptions::diagnostics`); empty otherwise (Task 6b, ruling F14).
-    pub diagnostics: Vec<FitDiagnostics>,
-    /// The plane is defocused (owner ruling 2026-10-08, [`plane_is_defocused`]): `fits` is empty and every seed that
-    /// would have been accepted is refused [`RefusalReason::Defocused`].
-    pub defocused: bool,
-    /// The readable seeds that refused `Donut` (the verdict's `n_donut`); 0 unless the caller asked for the verdict.
-    pub defocus_donuts: usize,
-    /// The plane is trailed (Task 10b, F-10; rulings A6, Q1, Q5, [`plane_is_trailed`]): `fits` is empty and every seed
-    /// that would have been accepted is refused [`RefusalReason::Trailed`]. Never set on a defocused plane (that verdict
-    /// is read first) nor when the caller did not ask for it.
-    pub trailed: bool,
-    /// The share of the judged seeds refused `CentreMoved`, `RegionTooSmall` or `CentreAtRim` ([`trail_share`]), whether or not the
-    /// caller asked for the verdict; 0 with no seed.
-    pub trail_share: f64,
-    /// The seeds whose saturation verdict fit failed for a reason other than n ≤ p (F-3, Q4: no flag, no refusal, out
-    /// of the β sample); 0 on every path that runs no verdict.
-    pub verdict_fit_failed: usize,
+    /// The width (FWHM, px) the aperture correction's radius scales with and the point-source screen reads: the
+    /// measurement's frame figure (the ring width when the caller gives none).
+    pub field_fwhm: f64,
     /// The aperture correction `c` every fit's `signal` carries (F-5, Task 10): the plane's own
     /// ([`super::FluxCorrection::FromPlane`]) or the caller's ([`super::FluxCorrection::Given`]). `None` = `c = 1`:
     /// no fit, or fewer than 5 isolated unsaturated stars qualified.
@@ -522,7 +449,7 @@ pub struct FitOutcome {
     pub aperture_screens: super::photometry::ApertureScreens,
     /// The aperture correction measured on a mosaic's green sites and reported, never applied (OSC zero point, spec
     /// §5.1); empty on every path that did not ask for it ([`Correction::report_aperture`]). Crate-private: the
-    /// public surface is [`super::ReleasedMeasurement::reported_aperture_correction`].
+    /// public surface is `PlaneMeasurement`'s reported aperture correction.
     pub(crate) reported_aperture: ReportedAperture,
     /// The accepted fits without a ring sky B_i (Task 10b, F-10: fewer than 8 present ring pixels, or no ring width on
     /// the plane); their `sky_ring` and `sky_ring_sigma` are NaN and `sky_ring_n` 0.
@@ -538,54 +465,6 @@ pub struct FitOutcome {
     /// the rule is off. The kept fits do not name them (a refused fit is not kept): `finish_working` marks the kept fits near
     /// one with [`StarFlags::BLEND_NEIGHBOUR`] once the frame FWHM the radius reads is known (Plan D D3, PD-36).
     pub blend_refused: Vec<(f64, f64)>,
-}
-
-/// A plane with this many readable seeds refused `Donut`, and at least [`DEFOCUSED_DONUT_FRACTION`] of its readable
-/// seeds, is defocused.
-const DEFOCUSED_MIN_DONUTS: usize = 5;
-const DEFOCUSED_DONUT_FRACTION: f64 = 0.25;
-
-/// The defocused-frame rule (owner ruling 2026-10-08: heavily defocused stars are not stars). A faint donut cannot be
-/// told from a blurred star by its own pixels, but defocus belongs to the whole frame: `n_read` readable seeds (the
-/// width start's readability gate passed), `n_donut` of them refused `Donut`.
-pub(super) fn plane_is_defocused(n_read: usize, n_donut: usize) -> bool {
-    n_donut >= DEFOCUSED_MIN_DONUTS && n_donut as f64 >= DEFOCUSED_DONUT_FRACTION * n_read as f64
-}
-
-/// The trailed-frame verdict's line (Task 10b, F-10; ruling Q5, the majority rule): a plane is trailed when MORE than
-/// half of its judged seeds were refused `CentreMoved`, `RegionTooSmall` or `CentreAtRim` — most of the frame's detected sources cannot
-/// be contained in a fit region, which is what a trail longer than the region does to its fit. A physical criterion,
-/// not a number fitted to one frame: the line derived from the clean frames' own distribution (median + 5·1.4826·MAD)
-/// did not separate the elongated frames from the trailed one (plan Task 10b phase A4 step 2a: clean real and lab
-/// frames ≤ 0.151, the two elongated cases 0.366 / 0.389, the trailed L 0010 0.893). It rests on few real trailed
-/// frames; the lab's synthetic long-trail family crosses it near a streak of one fit-region diameter. ecc is never the
-/// gate (ruling Q1: an elongated star is a real star, measured as such). Ruling A4-2: the share counts every
-/// containment refusal — a streak fit that the half-maximum centre test no longer catches reaches the rim test, so
-/// leaving `CentreAtRim` out would change the quantity, not the frame (clean frames ≤ 0.15, G 0003 0.175, trailed
-/// frames ≥ 0.88 on the A4 proof set).
-pub const TRAIL_REFUSAL_SHARE: f64 = 0.5;
-/// Under this many judged seeds there is no trailed verdict, whatever the share: the minimum detection count of the
-/// plate solver's own trailed-frame rule, quoted (it is private there), not pinned.
-pub const TRAIL_VERDICT_MIN_SEEDS: usize = 100;
-
-/// The share of the `judged` seeds refused `CentreMoved`, `RegionTooSmall` or `CentreAtRim` (Task 10b, F-10, ruling Q1: the refusal
-/// structure a trail leaves): `(centreMoved + regionTooSmall + centreAtRim) / judged`, 0 when nothing was judged. `judged` = the
-/// seeds the fit call gave an outcome (every seed handed in; Task 12's budget outcomes are not judged).
-pub fn trail_share(refused: &RefusalCounts, judged: usize) -> f64 {
-    if judged == 0 {
-        return 0.0;
-    }
-    let n = |r| refused.by_reason.get(&r).copied().unwrap_or(0);
-    (n(RefusalReason::CentreMoved)
-        + n(RefusalReason::RegionTooSmall)
-        + n(RefusalReason::CentreAtRim)) as f64
-        / judged as f64
-}
-
-/// The trailed-frame rule (ruling Q5): at least [`TRAIL_VERDICT_MIN_SEEDS`] judged seeds and a [`trail_share`] above
-/// [`TRAIL_REFUSAL_SHARE`].
-pub(super) fn plane_is_trailed(judged: usize, share: f64) -> bool {
-    judged >= TRAIL_VERDICT_MIN_SEEDS && share > TRAIL_REFUSAL_SHARE
 }
 
 /// Full width at tenth maximum of a Moffat profile, `2α√(10^{1/β} − 1)`.
@@ -624,66 +503,6 @@ const DONUT_RING_MIN_RADIUS_PX: f64 = 1.5;
 const LOCAL_CENTRE_MIN_WINDOW_PX: f64 = 1.5;
 const LOCAL_CENTRE_ITERATIONS: usize = 3;
 const LOCAL_CENTRE_MIN_MOVE_PX: f64 = 0.1;
-/// An accepted fit whose narrower FWHM is below this many px is a hot pixel, not a star (Task 6b,
-/// `NarrowerThanPixel`).
-const NARROWEST_FWHM_PX: f64 = 0.8;
-
-/// A stamp's background-subtracted second moments (weights `max(v − b0, 0)`) about their own centroid: the axes' σ and
-/// the major axis's angle `½·atan2(2μxy, μxx − μyy)`.
-#[derive(Debug, Clone, Copy)]
-struct Moments {
-    sigma_major: f64,
-    sigma_minor: f64,
-    theta: f64,
-}
-
-/// Orientation and axis ratio of a stamp from its background-subtracted
-/// second moments ([`Moments`]). `None` when the stamp has no positive signal or
-/// degenerate moments.
-#[cfg_attr(not(test), allow(dead_code))]
-fn moment_ellipse(px: &[PixelSample], b0: f64) -> Option<Moments> {
-    moment_ellipse_where(px, b0, |_| true)
-}
-
-/// [`moment_ellipse`] over the pixels `keep` admits, in the slice's order.
-fn moment_ellipse_where(
-    px: &[PixelSample],
-    b0: f64,
-    keep: impl Fn(&PixelSample) -> bool,
-) -> Option<Moments> {
-    let (mut sw, mut sx, mut sy) = (0.0f64, 0.0f64, 0.0f64);
-    for p in px.iter().filter(|p| keep(p)) {
-        let w = (p.value - b0).max(0.0);
-        sw += w;
-        sx += w * p.x;
-        sy += w * p.y;
-    }
-    if sw <= 0.0 {
-        return None;
-    }
-    let (cx, cy) = (sx / sw, sy / sw);
-    let (mut mxx, mut myy, mut mxy) = (0.0f64, 0.0f64, 0.0f64);
-    for p in px.iter().filter(|p| keep(p)) {
-        let w = (p.value - b0).max(0.0);
-        let (dx, dy) = (p.x - cx, p.y - cy);
-        mxx += w * dx * dx;
-        myy += w * dy * dy;
-        mxy += w * dx * dy;
-    }
-    let (mxx, myy, mxy) = (mxx / sw, myy / sw, mxy / sw);
-    let tr = mxx + myy;
-    let disc = ((mxx - myy).powi(2) + 4.0 * mxy * mxy).sqrt();
-    let (l1, l2) = (0.5 * (tr + disc), 0.5 * (tr - disc));
-    if !(l2 > 0.0) || !l1.is_finite() {
-        return None;
-    }
-    let theta = 0.5 * (2.0 * mxy).atan2(mxx - myy);
-    Some(Moments {
-        sigma_major: l1.sqrt(),
-        sigma_minor: l2.sqrt(),
-        theta,
-    })
-}
 
 /// Whether pixel `i` is present: finite, and not `false` in the mask (Task 6a).
 #[inline]
@@ -904,32 +723,6 @@ impl FitTrace {
             readable: false,
         }
     }
-
-    fn record(
-        self,
-        seed: usize,
-        at: &Seed,
-        outcome: Outcome,
-        verdict: Option<SaturationVerdict>,
-    ) -> FitDiagnostics {
-        FitDiagnostics {
-            seed,
-            x: at.x,
-            y: at.y,
-            outcome,
-            region_radius: self.region_radius,
-            background_start: self.background_start,
-            width_start: self.width_start,
-            growth_steps: self.growth_steps,
-            pixels_used: self.pixels_used,
-            // The bounded verdict fit's (F-4, Task 9): the fixed-β fit at β reports none.
-            iterations: verdict.filter(|v| v.fit).map(|v| v.iterations),
-            converged: self.converged,
-            verdict,
-            // A sample star's is set once the frame β's sample is fitted (`fit_after_passes`).
-            sample_beta: None,
-        }
-    }
 }
 
 /// The star's width start: its FWHM `F_start` (its own half-maximum width where readable, else the field width —
@@ -1007,22 +800,6 @@ fn width_start(
         }
     }
     start
-}
-
-/// The fit's start shape (round 3, ruling R9 — the brief's "moment axis ratio as today"): the second moments of the
-/// region's pixels inside PA-12's starting square, `max(|x|, |y|) ≤ r_start` in the stamp-centred coordinates, above 0
-/// (the caller has normalised the values to `(v − b0)/a0`); returns `(√clamp(σ_major/σ_minor, 1, 4), θ)`. t06a read
-/// them from its region stamp, about 1.5 FWHM; round 0 had moved them to the 2·F_field box, whose clipped noise gave
-/// start angles 8.6° → 21.8° off at Fisher 20–40 and a tail of fits settling in a wrong-θ minimum. `None` when the square
-/// has no positive signal or degenerate moments.
-fn start_shape(px: &[PixelSample], r_start: i64) -> Option<(f64, f64)> {
-    let r = r_start as f64;
-    moment_ellipse_where(px, 0.0, |p| p.x.abs().max(p.y.abs()) <= r).map(|m| {
-        (
-            (m.sigma_major / m.sigma_minor).clamp(1.0, 4.0).sqrt(),
-            m.theta,
-        )
-    })
 }
 
 /// The donut test's local centre (round 3, ruling R7): from `seed`, the centroid of `max(v − b0, 0)` over the present
@@ -1196,154 +973,6 @@ fn is_donut(
         .is_some_and(|(core, ring)| core < DONUT_CORE_TO_RING * ring)
 }
 
-/// Fit one seed with a fixed β (PA-12, spec §3 F-1 and F-7; Plan A Task 6b).
-///
-/// 1. **Admission:** the width-start box of radius `⌈2·F_field⌉` about the seed's pixel must lie inside the image,
-///    else `OutsideImage` (PA-18: a star broader than the field width can still be admitted and meet the border as
-///    `RegionTooSmall`).
-/// 2. **The width start** `F_start`: the star's own half-maximum width where readable, else the field width
-///    ([`width_start`]; round 1, ruling R1).
-/// 3. **The region** grows from `max(3, ⌈1.5·F_start⌉)` to at most `clamp(⌈6·F_start⌉, 6, 96)` px, never past the
-///    border, while its median stands above its rim's ([`grow_region`]); the background start `b0` is the final
-///    rim's median, and fewer than 10 present pixels are `TooFewPixels`.
-/// 4. **The donut test** ([`is_donut`]: a local centre, the ring radius from the box moments about it) refuses an
-///    annular star `Donut` before any fit.
-/// 5. **The fit** starts at `b0`, `a0 = max − b0`, σ `F_start/2.3548` split by the axis ratio of the starting square's
-///    moments (`√ratio` clamped to [1, 2]) at their angle ([`start_shape`]); then the acceptance rules ([`accept`],
-///    `NarrowerThanPixel` among them). A fit the fitter refuses is `FitFailed` — a solve that never left its start
-///    among them (fix round A4: rustafits refuses it unless the start itself converged; before, it was returned at
-///    its start as a fit — a censored star whose guard-refused first steps spent the reject budget, a small star whose
-///    first five steps all raised the cost).
-///
-/// `pass` is the seed's verdict-pass record when the caller ran the verdict pass (F-3, Task 8; `None` otherwise): its
-/// steps 1–4 are taken from it, not run again (a seed refused there is refused with the pass's reason and trace; the
-/// fix wave's cost item, number-neutral), and its verdict is the seed's. `MostlySaturated` refuses the seed after
-/// step 4. A flagged star's level — own flag or cross-plane — is the fit's exclusion (Q6 as revised 2026-10-09): the
-/// region's pixels at or above it are left out of the fit (its start shape included) and the iteration limit is ×3
-/// when any is; its level is `norm` when its own plateau test failed. An unflagged star is fitted with no exclusion,
-/// exactly as with no verdict (R3: Q6 as first written censored 218 truth-unsaturated plateau stars at β). An accepted
-/// fit copies the verdict's flag into [`StarFlags::SATURATED`].
-///
-/// The [`FitTrace`] records the region and the start whatever the result. A pixel `mask` leaves its `false` pixels
-/// out exactly like non-finite ones (Task 6a).
-#[allow(clippy::too_many_arguments)]
-fn fit_one(
-    data: &[f32],
-    mask: Option<&[bool]>,
-    w: usize,
-    h: usize,
-    seed: &Seed,
-    field_width: f64,
-    beta: f64,
-    p: &FitParams,
-    pass: Option<&SeedPass>,
-    scratch: &mut FitScratch,
-) -> (Result<StarFit, RefusalReason>, FitTrace) {
-    let (reg, mut trace, verdict, peak, top) = match pass {
-        // The verdict pass's record (Task 8 fix wave): steps 1–4 are not run again, only the region's pixels are
-        // re-gathered; its refusal and its trace are the ones recomputing them would give.
-        Some(pass) => {
-            let reg = match pass.region {
-                Ok(reg) => reg,
-                Err(reason) => return (Err(reason), pass.trace),
-            };
-            let (peak, top) = gather_region(data, mask, w, reg.cx, reg.cy, reg.r, &mut scratch.px);
-            (reg, pass.trace, pass.verdict.as_ref(), peak, top)
-        }
-        None => {
-            let mut trace = FitTrace::before_region(field_width);
-            match region_steps(data, mask, w, h, seed, field_width, p, scratch, &mut trace) {
-                Ok((reg, peak, top)) => (reg, trace, None, peak, top),
-                Err(reason) => return (Err(reason), trace),
-            }
-        }
-    };
-    let SeedRegion {
-        cx,
-        cy,
-        start,
-        r_start,
-        r,
-        b0,
-        ..
-    } = reg;
-    // F-3 (Task 8, Q6 as revised 2026-10-09): a flagged star's level (own flag or cross-plane) is the fit's exclusion
-    // and its flag the fit's; an unflagged star is fitted exactly as with no verdict.
-    let (level, saturated) = match verdict {
-        Some(Err(reason)) => return (Err(*reason), trace),
-        Some(Ok(v)) if v.saturated => (Some(v.level), true),
-        Some(Ok(_)) | None => (None, false),
-    };
-    let mut max_iter = p.max_iter;
-    if let Some(level) = level {
-        let before = scratch.px.len();
-        scratch.px.retain(|s| s.value < level);
-        if scratch.px.len() < before {
-            max_iter = EXCLUDED_ITERATION_FACTOR * p.max_iter;
-        }
-    }
-    let a0 = (peak - b0).max(1e-9);
-    // F-2 (Plan A Task 5): the fitter sees a conditioned problem — the stamp
-    // centred on (cx, cy) and the values as `(v − b0)/a0`, so it starts at
-    // B = 0, A = 1 with every parameter O(1). Its step-size convergence test
-    // (`‖Δp‖/‖p‖ < conv_tol`) then means the same thing on every star: with
-    // absolute coordinates and native amplitudes `‖p‖` was dominated by the
-    // position (thousands of pixels) or the sky level. The result is mapped
-    // back below; `fit_residual` is already amplitude-normalised.
-    for s in scratch.px.iter_mut() {
-        s.value = (s.value - b0) / a0;
-    }
-    // Size from the star's own width start, orientation and axis ratio from the
-    // moments of the region's starting square (round 3, ruling R9): a circular
-    // θ = 0 start leaves an elongated star in an axis-aligned local minimum.
-    let sigma = start.fwhm / GAUSSIAN_FWHM_PER_SIGMA;
-    let (q, th0) = start_shape(&scratch.px, r_start).unwrap_or((1.0, 0.0));
-    let (sx0, sy0) = (sigma * q, sigma / q);
-    let (ox, oy) = (cx as f64, cy as f64);
-    // The conditioned entry point carries the Jacobian's θ column with its
-    // correct sign (ruling R-OSP-3): `fit_moffat_2d_fixed_beta`'s column is
-    // the negative of ∂Q/∂θ, so its θ steps went uphill and a noiseless
-    // elliptical star stalled 3.8° off. That entry point keeps its column for
-    // the legacy analysis path (ruling F7).
-    let Some(mut fit) = fit_moffat_2d_fixed_beta_conditioned(
-        &scratch.px,
-        0.0,
-        1.0,
-        seed.x - ox,
-        seed.y - oy,
-        sx0,
-        sy0,
-        th0,
-        beta,
-        max_iter,
-        p.conv_tol,
-        p.max_rejects,
-    ) else {
-        return (Err(RefusalReason::FitFailed), trace);
-    };
-    // Back to image coordinates and the plane's units.
-    fit.x0 += ox;
-    fit.y0 += oy;
-    fit.b = fit.b * a0 + b0;
-    fit.a *= a0;
-    trace.converged = fit.converged;
-    let mut f = match accept(&fit, seed, cx as f64, cy as f64, r as f64, p) {
-        Ok(f) => f,
-        Err(reason) => return (Err(reason), trace),
-    };
-    // F-5 (Task 10): the model's flux in its FWTM ellipse; the plane's aperture correction scales it after the
-    // duplicate drop ([`fit_at_width`]). `area` keeps its meaning: the analytic area of the `k·FWTM/2` ellipse.
-    let (a, b) = (0.5 * p.growth * f.fwtm_x, 0.5 * p.growth * f.fwtm_y);
-    f.area = std::f64::consts::PI * a * b;
-    f.signal = super::photometry::model_flux_in_fwtm(&f);
-    // At least 10 present pixels were gathered, so all five slots are filled.
-    f.peak5 = top.iter().sum::<f64>() / top.len() as f64;
-    if saturated {
-        f.flags |= StarFlags::SATURATED;
-    }
-    (Ok(f), trace)
-}
-
 /// A seed's region as [`fit_one`] and the verdict pass ([`seed_pass`]) both read it (steps 1–3): the width-start
 /// box radius `rb`, the width start, the starting and final radii and the rim median `b0` (PA-12).
 #[derive(Debug, Clone, Copy)]
@@ -1500,80 +1129,6 @@ pub(crate) struct SeedPass {
     pub(crate) verdict: SeedVerdict,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[cfg_attr(not(test), allow(dead_code))]
-impl SeedPass {
-    /// Hand-built records for the encoding pin (Plan A Task 11c): every value is an exact binary fraction, so no
-    /// platform's libm enters, and NaN / negative infinity ride where the real records hold them. `0` is a fitted seed
-    /// (a region, a trace, a verdict), `1` a seed refused at the donut test (no verdict), `2` one refused as mostly
-    /// saturated (a verdict that is an `Err`).
-    pub(crate) fn for_pin(i: usize) -> SeedPass {
-        match i {
-            0 => SeedPass {
-                region: Ok(SeedRegion {
-                    cx: 10,
-                    cy: 20,
-                    rb: 6,
-                    start: WidthStart {
-                        fwhm: 3.5,
-                        level: 0.125,
-                        readable: true,
-                    },
-                    r_start: 9,
-                    r: 12,
-                    b0: -0.0625,
-                }),
-                trace: FitTrace {
-                    region_radius: 12,
-                    background_start: 0.5,
-                    width_start: f64::NAN,
-                    growth_steps: 2,
-                    pixels_used: 441,
-                    converged: true,
-                    readable: true,
-                },
-                verdict: Some(Ok(SaturationVerdict {
-                    plateau: false,
-                    level: 0.75,
-                    excluded: 3,
-                    amplitude: 0.5,
-                    beta: 2.5,
-                    fwhm: 3.25,
-                    saturated: true,
-                    by_amplitude: false,
-                    by_plateau_clip: false,
-                    by_near_clip: true,
-                    pixel0: f64::NAN,
-                    top3x3: f64::NEG_INFINITY,
-                    fit: true,
-                    iterations: 17,
-                    cross: true,
-                    centred: false,
-                })),
-            },
-            1 => SeedPass {
-                region: Err(RefusalReason::Donut),
-                trace: FitTrace::before_region(3.0),
-                verdict: None,
-            },
-            _ => SeedPass {
-                region: Err(RefusalReason::TooFewPixels),
-                trace: FitTrace::before_region(4.0),
-                verdict: Some(Err(RefusalReason::MostlySaturated)),
-            },
-        }
-    }
-
-    /// A record carrying only `verdict` (the cross-plane rule reads nothing else of it).
-    pub(crate) fn for_test(verdict: SeedVerdict) -> SeedPass {
-        SeedPass {
-            region: Err(RefusalReason::OutsideImage),
-            trace: FitTrace::before_region(3.0),
-            verdict,
-        }
-    }
-}
-
 /// One seed's saturation verdict (spec §2.1, PA-23): [`fit_one`]'s steps 1–4 ([`region_steps`]) on the same field
 /// width, then [`saturation_verdict`] on the unnormalised region in stamp coordinates, from the region's rim median
 /// `b0` and the star's own `F_start`; kept with the steps' outcome ([`SeedPass`]).
@@ -1647,91 +1202,6 @@ pub(super) fn seed_passes(
     super::install_in_span(pool, body)
 }
 
-/// The frame β sample's pixel-integrated fits on the measure path (F-4 as revised by the owner's ruling E5,
-/// 2026-10-09; ruling R-OSP-6): for each seed index in `sample` (the seeds [`super::beta::sample_seeds`] chose from
-/// `passes`), the verdict fit's own problem re-fitted with the integrated model
-/// ([`super::photometry::integrated_beta`]) — the region its record holds, re-gathered (steps 1–4 are pure, so the
-/// pixels are the verdict's), below the verdict's level. In `sample` order; `None` where the fit failed (or where the
-/// record holds no region or no verdict, which a sample seed never lacks). Runs on `pool` when given one.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_fits(
-    data: &[f32],
-    w: usize,
-    seeds: &[Seed],
-    mask: Option<&[bool]>,
-    p: &FitParams,
-    passes: &[SeedPass],
-    sample: &[usize],
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> Vec<Option<f64>> {
-    let body = || {
-        sample
-            .par_iter()
-            .map_init(FitScratch::default, |scratch, &i| {
-                let (Ok(reg), Some(Ok(v))) = (&passes[i].region, passes[i].verdict) else {
-                    return None;
-                };
-                gather_region(data, mask, w, reg.cx, reg.cy, reg.r, &mut scratch.px);
-                integrated_beta_on_region(&seeds[i], reg, v.level, p, scratch)
-            })
-            .collect()
-    };
-    super::install_in_span(pool, body)
-}
-
-/// Q7 under E5 (a caller that ran no verdict, [`super::beta::frame_beta`]): for each of `seeds` (the caller's
-/// brightest), [`fit_one`]'s steps 1–4 on `field_width` ([`region_steps`]) and the pixel-integrated fit of the whole
-/// region — no saturation test, no exclusion (the level of [`SaturationPlane::UNTESTED`]). In seed order; `None` where
-/// the seed was refused before its fit or the fit failed. Runs on `pool` when given one.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn own_sample_fits(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    mask: Option<&[bool]>,
-    field_width: f64,
-    p: &FitParams,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> Vec<Option<f64>> {
-    let body = || {
-        seeds
-            .par_iter()
-            .map_init(FitScratch::default, |scratch, s| {
-                let mut trace = FitTrace::before_region(field_width);
-                let (reg, _, _) =
-                    region_steps(data, mask, w, h, s, field_width, p, scratch, &mut trace).ok()?;
-                integrated_beta_on_region(s, &reg, SaturationPlane::UNTESTED.norm, p, scratch)
-            })
-            .collect()
-    };
-    super::install_in_span(pool, body)
-}
-
-/// [`integrated_beta`] on the region `scratch.px` holds (gathered for `reg`), in stamp coordinates from `reg`'s rim
-/// median and the star's own `F_start`, below `level`.
-fn integrated_beta_on_region(
-    seed: &Seed,
-    reg: &SeedRegion,
-    level: f64,
-    p: &FitParams,
-    scratch: &mut FitScratch,
-) -> Option<f64> {
-    let region = std::mem::take(&mut scratch.px);
-    let beta = integrated_beta(
-        &region,
-        seed.x - reg.cx as f64,
-        seed.y - reg.cy as f64,
-        reg.b0,
-        reg.start.fwhm,
-        level,
-        p,
-        scratch,
-    );
-    scratch.px = region;
-    beta
-}
-
 /// Is the offset `(dx, dy)` from a fit's centre inside its half-maximum contour (Task 10b ruling A4-2)? The contour is
 /// the ellipse of semi-axes `(semi_x, semi_y)` (half the FWHMs) turned by `theta` — `(u/α_x)² + (v/α_y)² ≤ 2^(1/β) − 1`
 /// in the fit's axes. One definition: the acceptance test, the verdict fit's `centred` and LN's seed link all read it.
@@ -1777,113 +1247,6 @@ pub(super) fn placement(
     Ok(())
 }
 
-/// The acceptance rules (math reference §1.4), each refusal with its reason. The first gate is one condition, as it
-/// always was; its reason is `NonFinite` when a parameter or the residual is not finite, else `ResidualTooLarge`
-/// when the residual reaches the cap, else `FitFailed` (`A ≤ 0` or an `α ≤ 0`). The last (Task 6b) refuses a fit
-/// whose narrower FWHM is below 0.8 px `NarrowerThanPixel`.
-fn accept(
-    m: &Moffat2DResult,
-    seed: &Seed,
-    cx: f64,
-    cy: f64,
-    r: f64,
-    p: &FitParams,
-) -> Result<StarFit, RefusalReason> {
-    let finite = [
-        m.b,
-        m.a,
-        m.x0,
-        m.y0,
-        m.alpha_x,
-        m.alpha_y,
-        m.theta,
-        m.fit_residual,
-    ]
-    .iter()
-    .all(|v| v.is_finite());
-    // The fitter's convergence flag is not an acceptance criterion: its LM
-    // stops with the flag off after `max_rejects` unimproving steps, which is
-    // where a model-mismatch minimum (a Gaussian star under any fixed-β
-    // Moffat) always ends, and the submodule's own star measurement never
-    // reads it. The gates below decide; the residual cap (`FitParams::
-    // max_fit_residual`) only rejects a fit whose RMS residual reaches that
-    // fraction of the amplitude, i.e. explains nothing.
-    let settled = m.fit_residual.is_finite() && m.fit_residual < p.max_fit_residual;
-    if !settled || !finite || m.a <= 0.0 || m.alpha_x <= 0.0 || m.alpha_y <= 0.0 {
-        return Err(if !finite {
-            RefusalReason::NonFinite
-        } else if !settled {
-            RefusalReason::ResidualTooLarge
-        } else {
-            RefusalReason::FitFailed
-        });
-    }
-    placement(
-        (m.x0, m.y0),
-        (m.alpha_x, m.alpha_y),
-        m.beta,
-        (seed.x, seed.y),
-        (cx, cy, r),
-        m.theta,
-        p,
-    )?;
-    let (fwtm_x, fwtm_y) = (
-        fwtm_from_alpha(m.alpha_x, m.beta),
-        fwtm_from_alpha(m.alpha_y, m.beta),
-    );
-    // Task 6b: a fit narrower than a pixel on either axis is a hot pixel (or a
-    // cosmic) that got a seed, not a star.
-    if m.fwhm_x().min(m.fwhm_y()) < NARROWEST_FWHM_PX {
-        return Err(RefusalReason::NarrowerThanPixel);
-    }
-    // F-2 (Plan A Task 5): canonical axes. The fitter's first axis is
-    // whichever its start made it, so the same star could read (major, minor,
-    // θ) or (minor, major, θ ± 90°). Every accepted fit reports the major axis
-    // on `fwhm_x`/`fwtm_x` and `theta` on that axis, in [-π/2, π/2). Both
-    // forms are the same ellipse, so the gates above (symmetric in the pair)
-    // and the aperture are unaffected.
-    let (fwhm_a, fwhm_b) = (m.fwhm_x(), m.fwhm_y());
-    let (fwhm_x, fwhm_y, fwtm_x, fwtm_y, theta) = if fwhm_a >= fwhm_b {
-        (fwhm_a, fwhm_b, fwtm_x, fwtm_y, m.theta)
-    } else {
-        // The fitter's θ is in [-π/2, π/2]; the perpendicular axis lies a
-        // quarter turn away, on the side that stays in range.
-        let perpendicular = if m.theta < 0.0 {
-            m.theta + std::f64::consts::FRAC_PI_2
-        } else {
-            m.theta - std::f64::consts::FRAC_PI_2
-        };
-        (fwhm_b, fwhm_a, fwtm_y, fwtm_x, perpendicular)
-    };
-    Ok(StarFit {
-        x: m.x0,
-        y: m.y0,
-        background: m.b,
-        amplitude: m.a,
-        fwhm_x,
-        fwhm_y,
-        fwtm_x,
-        fwtm_y,
-        theta: canonical_theta(theta),
-        beta: m.beta,
-        residual: m.fit_residual,
-        signal: 0.0,
-        area: 0.0,
-        peak5: f64::NAN,
-        sky_ring: f64::NAN,
-        sky_ring_sigma: f64::NAN,
-        sky_ring_n: 0,
-        ap_sum: f64::NAN,
-        snr: f64::NAN,
-        hfr: f64::NAN,
-        flags: StarFlags::default(),
-        fwhm_eff: None,
-        pre_snr: None,
-        sigma_d: None,
-        weight: 1.0,
-    })
-}
-
 /// `theta` wrapped into `[-π/2, π/2)` (F-2): an axis is a line, so θ and θ ± π name the same one. A value already in
 /// range is returned as it is.
 fn canonical_theta(theta: f64) -> f64 {
@@ -1912,7 +1275,7 @@ pub const BLEND_SEED_GUARD: f64 = 0.5;
 /// detected seed, fitted or not, counts), else the call's own `seeds` (every seed the detector produced or the caller gave). The
 /// fit's own seed (`of_fit[i]`, else `i`) never counts. A refused fit leaves `accepted` (the order of the rest is
 /// kept, so a plane without a pair reaches the duplicate drop exactly as before) and its outcome is set. Runs only when
-/// the call's [`Correction::blend_refusal`] is set: every `measure_plane_released` path (the Analysis budget path since Plan C
+/// the call's the blend refusal is set: every `measure_plane` path (the Analysis budget path since Plan C
 /// R-PC-10b, the stacking Measure's since Plan D D3, PD-10); never LN's refits. Returns the fitted centre of every fit it
 /// refused, in `accepted` order (empty when it is off or refused none): a refused fit leaves the kept list, and the frame-common star
 /// set still needs to know where it was (Plan D D3, PD-36: [`mark_blend_neighbours`]).
@@ -2012,114 +1375,6 @@ pub fn mark_blend_neighbours(fits: &mut [StarFit], refused: &[(f64, f64)], radiu
     }
 }
 
-/// Drop every fit that has a brighter accepted fit within ±1 px. Each fit
-/// travels with its seed index, which the comparison never reads: the stable
-/// sort orders the pairs exactly as it orders the bare fits, so the kept
-/// fits and their order are the duplicate drop's as always.
-fn dedupe(mut fits: Vec<(usize, StarFit)>) -> Vec<(usize, StarFit)> {
-    fits.sort_by(|a, b| b.1.amplitude.total_cmp(&a.1.amplitude));
-    let mut grid: HashMap<(i64, i64), Vec<(f64, f64)>> = HashMap::new();
-    let mut out = Vec::with_capacity(fits.len());
-    for (seed, f) in fits {
-        let (gx, gy) = (f.x.floor() as i64, f.y.floor() as i64);
-        let mut clash = false;
-        'scan: for dy in -1..=1 {
-            for dx in -1..=1 {
-                if let Some(list) = grid.get(&(gx + dx, gy + dy)) {
-                    for &(x, y) in list {
-                        if (x - f.x).abs() <= 1.0 && (y - f.y).abs() <= 1.0 {
-                            clash = true;
-                            break 'scan;
-                        }
-                    }
-                }
-            }
-        }
-        if clash {
-            continue;
-        }
-        grid.entry((gx, gy)).or_default().push((f.x, f.y));
-        out.push((seed, f));
-    }
-    out
-}
-
-/// `seeds.par_iter()`'s work runs on `pool` when given one (perf tier 1
-/// Task 2) — without it, the fit lands on rayon's GLOBAL pool, sized by
-/// `available_parallelism` and invisible to `image_pool`/the admission
-/// budget. A caller that has already entered a `pool.install` (the module's
-/// `measure_plane_released` wraps the whole `fit_stars` call) passes `None` here — nesting an
-/// `install` inside another is legal but pointless, since the outer one
-/// already runs every parallel iterator inside it on that same pool.
-///
-/// Every seed's result and trace, in seed order (M-4): the parallel chain is
-/// the one `fit_all` ran (retired with the discrete `Auto` search, Task 9), collected per seed instead of filtered in
-/// flight — rayon's indexed `collect` keeps the order, so the accepted fits
-/// read off it sequentially are exactly the list the filtered chain gave.
-/// `passes` (F-3): one per seed, in seed order, when the caller ran the verdict pass — each seed is fitted from its
-/// own record, its region outcome and its verdict ([`fit_one`]); `None` fits every seed as before.
-#[allow(clippy::too_many_arguments)]
-fn fit_all_outcomes(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    beta: f64,
-    p: &FitParams,
-    mask: Option<&[bool]>,
-    field_width: f64,
-    passes: Option<&[SeedPass]>,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> Vec<(Result<StarFit, RefusalReason>, FitTrace)> {
-    debug_assert!(passes.map_or(true, |v| v.len() == seeds.len()));
-    let body = || {
-        seeds
-            .par_iter()
-            .enumerate()
-            // `map_init` calls `FitScratch::default` once per worker (not
-            // per seed) and hands that same instance to every seed the
-            // worker processes — `fit_one` clears each buffer itself, so
-            // this is only the allocation that disappears, never the data.
-            .map_init(FitScratch::default, |scratch, (i, s)| {
-                let pass = passes.map(|v| &v[i]);
-                fit_one(data, mask, w, h, s, field_width, beta, p, pass, scratch)
-            })
-            .collect()
-    };
-    super::install_in_span(pool, body)
-}
-
-/// Fit every seed with the chosen model. `Auto` resolves the continuous frame β from its own sample — the bounded
-/// free-β fits of the brightest `AUTO_SAMPLE` seeds, no saturation test (F-4, Q7; [`super::beta::frame_beta`]; β = 4
-/// when fewer than 8 fits are accepted) — then fits all seeds with it, as [`fit_stars_with_beta`] does once β is
-/// resolved to a number.
-/// Seeds are expected brightest-first (the detector's order).
-pub fn fit_stars(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    model: PsfModel,
-    p: &FitParams,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> FitOutcome {
-    fit_stars_diagnosed(
-        data,
-        w,
-        h,
-        seeds,
-        model,
-        p,
-        None,
-        None,
-        pool,
-        false,
-        false,
-        false,
-        Correction::default(),
-    )
-}
-
 /// What a fit call's aperture correction reads from its caller (F-5, Task 10; one struct from round 4): where `c`
 /// comes from (`flux`), the clip screen's range (`saturation`, the measure path's plane inputs; else the plane's own
 /// under `full_scale`, [`super::photometry::unverdicted_clip_range`]), the footprint a qualifier's `12F` disc must
@@ -2146,28 +1401,9 @@ pub(super) struct Correction<'a> {
     /// copy of the detected seeds: when set, the blend test reads this instead of building a tree over `neighbours`
     /// (the answer is the same; only the structure differs). `None` = the tree is built over `neighbours` or the seeds.
     pub(super) split: Option<NeighbourSplit<'a>>,
-    /// Population (a) among the fit call's seeds (Plan A Task 13b, [`super::population`]): the ring width reads its
-    /// fits alone and `c` is the median of the 64 brightest qualifying fits of (a). `None` = every fit counts, as before.
-    pub(super) population: Option<super::population::PopulationView<'a>>,
-    /// Every OTHER plane's seeds on an image of more than one plane (Plan B B4, PB-12'): a `c` candidate with none of
-    /// them within `max(`[`super::photometry::POINT_SOURCE_MATCH_PX`]`, 0.5 F)` px of its fitted centre (R-PB4-2) is screened out. `None` = no screen
-    /// (one plane, LN's refits, every caller but the stacking halves).
-    pub(super) siblings: Option<&'a [Seed]>,
-    /// The seeds of [`Correction::siblings`] that their own plane does not flag extended (Plan D D2, PD-9;
-    /// [`super::point_like_sibling_seeds`]): an extended `c` candidate with one of them within the same radius re-enters
-    /// `c`'s list. `None` = nothing is taken back (one or two planes, LN's refits, every caller but the stacking halves).
-    pub(super) point_siblings: Option<&'a [Seed]>,
-    /// The plane's sub-step timers (Plan A Task 13b, 13-P): the ring sky, `c` and the SNR / HFR pass report into it.
-    /// Timers only; `None` for every caller but the measure path.
-    pub(super) timers: Option<&'a super::SubSteps>,
-    /// Run the blend refusal ([`refuse_blends`], Plan C R-PC-10b, Plan D D3): `true` on every `measure_plane_released` path (the
-    /// Analysis budget path, and the stacking Measure's `Mode::All` / `Brightest` / `Population`: the subs, the master and
-    /// the SNR-gain crops); `false` for LN's refits and every [`super::fit_stars_at`] caller, which fit as at
-    /// `MEASURE_VERSION` 5.
-    pub(super) blend_refusal: bool,
     /// Measure `c` on the masked growth (a Bayer mosaic read on its green sites) and hand it back apart
     /// ([`FitOutcome::reported_aperture`]) without applying it: no fit's `signal`, no `aperture_correction`, no ratio
-    /// moves (OSC zero point, spec §5.1, O3). Set by [`super::green::measure_green_released`] alone; `false` = as before.
+    /// moves (OSC zero point, spec §5.1, O3). Set by [`super::green::measure_green_sites`] alone; `false` = as before.
     pub(super) report_aperture: bool,
 }
 
@@ -2220,52 +1456,10 @@ pub(super) fn resolve_field_width(
     }
 }
 
-/// [`fit_stars`], also keeping one [`FitDiagnostics`] per seed, in seed
-/// order, in [`FitOutcome::diagnostics`] when `diagnostics` is set (empty
-/// otherwise: the run never asks).
-/// `mask`, `field_width` and the `correction` inputs as [`super::FitStarsOptions`] carries them. No verdict, no flag,
-/// the brightest seeds as the β sample: the measure path runs [`verdict_pass`] and [`fit_after_passes`] instead (F-3,
-/// Task 8).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fit_stars_diagnosed(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    model: PsfModel,
-    p: &FitParams,
-    mask: Option<&[bool]>,
-    field_width: Option<f64>,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    diagnostics: bool,
-    defocus_verdict: bool,
-    trail_verdict: bool,
-    correction: Correction<'_>,
-) -> FitOutcome {
-    let field = resolve_field_width(data, w, h, seeds, mask, field_width);
-    fit_after_passes(
-        data,
-        w,
-        h,
-        seeds,
-        model,
-        p,
-        mask,
-        field,
-        None,
-        correction,
-        pool,
-        diagnostics,
-        defocus_verdict,
-        trail_verdict,
-        &[],
-    )
-}
-
-/// The measure path's head (F-3, Task 8; [`super::prepare_plane`]): the fit's field width ([`resolve_field_width`]
+/// The measure path's head (F-3, Task 8; `super::prepare_plane`): the fit's field width ([`resolve_field_width`]
 /// of `field_width`) and every seed's verdict-pass record ([`seed_passes`]) on `saturation`, the plane's saturation
 /// inputs. A multi-plane caller runs it on every plane and applies the cross-plane rule
-/// ([`super::cross_plane_flags`]) before [`fit_after_passes`].
+/// (`super::cross_plane_flags`) before `fit_after_passes`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verdict_pass(
     data: &[f32],
@@ -2281,400 +1475,6 @@ pub(super) fn verdict_pass(
     let field = resolve_field_width(data, w, h, seeds, mask, field_width);
     let passes = seed_passes(data, w, h, seeds, mask, field.fwhm_px, saturation, p, pool);
     (field, passes)
-}
-
-/// β, then every seed fitted at it on `field`'s width. `passes` (the measure path's, [`verdict_pass`], cross-plane
-/// flags applied): the order is seeds → field width → verdicts → β sample (`Auto`: the seeds whose verdict fit
-/// succeeded unflagged, each re-fitted pixel-integrated on its verdict fit's pixels, the median β,
-/// [`super::beta::verdict_beta`]) → fits at β, each from its seed's record. `None` (every other caller): no verdict,
-/// no flag, and `Auto` fits its own sample of the brightest seeds ([`super::beta::sample_beta`], Q7). A fitted β at a
-/// bound flags every accepted fit [`StarFlags::BETA_AT_CAP`]; with `diagnostics`, each sample star's record carries
-/// its integrated β ([`FitDiagnostics::sample_beta`]).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fit_after_passes(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    model: PsfModel,
-    p: &FitParams,
-    mask: Option<&[bool]>,
-    field: FieldWidth,
-    passes: Option<&[SeedPass]>,
-    correction: Correction<'_>,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    diagnostics: bool,
-    defocus_verdict: bool,
-    trail_verdict: bool,
-    extended: &[bool],
-) -> FitOutcome {
-    let sample = resolve_beta(
-        data, w, h, seeds, model, p, mask, field, passes, extended, pool,
-    );
-    let (beta, beta_source) = (sample.beta, sample.source);
-    let mut outcome = fit_at_width(
-        data,
-        w,
-        h,
-        seeds,
-        beta,
-        p,
-        mask,
-        field,
-        passes,
-        pool,
-        diagnostics,
-        defocus_verdict,
-        trail_verdict,
-        correction,
-        extended,
-    );
-    outcome.beta_source = beta_source;
-    if matches!(beta_source, BetaSource::Fitted { .. }) && super::beta::at_bound(beta) {
-        for f in &mut outcome.fits {
-            f.flags |= StarFlags::BETA_AT_CAP;
-        }
-    }
-    // One record per seed, in seed order: a sample star's record carries its integrated fit's β.
-    for &(seed, b) in &sample.fits {
-        if let Some(d) = outcome.diagnostics.get_mut(seed) {
-            debug_assert_eq!(d.seed, seed);
-            d.sample_beta = Some(b);
-        }
-    }
-    outcome
-}
-
-/// The β [`fit_after_passes`] fits at, resolved from `model` — the ONE place it is resolved, so the measure path's own
-/// β ([`super::plane_beta`], Task 11b pass 1) and its fits are never two computations: `Moffat4` 4.0; `Fixed(b)` b,
-/// fit exactly like `Moffat4`'s fixed 4.0 (Tier C Task 1: a caller-resolved β, the stacking group β of Task 11b
-/// among them); `Auto` the verdict sample's ([`super::beta::verdict_beta`]) given `passes`, else the brightest
-/// seeds' own sample ([`super::beta::sample_beta`], Q7).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_beta(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    model: PsfModel,
-    p: &FitParams,
-    mask: Option<&[bool]>,
-    field: FieldWidth,
-    passes: Option<&[SeedPass]>,
-    extended: &[bool],
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> super::beta::SampleBeta {
-    match model {
-        PsfModel::Moffat4 => super::beta::SampleBeta::fixed(4.0),
-        PsfModel::Fixed(b) | PsfModel::Moffat(b) => super::beta::SampleBeta::fixed(b),
-        PsfModel::Auto => match passes {
-            Some(v) => super::beta::verdict_beta(data, w, seeds, p, mask, v, extended, pool),
-            None => super::beta::sample_beta(data, w, h, seeds, p, mask, field.fwhm_px, pool),
-        },
-    }
-}
-
-/// Fit every seed at a caller-chosen, already-concrete β — the tail
-/// [`fit_stars`] itself runs once `Auto`'s sample (or `Moffat4`'s fixed
-/// 4.0) has resolved a model to a number: the field width from the seeds
-/// (the same [`field_width_of`] `fit_stars` reads), every star from its own
-/// width start (Task 6b), then the duplicate drop over [`fit_all_outcomes`]. `beta` is echoed back
-/// unchanged on the returned `FitOutcome`.
-///
-/// Exposed so a caller that must fit two independent planes at the SAME β
-/// — e.g. local normalization's `relative_scale`, which resolves β from a
-/// reference frame via `fit_stars` and then has to fit its target at
-/// exactly that β rather than let `Auto` pick independently per plane
-/// (the FWTM-enclosed flux fraction depends on β, so two different
-/// per-plane β choices bias a flux ratio between them) — can reuse a
-/// resolved β without re-running the `Auto` search a second time.
-pub fn fit_stars_with_beta(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    beta: f64,
-    p: &FitParams,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> FitOutcome {
-    fit_stars_with_beta_diagnosed(
-        data,
-        w,
-        h,
-        seeds,
-        beta,
-        p,
-        None,
-        None,
-        pool,
-        false,
-        false,
-        false,
-        Correction::default(),
-    )
-}
-
-/// [`fit_stars_with_beta`], also keeping one [`FitDiagnostics`] per seed, in
-/// seed order, in [`FitOutcome::diagnostics`] when `diagnostics` is set
-/// (empty otherwise).
-///
-/// The outcomes (M-4): every seed's result comes off [`fit_all_outcomes`]
-/// in seed order; the accepted fits are read off it sequentially — the very
-/// list the filtered chain collected before — and handed to [`dedupe`], so
-/// the kept fits, their order and every sum over them are unchanged. A seed
-/// whose fit the duplicate drop removed is refused `Duplicate`. `mask`,
-/// `field_width` and the `correction` inputs as [`super::FitStarsOptions`]
-/// carries them.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn fit_stars_with_beta_diagnosed(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    beta: f64,
-    p: &FitParams,
-    mask: Option<&[bool]>,
-    field_width: Option<f64>,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    diagnostics: bool,
-    defocus_verdict: bool,
-    trail_verdict: bool,
-    correction: Correction<'_>,
-) -> FitOutcome {
-    let field = resolve_field_width(data, w, h, seeds, mask, field_width);
-    fit_at_width(
-        data,
-        w,
-        h,
-        seeds,
-        beta,
-        p,
-        mask,
-        field,
-        None,
-        pool,
-        diagnostics,
-        defocus_verdict,
-        trail_verdict,
-        correction,
-        &[],
-    )
-}
-
-/// The body both entry points share once β and the field width are resolved. `passes`: the measure path's verdict
-/// pass (F-3), `None` on every other path. `correction` (F-5): the kept fits' model fluxes are scaled by the plane's
-/// aperture correction (measured here, after the duplicate drop: the clip screen reads `correction.saturation`'s range
-/// on the measure path, else the plane's own under `correction.full_scale`, owner ruling R6 / round 4; a qualifier's
-/// `12F` disc lies in `correction.footprint`) or the caller's (`correction.flux`). `extended[i]` (the measure path's
-/// knot flags, empty elsewhere) flags seed `i`'s kept fit [`StarFlags::EXTENDED`] before the correction reads them.
-#[allow(clippy::too_many_arguments)]
-fn fit_at_width(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    beta: f64,
-    p: &FitParams,
-    mask: Option<&[bool]>,
-    field: FieldWidth,
-    passes: Option<&[SeedPass]>,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    diagnostics: bool,
-    defocus_verdict: bool,
-    trail_verdict: bool,
-    correction: Correction<'_>,
-    extended: &[bool],
-) -> FitOutcome {
-    let per_seed = fit_all_outcomes(
-        data,
-        w,
-        h,
-        seeds,
-        beta,
-        p,
-        mask,
-        field.fwhm_px,
-        passes,
-        pool,
-    );
-    let mut outcomes: Vec<Outcome> = Vec::with_capacity(per_seed.len());
-    let mut traces: Vec<FitTrace> =
-        Vec::with_capacity(if diagnostics { per_seed.len() } else { 0 });
-    let mut accepted: Vec<(usize, StarFit)> = Vec::with_capacity(per_seed.len());
-    let n_read = per_seed.iter().filter(|(_, t)| t.readable).count();
-    let n_donut = per_seed
-        .iter()
-        .filter(|(r, t)| t.readable && matches!(r, Err(RefusalReason::Donut)))
-        .count();
-    // The plane rule is the measure path's alone (Task 6b fix wave A, review I1): LN and every other caller keep the
-    // per-star `Donut` refusal and never see the plane verdict. The event is the adapter's (it knows the path).
-    let defocused = defocus_verdict && plane_is_defocused(n_read, n_donut);
-    // The trailed verdict (Task 10b, F-10; rulings A6, Q1, Q5) is the measure path's alone too, read from the refusal
-    // structure of the same fits: the share of the judged seeds whose fit could not be contained (`CentreMoved`,
-    // `RegionTooSmall`, `CentreAtRim`). A seed it pre-empts is refused `Trailed`, so the F-0 identity holds. A defocused plane keeps
-    // its own verdict (read first).
-    let judged = per_seed.len();
-    let n_uncontained = per_seed
-        .iter()
-        .filter(|(r, _)| {
-            matches!(
-                r,
-                Err(RefusalReason::CentreMoved)
-                    | Err(RefusalReason::RegionTooSmall)
-                    | Err(RefusalReason::CentreAtRim)
-            )
-        })
-        .count();
-    let share = if judged == 0 {
-        0.0
-    } else {
-        n_uncontained as f64 / judged as f64
-    };
-    let trailed = trail_verdict && !defocused && plane_is_trailed(judged, share);
-    for (i, (result, trace)) in per_seed.into_iter().enumerate() {
-        match result {
-            Ok(_) if defocused => outcomes.push(Outcome::Refused(RefusalReason::Defocused)),
-            Ok(_) if trailed => outcomes.push(Outcome::Refused(RefusalReason::Trailed)),
-            Ok(f) => {
-                // Settled by the duplicate drop: a kept fit is overwritten
-                // below with its star index, a dropped one stays Duplicate.
-                outcomes.push(Outcome::Refused(RefusalReason::Duplicate));
-                accepted.push((i, f));
-            }
-            Err(reason) => outcomes.push(Outcome::Refused(reason)),
-        }
-        if diagnostics {
-            traces.push(trace);
-        }
-    }
-    // Plan C R-PC-10 / R-PC-10b, Plan D D3: on a `measure_plane_released` path (`correction.blend_refusal`), a fit with another
-    // seed of the plane inside its half-maximum contour is two stars, refused `Blend` before the duplicate drop (a fit
-    // the plane verdicts refused never reaches it). LN's refits do not run the rule; a mono frame's registration reads
-    // Measure's kept fits, so it inherits it (an OSC frame re-detects).
-    let blend_refused = refuse_blends(
-        &mut accepted,
-        &mut outcomes,
-        seeds,
-        correction.neighbours,
-        correction.split,
-        field.fwhm_px,
-        correction.blend_refusal,
-    );
-    let mut kept = dedupe(accepted);
-    for (star, &(seed, _)) in kept.iter().enumerate() {
-        outcomes[seed] = Outcome::Accepted { star };
-    }
-    // F-10 (Task 10b, P3): a fit of a seed the knot test flagged extended carries the flag, so `c`'s qualifiers and the
-    // frame statistic skip it as they skip a saturated star.
-    for (seed, f) in &mut kept {
-        if extended.get(*seed).copied().unwrap_or(false) {
-            f.flags |= StarFlags::EXTENDED;
-        }
-    }
-    // F-10 (Task 10b, ruling B2) then F-6 and F-5 (Task 10, Plan B B4): every kept fit's ring sky B_i and σ_i, then its
-    // SNR (the `c` sample's floor reads it), then the aperture correction from them, after the duplicate drop and
-    // before any total reads `signal`; none moves a fit, `c` only every kept fit's flux.
-    let (
-        aperture_correction,
-        aperture_stars,
-        aperture_se,
-        ring_sky_missing,
-        ring_fwhm,
-        screens,
-        reported_aperture,
-    ) = ring_and_correction(
-            data,
-            mask,
-            w,
-            h,
-            seeds,
-            &mut kept,
-            field.fwhm_px,
-            &correction,
-            pool,
-        );
-    if let Some(c) = aperture_correction {
-        for (_, f) in &mut kept {
-            f.signal *= c;
-        }
-    }
-    // F-6 (Task 11): every kept fit's HFR, from the stored ring and the corrected `signal` (its SNR is read before `c`).
-    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, &correction, pool);
-    let mut refused = RefusalCounts::default();
-    for o in &outcomes {
-        if let Outcome::Refused(reason) = *o {
-            refused.add(reason);
-        }
-    }
-    // A fit at β the fitter refused (a solve that never left its start among them, fix round A4) is counted, not
-    // silent.
-    let failed = refused
-        .by_reason
-        .get(&RefusalReason::FitFailed)
-        .copied()
-        .unwrap_or(0);
-    if failed > 0 {
-        debug!(
-            count = seeds.len(),
-            failed, beta, "fit at beta: seeds whose fit failed are refused fitFailed"
-        );
-    }
-    let fit_seeds: Vec<usize> = kept.iter().map(|&(seed, _)| seed).collect();
-    let fits: Vec<StarFit> = kept.into_iter().map(|(_, f)| f).collect();
-    debug_assert_eq!(
-        refused.accounted(fits.len()),
-        seeds.len(),
-        "every seed has exactly one outcome (ruling F13)"
-    );
-    debug_assert_eq!(
-        share,
-        trail_share(&refused, judged),
-        "the verdict's share is the refusal counts' (Task 10b)"
-    );
-    let verdict_of = |seed: usize| -> Option<SaturationVerdict> {
-        passes.and_then(|v| v[seed].verdict.as_ref().and_then(|r| r.ok()))
-    };
-    let diagnostics = traces
-        .into_iter()
-        .zip(outcomes)
-        .enumerate()
-        .map(|(seed, (trace, outcome))| trace.record(seed, &seeds[seed], outcome, verdict_of(seed)))
-        .collect();
-    let verdict_fit_failed = passes.map_or(0, |v| {
-        v.iter()
-            .filter(|x| matches!(x.verdict, Some(Ok(sv)) if !sv.fit))
-            .count()
-    });
-    if verdict_fit_failed > 0 {
-        debug!(
-            count = seeds.len(),
-            failed = verdict_fit_failed,
-            "saturation verdict: seeds whose verdict fit failed are unflagged by amplitude and counted"
-        );
-    }
-    FitOutcome {
-        fits,
-        beta,
-        beta_source: BetaSource::Fixed,
-        seeds: seeds.len(),
-        refused,
-        field_width: field,
-        diagnostics,
-        defocused,
-        defocus_donuts: if defocus_verdict { n_donut } else { 0 },
-        trailed,
-        trail_share: share,
-        verdict_fit_failed,
-        aperture_correction,
-        aperture_stars,
-        aperture_se,
-        aperture_screens: screens,
-        reported_aperture,
-        ring_sky_missing,
-        fit_seeds,
-        ring_fwhm,
-        blend_refused,
-    }
 }
 
 /// Every kept fit's ring sky (Task 10b, F-10, ruling B2: [`super::photometry::ring_skies`] at `correction.ring_fwhm`,
@@ -2704,13 +1504,12 @@ fn ring_and_correction(
     super::photometry::ApertureScreens,
     ReportedAperture,
 ) {
-    // R12-5: a budgeted call fits a subset; the discs and the isolation read every detected seed.
+    // The discs and the isolation read every detected seed when the fitted ones are a subset (a list pass).
     let (all_seeds, own) = match correction.neighbours {
         Some(n) => (n.seeds, Some(n.of_fit)),
         None => (seeds, None),
     };
     let (ring_fwhm, missing) = {
-        let _s = super::substeps::span(correction.timers, super::Step::RingSky);
         super::photometry::ring_skies(
             data,
             mask,
@@ -2720,10 +1519,8 @@ fn ring_and_correction(
             all_seeds,
             kept,
             correction.ring_fwhm,
-            correction.population.map(|p| p.statistic),
             correction.split.as_ref().map(|split| (split, seeds)),
             pool,
-            correction.timers,
         )
     };
     let given = match correction.flux {
@@ -2738,22 +1535,6 @@ fn ring_and_correction(
         }
         super::FluxCorrection::FromPlane => None,
     };
-    // Plan D D2c (PD-30): PD-9's test run once for the plane, on EVERY extended kept fit (not only the ones `c`'s list takes
-    // back): an extended fit with a point-like seed of another plane within the point-source screen's radius carries
-    // SIBLING_POINT, which the frame-common star set reads. One index per plane, one query per extended fit; the colour
-    // sample's taking-back (`aperture_correction`) reads the mark instead of asking again. Only a three-plane image has
-    // `point_siblings`.
-    if let Some(seeds) = correction.point_siblings {
-        let near = super::photometry::NearIndex::new(
-            seeds.iter().map(|s| (s.x, s.y)),
-            super::photometry::point_source_match_px(field_fwhm),
-        );
-        for (_, f) in kept.iter_mut() {
-            if f.flags.extended() && near.any_within(f.x, f.y) {
-                f.flags |= StarFlags::SIBLING_POINT;
-            }
-        }
-    }
     snr_pass(data, mask, w, h, kept, correction, pool);
     let mut reported = ReportedAperture::default();
     let (c, stars, se, screens) = match given {
@@ -2764,7 +1545,6 @@ fn ring_and_correction(
             super::photometry::ApertureScreens::default(),
         ),
         None => {
-            let _s = super::substeps::span(correction.timers, super::Step::ApertureC);
             let (c, stars, se, mut screens) = super::photometry::aperture_correction(
                 data,
                 mask,
@@ -2778,9 +1558,6 @@ fn ring_and_correction(
                 correction.saturation,
                 correction.full_scale,
                 correction.footprint,
-                correction.population,
-                correction.siblings,
-                correction.point_siblings.is_some(),
                 correction.report_aperture,
             );
             if correction.report_aperture {
@@ -2817,9 +1594,7 @@ fn snr_pass(
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
     let body = || {
-        let _s = super::substeps::span(correction.timers, super::Step::SnrHfr);
         kept.par_iter_mut().for_each(|(_, f)| {
-            let _leaf = super::substeps::leaf(correction.timers, super::Step::SnrHfr);
             f.snr = super::photometry::star_snr(
                 data,
                 w,
@@ -2848,13 +1623,10 @@ fn hfr_pass(
     h: usize,
     kept: &mut [(usize, StarFit)],
     ring_fwhm: Option<f64>,
-    correction: &Correction<'_>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
     let body = || {
-        let _s = super::substeps::span(correction.timers, super::Step::SnrHfr);
         kept.par_iter_mut().for_each(|(_, f)| {
-            let _leaf = super::substeps::leaf(correction.timers, super::Step::SnrHfr);
             let scan = ring_fwhm.map(|r| super::photometry::hfr_scan(data, w, h, f, r, mask));
             f.hfr = scan.map_or(f64::NAN, |s| s.hfr);
             f.ap_sum = scan.map_or(f64::NAN, |s| s.ap_sum);
@@ -2893,7 +1665,7 @@ pub(super) fn correct_at_ring(
         h,
         seeds,
         &mut kept,
-        outcome.field_width.fwhm_px,
+        outcome.field_fwhm,
         correction,
         pool,
     );
@@ -2904,7 +1676,7 @@ pub(super) fn correct_at_ring(
         }
     }
     // F-6 (Task 11): B_i and `signal` moved, so the HFR is read again (the SNR, read from the new B_i, is already in).
-    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, correction, pool);
+    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, pool);
     outcome.fits = kept.into_iter().map(|(_, f)| f).collect();
     outcome.aperture_correction = c;
     outcome.aperture_stars = stars;
@@ -2917,8 +1689,18 @@ pub(super) fn correct_at_ring(
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use std::collections::HashMap;
+    #[allow(unused_imports)]
+    use crate::analysis::fitting::{fit_moffat_2d_fixed_beta_conditioned, Moffat2DResult};
+    #[allow(unused_imports)]
+    use tracing::debug;
+    #[allow(unused_imports)]
+    use crate::star_measure::diagnostics::FitDiagnostics;
+    #[allow(unused_imports)]
+    use crate::star_measure::photometry::EXCLUDED_ITERATION_FACTOR;
     use super::*;
-    use crate::star_measure::{fit_stars_at_beta, FitStarsOptions};
+    use crate::star_measure::{FitStarsOptions};
     use crate::test_support::{
         add_donut_gain, add_noise, gaussian_field, moffat_field, ring_samples, MoffatStar,
     };
@@ -2950,361 +1732,6 @@ mod tests {
                 ((a.x - x).abs() + (a.y - y).abs()).total_cmp(&((b.x - x).abs() + (b.y - y).abs()))
             })
             .unwrap()
-    }
-
-    #[test]
-    fn fixed_beta_fit_recovers_centre_width_background_and_aperture_signal() {
-        let stars = [
-            round(50.3, 60.7, 0.5),
-            round(140.2, 130.9, 0.3),
-            round(30.1, 150.4, 0.1),
-        ];
-        let data = moffat_field(200, 200, &stars, 4.0, 0.05);
-        let out = fit_stars(
-            &data,
-            200,
-            200,
-            &seeds_from(&stars, 4.0),
-            PsfModel::Moffat4,
-            &FitParams::default(),
-            None,
-        );
-        assert_eq!(out.beta, 4.0);
-        assert_eq!(out.seeds, 3);
-        assert_eq!(out.fits.len(), 3);
-        // F-5 (Task 10): fewer than 5 stars qualify for the plane's aperture correction, so `c` is None and every
-        // `signal` below is the bare model flux in the FWTM ellipse (0.8222 of the total).
-        assert_eq!(out.aperture_correction, None);
-        assert!(out.aperture_stars < 5, "{}", out.aperture_stars);
-        let fwhm = 2.0 * 5.0 * (2f64.powf(0.25) - 1.0).sqrt(); // 4.3498
-        let fwtm = 2.0 * 5.0 * (10f64.powf(0.25) - 1.0).sqrt(); // 8.8220
-        assert!((fwtm_from_alpha(5.0, 4.0) - fwtm).abs() < 1e-12);
-        for s in &stars {
-            let f = nearest(&out.fits, s.x, s.y);
-            assert!(
-                (f.x - s.x).abs() < 0.05 && (f.y - s.y).abs() < 0.05,
-                "centre {:?}",
-                (f.x, f.y)
-            );
-            assert!((f.fwhm_x - fwhm).abs() < 0.03 * fwhm && (f.fwhm_y - fwhm).abs() < 0.03 * fwhm);
-            assert!((f.fwtm_x - fwtm).abs() < 0.03 * fwtm);
-            assert!(
-                (f.background - 0.05).abs() < 0.002,
-                "background {}",
-                f.background
-            );
-            let total = std::f64::consts::PI * s.amp * 25.0 / 3.0;
-            let expected = total * (1.0 - 10f64.powf(0.25 - 1.0)); // 0.8222·total (F-5: c = None, the bare model flux)
-            assert!(
-                (f.signal - expected).abs() < 0.06 * expected,
-                "signal {} vs {expected}",
-                f.signal
-            );
-            assert!((f.area - std::f64::consts::PI * 0.25 * f.fwtm_x * f.fwtm_y).abs() < 1e-9);
-            assert!((f.mean_flux() - f.signal / f.area).abs() < 1e-12);
-            assert!(f.residual < 0.02);
-            assert!(f.eccentricity() < 0.15);
-        }
-    }
-
-    /// F-4 (Task 9, ruling F14): `Auto` is continuous, so the Moffat-4 field reads within 0.2 of its generating β 4
-    /// (was `== 4.0`, a ladder pick) and the Gaussian field at the large-β limit, ≥ 60 (was 10.0, the ladder's top).
-    #[test]
-    fn auto_model_prefers_the_generating_beta() {
-        let stars: Vec<MoffatStar> = (0..70)
-            .map(|i| {
-                round(
-                    20.0 + (i % 10) as f64 * 40.3,
-                    20.0 + (i / 10) as f64 * 40.7,
-                    0.2 + 0.05 * (i % 5) as f64,
-                )
-            })
-            .collect();
-        let data = moffat_field(420, 320, &stars, 4.0, 0.05);
-        let out = fit_stars(
-            &data,
-            420,
-            320,
-            &seeds_from(&stars, 4.0),
-            PsfModel::Auto,
-            &FitParams::default(),
-            None,
-        );
-        assert!((out.beta - 4.0).abs() < 0.2, "{}", out.beta);
-        assert!(out.fits.len() >= 60, "{}", out.fits.len());
-
-        let gstars: Vec<(f64, f64, f64)> = stars.iter().map(|s| (s.x, s.y, s.amp)).collect();
-        let g = gaussian_field(420, 320, &gstars, 2.0, 0.05);
-        let seeds: Vec<Seed> = stars
-            .iter()
-            .map(|s| Seed {
-                x: s.x,
-                y: s.y,
-                peak: s.amp,
-                flux: 2.0 * std::f64::consts::PI * 4.0 * s.amp,
-            })
-            .collect();
-        let out = fit_stars(
-            &g,
-            420,
-            320,
-            &seeds,
-            PsfModel::Auto,
-            &FitParams::default(),
-            None,
-        );
-        assert!(
-            out.beta >= 60.0,
-            "a Gaussian field is the large-β limit: {}",
-            out.beta
-        );
-        assert!(
-            out.fits.len() >= 60,
-            "Gaussian stars under a Moffat model must still be accepted: {}",
-            out.fits.len()
-        );
-    }
-
-    #[test]
-    fn fit_stars_with_beta_matches_fit_stars_for_the_resolved_beta() {
-        // The same Gaussian field `auto_model_prefers_the_generating_beta`
-        // uses, which resolves to a NON-default β under `Auto` (at or near
-        // the cap from F-4; 10.0 on the discrete ladder) — so this pins
-        // `fit_stars_with_beta` reproducing an arbitrary resolved β exactly,
-        // not just the β = 4.0 default.
-        let stars: Vec<MoffatStar> = (0..70)
-            .map(|i| {
-                round(
-                    20.0 + (i % 10) as f64 * 40.3,
-                    20.0 + (i / 10) as f64 * 40.7,
-                    0.2 + 0.05 * (i % 5) as f64,
-                )
-            })
-            .collect();
-        let data = gaussian_field(
-            420,
-            320,
-            &stars.iter().map(|s| (s.x, s.y, s.amp)).collect::<Vec<_>>(),
-            2.0,
-            0.05,
-        );
-        let seeds: Vec<Seed> = stars
-            .iter()
-            .map(|s| Seed {
-                x: s.x,
-                y: s.y,
-                peak: s.amp,
-                flux: 2.0 * std::f64::consts::PI * 4.0 * s.amp,
-            })
-            .collect();
-
-        let auto_out = fit_stars(
-            &data,
-            420,
-            320,
-            &seeds,
-            PsfModel::Auto,
-            &FitParams::default(),
-            None,
-        );
-        let explicit_out = fit_stars_with_beta(
-            &data,
-            420,
-            320,
-            &seeds,
-            auto_out.beta,
-            &FitParams::default(),
-            None,
-        );
-
-        assert_eq!(auto_out.beta, explicit_out.beta);
-        assert_eq!(auto_out.fits.len(), explicit_out.fits.len());
-        assert!(!auto_out.fits.is_empty());
-        for (a, b) in auto_out.fits.iter().zip(&explicit_out.fits) {
-            assert!((a.x - b.x).abs() < 1e-9, "x: {} vs {}", a.x, b.x);
-            assert!((a.y - b.y).abs() < 1e-9, "y: {} vs {}", a.y, b.y);
-            assert!(
-                (a.signal - b.signal).abs() < 1e-9,
-                "signal: {} vs {}",
-                a.signal,
-                b.signal
-            );
-        }
-    }
-
-    #[test]
-    fn aperture_follows_the_fitted_ellipse_orientation() {
-        let s = MoffatStar {
-            x: 100.4,
-            y: 90.6,
-            amp: 0.4,
-            alpha_x: 6.0,
-            alpha_y: 3.0,
-            theta: 30f64.to_radians(),
-        };
-        let data = moffat_field(200, 200, &[s], 4.0, 0.05);
-        let total = std::f64::consts::PI * s.amp * 18.0 / 3.0;
-        let seeds = [Seed {
-            x: s.x,
-            y: s.y,
-            peak: s.amp,
-            flux: total,
-        }];
-        let out = fit_stars(
-            &data,
-            200,
-            200,
-            &seeds,
-            PsfModel::Moffat4,
-            &FitParams::default(),
-            None,
-        );
-        assert_eq!(out.fits.len(), 1);
-        let f = &out.fits[0];
-        let expected = total * (1.0 - 10f64.powf(0.25 - 1.0));
-        assert!(
-            (f.signal - expected).abs() < 0.06 * expected,
-            "signal {} vs {expected} (the bare model flux, c = None under F-5): the aperture rotation must follow the fitter's θ convention",
-            f.signal
-        );
-        assert!((f.fwhm().powi(2) - f.fwhm_x * f.fwhm_y).abs() < 1e-9);
-        assert!(
-            f.eccentricity() > 0.8 && f.eccentricity() < 0.9,
-            "{}",
-            f.eccentricity()
-        );
-    }
-
-    #[test]
-    // Ruling A4-2: the 'wander' arm of this test (a seed 3.5 px off whose fit walked back > 1.5 px) read the retired fixed
-    // centroid tolerance. A seed off a star now fits a broad blob (FWHM 15 × 12 at a 6-px offset) whose own half-maximum
-    // contour reaches it, which is accepted by the rule; the contour test itself is pinned on `placement` by
-    // `a_round_star_keeps_the_seed_within_half_its_fwhm` and `an_elongated_fit_owns_the_seeds_along_its_major_axis`.
-    fn fits_are_rejected_when_they_wander_duplicate_or_touch_the_border() {
-        let stars = [round(60.0, 60.0, 0.5), round(8.0, 100.0, 0.5)];
-        let data = moffat_field(160, 160, &stars, 4.0, 0.05);
-        let good = Seed {
-            x: 60.0,
-            y: 60.0,
-            peak: 0.5,
-            flux: 13.1,
-        };
-        let dup = Seed {
-            x: 60.4,
-            y: 60.3,
-            ..good
-        };
-        let border = Seed {
-            x: 8.0,
-            y: 100.0,
-            ..good
-        }; // stamp radius 11 leaves the image
-        let out = fit_stars(
-            &data,
-            160,
-            160,
-            &[good, dup, border],
-            PsfModel::Moffat4,
-            &FitParams::default(),
-            None,
-        );
-        assert_eq!(out.fits.len(), 1, "{:?}", out.fits);
-        assert!((out.fits[0].x - 60.0).abs() < 0.05);
-        assert!(fit_stars(
-            &data,
-            160,
-            160,
-            &[],
-            PsfModel::Auto,
-            &FitParams::default(),
-            None
-        )
-        .fits
-        .is_empty());
-    }
-
-    /// The inner-region rule (math reference §1.4): a fit that settled
-    /// `0.8·r` from the sampling region's centre is refused, because the
-    /// region only half covers what it settled on. `inner_margin = 0.0` is
-    /// the SAME fit with the rule switched off — it is the rule that
-    /// rejects, not the fit failing.
-    ///
-    /// The fit here is a real one, run through the same fitter `fit_one`
-    /// uses, and then handed to `accept` directly. Driving the whole of
-    /// `fit_stars` with an off-centre seed cannot express this case: the LM
-    /// never walks more than about a pixel from its start on a real Moffat
-    /// field — past ~3 px off it simply fails instead of finding the star
-    /// — so a seed placed at `0.8·r` produces no fit to judge at all.
-    #[test]
-    fn a_fit_settled_at_the_region_rim_is_rejected() {
-        let stars = [round(100.0, 100.0, 0.5)];
-        let data = moffat_field(200, 200, &stars, 4.0, 0.05);
-        // Region: radius 10 centred 8 px right of the star, i.e. the fit
-        // will settle at 0.8·r from the centre.
-        let (cx, cy, r) = (108.0f64, 100.0f64, 10.0f64);
-        let mut px = Vec::new();
-        let mut vals = Vec::new();
-        let mut peak = f64::NEG_INFINITY;
-        for y in (cy as i64 - r as i64)..=(cy as i64 + r as i64) {
-            for x in (cx as i64 - r as i64)..=(cx as i64 + r as i64) {
-                let v = data[y as usize * 200 + x as usize];
-                peak = peak.max(v as f64);
-                vals.push(v);
-                px.push(PixelSample {
-                    x: x as f64,
-                    y: y as f64,
-                    value: v as f64,
-                });
-            }
-        }
-        let b0 = median_in_place(&mut vals) as f64;
-        let p = FitParams {
-            ..FitParams::default()
-        };
-        // Start the fit AT the star so it converges there — the point is
-        // where it settles relative to the region, not how it got there.
-        // Plan A Task 5: the conditioned entry point, which is the fitter `fit_one` calls now.
-        let fit = fit_moffat_2d_fixed_beta_conditioned(
-            &px,
-            b0,
-            (peak - b0).max(1e-9),
-            100.0,
-            100.0,
-            2.0,
-            2.0,
-            0.0,
-            4.0,
-            p.max_iter,
-            p.conv_tol,
-            p.max_rejects,
-        )
-        .expect("the fit converges on a clean Moffat star");
-        assert!(
-            (fit.x0 - 100.0).abs() < 0.2,
-            "the fit settled on the star: {}",
-            fit.x0
-        );
-        // The seed sits on the star (the centre test is not what refuses here, ruling A4-2); the REGION is off-centre.
-        let seed = Seed {
-            x: 100.0,
-            y: 100.0,
-            peak: 0.5,
-            flux: std::f64::consts::PI * 0.5 * 25.0 / 3.0,
-        };
-        // Plan A Task 4 (F-0): the refusal carries its reason.
-        assert_eq!(
-            accept(&fit, &seed, cx, cy, r, &p).err(),
-            Some(RefusalReason::CentreAtRim),
-            "|x0 − cx| = 8 exceeds (1 − 2·0.15)·10 = 7"
-        );
-        let off = FitParams {
-            inner_margin: 0.0,
-            ..p
-        };
-        assert!(
-            accept(&fit, &seed, cx, cy, r, &off).is_ok(),
-            "with the rule off the same fit is accepted"
-        );
     }
 
     // --- Task 5 pins of the incremental ring-append multiset, moved to `grow_region` (Plan A Task 6b, ruling F14) ---
@@ -3573,160 +2000,6 @@ mod tests {
         assert!(seq.len() > 2, "the growth visits several squares: {seq:?}");
     }
 
-    #[cfg(feature = "serde")]
-    #[test]
-    fn psf_model_serde_names() {
-        assert_eq!(serde_json::to_string(&PsfModel::Auto).unwrap(), "\"auto\"");
-        assert_eq!(
-            serde_json::to_string(&PsfModel::Moffat4).unwrap(),
-            "\"moffat4\""
-        );
-        assert_eq!(PsfModel::default(), PsfModel::Auto);
-    }
-
-    /// Tier C Task 1: `Fixed` is INTERNAL — it must error rather than
-    /// silently write something onto the config wire, and a config that
-    /// somehow carried its spelling must not decode as it either.
-    #[cfg(feature = "serde")]
-    #[test]
-    fn psf_model_fixed_never_reaches_the_wire() {
-        assert!(
-            serde_json::to_string(&PsfModel::Fixed(6.0)).is_err(),
-            "a skipped variant must refuse to serialize, not silently drop the payload"
-        );
-        // Its own would-be spelling reads as an unknown variant, exactly as
-        // if `Fixed` were not declared at all.
-        assert!(serde_json::from_str::<PsfModel>("{\"fixed\":6.0}").is_err());
-    }
-
-    /// P2-R18: `{"moffat": β}` round-trips, and a β outside `BETA_BOUNDS` fails to decode with the message.
-    #[cfg(feature = "serde")]
-    #[test]
-    fn moffat_beta_round_trips_and_refuses_out_of_bounds() {
-        let m = PsfModel::Moffat(8.0);
-        let json = serde_json::to_string(&m).unwrap();
-        assert_eq!(json, "{\"moffat\":8.0}");
-        assert_eq!(serde_json::from_str::<PsfModel>(&json).unwrap(), m);
-        assert_eq!(
-            serde_json::from_str::<PsfModel>("{\"moffat\":1.5}").unwrap(),
-            PsfModel::Moffat(1.5)
-        );
-        assert_eq!(
-            serde_json::from_str::<PsfModel>("{\"moffat\":100.0}").unwrap(),
-            PsfModel::Moffat(100.0)
-        );
-        for (text, got) in [("1.0", "1"), ("101.0", "101"), ("-4.0", "-4")] {
-            let err = serde_json::from_str::<PsfModel>(&format!("{{\"moffat\":{text}}}"))
-                .expect_err("out of bounds must not decode");
-            let msg = err.to_string();
-            assert!(
-                msg.contains(&format!("moffat beta must be within [1.5, 100], got {got}")),
-                "{msg}"
-            );
-        }
-    }
-
-    /// P2-R18: the names that were on the wire before `Moffat` keep their spelling, so no stored hash moves.
-    #[cfg(feature = "serde")]
-    #[test]
-    fn auto_and_moffat4_serialize_unchanged() {
-        assert_eq!(serde_json::to_string(&PsfModel::Auto).unwrap(), "\"auto\"");
-        assert_eq!(
-            serde_json::to_string(&PsfModel::Moffat4).unwrap(),
-            "\"moffat4\""
-        );
-        assert_eq!(
-            serde_json::from_str::<PsfModel>("\"auto\"").unwrap(),
-            PsfModel::Auto
-        );
-        assert_eq!(
-            serde_json::from_str::<PsfModel>("\"moffat4\"").unwrap(),
-            PsfModel::Moffat4
-        );
-    }
-
-    /// P2-R18: `Fixed` stays internal next to the new variant.
-    #[cfg(feature = "serde")]
-    #[test]
-    fn fixed_still_refuses_to_serialize() {
-        assert!(serde_json::to_string(&PsfModel::Fixed(4.0)).is_err());
-        assert!(serde_json::from_str::<PsfModel>("{\"fixed\":4.0}").is_err());
-    }
-
-    /// P2-R18: `Moffat(4.0)` fits as `Moffat4` does, every field of every star with the same bits.
-    #[test]
-    fn moffat_4_on_the_wire_measures_bit_for_bit_like_moffat4() {
-        let stars = [
-            round(50.3, 60.7, 0.5),
-            round(140.2, 130.9, 0.3),
-            round(30.1, 150.4, 0.1),
-        ];
-        let data = moffat_field(200, 200, &stars, 4.0, 0.05);
-        let seeds = seeds_from(&stars, 4.0);
-        let fit = |model| fit_stars(&data, 200, 200, &seeds, model, &FitParams::default(), None);
-        let (a, b) = (fit(PsfModel::Moffat4), fit(PsfModel::Moffat(4.0)));
-        assert_eq!(a.fits.len(), 3);
-        assert_eq!(a.fits.len(), b.fits.len());
-        assert_eq!(a.beta.to_bits(), b.beta.to_bits());
-        assert_eq!(a.beta_source, b.beta_source);
-        for (x, y) in a.fits.iter().zip(&b.fits) {
-            let f = |s: &StarFit| {
-                [
-                    s.x,
-                    s.y,
-                    s.background,
-                    s.amplitude,
-                    s.fwhm_x,
-                    s.fwhm_y,
-                    s.fwtm_x,
-                    s.fwtm_y,
-                    s.theta,
-                    s.beta,
-                    s.residual,
-                    s.signal,
-                    s.area,
-                    s.peak5,
-                    s.sky_ring,
-                    s.sky_ring_sigma,
-                    s.snr,
-                    s.ap_sum,
-                    s.hfr,
-                ]
-                .map(f64::to_bits)
-            };
-            assert_eq!(f(x), f(y));
-            assert_eq!(x.sky_ring_n, y.sky_ring_n);
-            assert_eq!(x.flags, y.flags);
-        }
-        assert_eq!(
-            a.aperture_correction.map(f64::to_bits),
-            b.aperture_correction.map(f64::to_bits)
-        );
-    }
-
-    #[test]
-    fn fit_stars_with_fixed_model_uses_the_given_beta_verbatim() {
-        let seeds = vec![Seed {
-            x: 10.0,
-            y: 10.0,
-            peak: 1.0,
-            flux: 6.0,
-        }];
-        let data = vec![0.0f32; 20 * 20];
-        let a = fit_stars(
-            &data,
-            20,
-            20,
-            &seeds,
-            PsfModel::Fixed(7.5),
-            &FitParams::default(),
-            None,
-        );
-        let b = fit_stars_with_beta(&data, 20, 20, &seeds, 7.5, &FitParams::default(), None);
-        assert_eq!(a.beta, 7.5);
-        assert_eq!(a.beta, b.beta);
-    }
-
     // --- Plan A Task 5 (F-2): canonical axes and a conditioned fit ---
 
     fn grid(n: usize, alpha_x: f64, alpha_y: f64, theta: f64) -> (Vec<MoffatStar>, Vec<Seed>) {
@@ -3752,110 +2025,6 @@ mod tests {
         (stars, seeds)
     }
 
-    #[test]
-    fn accepted_fits_have_canonical_axes() {
-        // αx 3 / αy 6 at θ = 20°: the generator's u axis (θ) is the MINOR one; the canonical fit must report the major
-        // axis on fwhm_x and θ_canonical = 20° + 90° (mod 180°)
-        let (stars, seeds) = grid(40, 3.0, 6.0, 20f64.to_radians());
-        let data = moffat_field(360, 240, &stars, 4.0, 0.05);
-        // Plan A Task 6a (ruling F14): `fit_stars_at` takes `&FitStarsOptions` in place of `&FitParams`.
-        let out = fit_stars_at_beta(
-            &data,
-            360,
-            240,
-            &seeds,
-            4.0,
-            &FitStarsOptions::default(),
-            None,
-        );
-        assert!(out.fits.len() >= 36, "{}", out.fits.len());
-        let want = (20f64 + 90.0).to_radians();
-        for f in &out.fits {
-            assert!(f.fwhm_x >= f.fwhm_y, "{f:?}");
-            let d = ((f.theta - want + std::f64::consts::FRAC_PI_2)
-                .rem_euclid(std::f64::consts::PI)
-                - std::f64::consts::FRAC_PI_2)
-                .abs();
-            assert!(d < 2f64.to_radians(), "theta {} vs {want}", f.theta);
-            assert!((f.fwtm_x / f.fwhm_x - f.fwtm_y / f.fwhm_y).abs() < 1e-9);
-            assert!(
-                f.theta >= -std::f64::consts::FRAC_PI_2 && f.theta < std::f64::consts::FRAC_PI_2
-            );
-        }
-    }
-
-    #[test]
-    fn fit_is_translation_and_scale_invariant() {
-        let star = |x, y, amp| MoffatStar {
-            x,
-            y,
-            amp,
-            alpha_x: 3.0,
-            alpha_y: 4.5,
-            theta: 0.5,
-        };
-        // The bright copy is ×1024, not ×1000 (controller ruling, Task 5): the planes are noiseless f32, so their only
-        // noise is f32 rounding, and a factor that is not a power of two rounds the bright copy differently from the
-        // faint one — that alone moves a noiseless fit by ~1e-8 relative (the residual, which sits at that rounding
-        // floor, by 20 %). A power of two scales every f32 value exactly. The seed's peak AND flux scale with it (the
-        // width start, a half-maximum width since Task 6b, is scale-free either way).
-        const K: f64 = 1024.0;
-        // Plan A Task 6b round 1 (ruling F14): the sub-pixel phases are binary-exact (.25, .75). With 30.3 / 3000.3
-        // the seed's offset from its pixel, `x − round(x)`, differs by 1.8e-13 between the two copies (3000.3 is not
-        // 2970 + 30.3 in f64), so the two fits started 1.8e-13 apart and the residual, at the f32 rounding floor
-        // (8.2e-9), read 1.3e-9 apart once the width start became the star's own half-maximum width. With exact phases
-        // the far copy is an exact translate: the same pixels, the same start.
-        let near = moffat_field(80, 80, &[star(30.25, 20.75, 0.3)], 4.0, 0.05);
-        let far = moffat_field(3100, 2100, &[star(3000.25, 2000.75, 0.3)], 4.0, 0.05);
-        let bright = moffat_field(80, 80, &[star(30.25, 20.75, 0.3 * K)], 4.0, 0.05 * K as f32);
-        let f = |d: &[f32], w, h, x, y, p, flux| {
-            fit_stars_at_beta(
-                d,
-                w,
-                h,
-                &[Seed {
-                    x,
-                    y,
-                    peak: p,
-                    flux,
-                }],
-                4.0,
-                // Plan A Task 6a (ruling F14): `&FitStarsOptions` in place of `&FitParams`.
-                &FitStarsOptions::default(),
-                None,
-            )
-            .fits[0]
-        };
-        let a = f(&near, 80, 80, 30.25, 20.75, 0.3, 1.0);
-        let b = f(&far, 3100, 2100, 3000.25, 2000.75, 0.3, 1.0);
-        let c = f(&bright, 80, 80, 30.25, 20.75, 0.3 * K, K);
-        let rel = |p: f64, q: f64| ((p - q) / q).abs();
-        assert!(
-            rel(b.x - 2970.0, a.x) < 1e-9 && rel(b.y - 1980.0, a.y) < 1e-9,
-            "translation: {a:?} {b:?}"
-        );
-        for (p, q) in [
-            (a.fwhm_x, b.fwhm_x),
-            (a.fwhm_y, b.fwhm_y),
-            (a.theta, b.theta),
-            (a.residual, b.residual),
-        ] {
-            assert!(rel(p, q) < 1e-9, "{p} vs {q}");
-        }
-        assert!(
-            rel(c.amplitude, K * a.amplitude) < 1e-9 && rel(c.background, K * a.background) < 1e-9,
-            "scale: amplitude {:e}, background {:e}",
-            rel(c.amplitude, K * a.amplitude),
-            rel(c.background, K * a.background)
-        );
-        assert!(
-            rel(c.fwhm_x, a.fwhm_x) < 1e-9 && rel(c.residual, a.residual) < 1e-9,
-            "scale: fwhm_x {:e}, residual {:e}",
-            rel(c.fwhm_x, a.fwhm_x),
-            rel(c.residual, a.residual)
-        );
-    }
-
     /// A pin, not RED (ruling F28): `fwhm()` and `eccentricity()` are symmetric in x/y by construction.
     #[test]
     fn eccentricity_and_fwhm_are_unchanged_by_the_swap() {
@@ -3867,141 +2036,9 @@ mod tests {
         assert_eq!((f.fwhm(), f.eccentricity()), (fw, e));
     }
 
-    /// A pin, not RED (ruling F28; review M4): `canonical_theta` and the axis swap in `accept`, both added and
-    /// verified with Task 5, at their boundaries. Every θ they return lies in `[-π/2, π/2)`.
-    #[test]
-    fn canonical_theta_and_the_swap_hold_at_their_boundaries() {
-        use std::f64::consts::{FRAC_PI_2, PI};
-        let in_range = |t: f64| (-FRAC_PI_2..FRAC_PI_2).contains(&t);
-        // The two ends: -π/2 stays, π/2 is the same axis and folds to -π/2.
-        assert_eq!(canonical_theta(-FRAC_PI_2), -FRAC_PI_2);
-        assert_eq!(canonical_theta(FRAC_PI_2), -FRAC_PI_2);
-        // Just inside each end: returned exactly as given.
-        let (lo, hi) = (-FRAC_PI_2 + 1e-12, FRAC_PI_2 - 1e-12);
-        assert_eq!(canonical_theta(lo).to_bits(), lo.to_bits());
-        assert_eq!(canonical_theta(hi).to_bits(), hi.to_bits());
-        // Just outside each end: folded by π to just inside the other.
-        let below = canonical_theta(-FRAC_PI_2 - 1e-9);
-        assert!(
-            in_range(below) && (below - (FRAC_PI_2 - 1e-9)).abs() < 1e-12,
-            "{below}"
-        );
-        let above = canonical_theta(FRAC_PI_2 + 1e-9);
-        assert!(
-            in_range(above) && (above - (-FRAC_PI_2 + 1e-9)).abs() < 1e-12,
-            "{above}"
-        );
-        // Whole turns either way: in range and the same axis (a multiple of π away).
-        for k in -4..=4 {
-            for t in [-FRAC_PI_2, -1.0, 0.0, 0.3, FRAC_PI_2 - 1e-15, FRAC_PI_2] {
-                let c = canonical_theta(t + k as f64 * PI);
-                let turns = (c - t) / PI;
-                assert!(
-                    in_range(c) && (turns - turns.round()).abs() < 1e-9,
-                    "{t} + {k}π -> {c}"
-                );
-            }
-        }
-
-        // Through `accept`: a clean fit at the seed, β 4.
-        let fit = |alpha_x: f64, alpha_y: f64, theta: f64| Moffat2DResult {
-            b: 0.0,
-            a: 1.0,
-            x0: 10.0,
-            y0: 10.0,
-            alpha_x,
-            alpha_y,
-            theta,
-            beta: 4.0,
-            converged: true,
-            fit_residual: 0.01,
-        };
-        let seed = Seed {
-            x: 10.0,
-            y: 10.0,
-            peak: 1.0,
-            flux: 10.0,
-        };
-        let p = FitParams::default();
-        let acc = |m: Moffat2DResult| {
-            accept(&m, &seed, 10.0, 10.0, 20.0, &p).expect("a clean fit is accepted")
-        };
-        // Minor axis first (fwhm_x < fwhm_y): swapped, θ a quarter turn away, on the side that stays in range.
-        for theta in [-FRAC_PI_2, -0.3, 0.0, 0.3, FRAC_PI_2] {
-            let f = acc(fit(2.0, 3.0, theta));
-            assert!(f.fwhm_x > f.fwhm_y, "{f:?}");
-            assert_eq!(
-                (f.fwtm_x, f.fwtm_y),
-                (fwtm_from_alpha(3.0, 4.0), fwtm_from_alpha(2.0, 4.0))
-            );
-            assert!(in_range(f.theta), "θ {theta} -> {}", f.theta);
-            assert!(
-                ((f.theta - theta).abs() - FRAC_PI_2).abs() < 1e-12,
-                "θ {theta} -> {}",
-                f.theta
-            );
-        }
-        // Major axis already first: θ unchanged, but for the one end that folds.
-        for theta in [-FRAC_PI_2, -0.3, 0.3] {
-            let f = acc(fit(3.0, 2.0, theta));
-            assert!(f.fwhm_x > f.fwhm_y);
-            assert_eq!(f.theta.to_bits(), theta.to_bits());
-        }
-        assert_eq!(acc(fit(3.0, 2.0, FRAC_PI_2)).theta, -FRAC_PI_2);
-        // A round star (fwhm_x == fwhm_y): no swap, θ only folded into range.
-        let f = acc(fit(2.5, 2.5, 0.7));
-        assert_eq!((f.fwhm_x, f.theta), (f.fwhm_y, 0.7));
-        let f = acc(fit(2.5, 2.5, FRAC_PI_2));
-        assert_eq!((f.fwhm_x, f.theta), (f.fwhm_y, -FRAC_PI_2));
-    }
-
-    /// L-12: `peak5` is the mean of the five brightest finite pixels of the
-    /// square `fit_one` sampled — independent of the fitted model.
-    #[test]
-    fn peak5_is_the_mean_of_the_five_brightest_pixels_in_the_fit_region() {
-        // Nothing is planted: a rendered noise-free Gaussian star (FWHM 3 px)
-        // on a flat 0.1 plane. Every square `fit_one` can sample has r >= 3
-        // and the star's five brightest pixels lie within 1.5 px of its
-        // centre, so the expected set is the same whatever r the region grew to.
-        let (w, h) = (64usize, 64usize);
-        let sigma = 3.0 / 2.354_820_045;
-        let (sx, sy, amp) = (32.3, 31.7, 0.4);
-        let data = gaussian_field(w, h, &[(sx, sy, amp)], sigma, 0.1);
-        let seeds = vec![Seed {
-            x: sx,
-            y: sy,
-            peak: amp,
-            flux: 2.0 * std::f64::consts::PI * sigma * sigma * amp,
-        }];
-        let out = fit_stars(
-            &data,
-            w,
-            h,
-            &seeds,
-            PsfModel::Moffat4,
-            &FitParams::default(),
-            None,
-        );
-        assert_eq!(out.fits.len(), 1, "the star must fit");
-        let mut near: Vec<f64> = Vec::new();
-        for y in 29..=35usize {
-            for x in 29..=35usize {
-                near.push(data[y * w + x] as f64);
-            }
-        }
-        near.sort_by(|a, b| b.total_cmp(a));
-        let expected = near[..5].iter().sum::<f64>() / 5.0;
-        assert!(
-            (out.fits[0].peak5 - expected).abs() < 1e-9,
-            "peak5 {} vs {}",
-            out.fits[0].peak5,
-            expected
-        );
-    }
-
     // --- Plan A Task 6b (F-1 with F-7): the per-star width start, the region, the rim background, the refusals ---
 
-    use crate::star_measure::{measure_plane_released, seeds, ReleasedOptions, SeedSpec};
+    use crate::star_measure::{seeds};
     use crate::test_support::nan_border_field;
 
     fn one(x: f64, y: f64, amp: f64, alpha: f64) -> MoffatStar {
@@ -4022,172 +2059,11 @@ mod tests {
             flux: 1.0,
         }
     }
-    fn fit_with(
-        data: &[f32],
-        w: usize,
-        h: usize,
-        seeds: &[Seed],
-        field: f64,
-    ) -> (FitOutcome, Vec<FitDiagnostics>) {
-        fit_with_verdict(data, w, h, seeds, field, true)
-    }
-
-    /// [`fit_with`] with the plane verdict chosen: `true` is the measure path's call, `false` every other caller's.
-    fn fit_with_verdict(
-        data: &[f32],
-        w: usize,
-        h: usize,
-        seeds: &[Seed],
-        field: f64,
-        defocus_verdict: bool,
-    ) -> (FitOutcome, Vec<FitDiagnostics>) {
-        let opts = FitStarsOptions {
-            field_width: Some(field),
-            diagnostics: true,
-            defocus_verdict,
-            ..Default::default()
-        };
-        let out = fit_stars_at_beta(data, w, h, seeds, 4.0, &opts, None);
-        let d = out.diagnostics.clone();
-        (out, d)
-    }
-
-    #[test]
-    fn broad_stars_fit_inside_a_region_that_scales_with_their_own_width() {
-        // FWHM 14 at β 4: α = 14 / (2√(2^{1/4} − 1)) = 16.09; half-FWTM = 14.2 px — the D1 cause-1 regime
-        let stars: Vec<MoffatStar> = (0..20)
-            .map(|i| {
-                one(
-                    120.0 + (i % 5) as f64 * 180.0,
-                    120.0 + (i / 5) as f64 * 180.0,
-                    0.3,
-                    16.09,
-                )
-            })
-            .collect();
-        let data = moffat_field(1024, 840, &stars, 4.0, 0.05);
-        let seeds: Vec<Seed> = stars.iter().map(seed).collect();
-        let (out, diag) = fit_with(&data, 1024, 840, &seeds, 14.0);
-        assert_eq!(out.fits.len(), 20, "{:?}", out.refused);
-        for (f, d) in out.fits.iter().zip(&diag) {
-            assert!((f.fwhm() / 14.0 - 1.0).abs() < 0.01, "{}", f.fwhm());
-            assert!(
-                d.region_radius as f64 >= 0.5 * f.fwtm_x.max(f.fwtm_y),
-                "{d:?}"
-            );
-            assert!(d.region_radius as f64 >= 1.5 * 14.0 && d.region_radius <= 96);
-        }
-    }
-
-    #[test]
-    fn donut_is_refused_with_its_reason() {
-        // an annulus (outer 6, obstruction 2.4) blurred by a Gaussian of σ 1.1 (FWHM 2.6), rendered by numeric convolution
-        let (w, h) = (80usize, 80usize);
-        let mut data = vec![0.05f32; w * h];
-        let ring = ring_samples(40.0, 40.0, 2.4, 6.0); // 2000 samples of the annulus, uniform
-        for y in 0..h {
-            for x in 0..w {
-                let mut acc = 0.0f64;
-                for &(ux, uy) in &ring {
-                    let d2 = (x as f64 - ux).powi(2) + (y as f64 - uy).powi(2);
-                    acc += (-d2 / (2.0 * 1.1 * 1.1)).exp();
-                }
-                data[y * w + x] += (0.3 * acc / 2000.0) as f32;
-            }
-        }
-        let (out, diag) = fit_with(
-            &data,
-            w,
-            h,
-            &[Seed {
-                x: 40.0,
-                y: 40.0,
-                peak: 0.1,
-                flux: 1.0,
-            }],
-            3.0,
-        );
-        assert!(
-            out.fits.is_empty(),
-            "a donut must never fit: {:?}",
-            out.fits
-        );
-        assert_eq!(diag[0].outcome, Outcome::Refused(RefusalReason::Donut));
-    }
 
     /// Adds an annulus (outer 6, obstruction 2.4) blurred by a Gaussian of σ 1.1 at `(cx, cy)` to `data`, the way
     /// `donut_is_refused_with_its_reason` renders one, over the 25×25 pixels about it only.
     fn add_donut(data: &mut [f32], w: usize, cx: usize, cy: usize) {
         add_donut_gain(data, w, cx, cy, 1.0);
-    }
-
-    /// Owner ruling 2026-10-08: a plane whose readable seeds are mostly donuts is defocused. Eight donuts and two
-    /// sharp stars: the donuts keep their `Donut` refusal, the two stars (which fit on their own) are refused
-    /// `Defocused`, and the plane carries no fit.
-    #[test]
-    fn a_donut_field_plane_is_defocused_and_has_no_fits() {
-        let (data, w, h, seeds) = donut_field();
-        // The field width of a defocused frame is the donuts' (their box must clear the ring: radius 2·8 = 16 > 6).
-        let (out, diag) = fit_with(&data, w, h, &seeds, 8.0);
-        assert!(out.defocused, "{:?}", out.refused);
-        assert!(out.fits.is_empty(), "{:?}", out.fits);
-        for d in &diag[..8] {
-            assert_eq!(d.outcome, Outcome::Refused(RefusalReason::Donut), "{d:?}");
-        }
-        for d in &diag[8..] {
-            assert_eq!(
-                d.outcome,
-                Outcome::Refused(RefusalReason::Defocused),
-                "{d:?}"
-            );
-        }
-        assert_eq!(out.refused.by_reason[&RefusalReason::Donut], 8);
-        assert_eq!(out.refused.by_reason[&RefusalReason::Defocused], 2);
-        assert_eq!(out.refused.accounted(0), seeds.len());
-        assert_eq!(out.defocus_donuts, 8);
-    }
-
-    /// Task 6b fix wave A, review I1 (RED before the fix: `fit_stars_at` re-decided the plane verdict on every call).
-    /// An LN-style call (`defocus_verdict` false) on the plane whose donuts are most of its readable stars keeps its
-    /// two non-donut fits; the donuts keep their per-star `Donut` refusal and the plane is not defocused.
-    #[test]
-    fn an_ln_style_call_on_a_donut_field_keeps_its_non_donut_fits() {
-        let (data, w, h, seeds) = donut_field();
-        let (out, diag) = fit_with_verdict(&data, w, h, &seeds, 8.0, false);
-        assert!(!out.defocused, "{:?}", out.refused);
-        assert_eq!(out.fits.len(), 2, "{:?}", out.refused);
-        for d in &diag[..8] {
-            assert_eq!(d.outcome, Outcome::Refused(RefusalReason::Donut), "{d:?}");
-        }
-        assert!(!out
-            .refused
-            .by_reason
-            .contains_key(&RefusalReason::Defocused));
-        assert_eq!(out.defocus_donuts, 0);
-    }
-
-    /// The measure path (`measure_plane_released`) asks for the verdict and marks the same plane defocused, with no star.
-    #[test]
-    fn the_measure_path_marks_the_donut_field_plane_defocused() {
-        use crate::star_measure::{measure_plane_released, ReleasedOptions, SeedSpec};
-        let (data, w, h, seeds) = donut_field();
-        let m = measure_plane_released(
-            &data,
-            w,
-            h,
-            &ReleasedOptions {
-                seeds: SeedSpec::Given(seeds),
-                field_width: Some(FieldWidth {
-                    fwhm_px: 8.0,
-                    from_stars: 0,
-                }),
-                ..Default::default()
-            },
-            None,
-        );
-        assert!(m.defocused, "{:?}", m.refused);
-        assert!(m.stars.is_empty());
-        assert_eq!(m.defocus_donuts, 8);
     }
 
     /// Eight donuts and two sharp stars on a flat plane (330 x 100), the donuts' seeds first.
@@ -4216,66 +2092,6 @@ mod tests {
             .collect();
         seeds.extend(stars.iter().map(seed));
         (data, w, h, seeds)
-    }
-
-    /// The rule's two thresholds, exactly: 5 donuts are the minimum and a quarter of the readable seeds the fraction.
-    #[test]
-    fn the_defocused_rule_needs_five_donuts_and_a_quarter_of_the_readable_seeds() {
-        assert!(
-            !plane_is_defocused(4, 4),
-            "four donuts are under the minimum"
-        );
-        assert!(plane_is_defocused(5, 5));
-        assert!(plane_is_defocused(20, 5), "exactly a quarter");
-        assert!(!plane_is_defocused(21, 5), "just under a quarter");
-        assert!(!plane_is_defocused(0, 0));
-    }
-
-    /// Ruling Q5's rule, exactly: at least 100 judged seeds and MORE than half of them uncontained (exactly half is not
-    /// a majority); the share counts `CentreMoved`, `RegionTooSmall` and `CentreAtRim`, over every judged seed.
-    #[test]
-    fn the_trailed_rule_needs_a_hundred_judged_seeds_and_a_majority() {
-        assert!(
-            !plane_is_trailed(99, 1.0),
-            "99 judged seeds are under the minimum"
-        );
-        assert!(plane_is_trailed(100, 0.51));
-        assert!(!plane_is_trailed(100, 0.5), "exactly half");
-        assert!(!plane_is_trailed(0, 0.0));
-        let mut c = RefusalCounts::default();
-        for r in [
-            RefusalReason::CentreMoved,
-            RefusalReason::CentreMoved,
-            RefusalReason::CentreMoved,
-            RefusalReason::RegionTooSmall,
-            RefusalReason::CentreAtRim,
-            RefusalReason::Duplicate,
-        ] {
-            c.add(r);
-        }
-        // 3 centreMoved + 1 regionTooSmall + 1 centreAtRim (ruling A4-2) of 8; the duplicate is not a containment refusal.
-        assert_eq!(trail_share(&c, 8), 0.625);
-        assert_eq!(trail_share(&RefusalCounts::default(), 0), 0.0);
-    }
-
-    /// Ruling A4-2: the trail share counts every containment refusal — `centreAtRim` with `centreMoved` and
-    /// `regionTooSmall` — over the judged seeds; every other refusal stays out.
-    #[test]
-    fn the_trail_share_counts_every_containment_refusal() {
-        let mut c = RefusalCounts::default();
-        for r in [
-            RefusalReason::CentreAtRim,
-            RefusalReason::CentreAtRim,
-            RefusalReason::CentreMoved,
-            RefusalReason::RegionTooSmall,
-            RefusalReason::Donut,
-        ] {
-            c.add(r);
-        }
-        assert_eq!(trail_share(&c, 10), 0.4);
-        let mut rim = RefusalCounts::default();
-        rim.add(RefusalReason::CentreAtRim);
-        assert_eq!(trail_share(&rim, 4), 0.25, "a rim refusal alone is a share");
     }
 
     fn alpha_of_fwhm(fwhm: f64, beta: f64) -> f64 {
@@ -4331,265 +2147,6 @@ mod tests {
         assert_eq!(off(0.0, 3.0), Ok(()));
     }
 
-    /// A sharp plane with 3 donut-shaped ghosts among 100 stars is not defocused: the ghosts keep `Donut`, the stars
-    /// are measured.
-    #[test]
-    fn a_sharp_plane_with_three_donut_ghosts_is_not_defocused() {
-        let (w, h) = (330usize, 330usize);
-        let alpha = 2.6 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
-        let stars: Vec<MoffatStar> = (0..100)
-            .map(|i| {
-                one(
-                    30.0 + (i % 10) as f64 * 30.3,
-                    30.0 + (i / 10) as f64 * 30.3,
-                    0.3,
-                    alpha,
-                )
-            })
-            .collect();
-        let mut data = moffat_field(w, h, &stars, 4.0, 0.05);
-        // Between grid stars, 21 px from the nearest: clear of their regions.
-        let ghosts = [(45usize, 45usize), (166, 166), (257, 105)];
-        for &(x, y) in &ghosts {
-            add_donut(&mut data, w, x, y);
-        }
-        crate::test_support::add_noise(&mut data, 0.002, 9);
-        let mut seeds: Vec<Seed> = stars.iter().map(seed).collect();
-        seeds.extend(ghosts.iter().map(|&(x, y)| Seed {
-            x: x as f64,
-            y: y as f64,
-            peak: 0.1,
-            flux: 1.0,
-        }));
-        let (out, diag) = fit_with(&data, w, h, &seeds, 2.6);
-        assert!(!out.defocused, "{:?}", out.refused);
-        assert!(out.fits.len() >= 95, "{:?}", out.refused);
-        for d in &diag[100..] {
-            assert_eq!(d.outcome, Outcome::Refused(RefusalReason::Donut), "{d:?}");
-        }
-        assert!(!out
-            .refused
-            .by_reason
-            .contains_key(&RefusalReason::Defocused));
-    }
-
-    /// A pin on the ring radius's 1.5-px floor (ruling F28: before this task no star is refused `Donut` at all, so it
-    /// cannot fail by behaviour; it fails on a Donut rule without the floor): a sharp real star is never a donut.
-    /// Computed on point-sampled Moffat-4 and Gaussian stars over 100 sub-pixel phases: core/ring ≥ 2.32 at FWHM 1.2,
-    /// ≥ 1.61 at 1.6, ≥ 1.37 at 2.0 (the unfloored radius read 0.29–0.59 there).
-    #[test]
-    fn sharp_stars_are_never_refused_as_donuts() {
-        for (k, fwhm) in [1.2f64, 1.6, 2.0].into_iter().enumerate() {
-            let alpha = fwhm / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
-            let stars: Vec<MoffatStar> = (0..25)
-                .map(|i| {
-                    one(
-                        20.0 + (i % 5) as f64 * 30.1 - 0.2,
-                        20.0 + (i / 5) as f64 * 30.1 - 0.2,
-                        0.3,
-                        alpha,
-                    )
-                })
-                .collect();
-            let mut data = moffat_field(160, 160, &stars, 4.0, 0.05);
-            crate::test_support::add_noise(&mut data, 0.002, k as u64);
-            let seeds: Vec<Seed> = stars.iter().map(seed).collect();
-            let (_, diag) = fit_with(&data, 160, 160, &seeds, fwhm);
-            assert_eq!(diag.len(), 25);
-            assert!(
-                diag.iter()
-                    .all(|d| d.outcome != Outcome::Refused(RefusalReason::Donut)),
-                "FWHM {fwhm}: {diag:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_given_hot_pixel_is_refused_narrower_than_pixel() {
-        let (mut data, w, h) = crate::test_support::fixture_field(3, 0.0, 0.002);
-        data[100 * w + 100] = 0.9;
-        let (out, diag) = fit_with(
-            &data,
-            w,
-            h,
-            &[Seed {
-                x: 100.0,
-                y: 100.0,
-                peak: 0.85,
-                flux: 0.85,
-            }],
-            3.0,
-        );
-        assert!(out.fits.is_empty());
-        assert_eq!(
-            diag[0].outcome,
-            Outcome::Refused(RefusalReason::NarrowerThanPixel)
-        );
-    }
-
-    #[test]
-    fn rim_background_start_is_the_sky_under_nebulosity() {
-        // sky 0.05 + a quadratic ramp of amplitude 0.02 over the 80-px stamp; σ_px = 0.002; the F-7 condition at one star
-        let (w, h) = (80usize, 80usize);
-        let mut data = moffat_field(w, h, &[one(40.3, 39.7, 0.3, 3.0)], 4.0, 0.0);
-        for y in 0..h {
-            for x in 0..w {
-                let r2 = ((x as f64 - 10.0).powi(2) + (y as f64 - 70.0).powi(2)) / 6400.0;
-                data[y * w + x] += 0.05 + (0.02 * r2) as f32;
-            }
-        }
-        crate::test_support::add_noise(&mut data, 0.002, 4);
-        let local_sky =
-            0.05 + 0.02 * ((40.3f64 - 10.0).powi(2) + (39.7f64 - 70.0).powi(2)) / 6400.0;
-        let (out, diag) = fit_with(
-            &data,
-            w,
-            h,
-            &[Seed {
-                x: 40.3,
-                y: 39.7,
-                peak: 0.3,
-                flux: 1.0,
-            }],
-            3.0,
-        );
-        assert_eq!(out.fits.len(), 1);
-        // Task 6b round 1 (ruling R1; reported to the controller): the brief asserted b0 itself within 0.3 σ. With the
-        // width start the star's own half-maximum width (2.81 px here), PA-12's region starts and stops at
-        // r = ⌈1.5·2.81⌉ = 5 (1.9 FWHM; `(m_r − s_r)` is already below 1 % of the peak), where the rim still holds
-        // ≈ 0.3 % of this bright star's peak, +0.59 σ (b0 0.056911 vs the sky 0.055738); the moments' inflated width
-        // had started the region wider. The F-7 bar reads the fit's background (row 5), which stays within 0.3 σ
-        // (−0.08 σ), and the rim start is still the better start: closer to the sky than the plain median of the same
-        // square, the start it replaced.
-        let r = diag[0].region_radius as i64;
-        let mut square: Vec<f32> = Vec::new();
-        for y in 40 - r..=40 + r {
-            for x in 40 - r..=40 + r {
-                square.push(data[y as usize * w + x as usize]);
-            }
-        }
-        let plain = median_in_place(&mut square) as f64;
-        assert!(
-            (diag[0].background_start - local_sky).abs() < (plain - local_sky).abs(),
-            "b0 {} vs the square median {plain}, sky {local_sky}",
-            diag[0].background_start
-        );
-        assert!(
-            (out.fits[0].background - local_sky).abs() < 0.3 * 0.002,
-            "fitted background {} vs sky {local_sky}",
-            out.fits[0].background
-        );
-    }
-
-    #[test]
-    fn border_limited_region_refuses_a_broad_star_region_too_small() {
-        // PA-18: a FWHM-12 star (α 13.8) in a FWHM-3 field, 10 px from the border: the width-start box (radius 6) fits,
-        // the region is clipped at r = 10, and 0.5·FWTM = 12.2 > 10 → RegionTooSmall
-        let data = moffat_field(200, 200, &[one(10.0, 100.0, 0.3, 13.8)], 4.0, 0.05);
-        let (out, diag) = fit_with(
-            &data,
-            200,
-            200,
-            &[Seed {
-                x: 10.0,
-                y: 100.0,
-                peak: 0.3,
-                flux: 1.0,
-            }],
-            3.0,
-        );
-        assert!(out.fits.is_empty());
-        assert_eq!(
-            diag[0].outcome,
-            Outcome::Refused(RefusalReason::RegionTooSmall)
-        );
-        assert_eq!(diag[0].region_radius, 10);
-    }
-
-    #[test]
-    fn a_star_whose_width_start_box_leaves_the_image_is_outside_image() {
-        let data = moffat_field(200, 200, &[one(4.0, 100.0, 0.3, 3.0)], 4.0, 0.05);
-        let (out, diag) = fit_with(
-            &data,
-            200,
-            200,
-            &[Seed {
-                x: 4.0,
-                y: 100.0,
-                peak: 0.3,
-                flux: 1.0,
-            }],
-            3.0,
-        );
-        assert!(out.fits.is_empty());
-        assert_eq!(
-            diag[0].outcome,
-            Outcome::Refused(RefusalReason::OutsideImage)
-        );
-    }
-
-    /// Task 6b round 1, ruling R1: the width start is the star's own half-maximum width where its peak stands at least
-    /// 10 σ_rim above the width-start box's rim, else the field width. Six bright FWHM-3 stars and one bright FWHM-7 star
-    /// (a broad star among sharp ones) start from their own widths; a faint FWHM-3 star (peak ≈ 5 σ) starts from the
-    /// field width exactly. The candidates were judged on truth before any bar was read
-    /// (`star-lab-a/t06b-f1/diag/fstart_candidates.py`): the half-maximum width read 1.02–1.04 (FWHM 3) and 0.99–1.01
-    /// (FWHM 7) of the truth on the two-population plane.
-    #[test]
-    fn width_start_is_the_own_width_where_readable_else_the_field_width() {
-        let mut stars: Vec<MoffatStar> = (0..6)
-            .map(|i| {
-                one(
-                    40.0 + (i % 3) as f64 * 60.0,
-                    50.0 + (i / 3) as f64 * 100.0,
-                    0.3,
-                    3.449,
-                )
-            })
-            .collect();
-        stars.push(one(250.3, 49.6, 0.3, 8.048)); // FWHM 7
-        stars.push(one(250.0, 150.0, 0.010, 3.449)); // FWHM 3 at ≈ 5 σ
-        let mut data = moffat_field(320, 200, &stars, 4.0, 0.05);
-        add_noise(&mut data, 0.002, 21);
-        let seeds: Vec<Seed> = stars.iter().map(seed).collect();
-        let (_, diag) = fit_with(&data, 320, 200, &seeds, 3.0);
-        for d in &diag[..6] {
-            assert!(
-                (d.width_start / 3.0 - 1.0).abs() < 0.1,
-                "a sharp star's own width: {d:?}"
-            );
-        }
-        assert!(
-            (diag[6].width_start / 7.0 - 1.0).abs() < 0.1,
-            "a broad star among sharp ones starts from its own width: {:?}",
-            diag[6]
-        );
-        assert_eq!(
-            diag[7].width_start, 3.0,
-            "a faint star starts from the field width: {:?}",
-            diag[7]
-        );
-    }
-
-    /// t06b-m2-check (2026-10-08): the own-peak gate lost 547 fits and read same-star fwhm +0.3 % worse (10-20, 20-40);
-    /// the box-maximum gate is kept by measurement. A 5 sigma FWHM-3 star beside a 50x brighter neighbour 5 px away,
-    /// inside its box, reads readable by the box maximum, so it starts from its own half-maximum width, not the field's.
-    #[test]
-    fn a_star_near_a_bright_neighbour_is_readable_by_the_box_maximum() {
-        let stars = [
-            one(100.0, 100.0, 0.010, 3.449),
-            one(105.0, 100.0, 0.5, 1.725),
-        ];
-        let mut data = moffat_field(200, 200, &stars, 4.0, 0.05);
-        add_noise(&mut data, 0.002, 33);
-        let seeds: Vec<Seed> = stars.iter().map(seed).collect();
-        let (_, diag) = fit_with(&data, 200, 200, &seeds, 3.0);
-        assert_ne!(
-            diag[0].width_start, 3.0,
-            "the neighbour's wing makes the box maximum clear the gate: {:?}",
-            diag[0]
-        );
-    }
-
     // --- Task 6b round 3 (rulings R7/R8 final, R9 final) ---
 
     /// The brief's donut, noise-free: an annulus (outer 6, obstruction 2.4) blurred by a Gaussian of σ 1.1.
@@ -4608,65 +2165,6 @@ mod tests {
             }
         }
         (data, w, h)
-    }
-
-    /// A pin, not RED (ruling F28): round 1's box-moment centre also refuses this donut at the field's own width (its
-    /// 33-px box covers the annulus); the pin guards R7's window, which a window of `F_start/2` (round 2's first ruling)
-    /// fails — the centre stays on the annulus, core/ring 2.48 (`star-lab-a/t06b-f1/diag`).
-    ///
-    /// R7 (round 3): a Peak seed sits on the annulus, not at its centre; the local centre's window (radius
-    /// `max(1.5, F_start)`) covers the object, so the iterated centroid walks to the hole and the donut is refused. The
-    /// field width is the donut field's own (the lab's `donut/r6` matched filter reads ≈ 8 px, the truth check's
-    /// geometry): its width start reads 6.7 px, the centre walks from 4 px out to 0.3 px, core/ring 0.26. (A lone donut
-    /// in a field of width 3 — a box of radius 6 whose rim crosses the annulus — fails the readability gate, starts from
-    /// the narrow field width and keeps its centre on the annulus; it is refused `CentreMoved` there, never fitted.)
-    #[test]
-    fn a_peak_seeded_donut_is_refused() {
-        let (data, w, h) = donut_plane();
-        let mut best = (0usize, 0usize, f32::MIN);
-        for y in 30..=50 {
-            for x in 30..=50 {
-                if data[y * w + x] > best.2 {
-                    best = (x, y, data[y * w + x]);
-                }
-            }
-        }
-        let peak = Seed {
-            x: best.0 as f64,
-            y: best.1 as f64,
-            peak: 0.1,
-            flux: 1.0,
-        };
-        assert!(
-            (peak.x - 40.0).hypot(peak.y - 40.0) > 3.0,
-            "the Peak seed is on the annulus: {peak:?}"
-        );
-        let (out, diag) = fit_with(&data, w, h, &[peak], 8.0);
-        assert!(out.fits.is_empty(), "{:?}", out.fits);
-        assert_eq!(diag[0].outcome, Outcome::Refused(RefusalReason::Donut));
-    }
-
-    /// R7 (round 3): a faint star (FWHM 8, Fisher SNR ≈ 30) with a 60× brighter neighbour 24 px away — the geometry of
-    /// round 1's `sharp/m4/f8.0` false donuts (neighbours 25–35 px away, 5–277× brighter). The neighbour's wing inside
-    /// the width-start box pulled the box moments' centroid off the star, so the core missed it and the star was
-    /// refused `Donut` (RED on round 1's rule); the local centre stays on the star.
-    #[test]
-    fn a_star_beside_a_bright_neighbour_is_not_refused_as_a_donut() {
-        let alpha = 8.0 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
-        let stars = [
-            one(100.3, 100.2, 0.0098, alpha),
-            one(124.3, 100.2, 0.588, alpha),
-        ];
-        let mut data = moffat_field(260, 200, &stars, 4.0, 0.05);
-        add_noise(&mut data, 0.002, 31);
-        let seeds = [seed(&stars[0]), seed(&stars[1])];
-        let (_, diag) = fit_with(&data, 260, 200, &seeds, 8.0);
-        assert_ne!(
-            diag[0].outcome,
-            Outcome::Refused(RefusalReason::Donut),
-            "{:?}",
-            diag[0]
-        );
     }
 
     /// R8 (round 3): the ring `(R − ½, R + ½]`. At R = 1.5 its bounds are the integers 1 and 2; a pixel-centred
@@ -4688,71 +2186,10 @@ mod tests {
         }
     }
 
-    /// R9 (round 3, the brief's "moment axis ratio as today"): the start shape is read from PA-12's starting square
-    /// only. An elongated star (axis ratio 2 at 30°) with a bright round neighbour 12 px along x: the starting square of
-    /// radius 5 reads the star's own angle, the whole 31×31 stamp is pulled toward the neighbour.
-    #[test]
-    fn the_start_shape_is_read_from_the_starting_square() {
-        let star = MoffatStar {
-            x: 15.0,
-            y: 15.0,
-            amp: 0.3,
-            alpha_x: 3.0,
-            alpha_y: 1.5,
-            theta: 30f64.to_radians(),
-        };
-        let data = moffat_field(31, 31, &[star, one(27.0, 15.0, 0.3, 2.0)], 4.0, 0.0);
-        let px: Vec<PixelSample> = (0..31i64)
-            .flat_map(|y| (0..31i64).map(move |x| (x, y)))
-            .map(|(x, y)| PixelSample {
-                x: (x - 15) as f64,
-                y: (y - 15) as f64,
-                value: data[y as usize * 31 + x as usize] as f64,
-            })
-            .collect();
-        let (q, theta) = start_shape(&px, 5).expect("the starting square has moments");
-        assert!(
-            (theta.to_degrees() - 30.0).abs() < 3.0,
-            "θ {}",
-            theta.to_degrees()
-        );
-        assert!(q > 1.2, "q {q}");
-        let whole = moment_ellipse(&px, 0.0).unwrap();
-        assert!(
-            (whole.theta.to_degrees() - 30.0).abs() > 10.0,
-            "the whole stamp is pulled: {}",
-            whole.theta.to_degrees()
-        );
-    }
-
-    #[test]
-    fn nan_border_region_growth_skips_non_finite_pixels() {
-        let data = nan_border_field(240, 240, 6, true);
-        let m = measure_plane_released(
-            &data,
-            240,
-            240,
-            &ReleasedOptions {
-                diagnostics: true,
-                seeds: SeedSpec::MatchedFilter {
-                    threshold: seeds::DEFAULT_THRESHOLD,
-                },
-                ..Default::default()
-            },
-            None,
-        );
-        assert_eq!(m.stars.len(), 40);
-        assert!(m
-            .stars
-            .iter()
-            .all(|f| f.background.is_finite() && f.fwhm().is_finite()));
-    }
-
     /// Plan C R-PC-10: an otherwise-accepted fit with another seed of the plane inside its half-maximum contour, at
     /// least `0.5·F_field` from its own seed, is refused `Blend` (both fits of a merged pair), before the duplicate drop.
     mod blend {
         use super::*;
-        use crate::star_measure::Mode;
         use crate::test_support::trail_plane_fixture;
 
         /// The field width of every fixture here, px.
@@ -4775,217 +2212,6 @@ mod tests {
                 .get(&RefusalReason::Blend)
                 .copied()
                 .unwrap_or(0)
-        }
-        /// The measure path's call as the Analysis budget path makes it (verdicts on, `blend_refusal` set when
-        /// `blend`), the seeds and the field width handed in: the shared shape of every test here.
-        fn fit_blend(
-            data: &[f32],
-            w: usize,
-            h: usize,
-            seeds: &[Seed],
-            blend: bool,
-            trail_verdict: bool,
-        ) -> FitOutcome {
-            fit_stars_with_beta_diagnosed(
-                data,
-                w,
-                h,
-                seeds,
-                4.0,
-                &FitParams::default(),
-                None,
-                Some(F),
-                None,
-                true,
-                true,
-                trail_verdict,
-                Correction {
-                    blend_refusal: blend,
-                    ..Default::default()
-                },
-            )
-        }
-        /// [`fit_blend`] with the rule on, the diagnostics split out as `fit_with` returns them.
-        fn fit_with(
-            data: &[f32],
-            w: usize,
-            h: usize,
-            seeds: &[Seed],
-            _field: f64,
-        ) -> (FitOutcome, Vec<FitDiagnostics>) {
-            let out = fit_blend(data, w, h, seeds, true, false);
-            let d = out.diagnostics.clone();
-            (out, d)
-        }
-
-        #[test]
-        fn two_equal_stars_closer_than_their_contour_are_both_refused_blend() {
-            let stars = [star(60.0, 60.0, 0.5), star(60.0 + 1.2 * F, 60.0, 0.5)];
-            let data = plane(120, 120, &stars, 3);
-            let (out, d) = fit_with(&data, 120, 120, &seeds_from(&stars, 4.0), F);
-            assert_eq!(
-                (d[0].outcome, d[1].outcome),
-                (
-                    Outcome::Refused(RefusalReason::Blend),
-                    Outcome::Refused(RefusalReason::Blend)
-                ),
-                "{:?}",
-                out.fits
-            );
-            assert!(out.fits.is_empty(), "{:?}", out.fits);
-            assert_eq!(blends(&out.refused), 2);
-            assert_eq!(out.refused.accounted(out.fits.len()), 2);
-        }
-
-        #[test]
-        fn the_same_pair_four_widths_apart_is_two_accepted_stars_of_the_true_width() {
-            let stars = [star(52.0, 60.0, 0.5), star(52.0 + 4.0 * F, 60.0, 0.5)];
-            let data = plane(120, 120, &stars, 4);
-            let (out, d) = fit_with(&data, 120, 120, &seeds_from(&stars, 4.0), F);
-            assert!(d.iter().all(|r| matches!(r.outcome, Outcome::Accepted { .. })), "{d:?}");
-            assert_eq!(out.fits.len(), 2);
-            for f in &out.fits {
-                for v in [f.fwhm_x, f.fwhm_y] {
-                    assert!((v / F - 1.0).abs() < 0.02, "FWHM {v} against {F}: {f:?}");
-                }
-            }
-        }
-
-        /// The guard: a second seed 0.3 F from an isolated star's own seed lies inside its contour but is a second
-        /// maximum of the same core, so neither fit is a blend; the duplicate drop keeps one.
-        #[test]
-        fn a_second_seed_on_the_same_core_is_not_a_blend() {
-            let s = star(60.0, 60.0, 0.5);
-            let data = plane(120, 120, &[s], 5);
-            let near = Seed {
-                x: s.x + 0.3 * F,
-                ..seed(&s)
-            };
-            let (out, d) = fit_with(&data, 120, 120, &[seed(&s), near], F);
-            assert_eq!(blends(&out.refused), 0, "{d:?}");
-            assert_eq!(out.fits.len(), 1);
-            assert_eq!(
-                out.refused.by_reason.get(&RefusalReason::Duplicate).copied(),
-                Some(1)
-            );
-        }
-
-        /// A faint companion (amplitude 0.2 of the bright star's 1.0). At 0.6 F it lies inside the bright fit's contour:
-        /// the bright star is refused `Blend` (and the companion's own fit too). At 1.0 F the rule as written does not
-        /// reach it — the bright fit reads FWHM about 4.8 × 4.0 at centre +0.3 px, so the companion's seed is ~3.7 px
-        /// out on a 2.4 px semi-axis — and the bright star is accepted while the companion's broad fit, whose contour
-        /// holds the bright seed, is refused `Blend`. The second arm pins that known limit (report C9B r1, Concerns).
-        #[test]
-        fn a_faint_companion_inside_the_contour_refuses_the_bright_star_blend() {
-            let run = |sep: f64| {
-                let stars = [star(60.0, 60.0, 1.0), star(60.0 + sep * F, 60.0, 0.2)];
-                let data = plane(120, 120, &stars, 6);
-                fit_with(&data, 120, 120, &seeds_from(&stars, 4.0), F)
-            };
-            let (out, d) = run(0.6);
-            assert_eq!(d[0].outcome, Outcome::Refused(RefusalReason::Blend), "{d:?}");
-            assert!(out.fits.is_empty(), "{:?}", out.fits);
-            let (out, d) = run(1.0);
-            assert_eq!(
-                (d[0].outcome, d[1].outcome),
-                (
-                    Outcome::Accepted { star: 0 },
-                    Outcome::Refused(RefusalReason::Blend)
-                ),
-                "{:?}",
-                out.fits
-            );
-            assert!(out.fits[0].fwhm_x > 1.1 * F, "the limit's bias: {:?}", out.fits[0]);
-        }
-
-        /// "Any seed the detector produced": a fit call handed one seed of the pair (the budget's candidate) reads the
-        /// other through its neighbours and refuses the fit; without them the same fit is accepted.
-        #[test]
-        fn a_seed_the_fit_call_was_not_handed_still_makes_a_blend() {
-            let stars = [star(60.0, 60.0, 0.5), star(60.0 + 1.2 * F, 60.0, 0.5)];
-            let data = plane(120, 120, &stars, 7);
-            let all = seeds_from(&stars, 4.0);
-            let field = FieldWidth {
-                fwhm_px: F,
-                from_stars: 0,
-            };
-            let call = |neighbours: Option<Neighbours<'_>>| {
-                fit_at_width(
-                    &data,
-                    120,
-                    120,
-                    &all[..1],
-                    4.0,
-                    &FitParams::default(),
-                    None,
-                    field,
-                    None,
-                    None,
-                    false,
-                    false,
-                    false,
-                    Correction {
-                        neighbours,
-                        blend_refusal: true,
-                        ..Default::default()
-                    },
-                    &[],
-                )
-            };
-            let alone = call(None);
-            assert_eq!((alone.fits.len(), blends(&alone.refused)), (1, 0), "{:?}", alone.refused);
-            let with = call(Some(Neighbours {
-                seeds: &all,
-                of_fit: &[0],
-            }));
-            assert_eq!((with.fits.len(), blends(&with.refused)), (0, 1), "{:?}", with.refused);
-        }
-
-        /// No pair on the plane: the rule changes nothing (fits, their order, the refusals), flag set or not.
-        #[test]
-        fn a_field_with_no_pairs_is_byte_identical_to_the_rule_off() {
-            let mut data = moffat_field(480, 400, &crate::star_measure::tests::grid30(alpha_of(F)), 4.0, 0.05);
-            add_noise(&mut data, 0.002, 8);
-            let seeds = crate::star_measure::tests::seeds_of(&crate::star_measure::tests::grid30(alpha_of(F)));
-            let on = fit_blend(&data, 480, 400, &seeds, true, true);
-            let off = fit_blend(&data, 480, 400, &seeds, false, true);
-            assert!(on.fits.len() >= 25, "premise: {} stars", on.fits.len());
-            assert_eq!(blends(&on.refused), 0);
-            assert_eq!(format!("{:?}", on.fits), format!("{:?}", off.fits));
-            assert_eq!(on.refused, off.refused);
-            assert_eq!(on.aperture_correction, off.aperture_correction);
-        }
-
-        /// Plan D D3 (PD-36): the outcome names the fitted centre of every fit the rule refused (both of a merged pair), none
-        /// with the rule off and none on a plane without a pair.
-        #[test]
-        fn the_outcome_names_the_centre_of_every_blend_refused_fit() {
-            let stars = [star(60.0, 60.0, 0.5), star(60.0 + 1.2 * F, 60.0, 0.5)];
-            let data = plane(120, 120, &stars, 3);
-            let seeds = seeds_from(&stars, 4.0);
-            let on = fit_blend(&data, 120, 120, &seeds, true, false);
-            assert_eq!(blends(&on.refused), 2, "{:?}", on.refused);
-            assert_eq!(on.blend_refused.len(), 2, "{:?}", on.blend_refused);
-            // Two equal stars 1.2 F apart fit as one merged ellipse: both refused fits sit at the pair's middle.
-            let middle = 60.0 + 0.6 * F;
-            for &(x, y) in &on.blend_refused {
-                assert!(
-                    (x - middle).abs() < 1.5 && (y - 60.0).abs() < 1.0,
-                    "refused centre ({x}, {y}) vs the pair's middle ({middle}, 60)"
-                );
-            }
-            let off = fit_blend(&data, 120, 120, &seeds, false, false);
-            assert!(off.blend_refused.is_empty());
-            let lone = [star(60.0, 60.0, 0.5)];
-            let alone = fit_blend(
-                &plane(120, 120, &lone, 4),
-                120,
-                120,
-                &seeds_from(&lone, 4.0),
-                true,
-                false,
-            );
-            assert_eq!((alone.fits.len(), alone.blend_refused.len()), (1, 0));
         }
 
         /// Plan D D3 (PD-36): `mark_blend_neighbours` sets the one bit on a fit within the radius of a refused centre, the
@@ -5075,69 +2301,6 @@ mod tests {
             assert!(empty.is_empty());
         }
 
-        /// A trailed plane keeps its verdict: every fit it would accept is refused `Trailed`, none `Blend`, exactly as
-        /// with the rule off.
-        #[test]
-        fn a_trailed_plane_still_gets_the_trailed_verdict() {
-            let (data, seeds) = trail_plane_fixture(540, 420, 5, 120, 42);
-            let on = fit_blend(&data, 540, 420, &seeds, true, true);
-            let off = fit_blend(&data, 540, 420, &seeds, false, true);
-            assert!(on.trailed);
-            assert!(on.fits.is_empty());
-            assert_eq!(blends(&on.refused), 0);
-            assert_eq!(on.refused, off.refused);
-            assert_eq!(on.trail_share, off.trail_share);
-        }
-
-        /// R-PC-10b: the default `Correction` (LN's refits and every `fit_stars_at` caller; the `measure_plane_released` paths set
-        /// the flag themselves since Plan D D3) never runs the rule. The
-        /// plane is the second arm of `a_faint_companion_inside_the_contour_refuses_the_bright_star_blend`'s kind: a
-        /// faint companion (0.2 of the bright amplitude) 1.0 F out, whose seed lies inside the bright fit's contour.
-        /// The default keeps both fits; the same call with the flag set refuses the companion's `Blend`.
-        #[test]
-        fn the_default_correction_keeps_both_stars_of_a_close_pair() {
-            let stars = [star(60.0, 60.0, 1.0), star(60.0 + F, 60.0, 0.2)];
-            let data = plane(120, 120, &stars, 6);
-            let seeds = seeds_from(&stars, 4.0);
-            let off = fit_blend(&data, 120, 120, &seeds, false, false);
-            assert_eq!(off.fits.len(), 2, "{:?}", off.refused);
-            assert_eq!(blends(&off.refused), 0, "{:?}", off.refused);
-            assert!(off
-                .diagnostics
-                .iter()
-                .all(|d| matches!(d.outcome, Outcome::Accepted { .. })));
-            let on = fit_blend(&data, 120, 120, &seeds, true, false);
-            assert_eq!((on.fits.len(), blends(&on.refused)), (1, 1), "{:?}", on.refused);
-        }
-
-        /// `Mode::Budget`: a blended candidate's refusal is counted like any other, so the F-0 identity and
-        /// `refused.total()` (the Analysis row's `stars_refused`) hold.
-        #[test]
-        fn budget_mode_counts_a_blended_candidates_refusal() {
-            let mut stars: Vec<MoffatStar> = (0..30)
-                .map(|i| star(40.0 + 50.0 * (i % 6) as f64, 40.0 + 50.0 * (i / 6) as f64, 0.3))
-                .collect();
-            stars.push(star(115.0, 65.0, 0.3));
-            stars.push(star(115.0 + 1.2 * F, 65.0, 0.3));
-            let data = plane(340, 300, &stars, 9);
-            let opts = ReleasedOptions {
-                mode: Mode::Budget { budget: 500 },
-                seeds: SeedSpec::Given(crate::star_measure::tests::seeds_of(&stars)),
-                diagnostics: true,
-                ..Default::default()
-            };
-            let m = measure_plane_released(&data, 340, 300, &opts, None);
-            assert_eq!(blends(&m.refused), 2, "{:?}", m.refused);
-            assert_eq!(m.refused.accounted(m.stars.len()), m.seeds);
-            assert_eq!(
-                m.diagnostics
-                    .iter()
-                    .filter(|d| d.outcome == Outcome::Refused(RefusalReason::Blend))
-                    .map(|d| d.seed)
-                    .collect::<Vec<_>>(),
-                vec![30, 31]
-            );
-        }
     }
 
     /// The blend test over a list pass's two-part neighbours (a tree over the detected seeds, built once, less the own

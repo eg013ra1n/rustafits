@@ -1,7 +1,7 @@
 //! Every seed's outcome (spec 2026-10-07 §3 F-0, ruling F13): a seed is either accepted as a star or refused for a
 //! counted reason, never silently dropped. [`RefusalCounts`] is the always-on summary every plane carries
 //! (`stars_refused` and its per-reason counts in the stacking adapter's `ChannelMeasurement`); [`FitDiagnostics`] is
-//! the per-seed record a caller asks for through `ReleasedOptions::diagnostics` (the lab's `star_probe
+//! the per-seed record a caller asks for through the per-seed diagnostics option (the lab's `star_probe
 //! --diagnostics`) — the run never does, the vector costs memory on 24 576 seeds.
 
 use std::collections::BTreeMap;
@@ -47,8 +47,8 @@ pub enum RefusalReason {
     /// The saturation test's verdict fit has no more pixels below the star's level than its 8 parameters (F-3, Task 8;
     /// spec §2.1: n ≤ p). Declared after every earlier reason so each keeps its `Ord` position.
     MostlySaturated,
-    /// The whole plane is trailed (Task 10b, F-10; rulings A6, Q1, Q5): at least [`super::fit::TRAIL_VERDICT_MIN_SEEDS`]
-    /// seeds were judged and more than [`super::fit::TRAIL_REFUSAL_SHARE`] of them were refused `CentreMoved`,
+    /// The whole plane is trailed (Task 10b, F-10; rulings A6, Q1, Q5): at least `super::fit::TRAIL_VERDICT_MIN_SEEDS`
+    /// seeds were judged and more than `super::fit::TRAIL_REFUSAL_SHARE` of them were refused `CentreMoved`,
     /// `RegionTooSmall` or `CentreAtRim` — most of the plane's sources cannot be contained in a fit region — so every fit it would have
     /// accepted is refused with this reason. The per-seed refusals keep theirs; there is no per-star streak refusal.
     /// Declared last so every earlier reason keeps its `Ord` position.
@@ -56,8 +56,8 @@ pub enum RefusalReason {
     /// Another seed of the plane's detection (any seed the detector produced or the caller gave, fitted or not, other
     /// than the fit's own) lies inside the fit's half-maximum ellipse and at least [`super::fit::BLEND_SEED_GUARD`]
     /// `· F_field` from the fit's own seed: the fit is two stars (Plan C R-PC-10). Both fits of a merged pair are
-    /// refused. Not a containment refusal, so not in the trailed share. Every `measure_plane_released` path produces it (the Analysis
-    /// path's `Mode::Budget` since Plan C R-PC-10b, the stacking Measure's `Mode::All` / `Brightest` / `Population` since
+    /// refused. Not a containment refusal, so not in the trailed share. Every `measure_plane` path produces it (the Analysis
+    /// path's the budget mode since Plan C R-PC-10b, the stacking Measure's `Mode::All` / `Brightest` / `Population` since
     /// Plan D D3, PD-10); LN's refits never do, and a mono frame's registration reads Measure's kept fits (an OSC frame
     /// re-detects). Declared last so every earlier reason keeps its `Ord` position.
     Blend,
@@ -162,7 +162,7 @@ impl RefusalReason {
 /// in `Mode::All`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Outcome {
-    /// Accepted: `star` indexes the plane's accepted fits (`ReleasedMeasurement::stars`, after the duplicate drop).
+    /// Accepted: `star` indexes the plane's accepted fits (`PlaneMeasurement::stars`).
     Accepted {
         star: usize,
     },
@@ -171,7 +171,7 @@ pub enum Outcome {
     Trimmed,
 }
 
-/// One seed's record (`ReleasedOptions::diagnostics`). The fields a refusal leaves unmeasured read their "not
+/// One seed's record (the per-seed diagnostics option). The fields a refusal leaves unmeasured read their "not
 /// reached" value: `region_radius` the width-start box's radius when the seed was refused before its region grew
 /// (`OutsideImage`), `width_start` and `background_start` NaN before they were measured, `growth_steps` 0,
 /// `converged` false when the fitter never returned a fit.
@@ -210,7 +210,7 @@ pub struct FitDiagnostics {
     /// `MostlySaturated`, and on every path that runs no verdict (`fit_stars_at`, `fit_stars`).
     pub verdict: Option<SaturationVerdict>,
     /// A frame β sample star's own β: its pixel-integrated bounded free-β fit (F-4 as revised by the owner's ruling
-    /// E5, 2026-10-09; [`super::beta`]), whose median is the frame β. `None` for every other seed, for a sample star
+    /// E5, 2026-10-09; `super::beta`), whose median is the frame β. `None` for every other seed, for a sample star
     /// whose integrated fit failed, and wherever β was the caller's (`Moffat4`, `Fixed`, `fit_stars_at`).
     pub sample_beta: Option<f64>,
 }

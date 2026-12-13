@@ -8,7 +8,6 @@
 //! task's CPU only when it runs on another thread than the span's owner (the owner's own tasks are in its span already).
 //! Under `RAYON_NUM_THREADS=1` the span alone is the step's whole CPU.
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -17,17 +16,6 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Step {
-    /// The working-unit copies (read -> working units): `prepare_plane`, `plane_beta` and `finish_plane` each make one.
-    WorkCopy,
-    /// `domain::sky_level` on the native plane.
-    SkyLevel,
-    /// `saturation_plane` (its own time).
-    SatPlane,
-    /// `saturation_plane`'s queue wait: submit to the pool until its closure starts (wall only).
-    SatWait,
-    /// The background mesh build (`domain::background_mesh`: cell statistics and the map evaluation; the two live in one
-    /// call of the image-analysis submodule and are not split here).
-    Mesh,
     /// `N*`/`M*` from the mesh (`background_residual_from`).
     Residual,
     /// MRS noise (`noise_mrs`: wavelet layers and its serial loops, one call of the submodule).
@@ -42,31 +30,17 @@ pub enum Step {
     DetectPass2,
     /// The knot tests and the cap.
     DetectKnots,
-    /// `ReleasedFrame::of`'s signal totals (the RCR inside included).
-    SignalTotals,
-    /// `robust::rcr` alone (a share of `SignalTotals`).
-    Rcr,
-    /// `ring_skies`.
-    RingSky,
-    /// The aperture correction `c`.
-    ApertureC,
-    /// `snr_pass` (before `c`) and `hfr_pass` (after it).
-    SnrHfr,
 }
 
 /// Number of [`Step`]s.
-pub const N_STEPS: usize = Step::SnrHfr as usize + 1;
+pub const N_STEPS: usize = Step::DetectKnots as usize + 1;
 const _: () = assert!(
-    N_STEPS == 17,
-    "N_STEPS must follow the Step enum (SnrHfr is its last variant)"
+    N_STEPS == 7,
+    "N_STEPS must follow the Step enum (DetectKnots is its last variant)"
 );
 
 thread_local! {
-    /// Set by `ReleasedFrame` around the signal totals while a plane's timers are on, so `robust::rcr` reads the
-    /// clocks only there (LN's and the tests' calls never do).
-    static RCR_ON: Cell<bool> = const { Cell::new(false) };
     static TOKEN: u8 = const { 0 };
-    static RCR: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
 /// A nonzero id of the calling thread (the address of a thread-local).
@@ -297,48 +271,6 @@ pub fn leaf<'a>(sub: Option<&'a SubSteps>, step: Step) -> Option<Leaf<'a>> {
     sub.filter(|s| s.on).map(|s| s.leaf(step))
 }
 
-/// Accumulates one `robust::rcr` call into the calling thread's running sum (wall ns, CPU ns); [`take_rcr`] reads and
-/// resets it. `rcr` runs serially on the thread that calls `signal_totals`, so a thread-local needs no plumbing.
-pub(crate) struct RcrTimer(Option<(Instant, u64)>);
-
-impl RcrTimer {
-    /// Reads the clocks only inside [`rcr_timing`]'s window (the plane's timers on); inert otherwise.
-    pub(crate) fn start() -> Self {
-        RcrTimer(
-            RCR_ON
-                .with(Cell::get)
-                .then(|| (Instant::now(), thread_cpu_ns())),
-        )
-    }
-}
-
-/// Runs `f` with `rcr` timing on or off for the calling thread (restoring the previous state); returns `f`'s value.
-pub(crate) fn rcr_timing<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let prev = RCR_ON.with(|c| c.replace(on));
-    let out = f();
-    RCR_ON.with(|c| c.set(prev));
-    out
-}
-
-impl Drop for RcrTimer {
-    fn drop(&mut self) {
-        let Some((t, c0)) = self.0 else { return };
-        let (w, c) = (
-            t.elapsed().as_nanos() as u64,
-            thread_cpu_ns().saturating_sub(c0),
-        );
-        RCR.with(|r| {
-            let (a, b) = r.get();
-            r.set((a + w, b + c));
-        });
-    }
-}
-
-/// The calling thread's accumulated `(wall ns, cpu ns)` of `rcr` since the last call; resets it.
-pub(crate) fn take_rcr() -> (u64, u64) {
-    RCR.with(|r| r.replace((0, 0)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,17 +287,17 @@ mod tests {
         }
         let sub = SubSteps::with_timers(true);
         {
-            let _span = sub.span(Step::RingSky);
-            let _own = sub.leaf(Step::RingSky);
+            let _span = sub.span(Step::DetectPass1);
+            let _own = sub.leaf(Step::DetectPass1);
             burn();
             std::thread::scope(|s| {
                 s.spawn(|| {
-                    let _other = sub.leaf(Step::RingSky);
+                    let _other = sub.leaf(Step::DetectPass1);
                     burn();
                 });
             });
         }
-        assert!(sub.wall_us(Step::RingSky) > 0);
+        assert!(sub.wall_us(Step::DetectPass1) > 0);
         #[cfg(unix)]
         {
             // The owner's burn (span) plus the other thread's burn (leaf): about twice one burn, never the owner's leaf.
@@ -376,38 +308,30 @@ mod tests {
             };
             // Roughly two burns; P/E cores and scheduling make the ratio wide, so the bound is only "clearly more than
             // the owner's single burn" and "not absurdly more" (the owner's leaf would add a third).
-            let got = sub.cpu_us(Step::RingSky);
+            let got = sub.cpu_us(Step::DetectPass1);
             assert!(
                 got > one * 6 / 5 && got < one * 8,
                 "{got} us vs one burn {one} us"
             );
         }
-        assert_eq!(sub.wall_us(Step::Mesh), 0);
+        assert_eq!(sub.wall_us(Step::Residual), 0);
         assert_eq!(sub.clone(), sub);
     }
 
-    /// Timers off: no span, leaf or add records anything and the rcr timer is inert.
+    /// Timers off: no span, leaf or add records anything.
     #[test]
     fn inert_timers_record_nothing() {
         let sub = SubSteps::with_timers(false);
         {
-            let _s = sub.span(Step::Mesh);
-            let _l = sub.leaf(Step::Mesh);
-            let _c = sub.cpu_span(Step::Mesh);
-            sub.add_wall(Step::Mesh, Duration::from_millis(5));
-            sub.add_cpu_ns(Step::Mesh, 5_000_000);
+            let _s = sub.span(Step::Residual);
+            let _l = sub.leaf(Step::Residual);
+            let _c = sub.cpu_span(Step::Residual);
+            sub.add_wall(Step::Residual, Duration::from_millis(5));
+            sub.add_cpu_ns(Step::Residual, 5_000_000);
             assert!(
-                span(Some(&sub), Step::Mesh).is_none() && leaf(Some(&sub), Step::Mesh).is_none()
+                span(Some(&sub), Step::Residual).is_none() && leaf(Some(&sub), Step::Residual).is_none()
             );
         }
-        assert_eq!((sub.wall_us(Step::Mesh), sub.cpu_us(Step::Mesh)), (0, 0));
-        rcr_timing(false, || {
-            let _t = RcrTimer::start();
-        });
-        assert_eq!(take_rcr(), (0, 0));
-        rcr_timing(true, || {
-            let _t = RcrTimer::start();
-        });
-        assert!(take_rcr().0 > 0 || cfg!(not(unix)));
+        assert_eq!((sub.wall_us(Step::Residual), sub.cpu_us(Step::Residual)), (0, 0));
     }
 }

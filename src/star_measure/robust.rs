@@ -596,7 +596,6 @@ pub struct RcrResult {
 /// `erfinv` on those iterations); every other iteration, and every one that rejects nothing, runs the exact code, so
 /// the result is bit-for-bit the exact one (proof above the helper).
 pub fn rcr(values: &[f64], limit: f64) -> RcrResult {
-    let _timer = super::substeps::RcrTimer::start();
     let table = half_normal_table();
     let n = values.len();
     let mut kept = vec![true; n];

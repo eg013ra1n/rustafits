@@ -39,7 +39,7 @@ use super::frame::FrameAggregates;
 use super::limit::weighted_median;
 use super::photometry::{model_flux_in_fwtm, ApertureNoise};
 use super::plane::{Inputs, SeedOutcome};
-use super::{fwtm_from_alpha, BetaSource, FieldWidth, PixelNoise, SaturationPlane, StarFit, StarFlags};
+use super::{fwtm_from_alpha, PixelNoise, SaturationPlane, StarFit, StarFlags};
 
 /// The Moffat's limit a Gaussian-limit star carries as its β in the production steps (the record's `GAUSS_BETA`): its model
 /// flux is then the Gaussian's.
@@ -59,7 +59,7 @@ pub(crate) struct VoterFigures {
 }
 
 /// The plane's aperture correction `c` as the voter figures' pass measured it (the same call and the same `c` the flux
-/// figure carries): the three numbers of the released measurement ([`super::ReleasedMeasurement`]'s `aperture_*`) and,
+/// figure carries): the three numbers of the released measurement's `aperture_*` and,
 /// for a mosaic's green sites, the reported one.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Aperture {
@@ -185,17 +185,9 @@ pub(crate) fn production_fit(f: &StarFit, theta: f64) -> StarFit {
 pub(crate) fn blank_outcome(fits: Vec<StarFit>, fit_seeds: Vec<usize>, seeds: usize, field_fwhm: f64) -> FitOutcome {
     FitOutcome {
         fits,
-        beta: f64::NAN,
-        beta_source: BetaSource::Fixed,
         seeds,
         refused: RefusalCounts::default(),
-        field_width: FieldWidth { fwhm_px: field_fwhm, from_stars: 0 },
-        diagnostics: Vec::new(),
-        defocused: false,
-        defocus_donuts: 0,
-        trailed: false,
-        trail_share: 0.0,
-        verdict_fit_failed: 0,
+        field_fwhm,
         aperture_correction: None,
         aperture_stars: 0,
         aperture_se: None,

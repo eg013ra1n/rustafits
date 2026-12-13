@@ -111,7 +111,7 @@ pub const MRS_LAYER1_GAIN: f32 = 0.8907;
 /// The plane's one background mesh (Plan A Task 10b, rulings A2 and Q4): the 128-px mesh model over the plane's
 /// PRESENT pixels (finite and, when a mask is given, `mask[i] == true`). It is the large-scale background residual's
 /// model `L` (`N*`, [`background_residual_from`]), the matched filter's background and — with `noise` — the per-cell
-/// clipped σ the detection noise σ_f propagates (its noise map, [`super::seeds`]). [`super::measure_plane_released`] computes it
+/// clipped σ the detection noise σ_f propagates (its noise map, [`super::seeds`]). [`super::measure_plane`] computes it
 /// ONCE per plane and hands it to both; nothing builds a second one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BackgroundMesh {
@@ -227,7 +227,7 @@ pub fn noise_model(
 }
 
 /// [`noise_model`] with `N*` read against the plane's one [`BackgroundMesh`] when the caller already computed it
-/// ([`super::measure_plane_released`], ruling Q4), so the mesh is not built a second time; `None` = built here, as
+/// ([`super::measure_plane`], ruling Q4), so the mesh is not built a second time; `None` = built here, as
 /// [`noise_model`] does. `background_ms` then covers the residual alone (the mesh is the caller's phase).
 ///
 /// On a masked plane the shared mesh leaves the absent pixels out, so `N*` reads the masked mesh (ruling D-1): an
