@@ -611,7 +611,7 @@ mod tests {
             gain_e_per_unit: None,
         };
         let working = to_working_units(&mixed, &cal);
-        rows.extend(prep_rows("mixed", &working, &mixed, mw, mh, None, &cal));
+        rows.extend(prep_rows("calibrated", &working, &mixed, mw, mh, None, &cal));
         rows
     }
 
@@ -635,11 +635,11 @@ mod tests {
                 ("green_phase/background_only", 0xfd949e971e6b48ee),
                 ("green_phase/noise_scalars", 0xacdb9fab320a83fa),
                 ("green_phase/sky_level", 0x87820c119481cce5),
-                ("mixed/background", 0xa49bda788bc5198e),
-                ("mixed/noise_map", 0xa47eec602e7c6f4d),
-                ("mixed/background_only", 0xa49bda788bc5198e),
-                ("mixed/noise_scalars", 0x4301cfeead5d7ff6),
-                ("mixed/sky_level", 0xc58fff020c7f6d8b),
+                ("calibrated/background", 0xa49bda788bc5198e),
+                ("calibrated/noise_map", 0xa47eec602e7c6f4d),
+                ("calibrated/background_only", 0xa49bda788bc5198e),
+                ("calibrated/noise_scalars", 0x4301cfeead5d7ff6),
+                ("calibrated/sky_level", 0xc58fff020c7f6d8b),
             ]),
             _ => None,
         }
@@ -758,8 +758,8 @@ mod tests {
             let mut c = v.clone();
             let released = stats::median_in_place(&mut c);
             assert_eq!(
-                sign_rule(mrs::median_exact(&v)),
-                sign_rule(released),
+                mrs::median_exact(&v).to_bits(),
+                released.to_bits(),
                 "n {n} median"
             );
         }

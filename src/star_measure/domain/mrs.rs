@@ -164,8 +164,9 @@ pub(super) fn residual(data: &[f32], w: usize, h: usize, model: &[f32]) -> Optio
     Some((m as f64, super::N_STAR_FROM_MAD * mad as f64))
 }
 
-/// The finite values `f(idx)` yields over the grid `y = border.., x = border..` step `stride` (the rows in parallel,
+/// The values `f(idx)` yields over the grid `y = border.., x = border..` step `stride` (the rows in parallel,
 /// each row's values in x order, the rows concatenated in y order: the order a serial double loop pushes in).
+/// A NaN is gathered like any value; the caller's `|c| <= thresh` filter drops it (NaN compares false).
 fn gather(
     width: usize,
     height: usize,
