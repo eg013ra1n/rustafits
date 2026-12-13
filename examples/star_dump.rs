@@ -5,10 +5,10 @@
 //!
 //!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE]
 //!
-//! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path); a file's domain is the
-//! probe's, decided by the library (`astroimage::star_measure::raw::read_measurement_frame`): the pixel reader's integer
-//! kind (FITS BITPIX 8 and 16) is a raw frame in its ADU, its float kind (FITS 32, -32 and -64, and every XISF, divided
-//! back by 65535) a calibrated light; a colour file is skipped with a line on stderr. `--max-stars N` is required (no default): the host's star limit, counted in voters.
+//! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path); a file's domain is decided by
+//! the library (`astroimage::star_measure::raw::read_measurement_frame`, DOMAIN RULING r2) on the file's sample format: an
+//! integer format (FITS BITPIX 8, 16 and 32, XISF UInt8, UInt16 and UInt32) is a raw frame in its ADU, a float format (FITS
+//! -32 and -64, XISF Float32 and Float64, divided back by 65535) a calibrated light; a colour file is skipped with a line on stderr. `--max-stars N` is required (no default): the host's star limit, counted in voters.
 //! `OUTDIR/<config>__<safe label>__<plane>.tsv`, `config` defaulting to `cli`, the label with every character that is
 //! not a letter, a digit, `-` or `_` replaced by `_`, the plane `mono` or `cfa-green`.
 //!
