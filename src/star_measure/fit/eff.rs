@@ -8,37 +8,48 @@
 //!
 //! # References
 //!
-//! - Anderson, J. & King, I. R. (2000). "Toward High-Precision Astrometry with WFPC2. I. Deriving an Empirical
-//!   Effective Point-Spread Function", PASP 112, 1360.
-//! - Abramowitz, M. & Stegun, I. A. (1964). *Handbook of Mathematical Functions*, table 25.4 (the 4-point rule).
-//! - Moffat, A. F. J. (1969), A&A 3, 455 (the profile); Trujillo, I. et al. (2001), MNRAS 326, 869 (the Gaussian as
-//!   its limit).
+//! - Anderson, J., & King, I. R. (2000). Toward High-Precision Astrometry with WFPC2. I. Deriving an Accurate
+//!   Point-Spread Function. *Publications of the Astronomical Society of the Pacific*, 112, 1360.
+//!   doi:10.1086/316632
+//! - Abramowitz, M., & Stegun, I. A. (1964). *Handbook of Mathematical Functions with Formulas, Graphs, and Mathematical
+//!   Tables*. National Bureau of Standards, Applied Mathematics Series 55. (Table 25.4, the 4-point rule.)
+//! - Moffat, A. F. J. (1969). A Theoretical Investigation of Focal Stellar Images in the Photographic Emulsion and
+//!   Application to Photographic Photometry. *Astronomy and Astrophysics*, 3, 455. (The profile; no DOI.)
+//! - Trujillo, I., Aguerri, J. A. L., Cepa, J., & Gutiérrez, C. M. (2001). The effects of seeing on Sérsic profiles -
+//!   II. The Moffat PSF. *Monthly Notices of the Royal Astronomical Society*, 328, 977.
+//!   doi:10.1046/j.1365-8711.2001.04937.x (The Gaussian as the Moffat's limit.)
 
 use super::samples::gl;
 
 const LN2: f64 = std::f64::consts::LN_2;
-/// Bisection steps on the half-maximum radius (the bracket shrinks to under 1e-6 px).
+/// Bisection steps on the half-maximum radius. The bracket starts `max(Fx, Fy) + 2` px wide and halves each step: it
+/// ends under 1e-6 px while that is under 4.2 px (the narrow stars), and at about 1e-5 px for a star 40 px wide.
 const BISECT_STEPS: usize = 22;
 
-/// The effective FWHM of a PSF of FWHM `fmaj` and `fmin` along its principal axes, the pixel box aligned with them.
-/// `beta` is the Moffat's β, `None` a Gaussian.
-pub(crate) fn eff_fwhm(fmaj: f64, fmin: f64, beta: Option<f64>) -> f64 {
-    eff_fwhm_at(fmaj, fmin, 0.0, beta)
+/// The effective FWHM of a PSF whose principal axes are aligned with the pixel grid (`theta` 0): `fx` along x, `fy`
+/// along y. `beta` is the Moffat's β, `None` a Gaussian. For tests: a fit's axes are never aligned, and its widths are
+/// not sorted, so the fit's caller reads [`eff_fwhm_at`].
+#[cfg(test)]
+pub(crate) fn eff_fwhm(fx: f64, fy: f64, beta: Option<f64>) -> f64 {
+    eff_fwhm_at(fx, fy, 0.0, beta)
 }
 
-/// As [`eff_fwhm`] with the principal axes rotated by `theta` against the pixel grid: the 1 × 1 px box keeps the grid's
-/// orientation, the half maximum is read along `theta` and `theta + π/2`, and the result is their geometric mean.
-pub(crate) fn eff_fwhm_at(fmaj: f64, fmin: f64, theta: f64, beta: Option<f64>) -> f64 {
-    let a = along(fmaj, fmin, theta, beta, theta);
-    let b = along(fmaj, fmin, theta, beta, theta + std::f64::consts::FRAC_PI_2);
+/// The effective FWHM of the fit's PSF with its parameters as fitted: `fx` and `fy` are `par[4]` and `par[5]`, the
+/// widths along the model's own x and y axes (not sorted by size), and `theta` is `par[6]`, the angle those axes make
+/// with the pixel grid. The 1 × 1 px box keeps the grid's orientation, the half maximum is read along `theta` and
+/// `theta + π/2`, and the result is their geometric mean (the one along `theta` first, so the bits follow the
+/// arguments' order). `beta` is the Moffat's β, `None` a Gaussian.
+pub(crate) fn eff_fwhm_at(fx: f64, fy: f64, theta: f64, beta: Option<f64>) -> f64 {
+    let a = along(fx, fy, theta, beta, theta);
+    let b = along(fx, fy, theta, beta, theta + std::f64::consts::FRAC_PI_2);
     (a * b).sqrt()
 }
 
 /// The profile's full width at half its centre value along the direction `ax` (radians against the grid's x axis).
-fn along(fmaj: f64, fmin: f64, theta: f64, beta: Option<f64>, ax: f64) -> f64 {
+fn along(fx: f64, fy: f64, theta: f64, beta: Option<f64>, ax: f64) -> f64 {
     let kappa = beta.map(|b| 4.0 * ((LN2 / b).exp() - 1.0));
     let (c, s) = (theta.cos(), theta.sin());
-    let (ifx2, ify2) = (1.0 / (fmaj * fmaj), 1.0 / (fmin * fmin));
+    let (ifx2, ify2) = (1.0 / (fx * fx), 1.0 / (fy * fy));
     let rule = gl(4);
     let boxed = |x: f64, y: f64| -> f64 {
         let mut acc = 0.0;
@@ -62,7 +73,7 @@ fn along(fmaj: f64, fmin: f64, theta: f64, beta: Option<f64>, ax: f64) -> f64 {
     };
     let half = 0.5 * boxed(0.0, 0.0);
     let (ex, ey) = (ax.cos(), ax.sin());
-    let (mut lo, mut hi) = (0.0, fmaj.max(fmin) + 2.0);
+    let (mut lo, mut hi) = (0.0, fx.max(fy) + 2.0);
     for _ in 0..BISECT_STEPS {
         let mid = 0.5 * (lo + hi);
         if boxed(mid * ex, mid * ey) > half {

@@ -18,18 +18,20 @@
 //!
 //! # References
 //!
-//! - Marquardt, D. W. (1963). "An Algorithm for Least-Squares Estimation of Nonlinear Parameters", J. Soc. Indust.
-//!   Appl. Math. 11, 431-441.
+//! - Marquardt, D. W. (1963). An Algorithm for Least-Squares Estimation of Nonlinear Parameters. *Journal of the
+//!   Society for Industrial and Applied Mathematics*, 11, 431. doi:10.1137/0111030
 //! - Nielsen, H. B. (1999). "Damping Parameter in Marquardt's Method", IMM-REP-1999-05, Technical University of
-//!   Denmark (the update of the damping from the gain ratio); Madsen, K., Nielsen, H. B. & Tingleff, O. (2004).
-//!   *Methods for Non-Linear Least Squares Problems*, 2nd ed., IMM, DTU, section 3.2.
-//! - Kanzow, C., Yamashita, N. & Fukushima, M. (2004). "Levenberg-Marquardt methods with strong local convergence
-//!   properties for solving nonlinear equations with convex constraints", J. Comput. Appl. Math. 172, 375-397 (the
-//!   projected step on the bounds).
-//! - Moffat, A. F. J. (1969). "A Theoretical Investigation of Focal Stellar Images in the Photographic Emulsion and
-//!   Application to Photographic Photometry", A&A 3, 455.
-//! - Trujillo, I. et al. (2001). "Fitting and Parametrizing Galaxy and Stellar Profiles", MNRAS 326, 869 (the Gaussian
-//!   is the Moffat's β → ∞ limit).
+//!   Denmark (the update of the damping from the gain ratio; not in spec §13); Madsen, K., Nielsen, H. B., &
+//!   Tingleff, O. (2004). *Methods for Non-Linear Least Squares Problems* (2nd ed.). Informatics and Mathematical
+//!   Modelling, Technical University of Denmark. (§3.2; not checked.)
+//! - Kanzow, C., Yamashita, N., & Fukushima, M. (2004). Levenberg–Marquardt methods with strong local convergence
+//!   properties for solving nonlinear equations with convex constraints. *Journal of Computational and Applied
+//!   Mathematics*, 172, 375. (The projected step on the bounds; not checked on Crossref.)
+//! - Moffat, A. F. J. (1969). A Theoretical Investigation of Focal Stellar Images in the Photographic Emulsion and
+//!   Application to Photographic Photometry. *Astronomy and Astrophysics*, 3, 455. (No DOI.)
+//! - Trujillo, I., Aguerri, J. A. L., Cepa, J., & Gutiérrez, C. M. (2001). The effects of seeing on Sérsic profiles -
+//!   II. The Moffat PSF. *Monthly Notices of the Royal Astronomical Society*, 328, 977.
+//!   doi:10.1046/j.1365-8711.2001.04937.x (The Gaussian is the Moffat's β → ∞ limit.)
 
 use super::samples::Samples;
 
@@ -574,10 +576,12 @@ mod tests {
 
     #[test]
     fn a_fit_pinned_at_the_beta_bound_converges() {
+        // a Gaussian star asks for ln beta beyond its upper bound; the solve starts on the bound, where the active set
+        // holds beta for the step (its gradient points out of the box) and the other seven parameters descend alone
         let mut truth = moffat_truth();
         let s = star(Kind::Gauss, &truth, 3.0);
         let (lo, hi) = bounds();
-        truth[7] = 3.0f64.ln();
+        truth[7] = hi[7];
         let mut p = truth;
         p[4] = 3.0;
         p[5] = 3.0;
@@ -586,6 +590,16 @@ mod tests {
         let r = lm(&mut p, &lo, &hi, &s, Kind::MoffatFree);
         assert!(r.converged, "{r:?}");
         assert_eq!(p[7], hi[7], "a Gaussian star pins ln beta at ln 10");
+        // the best the pinned model can do: the Moffat of beta 10, solved tightly from the same start; without the
+        // active set the step is computed for a beta that cannot move and the solve stops short of it (chi2 3 x higher)
+        let mut q = truth;
+        q[4] = 3.0;
+        q[5] = 3.0;
+        q[6] = 0.0;
+        q[1] = 800.0;
+        let best = lm_with(&mut q, &lo, &hi, &s, Kind::MoffatFixed(10.0), Conv::Tight);
+        assert!(best.converged, "{best:?}");
+        assert!(r.chi2 <= 1.01 * best.chi2, "pinned fit {} vs the beta-10 optimum {}", r.chi2, best.chi2);
     }
 
     #[test]
@@ -694,5 +708,20 @@ mod tests {
         let r = lm(&mut p, &lo, &hi, &s, Kind::MoffatFree);
         assert_eq!(r.exit, Some(BoundExit::WidthHigh), "{r:?}");
         assert!(!r.converged);
+    }
+
+    #[test]
+    fn the_bound_exit_waits_for_three_accepted_steps_on_the_bound() {
+        // the same star, started on the width's bound: every outer iteration ends in one accepted step, each of them at
+        // the bound, so the exit comes at the third and not the first or second
+        let truth = [100.0, 1000.0, 0.0, 0.0, 14.0, 14.0, 0.0, 3.0f64.ln()];
+        let s = star(Kind::MoffatFree, &truth, 3.0);
+        let (lo, hi) = bounds();
+        let mut p = [95.0, 700.0, 0.0, 0.0, hi[4], hi[5], 0.0, 4.0f64.ln()];
+        let r = lm(&mut p, &lo, &hi, &s, Kind::MoffatFree);
+        assert_eq!(r.exit, Some(BoundExit::WidthHigh), "{r:?}");
+        assert_eq!(r.iters, 3, "{r:?}");
+        assert!(!r.converged);
+        assert_eq!((p[4], p[5]), (hi[4], hi[5]));
     }
 }

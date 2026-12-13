@@ -11,12 +11,15 @@
 //!
 //! # References
 //!
-//! - Abramowitz, M. & Stegun, I. A. (1964). *Handbook of Mathematical Functions*, National Bureau of Standards, table
-//!   25.4 (the Gauss-Legendre abscissas and weights). The nodes and weights below are those mathematical constants
-//!   mapped from `[-1, 1]` to one pixel `[-1/2, 1/2]`; the tests check them by the rule's exactness, not by a listing.
-//! - Anderson, J. & King, I. R. (2000). "Toward High-Precision Astrometry with WFPC2. I. Deriving an Empirical
-//!   Effective Point-Spread Function", PASP 112, 1360.
-//! - Lauer, T. R. (1999). "Combining Undersampled Dithered Images", PASP 111, 227.
+//! - Abramowitz, M., & Stegun, I. A. (1964). *Handbook of Mathematical Functions with Formulas, Graphs, and Mathematical
+//!   Tables*. National Bureau of Standards, Applied Mathematics Series 55. (Table 25.4: the Gauss-Legendre abscissas
+//!   and weights. The nodes and weights below are those mathematical constants mapped from `[-1, 1]` to one pixel
+//!   `[-1/2, 1/2]`; the tests check them by the rule's exactness, not by a listing.)
+//! - Anderson, J., & King, I. R. (2000). Toward High-Precision Astrometry with WFPC2. I. Deriving an Accurate
+//!   Point-Spread Function. *Publications of the Astronomical Society of the Pacific*, 112, 1360.
+//!   doi:10.1086/316632
+//! - Lauer, T. R. (1999). The Photometry of Undersampled Point-Spread Functions. *Publications of the Astronomical
+//!   Society of the Pacific*, 111, 1434. doi:10.1086/316460
 
 /// A sampling scale (px) under this takes order 4.
 pub(crate) const ORDER4_BELOW: f64 = 1.8;
@@ -110,8 +113,9 @@ impl Samples {
     }
 
     /// The loose stages' samples: a Gauss-Legendre rule of [`order_for`]`(fwhm0)` for a pixel whose centre is within
-    /// [`INTEG_RADIUS`] × `fwhm0` of `centre` (the star's start, in the offsets of `pos`), one point sample for the
-    /// others. Every pixel starts at weight 1.
+    /// [`INTEG_RADIUS`] × `fwhm0` of `centre`, one point sample for the others. `centre` is the seed's sub-pixel offset
+    /// in the offsets of `pos`, the same in every pass (the grown and the Gaussian-limit passes too), never the warm
+    /// fit's centre: a pixel's rule must not change because the fit moved. Every pixel starts at weight 1.
     pub(crate) fn loose(pos: &[(i32, i32)], d: &[f64], centre: (f64, f64), fwhm0: f64) -> Samples {
         let mut s = Samples::new(pos, d);
         let order = order_for(fwhm0);
