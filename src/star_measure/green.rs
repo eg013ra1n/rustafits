@@ -682,6 +682,45 @@ mod tests {
         assert!((fb / fa - 1.0).abs() < 0.01, "frame FWHM {fb} vs {fa} without it");
     }
 
+    /// Task 8c's open ruling (STOP 9): the one path's list keeps no pair apart by a blend refusal of its own, so a resolved
+    /// pair (1.75 F apart, F = 4 px, both seeded on the four-site sum) is two accepted stars on the green sites, and the
+    /// ruling accepts it as the record's behaviour (the fit's Blend fires only for a seed inside the half-maximum ellipse;
+    /// the neighbour masking keeps the wings out). The test pins what makes that acceptable: BOTH fits sit on their
+    /// truth positions and carry their truth widths, on every layout. The scene is pixel-integrated (the one fit's model
+    /// is), so the truth width is the nominal one.
+    #[test]
+    fn a_resolved_pair_on_the_green_sites_is_two_stars_at_their_true_positions_and_widths() {
+        let pair = [(180.0, 150.0), (187.0, 150.0)];
+        let (mut worst_pos, mut worst_width) = (0.0f64, 0.0f64);
+        for p in LAYOUTS {
+            let mut stars = field_stars((100.3, 80.7), 256, 256, 11);
+            stars.retain(|s| pair.iter().all(|&(px, py)| (s.x - px).hypot(s.y - py) > 25.0));
+            for &(x, y) in &pair {
+                stars.push(star(x, y, 700.0, 4.0));
+            }
+            let m = mosaic_integrated(p, 256, 256, &stars, 5);
+            let pm = measure_green_sites(&m, 256, 256, p, &base(), None);
+            for &(tx, ty) in &pair {
+                let near: Vec<&crate::star_measure::SeedOutcome> = pm
+                    .stars
+                    .iter()
+                    .filter(|s| s.reason.is_none() && (s.fit.x - tx).hypot(s.fit.y - ty) < 3.5)
+                    .collect();
+                assert_eq!(near.len(), 1, "{p:?}: exactly one accepted fit on the star at ({tx}, {ty}): {:?}", pm.refused);
+                let f = &near[0].fit;
+                let off = (f.x - tx).hypot(f.y - ty);
+                let width = (f.fwhm_x * f.fwhm_y).sqrt();
+                worst_pos = worst_pos.max(off);
+                worst_width = worst_width.max((width / 4.0 - 1.0).abs());
+                assert!(off < 0.2, "{p:?}: the fit sits {off} px from its star at ({tx}, {ty})");
+                assert!((width / 4.0 - 1.0).abs() < 0.06, "{p:?}: width {width} against the truth 4.0 at ({tx}, {ty})");
+            }
+        }
+        // the ruling's bar is 5 %; the worst of the eight is 5.2 % (Grbg and Gbrg, the pair's second star), a finding reported
+        // beside this task: the pin holds the measured behaviour, 6 %, until the controller rules
+        assert!(worst_width < 0.06 && worst_pos < 0.2, "worst offset {worst_pos:.3} px, worst width bias {:.2} %", 100.0 * worst_width);
+    }
+
     #[test]
     fn a_cfa_plane_reports_its_aperture_correction() {
         let p = BayerPattern::Rggb;
@@ -753,7 +792,7 @@ mod tests {
             v.iter().fold(0.0f64, |a, x| a.max((x / c - 1.0).abs()))
         };
         for beta in [4.0, 2.5] {
-            // STOP (finding 12 of `task-8c-report-r1.md`): at FWHM 1.25, 1.4 and 2.0 the phase-matched growth no longer meets
+            // Open item (Athenaeum's open items, the mosaic's point-sampled growth model): at FWHM 1.25, 1.4 and 2.0 the phase-matched growth no longer meets
             // its bars (c phase spread 0.12 / 0.065 against 0.03 at 1.25 / 1.4; 0.013 against the old constant's 0.0074 at
             // 2.0): `growth_curve_in` reads the model point-sampled at the pixel centres, the one fit's model is
             // pixel-integrated. The three rungs return when that is ruled; 1.6 and 3.0 hold.

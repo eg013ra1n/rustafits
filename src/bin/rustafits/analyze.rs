@@ -16,7 +16,7 @@ use crate::batch::{self, file_name};
 use crate::convert::DEFAULT_MAX_JOBS_ANALYSIS;
 use crate::measure::{
     budget_parser, measure_file, report_file_error, threshold_parser, warn_ignored, Measured, MEASURE_CAP_WHY,
-    NO_DEBAYER_WHY,
+    NO_DEBAYER_WHY, PSF_MODEL_WHY,
 };
 use crate::report::{json_num, json_str, print_csv, print_table};
 
@@ -127,13 +127,13 @@ pub fn run(args: AnalyzeArgs) -> Result<bool> {
         eprintln!("warning: --sigma is --detection-threshold since 1.8.0: another detector, default 6.0");
     }
     if args.measure_cap.is_some() {
-        warn_ignored("--measure-cap", MEASURE_CAP_WHY);
+        warn_ignored("--measure-cap", "1.8.0", MEASURE_CAP_WHY);
     }
     if args.no_debayer {
-        warn_ignored("--no-debayer", NO_DEBAYER_WHY);
+        warn_ignored("--no-debayer", "1.8.0", NO_DEBAYER_WHY);
     }
     if args.psf_model.is_some() {
-        eprintln!("warning: --psf-model has no effect since 2.0.0: the star profile is the fitted Moffat, its beta free");
+        warn_ignored("--psf-model", "2.0.0", PSF_MODEL_WHY);
     }
 
     let inputs = batch::collect_inputs(&args.paths, args.recursive)?;
@@ -325,7 +325,7 @@ fn full_precision(rows: &[Row], ctx: &Context) -> (Vec<&'static str>, Vec<Vec<St
                 m.frame_w.to_string(),
                 m.frame_h.to_string(),
                 s.stars_detected.to_string(),
-                m.pm.accepted().count().to_string(),
+                m.accepted.to_string(),
                 opt(s.median_fwhm),
                 opt(s.median_hfr),
                 opt(s.median_eccentricity),
@@ -366,7 +366,7 @@ fn print_json(rows: &[Row], ctx: &Context) {
             m.frame_w,
             m.frame_h,
             s.stars_detected,
-            m.pm.accepted().count(),
+            m.accepted,
             opt(s.median_fwhm),
             opt(s.median_hfr),
             opt(s.median_eccentricity),

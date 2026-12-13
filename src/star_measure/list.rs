@@ -8,12 +8,16 @@
 //! measurement's own noise, gain and saturation level. Every fit then goes through the post-fit steps the measure path
 //! runs on its voters ([`fit::correct_at_ring`]): the ring sky (the detected seeds, except a list star's own detection,
 //! keep their `3F` discs out), the aperture SNR and the half-flux radius, with no aperture correction measured
-//! ([`FluxCorrection::Given`] of 1, so no growth curve runs). A list star keeps production's classes (Ruling L): the
-//! blend refusal (a fit with another seed of the plane inside its half-maximum contour is two stars), the near-clip
-//! class from the MEASURED plane's clip floor ([`PlaneMeasurement::clip_floor`]), never one re-derived from the list's
-//! seeds (a list holds few or no clipped stars, so its own evidence would miss a floor the plane shows), and the
-//! aperture noise of the measurement (`rho`, `shot_spread`). The sums are [`photometry::aperture_sums`], on the same
-//! working plane.
+//! ([`FluxCorrection::Given`] of 1, so no growth curve runs). A list star keeps production's classes (Ruling L, as the
+//! released list had them): the saturation verdict's three clauses on the star (the fitted amplitude beyond the plane's
+//! range, a plateau at the clip, and the near-clip class from the MEASURED plane's clip floor
+//! ([`PlaneMeasurement::clip_floor`]), never one re-derived from the list's seeds: a list holds few or no clipped stars,
+//! so its own evidence would miss a floor the plane shows), the blend refusal (a fit with another seed of the plane
+//! inside its half-maximum contour is two stars), the duplicate drop (two positions on one star keep the brighter fit
+//! once, the other is refused `Duplicate`) and the aperture noise of the measurement (`rho`, `shot_spread`). A frame the
+//! measurement could not measure (under [`crate::star_measure::MIN_VOTERS`] voters) has no frame width to guard the
+//! blend refusal with: it measures no list ([`ListRefusal::NotMeasured`]). The sums are [`photometry::aperture_sums`], on
+//! the same working plane.
 //!
 //! # References
 //!
@@ -27,10 +31,9 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
-use crate::analysis::fitting::PixelSample;
 use crate::geometry::kdtree::KdTree2;
 use crate::star_measure::analysis_mode::{
-    ListAperture, ListFit, ListMeasurement, ListPlacement, ListRequest, ListTimings,
+    ListAperture, ListFit, ListMeasurement, ListPlacement, ListRefusal, ListRequest, ListTimings,
 };
 use crate::star_measure::fit::one::fit_one;
 use crate::star_measure::fit::window::{window_of, RingScratch, SeedGrid, WindowStatus};
@@ -39,38 +42,44 @@ use crate::star_measure::figures::{blank_outcome, production_fit};
 use crate::star_measure::photometry::SaturationPlane;
 use crate::star_measure::{
     domain, install_in_span, mask_mismatch, photometry, saturation_plane, ApertureNoise, Domain, FluxCorrection,
-    Outcome, PlaneMeasurement, RefusalCounts, RefusalReason, Seed, StarFit, StarFlags,
+    FitParams, Outcome, PlaneMeasurement, RefusalCounts, RefusalReason, Seed, StarFit, StarFlags,
 };
 
-/// The near-clip class (class B of the saturation verdict, Task 10c) of a list star: no plateau at its seed and the 3 x 3
-/// maximum about its rounded centre at or above the plane's clip floor. The region is the 3 x 3 the two clauses read, in
-/// stamp coordinates about the rounded centre, as the verdict pass gathers it; `false` on a plane with no floor.
-fn near_clip(working: &[f32], mask: Option<&[bool]>, w: usize, h: usize, seed: &Seed, plane: &SaturationPlane) -> bool {
-    let Some(floor) = plane.clip_floor else {
-        return false;
-    };
-    let (cx, cy) = (seed.x.round() as i64, seed.y.round() as i64);
-    let mut region: Vec<PixelSample> = Vec::with_capacity(9);
-    for dy in -1i64..=1 {
-        for dx in -1i64..=1 {
-            let (x, y) = (cx + dx, cy + dy);
-            if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-                continue;
-            }
-            let i = y as usize * w + x as usize;
-            if working[i].is_finite() && mask.map_or(true, |m| m[i]) {
-                region.push(PixelSample { x: dx as f64, y: dy as f64, value: f64::from(working[i]) });
+/// The frame width the list's blend guard and own-detection radius read: the measurement's frame FWHM, `None` when the
+/// frame is not measured (under [`crate::star_measure::MIN_VOTERS`] voters) or has no usable width.
+fn frame_width(pm: &PlaneMeasurement) -> Option<f64> {
+    pm.frame.fwhm_px.filter(|f| pm.frame.measured() && f.is_finite() && *f > 0.0)
+}
+
+/// Drop every fit that has a brighter accepted fit within ±1 px (the released list's duplicate drop, as at bb03e28):
+/// the fits in order of amplitude, the first of equal amplitudes first, each kept unless a kept one is within ±1 px in
+/// both axes. Two positions of a catalogue's map on one measured star take the same fit, and one of them is kept.
+fn dedupe(mut fits: Vec<(usize, StarFit)>) -> Vec<(usize, StarFit)> {
+    fits.sort_by(|a, b| b.1.amplitude.total_cmp(&a.1.amplitude));
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<(f64, f64)>> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(fits.len());
+    for (seed, f) in fits {
+        let (gx, gy) = (f.x.floor() as i64, f.y.floor() as i64);
+        let mut clash = false;
+        'scan: for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(list) = grid.get(&(gx + dx, gy + dy)) {
+                    for &(x, y) in list {
+                        if (x - f.x).abs() <= 1.0 && (y - f.y).abs() <= 1.0 {
+                            clash = true;
+                            break 'scan;
+                        }
+                    }
+                }
             }
         }
+        if clash {
+            continue;
+        }
+        grid.entry((gx, gy)).or_default().push((f.x, f.y));
+        out.push((seed, f));
     }
-    let (sx, sy) = (seed.x - cx as f64, seed.y - cy as f64);
-    let (px0, py0) = ((sx + 0.5).floor(), (sy + 0.5).floor());
-    let top3x3 = region
-        .iter()
-        .filter(|s| (s.x - px0).abs() <= 1.0 && (s.y - py0).abs() <= 1.0)
-        .map(|s| s.value)
-        .fold(f64::NEG_INFINITY, f64::max);
-    photometry::plateau_test(&region, sx, sy, plane).is_none() && top3x3 >= floor
+    out
 }
 
 /// The plane a list is fitted on, as the measurement read it: the pixels, the domain and the mask of the pixels that
@@ -214,6 +223,8 @@ pub(crate) struct PassContext<'a> {
     pm: &'a PlaneMeasurement,
     detected: &'a [Seed],
     tol: f64,
+    /// The frame's FWHM: the blend guard's, the own-detection radius's and the ring width.
+    field_fwhm: f64,
     working: Cow<'a, [f32]>,
     saturation: SaturationPlane,
     tree: KdTree2,
@@ -224,7 +235,7 @@ pub(crate) struct PassContext<'a> {
 
 impl<'a> PassContext<'a> {
     /// `None` (always with a `warn!` or `debug!` that says why) when nothing can be measured: an empty plane, no usable
-    /// tolerance, a plane or mask that does not match its geometry. `pre` is [`Prebuilt::new`]'s (built here, on this
+    /// tolerance, a plane or mask that does not match its geometry, a frame that is not measured. `pre` is [`Prebuilt::new`]'s (built here, on this
     /// thread's pool, when the caller did not).
     pub(crate) fn new(
         input: &'a ListPlane<'a>,
@@ -262,6 +273,10 @@ impl<'a> PassContext<'a> {
         if mask_mismatch(input.mask, w, h) {
             return None;
         }
+        let Some(field_fwhm) = frame_width(pm) else {
+            tracing::debug!(voters = pm.frame.voters, "list: the frame is not measured; nothing measured");
+            return None;
+        };
         let Prebuilt {
             working,
             saturation,
@@ -277,6 +292,7 @@ impl<'a> PassContext<'a> {
             pm,
             detected,
             tol,
+            field_fwhm,
             working,
             saturation,
             tree,
@@ -366,8 +382,8 @@ impl<'a> PassContext<'a> {
 
         // The ring sky reads every detected seed except a list star's own detection (the nearest one within
         // max(tolerance, 1 F_frame), R2), then the list; the window of an unmatched position masks the same seeds.
-        let frame_fwhm = pm.frame.fwhm_px.filter(|f| f.is_finite() && *f > 0.0);
-        let own_radius = frame_fwhm.map_or(tol, |f| tol.max(f));
+        let frame_fwhm = self.field_fwhm;
+        let own_radius = tol.max(frame_fwhm);
         let own = own_detections(self.detected, &self.tree, &seeds, own_radius);
         let mut neighbour_seeds: Vec<Seed> = self
             .detected
@@ -422,22 +438,37 @@ impl<'a> PassContext<'a> {
             (0..seeds.len()).into_par_iter().map_init(RingScratch::default, |sc, k| start(sc, k)).collect()
         });
         let mut refused = RefusalCounts::default();
+        // The saturation verdict, the released list's (Ruling L): its three clauses read each fitted star's own pixels at
+        // the frame's width, on the plane's saturation inputs with the MEASURED plane's clip floor: the fitted amplitude
+        // beyond the plane's range, a plateau within the band of the clip, the near-clip class. A star it flags is
+        // saturated though no list star need be clipped; a core that is mostly saturated (no verdict fit possible) is
+        // refused, as the released list refused it.
+        let fitted: Vec<usize> = started.iter().enumerate().filter(|(_, r)| r.is_ok()).map(|(k, _)| k).collect();
+        let fitted_seeds: Vec<Seed> = fitted.iter().map(|&k| seeds[k]).collect();
+        let (_, passes) =
+            fit::verdict_pass(working, w, h, &fitted_seeds, &FitParams::default(), mask, Some(frame_fwhm), &saturation, self.pool);
+        let mut verdict_of: Vec<Option<Result<crate::star_measure::SaturationVerdict, RefusalReason>>> = vec![None; seeds.len()];
+        for (&k, p) in fitted.iter().zip(&passes) {
+            verdict_of[k] = p.verdict;
+        }
         let mut accepted: Vec<(usize, StarFit)> = Vec::new();
         for (k, r) in started.into_iter().enumerate() {
             match r {
-                Ok(mut f) => {
-                    // The near-clip class: a star on the plane's clip floor is saturated, though no list star is clipped.
-                    if near_clip(working, mask, w, h, &seeds[k], &saturation) {
-                        f.flags |= StarFlags::SATURATED;
+                Ok(mut f) => match verdict_of[k] {
+                    Some(Err(reason)) => refused.add(reason),
+                    verdict => {
+                        if verdict.is_some_and(|v| v.is_ok_and(|v| v.saturated)) {
+                            f.flags |= StarFlags::SATURATED;
+                        }
+                        accepted.push((k, f));
                     }
-                    accepted.push((k, f));
-                }
+                },
                 Err(reason) => refused.add(reason),
             }
         }
         // The blend refusal: a fit with another seed of the plane inside its half-maximum contour is two stars. The
         // detected seeds count (but a list star's own detection), and so do the other list stars.
-        let field_fwhm = frame_fwhm.unwrap_or(f64::NAN);
+        let field_fwhm = frame_fwhm;
         let mut outcomes: Vec<Outcome> = vec![Outcome::Refused(RefusalReason::Unfitted); seeds.len()];
         let blend_refused = fit::refuse_blends(
             &mut accepted,
@@ -458,6 +489,13 @@ impl<'a> PassContext<'a> {
         for _ in &blend_refused {
             refused.add(RefusalReason::Blend);
         }
+        // The duplicate drop, after the blend refusal as released: two positions on one star keep one fit.
+        let before = accepted.len();
+        accepted = dedupe(accepted);
+        for _ in accepted.len()..before {
+            refused.add(RefusalReason::Duplicate);
+        }
+        accepted.sort_by_key(|(k, _)| *k);
         let (fit_seeds, starts): (Vec<usize>, Vec<StarFit>) = accepted.into_iter().unzip();
         let mut outcome = blank_outcome(starts, fit_seeds, seeds.len(), field_fwhm);
         outcome.refused = refused;
@@ -467,7 +505,7 @@ impl<'a> PassContext<'a> {
             // pass still do; the caller reads the SNR).
             flux: FluxCorrection::Given(1.0),
             saturation: Some(&saturation),
-            ring_fwhm: frame_fwhm,
+            ring_fwhm: Some(frame_fwhm),
             gain: Some(pm.gain),
             noise: ApertureNoise {
                 rho: pm.rho,
@@ -578,6 +616,11 @@ where
     if req.fit_positions.is_empty() {
         tracing::debug!("list: no position asked; nothing measured");
         return None;
+    }
+    if frame_width(pm).is_none() {
+        // no frame width: the blend guard would be NaN and switch the refusal off, so no list is measured at all
+        tracing::debug!(voters = pm.frame.voters, "list: the frame is not measured; no list measured");
+        return Some(ListMeasurement::refused_layout(ListRefusal::NotMeasured));
     }
     let ctx = PassContext::new(input, pm, detected, req.max_centre_offset_px, pool, pre)?;
     let clip_level = ctx.clip_level();

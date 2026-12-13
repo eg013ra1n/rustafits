@@ -263,29 +263,36 @@ pub struct PhaseTimings {
 /// star at FWHM 1.25 px); a star whose model's green share is outside 0.35 to 0.65 is refused.
 pub const CFA_APERTURE_VERSION: u32 = 2;
 
-/// What [`fit_stars_at`] fits with besides the plane, the seeds and β (Task 6a; Tasks 9-11 add fields, so a caller
-/// writes `..Default::default()`, ruling F14). `'a` is the borrowed [`Self::footprint`]'s (F-5 round 4).
+/// What [`fit_stars_at`] and [`correct_at_ring`] fit with besides the plane and the seeds (Task 6a; Tasks 9-11 add
+/// fields, so a caller writes `..Default::default()`, ruling F14). The plane is native in [`Self::domain`]; `full_scale`
+/// is native too and the gain is in working units: the pair converts the plane and `full_scale` in one place, so the
+/// same options read one unit system in both calls. `'a` is the borrowed [`Self::footprint`]'s (F-5 round 4).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FitStarsOptions<'a> {
     /// What the plane handed to [`fit_stars_at`] is (its native units and its stated gain): the call prepares the plane as
     /// [`measure_plane`] does, so the noise, the sky, the saturation level and the gain are the ones the measure path
     /// would have read on it.
     pub domain: Domain,
+    /// The plane is one of a debayered colour image's: the saturation test reads a plateau, as
+    /// [`MeasureOptions::colour`] does.
+    pub colour: bool,
+    /// The scale estimator the plane's sky statistic uses, as [`MeasureOptions::scale_estimator`].
+    pub scale_estimator: crate::stats::ScaleEstimator,
     /// The level from which a pixel is saturated, in the working units: `None` = [`measure_plane`]'s own rule (the plane's
     /// maximum when at least two pixels sit at it, else none). A caller that already has the measurement's level
     /// (a refit on a plane this module measured) passes it.
     pub sat_level: Option<f64>,
-    pub fit: FitParams,
     /// `mask[i] == false` makes pixel `i` absent, like a non-finite one, in the fit's region and aperture (Plan C's
     /// CFA green sites); `None` = every pixel present.
     pub mask: Option<Vec<bool>>,
     /// Where the fits' aperture correction comes from (F-5, Task 10): measured on the plane being fitted (the
     /// default, so LN's two sides each get their own), or the caller's.
     pub flux_correction: FluxCorrection,
-    /// The fitted plane's full scale in its own units (F-5 round 4): the aperture correction's clip screen caps the
-    /// plane max at it, `range = min(plane max, full_scale) − sky median` (F-3's amplitude clause); `None` = uncapped,
-    /// `range = plane max − sky median`. LN passes its native planes' `1.0`; the measure path keeps its own
-    /// [`SaturationPlane`] and never reads this.
+    /// The fitted plane's full scale in its NATIVE units, those of [`Self::domain`] (F-5 round 4): the aperture
+    /// correction's clip screen caps the plane max at it, `range = min(plane max, full_scale) − sky median` (F-3's
+    /// amplitude clause), both read in working units after one conversion (`full_scale × ` the domain's scale); `None` =
+    /// the plane's own [`SaturationPlane`] decides. LN passes its native [0, 1] planes' `1.0` with
+    /// `Domain::Calibrated`; the measure path keeps its own saturation plane and never reads this.
     pub full_scale: Option<f64>,
     /// The aperture correction's footprint (F-5 round 4): a star qualifies only when every pixel centre within `12F` of
     /// it has `footprint[i] == true` — LN passes its `allowed` region (the eroded coverage or overlap), outside which
@@ -298,31 +305,13 @@ pub struct FitStarsOptions<'a> {
     /// geometry hands both sides `max(F_R, F_T)`); `None` = the plane's own frame FWHM. Never read by a fit.
     pub ring_fwhm: Option<f64>,
     /// The plane's gain in e- per ADU of the working-unit plane ([`Domain::gain_e_per_working_adu`]): the fit's shot
-    /// term and the SNR's. [`fit_stars_at`] reads the frame's gain as [`measure_plane`] does (`gain::frame_gain`)
-    /// unless the caller already has it (a gain the Measure stage stated, say); the released refits keep `None` = no shot
-    /// term in the SNR.
+    /// term and the SNR's. Both [`fit_stars_at`] and [`correct_at_ring`] read the frame's gain as [`measure_plane`] does
+    /// (`gain::frame_gain`) unless the caller already has it (a gain the Measure stage stated, say): there is no call
+    /// without a gain, and the pair reads the same one.
     pub gain_e_per_working_adu: Option<f64>,
     /// The plane's pixel-noise correlation and shot spreading the SNR's aperture noise reads (F-6, Task 11); the
     /// default is white (`kappa` 1, no spreading), which is what LN's and every refit's SNR is.
     pub aperture_noise: ApertureNoise,
-}
-
-impl FitStarsOptions<'_> {
-    /// The aperture correction's inputs these options carry (the measure path's saturation plane is never one).
-    fn correction(&self) -> fit::Correction<'_> {
-        fit::Correction {
-            flux: self.flux_correction,
-            saturation: None,
-            full_scale: self.full_scale,
-            footprint: self.footprint,
-            ring_fwhm: self.ring_fwhm,
-            gain: self.gain_e_per_working_adu,
-            noise: self.aperture_noise,
-            neighbours: None,
-            split: None,
-            report_aperture: false,
-        }
-    }
 }
 
 /// The aperture correction `c` a fit call multiplies every accepted fit's model flux by (F-5, Task 10, ruling
@@ -339,8 +328,7 @@ pub enum FluxCorrection {
 }
 
 /// Whether `mask` is a mask of some other plane (its length is not `w·h`), with one `warn!` when it is: the module's
-/// entry points ([`measure_plane`], [`fit_stars_at`],
-/// `fit_stars_with_model`, [`correct_at_ring`]) measure nothing then, instead of indexing past the mask's end (Plan A
+/// entry points ([`measure_plane`], [`fit_stars_at`], [`correct_at_ring`]) measure nothing then, instead of indexing past the mask's end (Plan A
 /// 6a review minor 2; `prepare_plane` through the shared `prepare_working`). `None` never mismatches.
 fn mask_mismatch(mask: Option<&[bool]>, w: usize, h: usize) -> bool {
     match mask {
@@ -415,7 +403,8 @@ fn saturation_plane(
 /// runs on its voters ([`correct_at_ring`]: ring sky, aperture SNR, aperture correction, half-flux radius). The
 /// plane is native, in `opts.domain`, and is prepared as [`measure_plane`] prepares one: its background mesh, noise
 /// model, sky, saturation level (`opts.sat_level` when the caller has it) and gain (`opts.gain_e_per_working_adu` when
-/// the caller has it). The fits are in working units. Seeds in the order the caller gives; a seed earlier in the list
+/// the caller has it, else the frame's own). The fits are in working units; `opts.full_scale`, a native figure, is
+/// converted with the plane (the same options give [`correct_at_ring`] the same figures). Seeds in the order the caller gives; a seed earlier in the list
 /// is a brighter neighbour of a later one (its pixels are left out of the window's rings). `opts.mask` makes pixels
 /// absent; `opts.flux_correction`, `full_scale`, `footprint`, `ring_fwhm` and `aperture_noise` are the aperture
 /// correction's inputs (`full_scale`, when given, replaces the plane's own saturation plane in `c`'s clip screen).
@@ -431,12 +420,15 @@ pub fn fit_stars_at(
     plane::fit_at(plane, w, h, seeds, opts, pool)
 }
 
-/// Every fit of `outcome` — a [`fit_stars_at`] / `fit_stars_with_model` result on `plane` with `seeds` and `opts` —
+/// Every fit of `outcome` — a [`fit_stars_at`] result on the same native `plane` with `seeds` and `opts` —
 /// re-reads its ring sky B_i, σ_i at the ring width `ring_fwhm`, and the plane's aperture correction is measured again
 /// from them, as the call would have measured them with `opts.ring_fwhm = Some(ring_fwhm)` (Task 10b, ruling B3: LN's
 /// pair-common geometry knows `max(F_R, F_T)` only once both sides are fitted, and fits nothing twice). Every fit's
 /// `signal` becomes its model flux in its FWTM times the new `c`; `aperture_correction`, `aperture_stars` and
-/// `ring_sky_missing` are the new ones; no centre, width, β or flag moves.
+/// `ring_sky_missing` are the new ones; no centre, width, β or flag moves. `plane` is native in `opts.domain` and is
+/// converted, with `opts.full_scale` and the gain, exactly as [`fit_stars_at`] converts them: the gain is the caller's or
+/// the frame's own, never "none", and a call without `full_scale` reads the plane's own saturation plane as the fit
+/// call did (the plane's statistics are read again unless the options state both a `full_scale` and a gain).
 pub fn correct_at_ring(
     plane: &[f32],
     w: usize,
@@ -447,23 +439,7 @@ pub fn correct_at_ring(
     opts: &FitStarsOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
-    if mask_mismatch(opts.mask.as_deref(), w, h) {
-        return;
-    }
-    let correction = fit::Correction {
-        ring_fwhm: Some(ring_fwhm),
-        ..opts.correction()
-    };
-    fit::correct_at_ring(
-        plane,
-        opts.mask.as_deref(),
-        w,
-        h,
-        seeds,
-        outcome,
-        &correction,
-        pool,
-    );
+    plane::correct_at(plane, w, h, seeds, outcome, ring_fwhm, opts, pool);
 }
 
 #[cfg(test)]
@@ -1308,7 +1284,7 @@ mod tests {
         // None is refused for its shape (`Line`, `Quality`, ...). STOP finding of task 8c, reported and not fixed: the one
         // fit's growth-curve window (`fit::window::growth`) refuses a clean, isolated, bright round star `NoFlux` in about
         // 0.5 % of noise realisations at any SNR (4 of 720 at SNR 100 and at SNR 1200; seed 43 loses star 45 here), where the
-        // old driver kept all 120. So the test keeps "none refused for its shape" and allows the NoFlux of that finding (diagnosis: `task-NF-report-r1.md` in the job's folder; weakened for now, to be restored when it is ruled).
+        // old driver kept all 120. So the test keeps "none refused for its shape" and allows the NoFlux of that finding (the window's growth curve returns a non-finite half-flux radius when the sky rings (the outer 30 % of the window) hold no pixel, `fit/window.rs`; a later change with its own `MEASURE_VERSION`, in Athenaeum's open items; weakened for now, to be restored when that change lands).
         assert!(m.fits.len() >= 117, "{} of 120: {:?}", m.fits.len(), m.refused);
         assert!(
             m.refused.by_reason.keys().all(|r| *r == RefusalReason::NoFlux),
@@ -1587,6 +1563,52 @@ mod tests {
                 at.ring_sky_missing
             )
         );
+    }
+
+    /// Task 8x (review 8, finding 1): ONE unit system at the entry. LN hands a native [0, 1] plane with
+    /// `Domain::Calibrated` and `full_scale` 1.0; the call converts the plane and `full_scale` together, so the clip
+    /// screen's range is the plane's (about 0.4), not `1.0 − sky` in mixed units (about −3 000): `c` is measured and
+    /// applied. Then [`correct_at_ring`] on the same native plane and options reads the same figures: with no gain given
+    /// it reads the frame's own, as the fit call did, and the pair is the fit call handed that ring width.
+    #[test]
+    fn an_ln_like_call_on_a_native_plane_applies_c_and_the_pair_reads_one_unit_system() {
+        let stars = grid30(3.0);
+        let unit = grid_plane(&stars, 36);
+        let seeds = seeds_of(&stars);
+        let opts = FitStarsOptions {
+            full_scale: Some(1.0),
+            ..Default::default()
+        };
+        assert!(matches!(opts.domain, Domain::Calibrated { .. }), "premise: native [0, 1] planes are the calibrated domain");
+        let mut own = fit_stars_at(&unit, 480, 400, &seeds, &opts, None);
+        assert!(own.fits.len() >= 25, "{:?}", own.refused);
+        assert!(own.aperture_correction.is_some_and(|c| c > 1.0), "c is applied: {:?}", own.aperture_correction);
+        assert!(own.aperture_stars >= 5, "the candidates are not all screened out: {}", own.aperture_stars);
+        let at = fit_stars_at(
+            &unit,
+            480,
+            400,
+            &seeds,
+            &FitStarsOptions {
+                ring_fwhm: Some(4.0),
+                ..opts.clone()
+            },
+            None,
+        );
+        assert_ne!(own.aperture_correction, at.aperture_correction);
+        correct_at_ring(&unit, 480, 400, &seeds, &mut own, 4.0, &opts, None);
+        assert_eq!(format!("{:?}", own.fits), format!("{:?}", at.fits));
+        assert_eq!(
+            (own.aperture_correction, own.aperture_stars, own.ring_sky_missing),
+            (at.aperture_correction, at.aperture_stars, at.ring_sky_missing)
+        );
+        // the options without `full_scale`: the plane's own saturation plane decides, in both calls
+        let free = FitStarsOptions::default();
+        let mut own = fit_stars_at(&unit, 480, 400, &seeds, &free, None);
+        let at = fit_stars_at(&unit, 480, 400, &seeds, &FitStarsOptions { ring_fwhm: Some(4.0), ..free.clone() }, None);
+        correct_at_ring(&unit, 480, 400, &seeds, &mut own, 4.0, &free, None);
+        assert_eq!(format!("{:?}", own.fits), format!("{:?}", at.fits));
+        assert_eq!(own.aperture_correction, at.aperture_correction);
     }
 
     /// R12-5: a fit call handed a subset of the seeds. The ring sky still leaves out every seed's 3F disc, and `c`'s

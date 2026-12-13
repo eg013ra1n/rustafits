@@ -31,6 +31,7 @@ use rayon::prelude::*;
 
 use super::diagnostics::{RefusalCounts, RefusalReason};
 use super::domain::{self, Domain, NoiseModel, NoiseSource, SkyLevel};
+use super::photometry::SaturationPlane;
 use super::fit::one::{fit_one, StarOutcome, NU0};
 use super::fit::window::{
     brighter_nb, median, nb_masked, window_of, RingScratch, SeedGrid, Window, WindowStatus, HALF_MAX,
@@ -488,9 +489,67 @@ pub(crate) fn outcome_given(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut Ri
     out
 }
 
+/// What a call on given positions reads of its plane, prepared as [`measure_plane`] prepares one: the background mesh's
+/// noise model, the saturation plane, the saturation level and the gain, all in working units.
+struct GivenStats {
+    noise: NoiseModel,
+    saturation: SaturationPlane,
+    gain: f64,
+    sat_level: f64,
+}
+
+/// The statistics of `working` (the native `plane` converted by `opts.domain`) a given-positions call reads. The
+/// saturation level is `opts.sat_level` when the caller has it, the gain `opts.gain_e_per_working_adu` when it is a
+/// positive number: both are the frame's own otherwise ([`frame_gain`]), the one gain [`measure_plane`] reads.
+fn given_stats(
+    plane: &[f32],
+    working: &[f32],
+    w: usize,
+    h: usize,
+    mask: Option<&[bool]>,
+    opts: &super::FitStarsOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> GivenStats {
+    let mesh = install_in_span(pool, || domain::background_mesh(working, w, h, mask, true));
+    let noise = domain::noise_model_timed(working, w, h, Some(&mesh), pool, None).0;
+    let sky = domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator);
+    let saturation = install_in_span(pool, || saturation_plane(working, mask, &noise, &sky, &opts.domain, opts.colour));
+    let sat_level = opts.sat_level.unwrap_or(if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY });
+    let gain = match opts.gain_e_per_working_adu.filter(|g| g.is_finite() && *g > 0.0) {
+        Some(g) => g,
+        None => frame_gain(working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool).0,
+    };
+    GivenStats { noise, saturation, gain, sat_level }
+}
+
+/// The aperture correction's inputs of a given-positions call, in working units: the caller's `full_scale` (native)
+/// converted once here, the plane's own saturation plane when the caller states none, and the one gain. `stats` is
+/// `None` only when the caller states both the clip and the gain.
+fn given_correction<'a>(
+    opts: &'a super::FitStarsOptions<'a>,
+    stats: Option<&'a GivenStats>,
+    ring_fwhm: Option<f64>,
+) -> fit::Correction<'a> {
+    let scale = figures::working_scale(&opts.domain);
+    let stated = opts.gain_e_per_working_adu.filter(|g| g.is_finite() && *g > 0.0);
+    fit::Correction {
+        flux: opts.flux_correction,
+        // a caller that states its own clip (`full_scale`) has no use for the plane's saturation plane
+        saturation: if opts.full_scale.is_none() { stats.map(|s| &s.saturation) } else { None },
+        full_scale: opts.full_scale.map(|f| f * scale),
+        footprint: opts.footprint,
+        ring_fwhm,
+        gain: stated.or(stats.map(|s| s.gain)),
+        noise: opts.aperture_noise,
+        ..Default::default()
+    }
+}
+
 /// The plane's own inputs for fitting given positions, as [`measure_plane`] prepares them and nothing else of it: the
 /// working copy, the background mesh, the noise model, the sky, the saturation plane, the saturation level and the
-/// gain. `opts.sat_level` and `opts.gain_e_per_working_adu` win when the caller already has them.
+/// gain. `plane` is native in `opts.domain`; everything after the conversion (the fits, `full_scale`, the gain) is in
+/// working units, in this one place. `opts.sat_level` and `opts.gain_e_per_working_adu` win when the caller already has
+/// them. The saturation test's colour switch and the sky's scale estimator are `opts`', as `measure_plane`'s are.
 pub(crate) fn fit_at(
     plane: &[f32],
     w: usize,
@@ -499,7 +558,6 @@ pub(crate) fn fit_at(
     opts: &super::FitStarsOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> super::FitOutcome {
-    use super::fit::Correction;
     let mask_bad = super::mask_mismatch(opts.mask.as_deref(), w, h);
     let mask = if mask_bad { None } else { opts.mask.as_deref() };
     let seeds: &[Seed] = if mask_bad { &[] } else { seeds };
@@ -507,16 +565,22 @@ pub(crate) fn fit_at(
         return figures::blank_outcome(Vec::new(), Vec::new(), 0, f64::NAN);
     }
     let working = domain::to_working_units(plane, &opts.domain);
-    let mesh = install_in_span(pool, || domain::background_mesh(&working, w, h, mask, true));
-    let noise = domain::noise_model_timed(&working, w, h, Some(&mesh), pool, None).0;
-    let sky = domain::sky_level(plane, w, h, &opts.domain, ScaleEstimator::Bwmv);
-    let saturation = install_in_span(pool, || saturation_plane(&working, mask, &noise, &sky, &opts.domain, false));
-    let sat_level = opts.sat_level.unwrap_or(if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY });
-    let gain = match opts.gain_e_per_working_adu.filter(|g| g.is_finite() && *g > 0.0) {
-        Some(g) => g,
-        None => frame_gain(&working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool).0,
+    let stats = given_stats(plane, &working, w, h, mask, opts, pool);
+    if stats.noise.source == NoiseSource::None {
+        tracing::warn!(count = seeds.len(), "fit_stars_at: no noise estimate; the saturation test's threshold is the sky median");
+    }
+    let inp = Inputs {
+        data: &working,
+        mask,
+        w,
+        h,
+        seeds,
+        extended: &[],
+        noise: &stats.noise,
+        gain: stats.gain,
+        sat_level: stats.sat_level,
+        max_stars: usize::MAX,
     };
-    let inp = Inputs { data: &working, mask, w, h, seeds, extended: &[], noise: &noise, gain, sat_level, max_stars: usize::MAX };
     let grid = SeedGrid::new(seeds, w, h);
     let stars: Vec<SeedOutcome> = install_in_span(pool, || {
         (0..seeds.len()).into_par_iter().map_init(RingScratch::default, |sc, i| outcome_given(&inp, &grid, i, sc)).collect()
@@ -529,25 +593,41 @@ pub(crate) fn fit_at(
     }
     let idx: Vec<usize> = (0..stars.len()).filter(|&i| stars[i].accepted()).collect();
     let fits: Vec<StarFit> = idx.iter().map(|&i| figures::production_fit(&stars[i].fit, stars[i].theta_solved)).collect();
-    // the ring width and the aperture correction's radius: the caller's, else the mean width of the fits the statistic reads
-    let field_fwhm = opts.ring_fwhm.filter(|f| f.is_finite() && *f > 0.0).unwrap_or_else(|| {
-        super::photometry::ring_fwhm_of(fits.iter().filter(|f| f.flags.in_statistic())).unwrap_or(f64::NAN)
-    });
+    // the width `c`'s isolation and the blend guard scale with: the caller's, else the field width of the given seeds,
+    // the rule of the matched filter's own width ([`seeds::field_width_of`]) that `measure_plane` reads
+    let field_fwhm = opts
+        .ring_fwhm
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or_else(|| seeds::field_width_of(&working, w, h, seeds, mask).fwhm_px);
     let mut outcome = figures::blank_outcome(fits, idx, seeds.len(), field_fwhm);
     outcome.refused = refused;
-    // a caller that states its own clip (`full_scale`) has no use for the plane's saturation plane
-    let correction = Correction {
-        flux: opts.flux_correction,
-        saturation: opts.full_scale.is_none().then_some(&saturation),
-        full_scale: opts.full_scale,
-        footprint: opts.footprint,
-        ring_fwhm: opts.ring_fwhm,
-        gain: Some(gain),
-        noise: opts.aperture_noise,
-        ..Default::default()
-    };
+    let correction = given_correction(opts, Some(&stats), opts.ring_fwhm);
     fit::correct_at_ring(&working, mask, w, h, seeds, &mut outcome, &correction, pool);
     outcome
+}
+
+/// [`super::correct_at_ring`]: the plane is native in `opts.domain`, converted here as [`fit_at`] converts it, with
+/// `full_scale` and the gain, so the pair reads one unit system. The gain is the one [`fit_at`] read (the caller's, else
+/// the frame's own); the plane's statistics are measured again unless the caller gives both a `full_scale` and a gain.
+pub(crate) fn correct_at(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    outcome: &mut super::FitOutcome,
+    ring_fwhm: f64,
+    opts: &super::FitStarsOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) {
+    if super::mask_mismatch(opts.mask.as_deref(), w, h) {
+        return;
+    }
+    let mask = opts.mask.as_deref();
+    let working = domain::to_working_units(plane, &opts.domain);
+    let stated_gain = opts.gain_e_per_working_adu.is_some_and(|g| g.is_finite() && g > 0.0);
+    let stats = (opts.full_scale.is_none() || !stated_gain).then(|| given_stats(plane, &working, w, h, mask, opts, pool));
+    let correction = given_correction(opts, stats.as_ref(), Some(ring_fwhm));
+    fit::correct_at_ring(&working, mask, w, h, seeds, outcome, &correction, pool);
 }
 
 /// What the fits of one plane came to, before the plane's own facts are added.

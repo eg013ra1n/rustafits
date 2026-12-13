@@ -21,7 +21,7 @@ use astroimage::{
 use clap::{Args, ValueEnum};
 
 use crate::batch::{self, file_name, has_extension, Input, INPUT_EXTENSIONS};
-use crate::measure::{budget_parser, measure_file, report_file_error, warn_ignored, MEASURE_CAP_WHY};
+use crate::measure::{budget_parser, measure_file_with_stars, report_file_error, warn_ignored, MEASURE_CAP_WHY};
 
 /// Files converted at once when `--jobs` is not given. Every file already uses
 /// all cores for its pixel work; extra jobs mainly overlap the single-threaded
@@ -196,7 +196,7 @@ struct Tally {
 pub fn run(args: ConvertArgs) -> Result<bool> {
     // An old script keeps running; the flag is said once, even with --quiet.
     if args.measure_cap.is_some() {
-        warn_ignored("--measure-cap", MEASURE_CAP_WHY);
+        warn_ignored("--measure-cap", "1.8.0", MEASURE_CAP_WHY);
     }
     let jobs = plan(&args)?;
     let pool = batch::thread_pool(args.threads)?;
@@ -400,8 +400,8 @@ fn convert_one(job: &Job, args: &ConvertArgs, pool: &Arc<ThreadPool>) -> Result<
         let t = Instant::now();
         let mut opts = FrameOptions::default();
         opts.max_stars = args.max_stars;
-        let m = measure_file(&job.input, &opts, pool)?;
-        Some((m, t.elapsed()))
+        let (m, pm) = measure_file_with_stars(&job.input, &opts, pool)?;
+        Some((m, pm, t.elapsed()))
     } else {
         None
     };
@@ -415,7 +415,7 @@ fn convert_one(job: &Job, args: &ConvertArgs, pool: &Arc<ThreadPool>) -> Result<
     // capture program writing into the folder) would misplace them. The overlay is flipped by the render's own flag
     // (`annotate_image_with`), so the flag is compared only as a sign of that rewrite. Unreachable without rewriting
     // the file mid-run, so there is no test.
-    if let Some((m, _)) = &measured {
+    if let Some((m, _, _)) = &measured {
         if (m.frame_w, m.frame_h, m.flip_vertical) != (meta.width, meta.height, meta.flip_vertical) {
             let rows = |flip: bool| if flip { "bottom-up" } else { "top-down" };
             bail!(
@@ -447,8 +447,8 @@ fn convert_one(job: &Job, args: &ConvertArgs, pool: &Arc<ThreadPool>) -> Result<
 
     let t = Instant::now();
     let mut image = converter.process_data(meta, pixels)?;
-    if let Some((m, _)) = &measured {
-        let overlay = StarOverlay::from_measurement(m.frame_w, m.frame_h, &m.pm, &m.summary);
+    if let Some((m, pm, _)) = &measured {
+        let overlay = StarOverlay::from_measurement(m.frame_w, m.frame_h, pm, &m.summary);
         annotate_image_with(&mut image, &overlay, &AnnotationConfig::default());
     }
     let process = t.elapsed();
@@ -471,7 +471,7 @@ fn convert_one(job: &Job, args: &ConvertArgs, pool: &Arc<ThreadPool>) -> Result<
         width: image.width,
         height: image.height,
         read,
-        analysis: measured.map(|(m, d)| (d, m.summary.stars_detected, m.summary.median_fwhm)),
+        analysis: measured.map(|(m, _, d)| (d, m.summary.stars_detected, m.summary.median_fwhm)),
         process,
         encode,
         write,

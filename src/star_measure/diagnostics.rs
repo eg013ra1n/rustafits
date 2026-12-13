@@ -226,18 +226,25 @@ pub struct RefusalCounts {
 }
 
 impl RefusalCounts {
-    /// Refused seeds only (the F-0 count).
+    /// Refused seeds only (the F-0 count): the seeds whose fit ran or whose window could not be made, and were refused.
+    /// A seed that was never fitted ([`RefusalReason::Unfitted`]: not visited by the star limit, not a candidate, or
+    /// stopped by the screen) is not a refusal and is counted apart ([`Self::unfitted`]).
     pub fn total(&self) -> usize {
-        self.by_reason.values().sum()
+        self.by_reason.iter().filter(|(r, _)| **r != RefusalReason::Unfitted).map(|(_, n)| n).sum()
+    }
+
+    /// Seeds no fit was made for ([`RefusalReason::Unfitted`]), not counted among [`Self::total`]'s refusals.
+    pub fn unfitted(&self) -> usize {
+        self.by_reason.get(&RefusalReason::Unfitted).copied().unwrap_or(0)
     }
 
     pub fn add(&mut self, r: RefusalReason) {
         *self.by_reason.entry(r).or_insert(0) += 1;
     }
 
-    /// `accepted + refused + not_selected + trimmed` — the identity's left-hand side (ruling F13).
+    /// `accepted + refused + unfitted + not_selected + trimmed` — the identity's left-hand side (ruling F13).
     pub fn accounted(&self, accepted: usize) -> usize {
-        accepted + self.total() + self.not_selected + self.trimmed
+        accepted + self.total() + self.unfitted() + self.not_selected + self.trimmed
     }
 
     /// `by_reason` keyed by [`RefusalReason::name`] (the stacking adapter's `refused_by_reason`).
@@ -265,6 +272,19 @@ mod tests {
             let back: RefusalReason = serde_json::from_str(&format!("\"{}\"", r.name())).unwrap();
             assert_eq!(back, r);
         }
+    }
+
+    /// A seed no fit was made for is not a refusal: `total` leaves `Unfitted` out, `unfitted` counts it, and `accounted`
+    /// still adds up to every seed.
+    #[test]
+    fn unfitted_seeds_are_counted_apart_from_refusals() {
+        let mut c = RefusalCounts::default();
+        c.add(RefusalReason::Amp);
+        for _ in 0..7 {
+            c.add(RefusalReason::Unfitted);
+        }
+        assert_eq!((c.total(), c.unfitted()), (1, 7));
+        assert_eq!(c.accounted(5), 5 + 1 + 7);
     }
 
     #[test]

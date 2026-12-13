@@ -241,13 +241,16 @@ pub struct ListAperture {
     pub on_frame: bool,
 }
 
-/// Why [`measure_raw_frame_and_list`] measured no list on a frame whose measurement stands, when that is the frame's
-/// layout and not a verdict of its plane (a trailed or defocused plane is `None` with the plane's own verdict).
+/// Why [`measure_raw_frame_and_list`] measured no list, when that is the frame's layout or its measurement and not the
+/// request's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ListRefusal {
     /// A debayered three-plane file: the list is fitted on a mono plane or a mosaic's green sites only.
     ColourFrame,
+    /// The frame is not measured (under [`super::MIN_VOTERS`] voters, so it has no frame width): the list's blend refusal
+    /// reads the frame's width, and a list with the refusal off would be a different list. The result carries no fits.
+    NotMeasured,
 }
 
 impl ListRefusal {
@@ -255,6 +258,7 @@ impl ListRefusal {
     pub fn code(self) -> &'static str {
         match self {
             ListRefusal::ColourFrame => "colour_frame",
+            ListRefusal::NotMeasured => "not_measured",
         }
     }
 }
@@ -295,7 +299,7 @@ pub struct ListMeasurement {
     pub refit_refused: RefusalCounts,
     /// Wall time of the three steps.
     pub timings: ListTimings,
-    /// Set when no list was measured because of the frame's layout ([`ListRefusal`]); `fits` is then empty.
+    /// Set when no list was measured because of the frame's layout or its measurement ([`ListRefusal`]); `fits` is then empty.
     pub refusal: Option<ListRefusal>,
 }
 
@@ -441,7 +445,9 @@ pub struct FrameSummary {
     pub trail_r_squared: Option<f64>,
     /// The shape voters' median β: `None` where no shape voter has one (a Gaussian-limit frame), measured or not.
     pub median_beta: Option<f64>,
-    /// The refusal reasons' sum.
+    /// The fits that ran or whose window could not be made, and were refused: the refusal reasons' sum without
+    /// `Unfitted` (the seeds the star limit did not visit, the screen stopped or that were never candidates are not
+    /// refusals; they are `pm.refused.unfitted()`).
     pub stars_refused: usize,
     /// The frame has at least [`super::MIN_VOTERS`] voters: its figures exist.
     pub measured: bool,
@@ -578,6 +584,16 @@ mod tests {
         }
     }
 
+    /// [`mono_frame`]'s scene with every star pixel-integrated (the light a pixel collects, as the one fit's model is):
+    /// the scene whose truth width the frame figure can be judged against.
+    fn mono_frame_integrated(n: usize, w: usize, h: usize, sky: f32, seed: u64) -> RawFrame {
+        use crate::test_support::{integrated_field, IntegratedProfile};
+        let stars: Vec<(f64, f64, f64)> = grid_stars(n, w, h, 3.5, seed).iter().map(|s| (s.x, s.y, s.amp)).collect();
+        let mut p = integrated_field(w, h, &stars, IntegratedProfile::Moffat { fwhm: 3.5, beta: 4.0 }, 5, sky);
+        add_noise(&mut p, 5.0, seed + 1);
+        mono(p, w, h)
+    }
+
     fn mono(p: Vec<f32>, w: usize, h: usize) -> RawFrame {
         RawFrame {
             planes: RawPlanes::Mono(p),
@@ -627,16 +643,16 @@ mod tests {
 
     #[test]
     fn a_synthetic_mono_frame_summarizes_every_field() {
-        let frame = mono_frame(300, 1024, 768, 1000.0, 7);
+        let frame = mono_frame_integrated(300, 1024, 768, 1000.0, 7);
         let o = FrameOptions::default();
         let pm = measure_raw_frame(&frame, &o, None);
         let a = FrameSummary::from_measurement(&pm, &o);
         all_finite(&a);
         assert!(a.measured && a.voters >= 10 && a.whole, "{a:?}");
-        // the scene's stars are Moffats of FWHM 3.5; the frame figure is the effective width (the profile through the
-        // 1 x 1 px box: the box adds 1/12 px^2 of variance per axis, so sqrt(3.5^2 + (2.3548^2 / 12)) = 3.565)
+        // the scene's stars are pixel-integrated Moffats of FWHM 3.5; the frame figure is the effective width (the profile
+        // through the 1 x 1 px box: the box adds 1/12 px^2 of variance per axis, so sqrt(3.5^2 + (2.3548^2 / 12)) = 3.565)
         let fwhm = a.median_fwhm.expect("a measured frame has its figure");
-        assert!((fwhm - 3.565).abs() < 0.07, "median_fwhm {fwhm}");
+        assert!((fwhm - 3.565).abs() < 0.05, "median_fwhm {fwhm}");
         assert!(a.median_eccentricity.is_some_and(|e| e < 0.1), "ecc {:?}", a.median_eccentricity);
         assert!(a.stars_detected >= 285, "detected {}", a.stars_detected);
         assert!(!pm.stars.is_empty());
@@ -795,8 +811,8 @@ mod tests {
         );
     }
 
-    /// The refusal reasons' sum is `stars_refused`; with `max_stars` below the voters the seeds the limit does not visit
-    /// are `Unfitted` and count among the reasons.
+    /// `stars_refused` is the fits that were refused: the refusal reasons' sum without `Unfitted`. With `max_stars` below
+    /// the voters the seeds the limit does not visit are `Unfitted` (counted apart), never refusals.
     #[test]
     fn stars_refused_is_the_refusal_reasons_alone() {
         let noise = {
@@ -809,15 +825,21 @@ mod tests {
         for frame in [&noise, &clean] {
             let pm = measure_raw_frame(frame, &o, None);
             let a = FrameSummary::from_measurement(&pm, &o);
-            assert_eq!(a.stars_refused, pm.refused.by_reason.values().sum::<usize>());
+            let reasons: usize = pm.refused.by_reason.iter().filter(|(r, _)| **r != crate::star_measure::RefusalReason::Unfitted).map(|(_, n)| n).sum();
+            assert_eq!(a.stars_refused, reasons);
             assert_eq!(a.stars_refused, pm.refused.total());
         }
         let limited = FrameOptions { max_stars: 20, ..o };
+        let all = measure_raw_frame(&clean, &o, None);
         let pm = measure_raw_frame(&clean, &limited, None);
         let a = FrameSummary::from_measurement(&pm, &limited);
-        assert!(a.stars_refused > 0 && !a.whole, "premise: the limit binds: {:?}", pm.refused);
+        assert!(!a.whole && pm.refused.unfitted() >= 50, "premise: the limit binds, most seeds are not visited: {:?}", pm.refused);
+        assert!(a.stars_refused < pm.refused.unfitted() / 4, "the unvisited seeds are not refusals: {} of {:?}", a.stars_refused, pm.refused);
         assert_eq!(a.stars_refused, pm.refused.total());
-        assert_eq!(a.stars_refused, pm.refused.by_reason.values().sum::<usize>());
+        // the unvisited seeds are counted apart, and every seed is accounted for
+        assert_eq!(pm.refused.accounted(pm.accepted().count()), pm.seeds);
+        // the same frame without the limit refuses about as many fits: the limit moved no fit into the count
+        assert!(a.stars_refused <= all.refused.total() + 5, "{} against {}", a.stars_refused, all.refused.total());
     }
 
     fn site(p: BayerPattern, x: usize, y: usize) -> char {
@@ -1257,7 +1279,9 @@ mod tests {
         add_noise(&mut p, 4.0, 6);
         let frame = raw(RawPlanes::Mono(p), w, h, 1);
         let pm = measure_raw_frame(&frame, &FrameOptions::default(), None);
-        let voters: Vec<&crate::star_measure::SeedOutcome> = pm.voters().take(12).collect();
+        // The star holding the plane's maximum is left out: its fitted amplitude may stand past the plane's range, which the
+        // saturation verdict's amplitude clause flags (the released list's class), and it would not be kept.
+        let voters: Vec<&crate::star_measure::SeedOutcome> = pm.voters().skip(1).take(12).collect();
         assert!(voters.len() >= 10, "premise: voters {}", voters.len());
         // each position 0.3 px off its star's fit, inside the 1 px match radius
         let positions: Vec<(f64, f64)> = voters.iter().map(|v| (v.fit.x + 0.2, v.fit.y - 0.2)).collect();
@@ -1555,6 +1579,81 @@ mod tests {
         assert!(list.fits[1..].iter().filter(|f| f.kept).count() >= 20);
     }
 
+    /// Task 8x (review 8, finding 2; Ruling L extended): the released list kept all three clauses of the saturation
+    /// verdict. A star flat-topped at 60 000 on a plane whose maximum is 60 0xx (a noisy top: no tied maximum, so no
+    /// `sat_level`) is flagged by the plateau-clip and amplitude clauses and is not kept; the plateau test passes there,
+    /// so the near-clip class alone (no plateau, 3 x 3 maximum at the floor) reads it as clean.
+    #[test]
+    fn a_list_star_flat_topped_below_the_plane_maximum_is_saturated_by_the_plateau_clause() {
+        let (w, h) = (400, 400);
+        let mut stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
+        stars[0].2 = 400000.0;
+        let mut p: Vec<f32> = integrated(w, h, &stars, 3.0).iter().map(|&v| (v + 1000.0).min(60000.0)).collect();
+        // the noise lands after the clip: the flat top is noisy, its maximum is unique
+        add_noise(&mut p, 4.0, 6);
+        let positions: Vec<(f64, f64)> = stars.iter().map(|s| (s.0, s.1)).collect();
+        let (_, list) = run_list(&raw(RawPlanes::Mono(p), w, h, 1), &positions, 3.0);
+        let sat = list.fits[0];
+        assert!(sat.accepted && sat.flags.saturated(), "the flat-topped star is accepted and flagged saturated: {sat:?}");
+        assert!(!sat.kept, "{sat:?}");
+        assert!(list.fits[1..].iter().filter(|f| f.kept).count() >= 20, "the rest of the list is kept");
+    }
+
+    /// Task 8x (review 8, finding 5): the released list dropped duplicate map positions. Two positions 0.6 px apart on one
+    /// measured star take the same fit: one row is kept, the other is refused `Duplicate`; a position on another star
+    /// keeps its row.
+    #[test]
+    fn two_positions_on_one_measured_star_keep_one_fit_and_refuse_the_other_duplicate() {
+        use crate::star_measure::RefusalReason;
+        let (w, h) = (400, 400);
+        let stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
+        let mut p: Vec<f32> = integrated(w, h, &stars, 3.0).iter().map(|&v| v + 1000.0).collect();
+        add_noise(&mut p, 4.0, 6);
+        let frame = raw(RawPlanes::Mono(p), w, h, 1);
+        let pm = measure_raw_frame(&frame, &FrameOptions::default(), None);
+        let voters: Vec<&crate::star_measure::SeedOutcome> = pm.voters().skip(1).take(3).collect();
+        assert_eq!(voters.len(), 3, "premise: three voters");
+        let at = |k: usize, dx: f64| (voters[k].fit.x + dx, voters[k].fit.y);
+        let positions = vec![at(0, 0.0), at(0, 0.6), at(1, 0.0), at(2, 0.0)];
+        let (_, list) = measure_raw_frame_and_list(
+            &frame,
+            &FrameOptions::default(),
+            None,
+            |_| Some(ListRequest::new(positions.clone(), 2.0)),
+            |_| None,
+        );
+        let list = list.expect("measured");
+        let rows: Vec<bool> = list.fits.iter().map(|f| f.accepted).collect();
+        assert_eq!(rows, vec![true, false, true, true], "one row of the pair stays: {:?}", list.fits);
+        assert!(list.fits[0].kept && list.fits[2].kept && list.fits[3].kept, "{:?}", list.fits);
+        assert_eq!(list.refused.by_reason.get(&RefusalReason::Duplicate), Some(&1), "{:?}", list.refused);
+    }
+
+    /// Task 8x (review 8, finding 6): a frame the measurement could not measure (under 10 voters) has no frame width, so
+    /// the blend refusal would read a NaN guard and be off. It measures no list: the result is the explicit
+    /// [`ListRefusal::NotMeasured`], no fits.
+    #[test]
+    fn a_frame_that_is_not_measured_measures_no_list() {
+        let (w, h) = (400, 400);
+        let stars = scattered(5, w, h, 80.0, 45.0, (1500.0, 5000.0), 5);
+        let mut p: Vec<f32> = integrated(w, h, &stars, 3.0).iter().map(|&v| v + 1000.0).collect();
+        add_noise(&mut p, 4.0, 6);
+        let positions: Vec<(f64, f64)> = stars.iter().map(|s| (s.0, s.1)).collect();
+        let frame = raw(RawPlanes::Mono(p), w, h, 1);
+        let (pm, list) = measure_raw_frame_and_list(
+            &frame,
+            &FrameOptions::default(),
+            None,
+            |_| Some(ListRequest::new(positions.clone(), 1.0)),
+            |_| None,
+        );
+        assert!(!pm.frame.measured(), "premise: five stars are not a measured frame ({} voters)", pm.frame.voters);
+        let list = list.expect("an explicit outcome, not None");
+        assert_eq!(list.refusal, Some(ListRefusal::NotMeasured));
+        assert_eq!(ListRefusal::NotMeasured.code(), "not_measured");
+        assert!(list.fits.is_empty() && list.refits.is_empty() && list.apertures.is_empty(), "{list:?}");
+    }
+
     /// Ruling L: the list keeps production's blend refusal. A fat list star (FWHM 6 on a field of FWHM 3) with a second
     /// detection inside its half-maximum contour (2.4 px off, past the guard of half the frame's width) is two stars and
     /// is refused `Blend`; the same list on the detections as measured keeps it. Its own detection never counts.
@@ -1563,7 +1662,10 @@ mod tests {
         use crate::star_measure::list::{measure_list, ListPlane};
         use crate::star_measure::RefusalReason;
         let (w, h) = (400, 400);
-        let stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
+        let mut stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
+        // a sharper star, far from the fat one, sets the plane's range: the brightest star of a plane stands near its
+        // range, and the saturation verdict's amplitude clause flags a fit past it (the released list's class)
+        stars.push((60.0, 340.0, 120000.0));
         let fat = (200.3, 200.7, 60000.0);
         let mut p = integrated(w, h, &stars, 3.0);
         for (v, f) in p.iter_mut().zip(integrated(w, h, &[fat], 6.0)) {

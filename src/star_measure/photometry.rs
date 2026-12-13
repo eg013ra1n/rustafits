@@ -4586,9 +4586,8 @@ mod b4_tests {
             }
         }
         let ring = m.ring_fwhm.expect("a ring width");
-        // the re-read takes the working-unit plane the fits were made in (this plane is calibrated, native in [0, 1])
-        let working: Vec<f32> = data.iter().map(|v| v * ADU_SCALE).collect();
-        crate::star_measure::correct_at_ring(&working, w, h, &seeds, &mut m, ring, &opts, None);
+        // the re-read takes the same native plane the fits were made on (calibrated, native in [0, 1])
+        crate::star_measure::correct_at_ring(&data, w, h, &seeds, &mut m, ring, &opts, None);
         assert_eq!(m.fits.iter().filter(|f| f.flags.extended()).count(), KNOTS.len());
         assert_eq!(m.aperture_stars, 32, "the knots stay out");
         assert_eq!(m.aperture_screens.ratios.len(), 32);
