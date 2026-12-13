@@ -232,7 +232,18 @@ fn fit_bits(f: &StarFit) -> Vec<String> {
     out
 }
 
+/// The fit of a list star with the seven fields the ring pass fills (`signal`, `area`, `sky_ring`, `sky_ring_sigma`,
+/// `sky_ring_n`, `ap_sum`, `hfr`) set to what the one path's fit leaves in them. The digest of the fixtures over this view is
+/// the digest of every OTHER field: it did not move when the list's fits began to carry the ring pass's fields (Task 8y).
+fn without_ring_fields(f: &StarFit) -> StarFit {
+    StarFit { signal: 0.0, area: 0.0, sky_ring: f64::NAN, sky_ring_sigma: f64::NAN, sky_ring_n: 0, ap_sum: f64::NAN, hfr: f64::NAN, ..*f }
+}
+
 fn outcome_bits(o: &SeedOutcome) -> Vec<String> {
+    outcome_bits_of(o, false)
+}
+
+fn outcome_bits_of(o: &SeedOutcome, blank_ring: bool) -> Vec<String> {
     let SeedOutcome {
         seed,
         reason,
@@ -254,7 +265,7 @@ fn outcome_bits(o: &SeedOutcome) -> Vec<String> {
     let Seed { x, y, peak, flux } = *seed;
     let mut out: Vec<String> = [x, y, peak, flux, *s_half, *theta_solved, *chi2, *chi2_pearson, *dchi2].into_iter().map(bits).collect();
     out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals}"));
-    out.extend(fit_bits(fit));
+    out.extend(fit_bits(&if blank_ring { without_ring_fields(fit) } else { *fit }));
     out
 }
 
@@ -297,6 +308,11 @@ fn frame_bits(f: &FrameAggregates) -> Vec<String> {
 /// its `Debug` text, which prints every field of it and a float as its shortest round-trip digits (its own bits, a NaN's
 /// payload apart).
 fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
+    bits_of_with(pm, false)
+}
+
+/// [`bits_of`], with every list fit's ring-pass fields blanked when `blank_ring` is set.
+fn bits_of_with(pm: &PlaneMeasurement, blank_ring: bool) -> Vec<String> {
     let PlaneMeasurement {
         stars,
         frame,
@@ -326,7 +342,7 @@ fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
         rho,
         shot_spread,
     } = pm;
-    let mut out: Vec<String> = stars.iter().flat_map(outcome_bits).collect();
+    let mut out: Vec<String> = stars.iter().flat_map(|o| outcome_bits_of(o, blank_ring)).collect();
     out.extend(frame_bits(frame));
     let NoiseModel { sigma, source, m_star, n_star } = *noise;
     out.extend([sigma, m_star, n_star].map(bits));
@@ -363,12 +379,40 @@ fn digests() -> Vec<u64> {
     LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of(&measure(s, n).pm)))).collect()
 }
 
-/// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9).
+/// The same digests over every field but the seven the ring pass fills ([`without_ring_fields`]).
+fn digests_but_ring() -> Vec<u64> {
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&measure(s, n).pm, true)))).collect()
+}
+
+/// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9). The aarch64-macos row was
+/// re-pinned in Task 8y: the list's fits carry the ring pass's seven fields (`pinned_but_ring` holds the row before it).
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
+    HashMap::from([(
+        "aarch64-macos",
+        [0xbab397fa7fa9e4f9, 0xcbfbdf88f2386ef5, 0xd0044b5b27b44b05, 0x9d18dcfb88b80236, 0xbaf4b62ddce471c6, 0x25838f9ceda36b90],
+    )])
+}
+
+/// The pinned rows of the digests over every field but the ring pass's seven (Task 8y). They were recorded on the tree BEFORE
+/// the list's fits carried those fields (rustafits 506661a) and are the same after it: nothing else of a fit, a frame or a
+/// plane moved.
+fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([(
         "aarch64-macos",
         [0xe5550d502770fc45, 0xa7586116612b63fd, 0x0779e461fa63d473, 0x2605bf75cec652b9, 0xbd7bc02050ed733d, 0xbb5ef046347e9eb5],
     )])
+}
+
+#[test]
+fn the_fixture_bits_but_the_ring_fields_did_not_move() {
+    let key = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let got = digests_but_ring();
+    let row: Vec<String> = got.iter().map(|d| format!("0x{d:016x}")).collect();
+    println!("row but ring for {key}: [{}]", row.join(", "));
+    match pinned_but_ring().get(key.as_str()) {
+        Some(want) => assert_eq!(&got[..], &want[..], "a field other than the ring pass's moved on {key}; the row it would record: [{}]", row.join(", ")),
+        None => assert_eq!(got, digests_but_ring(), "two runs on {key} disagree"),
+    }
 }
 
 #[test]

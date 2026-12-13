@@ -967,6 +967,20 @@ mod tests {
         assert_eq!((a.lm_iters, a.lm_evals), (b.lm_iters, b.lm_evals), "{what}: solver work");
     }
 
+    /// Task 8y: a mosaic's accepted fits carry the ring pass's fields as a mono plane's do (`ap_sum` is NaN by design: the
+    /// 3 F disc holds absent sites), and `signal` is the model flux in the FWTM times the green sites' `c`, applied or not.
+    #[test]
+    fn a_mosaics_accepted_fits_carry_the_ring_passs_fields() {
+        let (m, _) = integrated_mosaic(2.4, (1.0, 0.98), 3.0, 77);
+        let pm = measure_green_sites(&m, 400, 400, BayerPattern::Rggb, &base(), None);
+        let fits = accepted(&pm);
+        assert!(fits.len() >= 10, "{} accepted", fits.len());
+        for f in fits {
+            assert!(f.signal > 0.0 && f.area > 0.0 && f.sky_ring.is_finite() && f.sky_ring_n > 0 && f.hfr.is_finite(), "{f:?}");
+            assert!(f.ap_sum.is_nan());
+        }
+    }
+
     /// OSC zero point, O3: reporting `c` moves nothing. One mosaic through the reporting path and through the path with
     /// the report off: every star (`ap_sum` NaN on both), the frame aggregates and every other output equal; the same for
     /// a mono plane and a debayered 3-plane file, where the reporting path is not selected.

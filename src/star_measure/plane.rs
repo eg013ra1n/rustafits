@@ -119,7 +119,11 @@ pub struct SeedOutcome {
     /// not visit (spec §4.6), `Border` and `NoFlux` ones whose window could not be made.
     pub reason: Option<RefusalReason>,
     /// The fit: whole for an accepted star, what is known for a refused one, NaN elsewhere. `pre_snr` is the screen's
-    /// value wherever the screen ran; the flags carry VOTER, GAUSSIAN, SATURATED, EXTENDED and BLOCK.
+    /// value wherever the screen ran; the flags carry VOTER, GAUSSIAN, SATURATED, EXTENDED and BLOCK. An accepted star's
+    /// `signal`, `area`, `sky_ring`, `sky_ring_sigma`, `sky_ring_n`, `ap_sum` and `hfr` are the ring pass's
+    /// (`figures::keep_ring_fields`): `signal` is the model flux in the FWTM times the plane's applied `c`; on a plane
+    /// under [`MIN_VOTERS`] voters, which runs no ring pass, `signal` is the model flux alone and the ring fields are
+    /// NaN / 0 (not measured).
     pub fit: StarFit,
     /// The seed is a candidate (`limit`).
     pub candidate: bool,
@@ -752,13 +756,16 @@ pub(crate) fn assemble(
     let fitted = fit_seeds(inp, pool);
     let seed_extended: Vec<bool> = (0..inp.seeds.len()).map(|i| inp.extended.get(i).copied().unwrap_or(false)).collect();
     let mut frame = fitted.frame;
+    let mut stars = fitted.stars;
     // the voters' HFR, SNR, flux and peak, and the frame's snr_weight and psf_signal (Task 7v)
-    let aperture = figures::fill(&mut frame, inp, figures_ctx, &fitted.stars, sky.median, pool);
+    let figures::Filled { aperture, accepted } = figures::fill(&mut frame, inp, figures_ctx, &stars, sky.median, pool);
+    // and the ring pass's own fields onto every accepted fit of the list (Task 8y: the list's fits carry `signal`)
+    figures::keep_ring_fields(&mut stars, accepted);
     let extended_seeds = frame.extended_seeds;
     let clip = clip_floor_of(inp, figures_ctx, pool);
     let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
     PlaneMeasurement {
-        stars: fitted.stars,
+        stars,
         frame,
         noise: *inp.noise,
         sky,
@@ -1462,6 +1469,12 @@ mod tests {
         v.map_or_else(|| "none".to_string(), bits)
     }
 
+    /// A fit with the seven fields the ring pass fills blanked (Task 8y): they carry the plane's own `c` and rings, so two
+    /// planes of different voter sets differ in them while the fit itself is the same.
+    fn without_ring_fields(f: &StarFit) -> StarFit {
+        StarFit { signal: 0.0, area: 0.0, sky_ring: f64::NAN, sky_ring_sigma: f64::NAN, sky_ring_n: 0, ap_sum: f64::NAN, hfr: f64::NAN, ..*f }
+    }
+
     /// Every field of a fit, each float as its bits (a NaN's payload and sign count), the flags byte as it is. The
     /// destructuring names every field: a field added to `StarFit` stops this compiling until it is listed.
     fn fit_bits(f: &StarFit) -> Vec<String> {
@@ -1618,9 +1631,9 @@ mod tests {
                 assert!(!s.fit.flags.block(), "N {n}: seed {i}: a rest fit has no BLOCK bit");
             }
         }
-        // a block fit is the uncapped fit of the same seed, bit for bit (both carry BLOCK)
+        // a block fit is the uncapped fit of the same seed, bit for bit (both carry BLOCK; the ring pass's fields are the plane's own)
         for (i, s) in pm.stars.iter().enumerate().take(edge + 1) {
-            assert_eq!(fit_bits(&s.fit), fit_bits(&all.stars[i].fit), "N {n}: seed {i}");
+            assert_eq!(fit_bits(&without_ring_fields(&s.fit)), fit_bits(&without_ring_fields(&all.stars[i].fit)), "N {n}: seed {i}");
         }
     }
 
@@ -1821,5 +1834,70 @@ mod tests {
         assert_eq!(out.refused.by_reason.get(&RefusalReason::Unfitted), None);
         assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
         assert!(out.fits[0].flags.saturated(), "the clipped pixels are left out and the star flagged");
+    }
+
+    /// The seven fields the ring pass fills, as bits.
+    fn ring_fields(f: &StarFit) -> [u64; 7] {
+        [f.signal.to_bits(), f.area.to_bits(), f.sky_ring.to_bits(), f.sky_ring_sigma.to_bits(), f.sky_ring_n as u64, f.ap_sum.to_bits(), f.hfr.to_bits()]
+    }
+
+    /// Task 8y: an accepted fit of the list carries the ring pass's fields, the very ones `fit_stars_at` gives the same
+    /// seed (the same seeds, so the same rings and the same `c`); a refused or unfitted seed keeps the one path's blanks;
+    /// the frame's figures are the medians over the stored fields.
+    #[test]
+    fn an_accepted_fit_carries_the_ring_passs_fields() {
+        let d = scene(48, |k| 800.0 + 30.0 * k as f64, 12);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        assert!(pm.frame.measured());
+        let seeds = seeds_of(&pm);
+        let out = crate::star_measure::fit_stars_at(&d, W, H, &seeds, &given_opts(), None);
+        assert_eq!(out.aperture_correction.map(f64::to_bits), pm.aperture_correction.map(f64::to_bits), "the same c");
+        let mut compared = 0;
+        for (fit, &si) in out.fits.iter().zip(&out.fit_seeds) {
+            if !pm.stars[si].accepted() {
+                continue;
+            }
+            let s = &pm.stars[si].fit;
+            assert!(s.signal > 0.0 && s.area > 0.0 && s.sky_ring.is_finite() && s.sky_ring_n > 0 && s.hfr.is_finite(), "seed {si}: {s:?}");
+            assert_eq!(s.signal.to_bits(), fit.signal.to_bits(), "seed {si}: signal");
+            assert_eq!(ring_fields(s), ring_fields(fit), "seed {si}: the ring fields");
+            compared += 1;
+        }
+        assert!(compared >= 30, "{compared} seeds compared");
+        // the frame's figures are the medians over the stored fields
+        let stored: Vec<&StarFit> = pm.voters().map(|v| &v.fit).collect();
+        let fig = figures::voter_figures(&stored);
+        assert_eq!(fig.hfr.map(f64::to_bits), pm.frame.hfr_median.map(f64::to_bits));
+        assert_eq!(fig.flux.map(f64::to_bits), pm.frame.flux_median.map(f64::to_bits));
+        // a fit that was not accepted keeps the one path's blanks
+        let faint = scene(40, |k| if k < 20 { 3000.0 } else { 30.0 }, 13);
+        let pm = measure_plane(&faint, W, H, &opts(), None);
+        let refused: Vec<&SeedOutcome> = pm.stars.iter().filter(|s| !s.accepted()).collect();
+        assert!(!refused.is_empty(), "some seeds are refused or unfitted");
+        for s in refused {
+            let f = &s.fit;
+            assert_eq!((f.signal.to_bits(), f.area.to_bits(), f.sky_ring_n), (0f64.to_bits(), 0f64.to_bits(), 0), "{:?}", s.reason);
+            assert!(f.sky_ring.is_nan() && f.sky_ring_sigma.is_nan() && f.ap_sum.is_nan() && f.hfr.is_nan(), "{:?}", s.reason);
+        }
+    }
+
+    /// Task 8y: a plane under `MIN_VOTERS` voters runs no ring pass: each accepted fit gets the uncorrected model flux and
+    /// its area, and the ring fields stay NaN / 0 (not measured).
+    #[test]
+    fn under_ten_voters_signal_is_the_uncorrected_model_flux() {
+        let d = scene(9, |_| 3000.0, 12);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        assert!(!pm.frame.measured());
+        let mut n = 0;
+        for s in pm.stars.iter().filter(|s| s.accepted()) {
+            let g = figures::production_fit(&s.fit, s.theta_solved);
+            let f = &s.fit;
+            assert!(f.signal > 0.0 && f.area > 0.0);
+            assert_eq!(f.signal.to_bits(), crate::star_measure::model_flux_in_fwtm(&g).to_bits());
+            assert_eq!(f.area.to_bits(), g.area.to_bits());
+            assert!(f.sky_ring.is_nan() && f.sky_ring_sigma.is_nan() && f.ap_sum.is_nan() && f.hfr.is_nan() && f.sky_ring_n == 0);
+            n += 1;
+        }
+        assert!(n >= 5, "{n} accepted");
     }
 }

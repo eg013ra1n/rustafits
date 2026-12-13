@@ -62,6 +62,14 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Added
 
+- **The measurement's list fits carry their ring-pass fields.** Each accepted `PlaneMeasurement::stars[i].fit` now has
+  `signal` (the model's flux inside the FWTM ellipse times the plane's applied `c`), `area`, `sky_ring`,
+  `sky_ring_sigma`, `sky_ring_n`, `ap_sum` and `hfr`, the values the voter figures' ring pass already computed and
+  dropped (no new pixel pass; `measure_green_sites` the same, `ap_sum` NaN on a mosaic by design). A plane under 10 voters
+  runs no ring pass: its accepted fits carry the uncorrected model flux as `signal` and their `area`, and the ring
+  fields stay NaN / 0. A refused or unfitted seed keeps the blanks. Every other field, the frame figures and the
+  forced list are unchanged (the fixture digests over every other field are the ones recorded before; the full
+  digests are re-pinned).
 - The list entry (`analysis_mode::measure_raw_frame_and_list`): a list position takes the fit of the nearest accepted
   star of the measurement within the centre offset, and one with no such star is fitted once at its position. The list
   keeps production's classes as the released list had them: the saturation verdict's three clauses (the fitted amplitude

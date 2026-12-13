@@ -82,6 +82,9 @@ pub(crate) struct Aperture {
 pub(crate) struct Corrected {
     pub voters: Vec<StarFit>,
     pub aperture: Aperture,
+    /// Every accepted fit after the same steps, with its index in the seed list (the voters are among them): what
+    /// [`keep_ring_fields`] writes back onto the list.
+    pub accepted: Vec<(usize, StarFit)>,
 }
 
 /// What the figures read besides the plane's inputs.
@@ -240,13 +243,54 @@ pub(crate) fn corrected_voters(
         reported_stars: outcome.reported_aperture.stars,
         reported_se: outcome.reported_aperture.se,
     };
-    let voters = idx.iter().zip(outcome.fits).filter(|(&si, _)| stars[si].voter()).map(|(_, f)| f).collect();
-    Some(Corrected { voters, aperture })
+    let accepted: Vec<(usize, StarFit)> = idx.into_iter().zip(outcome.fits).collect();
+    let voters = accepted.iter().filter(|(si, _)| stars[*si].voter()).map(|(_, f)| *f).collect();
+    Some(Corrected { voters, aperture, accepted })
+}
+
+/// What [`fill`] hands back: the aperture correction the pass measured and, when the ring pass ran, every accepted fit it
+/// corrected (with its seed index).
+pub(crate) struct Filled {
+    pub aperture: Aperture,
+    pub accepted: Option<Vec<(usize, StarFit)>>,
+}
+
+/// Write onto each accepted fit of the list the fields the ring pass fills and the one path's fit leaves blank: `signal`
+/// (the model's flux inside the FWTM ellipse times the applied `c`), `area`, the ring sky `sky_ring`, `sky_ring_sigma`,
+/// `sky_ring_n`, the aperture sum `ap_sum` and the half-flux radius `hfr`. Nothing else of a fit moves (`snr`, `amplitude`,
+/// `fwhm_eff`, `pre_snr`, `sigma_d`, `weight`, the flags and every contract column stay the fit's own), and no pixel is
+/// read: the values are the ones [`corrected_voters`] computed for the voter figures.
+///
+/// `ring` is `None` where no ring pass ran (a plane under [`super::MIN_VOTERS`] voters, or a pass that changed the fit
+/// count): each accepted fit then gets the uncorrected `signal` (the model flux in its FWTM, no `c`) and its `area`, and
+/// the ring fields stay as the one path left them (NaN, 0: not measured). A refused or unfitted seed is never touched.
+pub(crate) fn keep_ring_fields(stars: &mut [SeedOutcome], ring: Option<Vec<(usize, StarFit)>>) {
+    match ring {
+        Some(kept) => {
+            for (si, g) in kept {
+                let f = &mut stars[si].fit;
+                f.signal = g.signal;
+                f.area = g.area;
+                f.sky_ring = g.sky_ring;
+                f.sky_ring_sigma = g.sky_ring_sigma;
+                f.sky_ring_n = g.sky_ring_n;
+                f.ap_sum = g.ap_sum;
+                f.hfr = g.hfr;
+            }
+        }
+        None => {
+            for s in stars.iter_mut().filter(|s| s.accepted()) {
+                let g = production_fit(&s.fit, s.theta_solved);
+                s.fit.signal = g.signal;
+                s.fit.area = g.area;
+            }
+        }
+    }
 }
 
 /// Fill `frame`'s voter figures from the plane's star list. Nothing is read of a frame that is not measured (under
 /// [`super::MIN_VOTERS`] voters: its aperture is the default, `None`). `sky_median` is the plane's sky median in its native
-/// units. Returns the aperture correction the pass measured.
+/// units. Returns the aperture correction the pass measured and the corrected fits ([`Filled`]).
 pub(crate) fn fill(
     frame: &mut FrameAggregates,
     inp: &Inputs,
@@ -254,12 +298,12 @@ pub(crate) fn fill(
     stars: &[SeedOutcome],
     sky_median: f64,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> Aperture {
+) -> Filled {
     if !frame.measured() {
-        return Aperture::default();
+        return Filled { aperture: Aperture::default(), accepted: None };
     }
-    let Some(Corrected { voters, aperture }) = corrected_voters(inp, ctx, stars, pool) else {
-        return Aperture::default();
+    let Some(Corrected { voters, aperture, accepted }) = corrected_voters(inp, ctx, stars, pool) else {
+        return Filled { aperture: Aperture::default(), accepted: None };
     };
     let v = voter_figures(&voters.iter().collect::<Vec<_>>());
     frame.hfr_median = v.hfr;
@@ -270,7 +314,7 @@ pub(crate) fn fill(
     let background = sky_median * ctx.working_scale;
     frame.snr_weight = v.flux.and_then(|fl| snr_weight(fl, noise, background));
     frame.psf_signal = v.peak.and_then(|p| psf_signal(p, noise));
-    aperture
+    Filled { aperture, accepted: Some(accepted) }
 }
 
 #[cfg(test)]
