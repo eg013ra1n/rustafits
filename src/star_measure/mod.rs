@@ -62,6 +62,7 @@ pub mod photometry;
 pub mod population;
 pub mod raw;
 pub mod robust;
+mod shape;
 pub mod seeds;
 pub mod substeps;
 pub mod trail;

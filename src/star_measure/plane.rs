@@ -34,6 +34,7 @@ use super::fit::{Seed, StarFit, StarFlags};
 use super::frame::{FrameAggregates, MIN_VOTERS};
 use super::gain::{frame_gain, GainSource};
 use super::seeds::DetectionReport;
+use super::shape;
 use super::{install_in_span, limit, saturation_plane, seeds, PixelNoise, DEFAULT_THRESHOLD};
 use crate::stats::ScaleEstimator;
 
@@ -463,8 +464,9 @@ pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> 
 }
 
 /// The frame figures over the list (spec §4.5). The voters are the accepted fits carrying VOTER, extended seeds
-/// included; under [`MIN_VOTERS`] every figure is `None`. Each figure is the median weighted by the voters' weights
-/// (the star limit's R / visited; Horvitz & Thompson 1952, Kuk 1988), the plain median when every weight is 1.
+/// included; under [`MIN_VOTERS`] every figure is `None`. The FWHM figures are the medians weighted by the voters'
+/// weights (the star limit's R / visited; Horvitz & Thompson 1952, Kuk 1988), the plain median when every weight is 1;
+/// β and the eccentricity are the plain medians over the shape voters ([`shape`]).
 pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggregates {
     let voters: Vec<&StarFit> = stars.iter().filter(|s| s.voter()).map(|s| &s.fit).collect();
     let extended_seeds = extended.iter().take(stars.len()).filter(|&&e| e).count();
@@ -482,6 +484,12 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
         }
         let mut pre: Vec<(f64, f64)> = voters.iter().map(|v| ((v.fwhm_x * v.fwhm_y).sqrt(), v.weight)).collect();
         f.fwhm_prepixel_px = limit::weighted_median(&mut pre);
+        // β and the eccentricity are the shape voters' plain medians, whatever the limit's weights (Task 7s)
+        let shape = shape::figure(&voters);
+        f.beta = shape.beta;
+        f.eccentricity = shape.eccentricity;
+        f.shape_n = shape.n;
+        f.shape_cov = shape.cov;
     }
     f
 }
@@ -635,6 +643,36 @@ mod tests {
         let mut d = moffat_field(W, H, &stars, 4.0, SKY);
         add_noise(&mut d, NOISE, seed);
         d
+    }
+
+    #[test]
+    fn the_shape_figures_read_the_voter_bit_and_ignore_the_weights() {
+        let d = scene(48, |k| 800.0 + 30.0 * k as f64, 12);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        assert!(pm.frame.measured());
+        // an extended voter is a voter: its bit puts it among the shape voters
+        let voters: Vec<&StarFit> = pm.stars.iter().filter(|s| s.voter()).map(|s| &s.fit).collect();
+        let fig = shape::figure(&voters);
+        assert_eq!(pm.frame.beta, fig.beta);
+        assert_eq!(pm.frame.eccentricity, fig.eccentricity);
+        assert_eq!((pm.frame.shape_n, pm.frame.shape_cov), (fig.n, fig.cov));
+        assert!(fig.n >= shape::MIN_SHAPE && fig.cov > 0 && fig.cov <= fig.n);
+        assert!(pm.frame.beta.is_some_and(|b| (1.5..=10.0).contains(&b)));
+        // weights of any size move the FWHM but not the shape figures
+        let mut heavy = pm.stars.clone();
+        for (k, s) in heavy.iter_mut().enumerate() {
+            s.fit.weight = 1.0 + 9.0 * (k % 5) as f64;
+            if s.voter() && k % 3 == 0 {
+                s.fit.flags |= StarFlags::EXTENDED;
+            }
+        }
+        let f = frame_of(&heavy, &[]);
+        assert_eq!((f.beta, f.eccentricity, f.shape_n, f.shape_cov), (pm.frame.beta, pm.frame.eccentricity, pm.frame.shape_n, pm.frame.shape_cov));
+        assert_eq!(f.voters, pm.frame.voters);
+        // a frame under MIN_VOTERS has no shape figure at all
+        let few: Vec<SeedOutcome> = pm.stars.iter().filter(|s| s.voter()).take(MIN_VOTERS - 1).cloned().collect();
+        let f = frame_of(&few, &[]);
+        assert_eq!((f.beta, f.eccentricity, f.shape_n, f.shape_cov), (None, None, 0, 0));
     }
 
     #[test]
