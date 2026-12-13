@@ -1,0 +1,807 @@
+//! Bad-frame verdicts with reasons (spec §5.9): a frame judged against its peers from a handful of per-frame signals, each verdict with the
+//! reasons that fired and the evidence. A pure function of signals: nothing here reads pixels or a catalog; the caller measures the signals,
+//! finds the peers and says when and where each frame was taken and where it pointed.
+//!
+//! **Two peer sets.** The own-night peers (the frame set, the setup, the filter and the exposure, on the frame's own night) are read by chi-z,
+//! Defocused and Bright sky; the shape peers (the frame set's frames on that setup over all its nights, the own night's frames among them) are
+//! read by the relative Trailed rule. Statistics are over the group's measured frames that carry the signal, the frame itself included, and a group
+//! with fewer than [`MIN_GROUP`] such frames does not run the rule that reads the signal, for the own-night and the shape peers alike.
+//!
+//! **The verdicts** (several may stand; their order in the list is Not measured, Trailed, Defocused, Bright sky):
+//! 1. **Not measured**: the measurement gave the frame no figures (fewer than ten voters). Nothing else is read.
+//! 2. **Trailed**, any of:
+//!    - the eccentricity is at least [`TRAIL_ECC`] ([`Reason::Eccentricity`]);
+//!    - with [`MIN_GROUP`] own-night frames carrying |<chi>| (the modulus of the mean complex ellipticity over the shape voters, Bernstein and
+//!      Jarvis 2002), its robust z among them is at least [`TRAIL_CHI_Z`] ([`Reason::ChiZ`]); with fewer, the lone rules stand in its place: an
+//!      eccentricity at least [`TRAIL_ECC`] ([`Reason::LoneEccentricity`], which then replaces `Eccentricity`) or an axis ratio of the
+//!      200 brightest seeds at most [`LONE_TRAIL_AXIS`] ([`Reason::LoneAxis`]);
+//!    - with [`MIN_GROUP`] shape peers carrying an eccentricity, the frame's eccentricity less their median is at least [`RELATIVE_ECC`]
+//!      ([`Reason::MoreOvalThanPeers`]; no absolute floor).
+//! 3. **Defocused**, on a normal sky only (the background ratio is known and under [`BRIGHT_SKY`]): with [`MIN_GROUP`] own-night frames carrying a
+//!    FWHM and as many a star count, the FWHM is at least [`DEFOCUS_FWHM`] times and the star count at most [`DEFOCUS_STARS`] times their medians
+//!    ([`Reason::SofterThanNight`]). A missing background ratio blocks it.
+//! 4. **Bright sky**: with [`MIN_GROUP`] own-night frames carrying a background, the background over their median is at least [`BRIGHT_SKY`]. Its
+//!    reason is the sky at mid-exposure: twilight (the Sun above [`TWILIGHT_SUN_ALT`]), else moonlight (the Moon above [`MOON_UP_ALT`]), else low in
+//!    the sky (the target below [`LOW_ALT_DEG`]; a label only, it fires nothing), else unknown (also with no time, site or target).
+//!
+//! [`Verdict::withholds`] decides which figures a frame loses (the union over its verdicts); [`Verdict::makes_unusable`] decides the frame's
+//! verdict column. A Defocused frame is unusable and keeps its figures; a Bright sky frame is usable and keeps them (owner, 2026-12-12).
+//!
+//! The robust z is (x - median) / max([`MAD_SIGMA`] x MAD, [`MAD_FLOOR`]); the floor keeps a group of near-identical frames from turning a 0.001
+//! difference into a verdict. The median of an even count is the mean of the two middle values.
+//!
+//! References:
+//! - Bernstein G.M., Jarvis M. (2002), "Shapes and Shears, Stars and Smears: Optimal Measurements for Weak Lensing", AJ 123:583-618 (the complex
+//!   ellipticity; a trail adds L^2/12 to one second moment, at one angle across the field).
+//! - Rousseeuw P.J., Croux C. (1993), "Alternatives to the Median Absolute Deviation", JASA 88:1273-1283 (the MAD and its consistency factor 1.4826).
+//! - Iglewicz B., Hoaglin D.C. (1993), "How to Detect and Handle Outliers", ASQC Quality Press (the robust z on the median and the MAD).
+//! - Krisciunas K., Schaefer B.E. (1991), "A model of the brightness of moonlight", PASP 103:1033-1039 (the dark sky's brightening with airmass,
+//!   which sets [`LOW_ALT_DEG`]).
+//! - The reason's ephemeris, its target altitude and their references (Fliegel and Van Flandern 1968; Aoki et al. 1982; the Astronomical
+//!   Almanac; Chapront-Touze and Chapront 1983; NIMA TR8350.2; Lieske et al. 1977): [`ephemeris`].
+
+pub mod ephemeris;
+
+pub use ephemeris::{RaDec, Site, SkyState};
+
+/// A group is at least this many measured frames carrying the rule's signal; a smaller one does not run that rule (Trailed takes the lone-frame
+/// rules in chi-z's place).
+pub const MIN_GROUP: usize = 5;
+/// The MAD's consistency factor for a normal distribution.
+pub const MAD_SIGMA: f64 = 1.4826;
+/// The floor of the robust z's scale, in |<chi>| units.
+pub const MAD_FLOOR: f64 = 0.01;
+/// Trailed: the robust z of |<chi>| against the own-night peers (ruling R2 on V1b; the owner's V1c labels).
+pub const TRAIL_CHI_Z: f64 = 5.6;
+/// Trailed: the frame eccentricity, in a group and alone (ruling R2: 0.88; the bar alone catches whole-night trails no peer rule sees).
+pub const TRAIL_ECC: f64 = 0.88;
+/// Trailed, a frame more oval than its all-nights peers: its eccentricity less their median at least this (controller, 2026-12-12, V1c). No
+/// absolute floor (controller, 2026-12-12, V2: `port/v2/scan-chi.tsv`, `labels-score.txt`; below eccentricity 0.6 it fires on three frames the owner
+/// calls normal, but owner-trailed entry 42 reads 0.596, so a floor would be fitted on two or three points; a watch item for the owner's smoke).
+pub const RELATIVE_ECC: f64 = 0.10;
+/// Trailed, with too few own-night frames for chi-z: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this.
+pub const LONE_TRAIL_AXIS: f64 = 0.47;
+/// Defocused: FWHM at least this times the own-night median ...
+pub const DEFOCUS_FWHM: f64 = 1.34;
+/// ... and the star count at most this times the own-night median.
+pub const DEFOCUS_STARS: f64 = 0.70;
+/// Bright sky: the background at least this times the own-night median. The number of record is 1.20 (controller, 2026-12-12, V2; the files
+/// `port/v2/scan-bright.tsv` and `v2-numbers.txt`), not the rule's 1.15: the catches are flat at 30 and 33 from 1.15 to 1.20 with the same label
+/// fires (12 normal; 3, 28 and 49 another defect), so the 142 extra fires at 1.15 (630 against 488) have no label behind them, and a tie goes to
+/// fewer fires.
+pub const BRIGHT_SKY: f64 = 1.20;
+/// Twilight while the Sun's centre is above this altitude (astronomical twilight), degrees.
+pub const TWILIGHT_SUN_ALT: f64 = -18.0;
+/// Moonlight while the Moon's centre is above this altitude (the geometric horizon), degrees.
+pub const MOON_UP_ALT: f64 = 0.0;
+/// Bright sky's "low in the sky" reason: the target below this altitude, degrees (airmass 2.0). A convention from physics, not fitted (controller,
+/// 2026-12-12, V2; `port/v2/scan-lowalt.tsv`): by Krisciunas and Schaefer (1991) the dark sky at X = 2 is about 1.7 times the zenith's, past the bar.
+/// On the data: Slot 0 2024-05-06's 10 fires (20.1 to 27.8 degrees) read low in the sky and its quiet frames start at 28.6; M 45 2023-10-20's 15 fires
+/// (47.7 to 54.5 degrees, quiet frames at the same altitudes) stay unknown. A label only: it fires nothing. Precedence: twilight, moonlight, low in the
+/// sky, unknown.
+pub const LOW_ALT_DEG: f64 = 30.0;
+/// The focus reference of a night's figure: the percentile (nearest rank) of the night figures of one setup, filter and binning (controller,
+/// 2026-12-12, V2; owner, 2026-12-13: a figure only, no note). There is no margin and no judgement of a night as soft.
+pub const FOCUS_BEST_PERCENTILE: usize = 20;
+
+/// One frame's signals. `None` (or a non-finite value) is a missing signal.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameSignals {
+    /// The measurement gave the frame its figures.
+    pub measured: bool,
+    /// |<chi>| over the shape voters.
+    pub chi: Option<f64>,
+    /// The frame eccentricity.
+    pub ecc: Option<f64>,
+    /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits.
+    pub top_axis: Option<f64>,
+    /// The frame FWHM (any unit, the same across the group).
+    pub fwhm: Option<f64>,
+    /// The star count (the detection's point-like seeds).
+    pub stars: Option<f64>,
+    /// The sky background: the measurement's own sky median (the green plane for an OSC frame; any unit, the same across the group).
+    pub background: Option<f64>,
+    /// Mid-exposure as a Julian Date (UTC).
+    pub mid_exposure_jd: Option<f64>,
+    pub site: Option<Site>,
+    /// Where the frame points (J2000), for the "low in the sky" reason; `None` when unknown.
+    pub target: Option<RaDec>,
+}
+
+/// A frame's verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    NotMeasured,
+    Trailed,
+    Defocused,
+    BrightSky,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::NotMeasured => "not-measured",
+            Verdict::Trailed => "trailed",
+            Verdict::Defocused => "defocused",
+            Verdict::BrightSky => "bright-sky",
+        }
+    }
+
+    /// The verdict takes the frame's star figures away (FWHM, β, eccentricity, every voter figure): Not measured and Trailed (owner, 2026-12-12).
+    /// Defocused and Bright sky keep them.
+    pub fn withholds(self) -> bool {
+        matches!(self, Verdict::NotMeasured | Verdict::Trailed)
+    }
+
+    /// The verdict makes the frame unusable (its `frame_verdict`): Not measured, Trailed and Defocused. A Defocused frame is unusable and keeps its
+    /// figures; Bright sky is a note on a usable frame.
+    pub fn makes_unusable(self) -> bool {
+        matches!(self, Verdict::NotMeasured | Verdict::Trailed | Verdict::Defocused)
+    }
+}
+
+/// Why: which tests fired, or what lit the sky.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// Not measured: the measurement found fewer than ten voters.
+    FewerThanTenVoters,
+    /// Trailed: the frame eccentricity at least [`TRAIL_ECC`].
+    Eccentricity,
+    /// Trailed: |<chi>|'s robust z among the own-night peers at least [`TRAIL_CHI_Z`].
+    ChiZ,
+    /// Trailed: the eccentricity at least [`RELATIVE_ECC`] over the all-nights peers' median.
+    MoreOvalThanPeers,
+    /// Trailed, too few own-night frames for chi-z: the eccentricity at least [`TRAIL_ECC`].
+    LoneEccentricity,
+    /// Trailed, too few own-night frames for chi-z: the brightest seeds' axis ratio at most [`LONE_TRAIL_AXIS`].
+    LoneAxis,
+    /// Defocused: wider and fewer than the own night.
+    SofterThanNight,
+    /// Bright sky: the Sun above [`TWILIGHT_SUN_ALT`].
+    Twilight,
+    /// Bright sky: the Moon above [`MOON_UP_ALT`].
+    Moonlight,
+    /// Bright sky: the target below [`LOW_ALT_DEG`].
+    LowInTheSky,
+    /// Bright sky with none of these, or no time, site or target to tell.
+    Unknown,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::FewerThanTenVoters => "fewer_than_ten_voters",
+            Reason::Eccentricity => "eccentricity",
+            Reason::ChiZ => "chi_z",
+            Reason::MoreOvalThanPeers => "more_oval_than_peers",
+            Reason::LoneEccentricity => "lone_eccentricity",
+            Reason::LoneAxis => "lone_axis",
+            Reason::SofterThanNight => "softer_than_night",
+            Reason::Twilight => "twilight",
+            Reason::Moonlight => "moonlight",
+            Reason::LowInTheSky => "low_in_the_sky",
+            Reason::Unknown => "unknown",
+        }
+    }
+}
+
+/// What the verdicts were read from: the frame's signals, the groups' statistics and the sky.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Evidence {
+    pub signals: FrameSignals,
+    /// Measured frames among the own-night peers (the frame's own included).
+    pub group_frames: usize,
+    /// Fewer than [`MIN_GROUP`] measured own-night frames.
+    pub lone: bool,
+    pub chi_median: Option<f64>,
+    /// max(MAD_SIGMA x MAD, MAD_FLOOR).
+    pub chi_scale: Option<f64>,
+    pub chi_z: Option<f64>,
+    pub fwhm_median: Option<f64>,
+    pub fwhm_ratio: Option<f64>,
+    pub stars_median: Option<f64>,
+    pub stars_ratio: Option<f64>,
+    pub background_median: Option<f64>,
+    pub background_ratio: Option<f64>,
+    /// The Sun and Moon at mid-exposure; `None` without a time or a site.
+    pub sky: Option<SkyState>,
+    /// The median eccentricity of the shape peers; `None` below [`MIN_GROUP`] measured peers carrying one.
+    pub ecc_peers_median: Option<f64>,
+    /// The frame's eccentricity less `ecc_peers_median`.
+    pub ecc_excess: Option<f64>,
+    /// Measured frames among the shape peers.
+    pub shape_frames: usize,
+    /// The target's altitude at mid-exposure, degrees; `None` without a time, a site or a target.
+    pub target_alt_deg: Option<f64>,
+}
+
+/// One frame's judgement: its verdicts, each with its reasons, in the order Not measured, Trailed, Defocused, Bright sky (empty = nothing wrong
+/// found), and the evidence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Judgement {
+    pub verdicts: Vec<(Verdict, Vec<Reason>)>,
+    pub evidence: Evidence,
+}
+
+/// The target's altitude at mid-exposure (degrees): the J2000 position precessed to the date ([`ephemeris::target_altitude_deg`]).
+pub fn target_altitude_deg(jd_utc: f64, site: &Site, target: &RaDec) -> f64 {
+    ephemeris::target_altitude_deg(jd_utc, site, target)
+}
+
+/// The Sun and Moon of a frame at mid-exposure, when it has a time and a site.
+pub fn sky_of(f: &FrameSignals) -> Option<SkyState> {
+    let jd = f.mid_exposure_jd.filter(|j| j.is_finite())?;
+    let site = valid_site(f)?;
+    Some(ephemeris::sky_state(jd, &site))
+}
+
+/// The target's altitude of a frame at mid-exposure, when it has a time, a site and a target.
+pub fn target_alt_of(f: &FrameSignals) -> Option<f64> {
+    let jd = f.mid_exposure_jd.filter(|j| j.is_finite())?;
+    let site = valid_site(f)?;
+    let t = f.target.filter(|t| t.ra_deg.is_finite() && t.dec_deg.is_finite())?;
+    Some(target_altitude_deg(jd, &site, &t))
+}
+
+fn valid_site(f: &FrameSignals) -> Option<Site> {
+    f.site.filter(|s| s.lat_deg.is_finite() && s.lon_deg.is_finite() && s.lat_deg.abs() <= 90.0)
+}
+
+/// What lit the sky at mid-exposure (the bright-sky verdict's reason): twilight, moonlight, low in the sky or unknown.
+pub fn sky_reason(sky: Option<&SkyState>, target_alt_deg: Option<f64>) -> Reason {
+    match sky {
+        Some(s) if s.sun_alt_deg > TWILIGHT_SUN_ALT => Reason::Twilight,
+        Some(s) if s.moon_alt_deg > MOON_UP_ALT => Reason::Moonlight,
+        Some(_) if target_alt_deg.is_some_and(|a| a < LOW_ALT_DEG) => Reason::LowInTheSky,
+        _ => Reason::Unknown,
+    }
+}
+
+fn finite(x: Option<f64>) -> Option<f64> {
+    x.filter(|v| v.is_finite())
+}
+
+/// The median of the values; an even count takes the mean of the two middle ones.
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// The measured frames' finite values of one signal.
+fn values(frames: &[FrameSignals], get: impl Fn(&FrameSignals) -> Option<f64>) -> Vec<f64> {
+    frames.iter().filter(|f| f.measured).filter_map(|f| finite(get(f))).collect()
+}
+
+/// The group median of one signal over the measured frames that carry it; `None` below [`MIN_GROUP`] values.
+fn group_median(frames: &[FrameSignals], get: impl Fn(&FrameSignals) -> Option<f64>) -> Option<f64> {
+    let v = values(frames, get);
+    (v.len() >= MIN_GROUP).then(|| median(v))
+}
+
+/// x / m for a positive median; a zero or missing value gives no ratio (no test).
+fn ratio(x: Option<f64>, m: Option<f64>) -> Option<f64> {
+    match (finite(x), m) {
+        (Some(x), Some(m)) if x != 0.0 && m > 0.0 => Some(x / m),
+        _ => None,
+    }
+}
+
+/// The reference of a night's figure: the [`FOCUS_BEST_PERCENTILE`]th percentile of the night figures of one setup, filter and binning by
+/// nearest rank (the value at rank ceil(p / 100 x n) of the sorted figures; integer arithmetic, so 20 % of 15 nights is exactly rank 3). `None`
+/// under [`MIN_GROUP`] nights; a value that is not a finite figure is no night. There is no judgement of a night as soft: the figure is shown
+/// beside the reference and the user judges (owner, 2026-12-13).
+pub fn focus_reference(night_figures: &[f64]) -> Option<f64> {
+    let mut v: Vec<f64> = night_figures.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.len() < MIN_GROUP {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let rank = (FOCUS_BEST_PERCENTILE * v.len()).div_ceil(100);
+    Some(v[rank.max(1) - 1])
+}
+
+/// Judge one own night's frames: one [`Judgement`] per `own_night` frame, in order. `shape` holds the frames' all-nights shape peers (the own
+/// night's frames among them); with no wider peers pass the own night itself.
+pub fn judge_night(own_night: &[FrameSignals], shape: &[FrameSignals]) -> Vec<Judgement> {
+    let measured = own_night.iter().filter(|f| f.measured).count();
+    let lone = measured < MIN_GROUP;
+    // the own night's statistics: |<chi>|'s median and scale, then the FWHM, star count and background medians
+    let chi_vals = values(own_night, |f| f.chi);
+    let (chi_median, chi_scale) = if chi_vals.len() >= MIN_GROUP {
+        let m = median(chi_vals.clone());
+        let mad = median(chi_vals.iter().map(|c| (c - m).abs()).collect());
+        (Some(m), Some((MAD_SIGMA * mad).max(MAD_FLOOR)))
+    } else {
+        (None, None)
+    };
+    let fwhm_median = group_median(own_night, |f| f.fwhm);
+    let stars_median = group_median(own_night, |f| f.stars);
+    let background_median = group_median(own_night, |f| f.background);
+    // the shape peers' median eccentricity
+    let ecc_peers_median = group_median(shape, |f| f.ecc);
+    let shape_frames = shape.iter().filter(|f| f.measured).count();
+    own_night
+        .iter()
+        .map(|f| {
+            let mut ev = Evidence {
+                signals: *f,
+                group_frames: measured,
+                lone,
+                chi_median,
+                chi_scale,
+                chi_z: None,
+                fwhm_median,
+                fwhm_ratio: None,
+                stars_median,
+                stars_ratio: None,
+                background_median,
+                background_ratio: None,
+                sky: sky_of(f),
+                ecc_peers_median,
+                ecc_excess: None,
+                shape_frames,
+                target_alt_deg: target_alt_of(f),
+            };
+            if !f.measured {
+                // a frame with no figures carries no signal into the evidence's ratios, and nothing else is read
+                return Judgement { verdicts: vec![(Verdict::NotMeasured, vec![Reason::FewerThanTenVoters])], evidence: ev };
+            }
+            ev.chi_z = match (finite(f.chi), chi_median, chi_scale) {
+                (Some(c), Some(m), Some(s)) => Some((c - m) / s),
+                _ => None,
+            };
+            ev.fwhm_ratio = ratio(f.fwhm, fwhm_median);
+            // a count of zero is a ratio of zero (fewer stars than the night can be none at all)
+            ev.stars_ratio = match (finite(f.stars), stars_median) {
+                (Some(n), Some(m)) if m > 0.0 => Some(n / m),
+                _ => None,
+            };
+            ev.background_ratio = ratio(f.background, background_median);
+            ev.ecc_excess = match (finite(f.ecc), ecc_peers_median) {
+                (Some(e), Some(m)) => Some(e - m),
+                _ => None,
+            };
+            let mut verdicts = Vec::new();
+            // Trailed
+            let mut trailed = Vec::new();
+            let ecc_hit = finite(f.ecc).is_some_and(|e| e >= TRAIL_ECC);
+            if chi_median.is_some() {
+                if ecc_hit {
+                    trailed.push(Reason::Eccentricity);
+                }
+                if ev.chi_z.is_some_and(|z| z >= TRAIL_CHI_Z) {
+                    trailed.push(Reason::ChiZ);
+                }
+            } else {
+                if ecc_hit {
+                    trailed.push(Reason::LoneEccentricity);
+                }
+                if finite(f.top_axis).is_some_and(|a| a <= LONE_TRAIL_AXIS) {
+                    trailed.push(Reason::LoneAxis);
+                }
+            }
+            if ev.ecc_excess.is_some_and(|x| x >= RELATIVE_ECC) {
+                trailed.push(Reason::MoreOvalThanPeers);
+            }
+            if !trailed.is_empty() {
+                verdicts.push((Verdict::Trailed, trailed));
+            }
+            // Defocused, on a normal sky only: the background ratio is known and under the bar
+            let bright = ev.background_ratio.is_some_and(|r| r >= BRIGHT_SKY);
+            let normal_sky = ev.background_ratio.is_some() && !bright;
+            if normal_sky && ev.fwhm_ratio.is_some_and(|r| r >= DEFOCUS_FWHM) && ev.stars_ratio.is_some_and(|r| r <= DEFOCUS_STARS) {
+                verdicts.push((Verdict::Defocused, vec![Reason::SofterThanNight]));
+            }
+            if bright {
+                verdicts.push((Verdict::BrightSky, vec![sky_reason(ev.sky.as_ref(), ev.target_alt_deg)]));
+            }
+            Judgement { verdicts, evidence: ev }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plain frame of a night: round stars, the night's width, count and sky.
+    fn plain(i: usize) -> FrameSignals {
+        let d = i as f64 * 0.001;
+        FrameSignals {
+            measured: true,
+            chi: Some(0.10 + d),
+            ecc: Some(0.45 + d),
+            top_axis: Some(0.85),
+            fwhm: Some(4.0 + d),
+            stars: Some(1000.0 + i as f64),
+            background: Some(500.0 + i as f64),
+            ..Default::default()
+        }
+    }
+
+    fn night(n: usize) -> Vec<FrameSignals> {
+        (0..n).map(plain).collect()
+    }
+
+    fn judged(own: &[FrameSignals]) -> Vec<Judgement> {
+        judge_night(own, own)
+    }
+
+    fn names(j: &Judgement) -> Vec<Verdict> {
+        j.verdicts.iter().map(|(v, _)| *v).collect()
+    }
+
+    fn reasons(j: &Judgement, v: Verdict) -> Vec<Reason> {
+        j.verdicts.iter().find(|(x, _)| *x == v).map(|(_, r)| r.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_plain_night_has_no_verdict() {
+        let j = judged(&night(8));
+        assert!(j.iter().all(|x| x.verdicts.is_empty()));
+        assert!(j.iter().all(|x| !x.evidence.lone && x.evidence.group_frames == 8 && x.evidence.shape_frames == 8));
+        assert!((j[0].evidence.fwhm_median.unwrap() - 4.0035).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_trailed_frame_with_few_voters_reads_trailed_not_not_measured() {
+        // 53 voters is "measured" to the judge (its signals carry the figure); eccentricity 0.927 alone is Trailed
+        let mut g = night(7);
+        g[0].ecc = Some(0.927);
+        let j = judged(&g);
+        assert_eq!(names(&j[0]), vec![Verdict::Trailed]);
+        assert!(reasons(&j[0], Verdict::Trailed).contains(&Reason::Eccentricity));
+        assert!(j[1..].iter().all(|x| x.verdicts.is_empty()));
+    }
+
+    #[test]
+    fn a_frame_under_ten_voters_reads_not_measured_only() {
+        let mut g = night(8);
+        g[3] = FrameSignals { measured: false, chi: Some(0.9), ecc: Some(0.95), top_axis: Some(0.2), fwhm: Some(20.0), stars: Some(5.0), background: Some(5000.0), ..g[3] };
+        let j = judged(&g);
+        assert_eq!(j[3].verdicts, vec![(Verdict::NotMeasured, vec![Reason::FewerThanTenVoters])]);
+        // no ratio, no z, no excess on the unmeasured frame; its own night counts seven
+        let e = &j[3].evidence;
+        assert!(e.chi_z.is_none() && e.fwhm_ratio.is_none() && e.stars_ratio.is_none() && e.background_ratio.is_none() && e.ecc_excess.is_none());
+        assert_eq!(e.group_frames, 7);
+        assert!(j.iter().enumerate().all(|(i, x)| i == 3 || x.verdicts.is_empty()));
+    }
+
+    #[test]
+    fn a_night_of_four_frames_takes_the_lone_frame_rules() {
+        let mut g = night(4);
+        g[0].top_axis = Some(0.45);
+        g[1].fwhm = Some(20.0);
+        g[1].stars = Some(5.0);
+        g[1].background = Some(1e6);
+        g[2].ecc = Some(0.93);
+        g[2].chi = Some(0.9);
+        let j = judged(&g);
+        assert!(j.iter().all(|x| x.evidence.lone && x.evidence.chi_z.is_none() && x.evidence.fwhm_median.is_none()));
+        // no ChiZ, no BrightSky, no Defocused below five
+        assert_eq!(j[0].verdicts, vec![(Verdict::Trailed, vec![Reason::LoneAxis])]);
+        assert!(j[1].verdicts.is_empty());
+        assert_eq!(j[2].verdicts, vec![(Verdict::Trailed, vec![Reason::LoneEccentricity])]);
+        // five measured frames but only four carry |<chi>|: chi-z cannot run, the lone rules stand in its place
+        let mut h = night(5);
+        h[4].chi = None;
+        h[4].top_axis = Some(0.40);
+        h[3].ecc = Some(0.9);
+        let j = judged(&h);
+        assert!(!j[4].evidence.lone && j[4].evidence.chi_median.is_none());
+        assert_eq!(j[4].verdicts, vec![(Verdict::Trailed, vec![Reason::LoneAxis])]);
+        assert_eq!(reasons(&j[3], Verdict::Trailed)[0], Reason::LoneEccentricity);
+    }
+
+    #[test]
+    fn a_night_of_five_is_a_night_and_an_unmeasured_fifth_does_not_count() {
+        let wide = FrameSignals { fwhm: Some(9.0), stars: Some(200.0), ..plain(0) };
+        let mut four = vec![wide];
+        four.extend((1..4).map(plain));
+        let j4 = judged(&four);
+        assert!(j4.iter().all(|x| x.evidence.lone && x.verdicts.is_empty()));
+        let mut five = four.clone();
+        five.push(plain(4));
+        let j5 = judged(&five);
+        assert!(j5.iter().all(|x| !x.evidence.lone));
+        assert_eq!(names(&j5[0]), vec![Verdict::Defocused]);
+        let mut not5 = four.clone();
+        not5.push(FrameSignals { measured: false, ..plain(4) });
+        let jn = judged(&not5);
+        assert!(jn[..4].iter().all(|x| x.evidence.lone && x.verdicts.is_empty()));
+        assert_eq!(names(&jn[4]), vec![Verdict::NotMeasured]);
+    }
+
+    #[test]
+    fn the_relative_rule_reads_the_shape_peers_at_0_10() {
+        // the own night: five frames at the peers' median; the shape peers: the own night and nine frames of other nights at 0.50
+        let peers: Vec<FrameSignals> = (0..14).map(|_| FrameSignals { ecc: Some(0.5), ..plain(0) }).collect();
+        let own: Vec<FrameSignals> = peers[..5].to_vec();
+        let mut shape = peers.clone();
+        // an excess of exactly 0.10 (the next float above 0.60 minus 0.50 is at least 0.10) fires; 0.099 does not
+        let mut at = own.clone();
+        at[0].ecc = Some(0.600_000_000_000_000_1);
+        shape[0] = at[0];
+        let j = judge_night(&at, &shape);
+        assert_eq!(j[0].verdicts, vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]);
+        assert!(j[0].evidence.ecc_excess.unwrap() >= RELATIVE_ECC);
+        assert_eq!(j[0].evidence.ecc_peers_median, Some(0.5));
+        assert_eq!(j[0].evidence.shape_frames, 14);
+        let mut under = own.clone();
+        under[0].ecc = Some(0.599);
+        shape[0] = under[0];
+        let j = judge_night(&under, &shape);
+        assert!(j[0].verdicts.is_empty());
+        assert!((j[0].evidence.ecc_excess.unwrap() - 0.099).abs() < 1e-12);
+        // fewer than five shape peers carrying an eccentricity: the rule does not run
+        let few: Vec<FrameSignals> = peers[..4].to_vec();
+        let mut hot = few.clone();
+        hot[0].ecc = Some(0.8);
+        let j = judge_night(&hot, &hot);
+        assert!(j[0].evidence.ecc_peers_median.is_none() && j[0].evidence.ecc_excess.is_none());
+        assert!(j[0].verdicts.is_empty());
+        // no absolute floor: a round frame of 0.30 over peers at 0.15 fires
+        let round: Vec<FrameSignals> = (0..6).map(|_| FrameSignals { ecc: Some(0.15), ..plain(0) }).collect();
+        let mut r = round.clone();
+        r[0].ecc = Some(0.30);
+        assert_eq!(judged(&r)[0].verdicts, vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]);
+    }
+
+    #[test]
+    fn chi_z_reads_the_own_night_peers() {
+        // the own night: |<chi>| 0.10 .. 0.106 and one frame at 0.26; the shape peers (other nights) carry a wide chi spread that would hide it
+        let mut own = night(6);
+        own[0].chi = Some(0.26);
+        let wide: Vec<FrameSignals> = (0..20).map(|i| FrameSignals { chi: Some(0.05 + 0.02 * i as f64), ..plain(0) }).collect();
+        let mut shape = own.clone();
+        shape.extend(wide);
+        let j = judge_night(&own, &shape);
+        assert_eq!(j[0].verdicts, vec![(Verdict::Trailed, vec![Reason::ChiZ])]);
+        assert!(j[0].evidence.chi_z.unwrap() >= TRAIL_CHI_Z);
+        // the MAD floor: every |<chi>| the same but one 0.05 higher: z 5.0 < 5.6; 0.06 higher: z 6.0
+        let mut g = night(6);
+        for f in g.iter_mut() {
+            f.chi = Some(0.2);
+        }
+        g[0].chi = Some(0.25);
+        let j = judged(&g);
+        assert_eq!(j[0].evidence.chi_scale, Some(MAD_FLOOR));
+        assert!((j[0].evidence.chi_z.unwrap() - 5.0).abs() < 1e-9);
+        assert!(j[0].verdicts.is_empty());
+        g[0].chi = Some(0.26);
+        assert_eq!(judged(&g)[0].verdicts, vec![(Verdict::Trailed, vec![Reason::ChiZ])]);
+        // a spread night: the MAD, not the floor
+        let mut s = night(7);
+        for (i, f) in s.iter_mut().enumerate() {
+            f.chi = Some(0.1 + 0.01 * i as f64);
+        }
+        assert!((judged(&s)[0].evidence.chi_scale.unwrap() - MAD_SIGMA * 0.02).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_soft_frame_on_a_bright_sky_is_bright_sky_not_defocused() {
+        let mut g = night(9);
+        g[0] = FrameSignals { fwhm: Some(8.0), stars: Some(300.0), background: Some(2000.0), ..g[0] };
+        g[1] = FrameSignals { fwhm: Some(8.0), stars: Some(300.0), ..g[1] };
+        let j = judged(&g);
+        assert_eq!(j[0].verdicts, vec![(Verdict::BrightSky, vec![Reason::Unknown])]);
+        assert_eq!(j[1].verdicts, vec![(Verdict::Defocused, vec![Reason::SofterThanNight])]);
+        // wider alone, or fewer alone, is nothing
+        let mut h = night(6);
+        h[0].fwhm = Some(8.0);
+        h[1].stars = Some(100.0);
+        assert!(judged(&h).iter().all(|x| x.verdicts.is_empty()));
+    }
+
+    #[test]
+    fn a_bright_and_trailed_frame_carries_both() {
+        let mut g = night(9);
+        g[0] = FrameSignals { chi: Some(0.6), ecc: Some(0.9), fwhm: Some(8.0), stars: Some(300.0), background: Some(2000.0), ..g[0] };
+        let j = judged(&g);
+        assert_eq!(names(&j[0]), vec![Verdict::Trailed, Verdict::BrightSky]);
+        assert_eq!(reasons(&j[0], Verdict::Trailed), vec![Reason::Eccentricity, Reason::ChiZ, Reason::MoreOvalThanPeers]);
+        // a trailed frame is not also Defocused on a bright sky; on a normal sky it is both
+        g[0].background = Some(500.0);
+        let j = judged(&g);
+        assert_eq!(names(&j[0]), vec![Verdict::Trailed, Verdict::Defocused]);
+    }
+
+    #[test]
+    fn the_thresholds_are_inclusive_where_the_rulings_say_at_least() {
+        let mut g = night(7);
+        g[0].ecc = Some(TRAIL_ECC);
+        for f in g.iter_mut() {
+            f.background = Some(500.0);
+        }
+        g[1].background = Some(600.0); // 600 / 500 = 1.20
+        let j = judged(&g);
+        assert!(reasons(&j[0], Verdict::Trailed).contains(&Reason::Eccentricity));
+        assert_eq!(names(&j[1]), vec![Verdict::BrightSky]);
+        assert!((j[1].evidence.background_ratio.unwrap() - BRIGHT_SKY).abs() < 1e-12);
+        assert_eq!(BRIGHT_SKY, 1.20);
+    }
+
+    #[test]
+    fn only_not_measured_and_trailed_withhold() {
+        assert!(Verdict::NotMeasured.withholds() && Verdict::Trailed.withholds());
+        assert!(!Verdict::Defocused.withholds() && !Verdict::BrightSky.withholds());
+    }
+
+    #[test]
+    fn a_defocused_frame_is_unusable_and_a_bright_sky_frame_is_not() {
+        assert!(Verdict::NotMeasured.makes_unusable() && Verdict::Trailed.makes_unusable() && Verdict::Defocused.makes_unusable());
+        assert!(!Verdict::BrightSky.makes_unusable());
+    }
+
+    fn bright_night(site: Option<Site>) -> Vec<FrameSignals> {
+        let mut g = night(10);
+        for f in g.iter_mut() {
+            f.site = site;
+        }
+        g
+    }
+
+    #[test]
+    fn the_sky_reason_order_is_twilight_moonlight_low_unknown() {
+        let site = Site { lat_deg: 34.93, lon_deg: 32.918, height_m: 300.0 };
+        let at = |t: &str| ephemeris::julian_date_iso(t);
+        let mut g = bright_night(Some(site));
+        // 2024-09-01 02:22 UTC: the Sun at -12.5 (dawn); 2025-09-14 01:10 UTC: Sun -28, a 54 % Moon at 62; 2024-09-08 01:00 UTC: Sun about -28 and
+        // the Moon down
+        g[0].mid_exposure_jd = at("2024-09-01T02:22:20");
+        g[1].mid_exposure_jd = at("2025-09-14T01:10:05");
+        g[2].mid_exposure_jd = at("2024-09-08T01:00:00");
+        g[3].mid_exposure_jd = at("2024-09-08T01:00:00");
+        // frame 2 points at the zenith's neighbourhood, frame 3 low: the same instant and site, the target decides
+        let s2 = ephemeris::sky_state(g[2].mid_exposure_jd.unwrap(), &site);
+        assert!(s2.sun_alt_deg < TWILIGHT_SUN_ALT && s2.moon_alt_deg < MOON_UP_ALT, "{s2:?}");
+        let jd = g[2].mid_exposure_jd.unwrap();
+        // a target at the local zenith: the declination of the latitude, the right ascension of the local sidereal time (of the date; J2000's
+        // differs by the precession, under half a degree)
+        let lst = (ephemeris::gmst_deg(jd) + site.lon_deg).rem_euclid(360.0);
+        g[2].target = Some(RaDec { ra_deg: lst, dec_deg: site.lat_deg });
+        // a target 20 degrees up: the same right ascension, the declination 70 degrees south of the zenith's
+        g[3].target = Some(RaDec { ra_deg: lst, dec_deg: site.lat_deg - 70.0 });
+        for f in g.iter_mut().take(4) {
+            f.background = Some(2000.0);
+        }
+        let j = judged(&g);
+        assert_eq!(j[0].verdicts, vec![(Verdict::BrightSky, vec![Reason::Twilight])]);
+        assert_eq!(j[1].verdicts, vec![(Verdict::BrightSky, vec![Reason::Moonlight])]);
+        assert!(j[2].evidence.target_alt_deg.unwrap() > 85.0, "{:?}", j[2].evidence.target_alt_deg);
+        assert_eq!(j[2].verdicts, vec![(Verdict::BrightSky, vec![Reason::Unknown])]);
+        assert!(j[3].evidence.target_alt_deg.unwrap() < LOW_ALT_DEG, "{:?}", j[3].evidence.target_alt_deg);
+        assert_eq!(j[3].verdicts, vec![(Verdict::BrightSky, vec![Reason::LowInTheSky])]);
+        // twilight and moonlight outrank low in the sky: frame 0 with a low target still reads twilight
+        let mut h = g.clone();
+        h[0].target = Some(RaDec { ra_deg: 0.0, dec_deg: -80.0 });
+        assert_eq!(judged(&h)[0].verdicts, vec![(Verdict::BrightSky, vec![Reason::Twilight])]);
+        // low in the sky fires nothing: a frame at the median sky has no verdict whatever its altitude
+        assert!(j[4].verdicts.is_empty());
+    }
+
+    #[test]
+    fn no_site_gives_unknown() {
+        let mut g = bright_night(None);
+        g[0].background = Some(2000.0);
+        g[0].mid_exposure_jd = ephemeris::julian_date_iso("2024-09-01T02:22:20");
+        g[0].target = Some(RaDec { ra_deg: 10.0, dec_deg: 10.0 });
+        let j = judged(&g);
+        assert_eq!(j[0].verdicts, vec![(Verdict::BrightSky, vec![Reason::Unknown])]);
+        assert!(j[0].evidence.sky.is_none() && j[0].evidence.target_alt_deg.is_none());
+        // a site with no time, a time with no site: no sky either way
+        let site = Site { lat_deg: 34.93, lon_deg: 32.918, height_m: 0.0 };
+        assert!(sky_of(&FrameSignals { site: Some(site), ..Default::default() }).is_none());
+        assert!(sky_of(&FrameSignals { mid_exposure_jd: Some(2_460_000.5), ..Default::default() }).is_none());
+        // a target and a site but no time: no altitude
+        assert!(target_alt_of(&FrameSignals { site: Some(site), target: Some(RaDec { ra_deg: 1.0, dec_deg: 1.0 }), ..Default::default() }).is_none());
+    }
+
+    #[test]
+    fn a_missing_background_ratio_blocks_defocused() {
+        // the night's frames carry a background but frame 0 does not: no ratio, so no "normal sky" to say Defocused on
+        let mut g = night(8);
+        g[0] = FrameSignals { fwhm: Some(8.0), stars: Some(300.0), background: None, ..g[0] };
+        let j = judged(&g);
+        assert!(j[0].evidence.background_ratio.is_none());
+        assert!(j[0].verdicts.is_empty());
+        // and a night with no background at all blocks it for every frame
+        let mut h = night(8);
+        for f in h.iter_mut() {
+            f.background = None;
+        }
+        h[0].fwhm = Some(8.0);
+        h[0].stars = Some(300.0);
+        assert!(judged(&h)[0].verdicts.is_empty());
+        // the same frame with its background reads Defocused
+        let mut k = night(8);
+        k[0].fwhm = Some(8.0);
+        k[0].stars = Some(300.0);
+        assert_eq!(names(&judged(&k)[0]), vec![Verdict::Defocused]);
+    }
+
+    #[test]
+    fn missing_signals_are_judged_on_what_is_there_and_nothing_panics() {
+        let mut g = night(7);
+        g[0].chi = None;
+        g[0].ecc = Some(0.9);
+        g[1].chi = Some(f64::NAN);
+        let j = judged(&g);
+        assert!(reasons(&j[0], Verdict::Trailed).contains(&Reason::Eccentricity));
+        assert!(j[0].evidence.chi_z.is_none() && j[1].evidence.chi_z.is_none());
+        assert!(j[1].verdicts.is_empty());
+        let empty = vec![FrameSignals { measured: true, ..Default::default() }; 6];
+        assert!(judged(&empty).iter().all(|x| x.verdicts.is_empty()));
+        let none_measured = vec![FrameSignals::default(); 3];
+        assert!(judged(&none_measured).iter().all(|x| names(x) == vec![Verdict::NotMeasured]));
+        assert!(judge_night(&[], &[]).is_empty());
+        // a zero FWHM is no FWHM; a zero background no background; a zero star count is a count
+        let mut z = night(5);
+        z[0].fwhm = Some(0.0);
+        z[0].stars = Some(0.0);
+        z[1].background = Some(0.0);
+        let j = judged(&z);
+        assert!(j[0].evidence.fwhm_ratio.is_none() && j[0].evidence.stars_ratio == Some(0.0) && j[1].evidence.background_ratio.is_none());
+        assert!(j.iter().all(|x| x.verdicts.is_empty()));
+    }
+
+    #[test]
+    fn the_focus_reference_is_the_20th_percentile_nearest_rank_and_none_under_five_nights() {
+        assert_eq!(FOCUS_BEST_PERCENTILE, 20);
+        assert_eq!(focus_reference(&[]), None);
+        assert_eq!(focus_reference(&[2.0, 1.0, 3.0, 4.0]), None);
+        // five nights: rank ceil(0.2 x 5) = 1, the smallest
+        assert_eq!(focus_reference(&[5.0, 3.0, 4.0, 2.0, 6.0]), Some(2.0));
+        // six nights: rank ceil(1.2) = 2; ten: 2; eleven: ceil(2.2) = 3; fifteen: exactly 3 (no float rounding up to 4)
+        assert_eq!(focus_reference(&[6.0, 5.0, 4.0, 3.0, 2.0, 1.0]), Some(2.0));
+        let ten: Vec<f64> = (1..=10).rev().map(f64::from).collect();
+        assert_eq!(focus_reference(&ten), Some(2.0));
+        let eleven: Vec<f64> = (1..=11).map(f64::from).collect();
+        assert_eq!(focus_reference(&eleven), Some(3.0));
+        let fifteen: Vec<f64> = (1..=15).map(f64::from).collect();
+        assert_eq!(focus_reference(&fifteen), Some(3.0));
+        // a value that is not a figure is no night: four finite figures and a NaN stay under five
+        assert_eq!(focus_reference(&[1.0, 2.0, 3.0, 4.0, f64::NAN]), None);
+    }
+
+    #[test]
+    fn the_verdict_and_reason_names_are_stable() {
+        let v = [Verdict::NotMeasured, Verdict::Trailed, Verdict::Defocused, Verdict::BrightSky].map(Verdict::as_str);
+        assert_eq!(v, ["not-measured", "trailed", "defocused", "bright-sky"]);
+        let r = [
+            Reason::FewerThanTenVoters,
+            Reason::Eccentricity,
+            Reason::ChiZ,
+            Reason::MoreOvalThanPeers,
+            Reason::LoneEccentricity,
+            Reason::LoneAxis,
+            Reason::SofterThanNight,
+            Reason::Twilight,
+            Reason::Moonlight,
+            Reason::LowInTheSky,
+            Reason::Unknown,
+        ]
+        .map(Reason::as_str);
+        assert_eq!(
+            r,
+            [
+                "fewer_than_ten_voters",
+                "eccentricity",
+                "chi_z",
+                "more_oval_than_peers",
+                "lone_eccentricity",
+                "lone_axis",
+                "softer_than_night",
+                "twilight",
+                "moonlight",
+                "low_in_the_sky",
+                "unknown"
+            ]
+        );
+    }
+}

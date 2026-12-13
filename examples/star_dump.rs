@@ -4,6 +4,15 @@
 //! them against the probe's (`port/tools/cmp_port.py --contract`, plan one-yardstick Task 7a, ruling 7a-IDENTITY).
 //!
 //!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]
+//!     cargo run -p rustafits --example star_dump --release -- --judge IN.tsv > OUT.tsv
+//!
+//! `--judge IN.tsv` measures nothing: it judges a table of per-frame signals (`star_measure::verdict`, plan Task 8v) and prints
+//! 3aaab3a's judge columns plus `verdicts` and `ecc_peers_median`. The table's columns are read by name: `label`, `group` (the own night's
+//! peers), `measured`, `chi`, `ecc`, `top_axis`, `fwhm`, `stars`, `bg` (or `v1_bg`), `dateobs`, `exptime`, `lat`, `lon`, and optional `elev`,
+//! `shape_group` (the all-nights shape peers; default = `group`), `ra` and `dec` (the target, J2000 degrees; absent = the target is unknown)
+//! and `exptime_hdr` (read in place of `exptime` where it is not empty). `none`, `nan`, `-` or an empty cell is a missing value. Mid-exposure is
+//! DATE-OBS plus half the exposure (UTC). The `verdict` column is the first verdict (`-` for none) and `reason` its reasons joined by `+`;
+//! `verdicts` lists all of them as `verdict[reason+reason];verdict[reason]`.
 //!
 //! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path); a file's domain is decided by
 //! the library (`astroimage::star_measure::raw::read_measurement_frame`, DOMAIN RULING r2) on the file's sample format: an
@@ -339,9 +348,153 @@ pub fn dump_file_name(config: &str, label: &str, plane: &str) -> String {
     format!("{config}__{safe}__{plane}.tsv")
 }
 
+/// `--judge`: the table of signals judged night by night (the groups in their first appearance, the frames in input order; the shape peers of a
+/// night are the frames sharing its first frame's `shape_group`). Prints the table to stdout.
+fn judge_mode(input: &Path) -> Result<()> {
+    use astroimage::star_measure::verdict::{self, ephemeris, FrameSignals, RaDec, Site};
+    let text = std::fs::read_to_string(input).with_context(|| input.display().to_string())?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let head: Vec<&str> = lines.next().with_context(|| format!("{}: empty", input.display()))?.split('\t').collect();
+    let col = |name: &str| head.iter().position(|h| *h == name);
+    let need = |name: &str| col(name).with_context(|| format!("{}: no column {name}", input.display()));
+    let (c_label, c_group, c_meas) = (need("label")?, need("group")?, need("measured")?);
+    let c_bg = col("bg").or_else(|| col("v1_bg")).with_context(|| format!("{}: no column bg (or v1_bg)", input.display()))?;
+    let (c_chi, c_ecc, c_axis, c_fwhm, c_stars) = (need("chi")?, need("ecc")?, need("top_axis")?, need("fwhm")?, need("stars")?);
+    let (c_date, c_exp, c_lat, c_lon) = (need("dateobs")?, need("exptime")?, need("lat")?, need("lon")?);
+    let (c_elev, c_shape, c_ra, c_dec, c_exp_hdr) = (col("elev"), col("shape_group"), col("ra"), col("dec"), col("exptime_hdr"));
+    let num = |s: Option<&&str>| -> Option<f64> {
+        let s = s?.trim();
+        if s.is_empty() || s == "none" || s == "-" {
+            return None;
+        }
+        s.parse::<f64>().ok().filter(|v| v.is_finite())
+    };
+    struct Row {
+        label: String,
+        group: String,
+        shape: String,
+        f: FrameSignals,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for l in lines {
+        let c: Vec<&str> = l.split('\t').collect();
+        let start = ephemeris::julian_date_iso(c.get(c_date).copied().unwrap_or(""));
+        let exp_hdr = c_exp_hdr.and_then(|k| c.get(k)).filter(|v| !v.trim().is_empty());
+        let exp = num(exp_hdr.or_else(|| c.get(c_exp)));
+        let mid = match (start, exp) {
+            (Some(j), Some(e)) if e >= 0.0 => Some(j + 0.5 * e / 86_400.0),
+            _ => None,
+        };
+        let site = match (num(c.get(c_lat)), num(c.get(c_lon))) {
+            (Some(lat), Some(lon)) => Some(Site { lat_deg: lat, lon_deg: lon, height_m: c_elev.and_then(|k| num(c.get(k))).unwrap_or(0.0) }),
+            _ => None,
+        };
+        let target = match (c_ra.and_then(|k| num(c.get(k))), c_dec.and_then(|k| num(c.get(k)))) {
+            (Some(ra_deg), Some(dec_deg)) => Some(RaDec { ra_deg, dec_deg }),
+            _ => None,
+        };
+        let group = c.get(c_group).unwrap_or(&"").to_string();
+        let shape = c_shape.and_then(|k| c.get(k)).filter(|v| !v.is_empty()).map_or_else(|| group.clone(), |v| v.to_string());
+        rows.push(Row {
+            label: c.get(c_label).unwrap_or(&"").to_string(),
+            group,
+            shape,
+            f: FrameSignals {
+                measured: c.get(c_meas).is_some_and(|v| v.trim() == "1"),
+                chi: num(c.get(c_chi)),
+                ecc: num(c.get(c_ecc)),
+                top_axis: num(c.get(c_axis)),
+                fwhm: num(c.get(c_fwhm)),
+                stars: num(c.get(c_stars)),
+                background: num(c.get(c_bg)),
+                mid_exposure_jd: mid,
+                site,
+                target,
+            },
+        });
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut members: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let mut shape_members: std::collections::HashMap<String, Vec<FrameSignals>> = std::collections::HashMap::new();
+    for (k, r) in rows.iter().enumerate() {
+        if !members.contains_key(&r.group) {
+            order.push(r.group.clone());
+        }
+        members.entry(r.group.clone()).or_default().push(k);
+        shape_members.entry(r.shape.clone()).or_default().push(r.f);
+    }
+    let mut judged: Vec<Option<verdict::Judgement>> = vec![None; rows.len()];
+    for g in &order {
+        let idx = &members[g];
+        let own: Vec<FrameSignals> = idx.iter().map(|&k| rows[k].f).collect();
+        let shape = &shape_members[&rows[idx[0]].shape];
+        for (k, j) in idx.iter().zip(verdict::judge_night(&own, shape)) {
+            judged[*k] = Some(j);
+        }
+    }
+    let o = |x: Option<f64>| x.map_or("none".to_string(), |v| format!("{v:e}"));
+    let mut s = String::from("label\tgroup\tgroup_frames\tlone\tverdict\treason\tchi\tchi_median\tchi_scale\tchi_z\tecc\ttop_axis\tfwhm\tfwhm_median\tfwhm_ratio\tstars\tstars_median\tstars_ratio\tbg\tbg_median\tbg_ratio\tjd_mid\tsun_alt\tmoon_alt\tmoon_illum\tsky_reason\tverdicts\tecc_peers_median\n");
+    let mut count: std::collections::BTreeMap<&str, usize> = Default::default();
+    for (r, j) in rows.iter().zip(&judged) {
+        let j = j.as_ref().expect("every frame is in a group");
+        let e = &j.evidence;
+        let (first, first_reasons) = match j.verdicts.first() {
+            Some((v, rs)) => (v.as_str(), rs.iter().map(|x| x.as_str()).collect::<Vec<_>>().join("+")),
+            None => ("-", "-".to_string()),
+        };
+        *count.entry(first).or_default() += 1;
+        let all = if j.verdicts.is_empty() {
+            "-".to_string()
+        } else {
+            j.verdicts
+                .iter()
+                .map(|(v, rs)| format!("{}[{}]", v.as_str(), rs.iter().map(|x| x.as_str()).collect::<Vec<_>>().join("+")))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let sky = e.sky;
+        s.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{first}\t{first_reasons}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{all}\t{}\n",
+            r.label,
+            r.group,
+            e.group_frames,
+            e.lone as u8,
+            o(e.signals.chi),
+            o(e.chi_median),
+            o(e.chi_scale),
+            o(e.chi_z),
+            o(e.signals.ecc),
+            o(e.signals.top_axis),
+            o(e.signals.fwhm),
+            o(e.fwhm_median),
+            o(e.fwhm_ratio),
+            o(e.signals.stars),
+            o(e.stars_median),
+            o(e.stars_ratio),
+            o(e.signals.background),
+            o(e.background_median),
+            o(e.background_ratio),
+            o(e.signals.mid_exposure_jd),
+            o(sky.map(|k| k.sun_alt_deg)),
+            o(sky.map(|k| k.moon_alt_deg)),
+            o(sky.map(|k| k.moon_illuminated)),
+            verdict::sky_reason(sky.as_ref(), e.target_alt_deg).as_str(),
+            o(e.ecc_peers_median),
+        ));
+    }
+    print!("{s}");
+    eprintln!("judged {} frames in {} nights: {count:?}", rows.len(), order.len());
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
+    let mut first = std::env::args().skip(1);
+    if first.next().as_deref() == Some("--judge") {
+        let input = first.next().context("--judge needs a table (IN.tsv)")?;
+        return judge_mode(Path::new(&input));
+    }
     let (Some(list), Some(out)) = (args.next(), args.next()) else {
         bail!("usage: star_dump LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]");
     };

@@ -61,6 +61,7 @@ mod signals;
 pub mod seeds;
 pub mod substeps;
 pub mod trail;
+pub mod verdict;
 
 #[doc(hidden)]
 pub mod adapter;
