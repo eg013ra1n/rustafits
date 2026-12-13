@@ -2,9 +2,8 @@
 //! frame's gain, the fits in parallel and the frame figures, on one plane at one depth.
 //!
 //! Every detected seed stays in the list, in the detection's order (flux rank, brightest first); the list is never cut.
-//! A seed is fitted only if the limit visits it (Task 7a visits every *candidate*, `limit`; Task 7b adds the
-//! limit's block, rest and weights), it is not saturated in its start window and its pre-fit aperture SNR is at least
-//! `SCREEN_M` × ν₀ (the screen). Every other seed stays `Unfitted`, with its window's half-flux radius where one was
+//! A seed is fitted only if the limit visits it (the candidates in rule D's order, until the voters reach N; `limit`),
+//! it is not saturated in its start window and its pre-fit aperture SNR is at least `SCREEN_M` × ν₀ (the screen). Every other seed stays `Unfitted`, with its window's half-flux radius where one was
 //! made. A *given* position ([`super::fit_stars_at`], Task 8) is fitted as asked, outside the screen and the limit.
 //!
 //! The screen's value is the vote's formula on the data's own aperture flux, so it is the largest aperture SNR the
@@ -62,7 +61,7 @@ pub struct MeasureOptions {
     pub domain: Domain,
     /// The matched filter's threshold in σ of the detection noise ([`DEFAULT_THRESHOLD`], 6).
     pub detection_threshold: f64,
-    /// The star limit N, counted in voters (spec §4.6; read by Task 7b). The detection list is never cut by it.
+    /// The star limit N, counted in voters (spec §4.6). The detection list is never cut by it.
     pub max_stars: usize,
     /// The scale estimator the plane's sky statistic uses.
     pub scale_estimator: ScaleEstimator,
@@ -111,8 +110,10 @@ pub struct SeedOutcome {
     pub fit: StarFit,
     /// The seed is a candidate (`limit`).
     pub candidate: bool,
-    /// The limit visited the seed: its window was made (and the screen ran).
+    /// The limit visited the seed (and kept its result): its window was made and the screen ran.
     pub visited: bool,
+    /// The fit ran: the window was made and the screen let the seed through (an accepted star, or a refused fit).
+    pub fitted: bool,
     /// The half-flux radius of the seed's start window, px; NaN where no window was made.
     pub s_half: f64,
     /// The window's half-size at the end of the fit, px (the start window's where no fit ran).
@@ -150,6 +151,7 @@ impl SeedOutcome {
             fit: StarOutcome::blank().fit,
             candidate,
             visited: false,
+            fitted: false,
             s_half: f64::NAN,
             half: 0,
             n_pix: 0,
@@ -227,6 +229,8 @@ pub(crate) struct Inputs<'a> {
     pub gain: f64,
     /// The level from which a pixel is saturated; infinite when the plane has no clipped level.
     pub sat_level: f64,
+    /// The star limit N, counted in voters.
+    pub max_stars: usize,
 }
 
 /// The aperture SNR of seed `i` before its fit, and whether its start window holds a saturated pixel (spec §4.6): the
@@ -343,13 +347,11 @@ fn prescreen(
     (if best.is_finite() { best } else { f64::NAN }, false)
 }
 
-/// Seed `i`'s outcome: not a candidate, `Unfitted` and untouched; else its window, then the screen, then the fit.
-fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, candidate: bool, sc: &mut RingScratch) -> SeedOutcome {
+/// Seed `i`'s outcome, a candidate the limit visits: its window, then the screen, then the fit. Its weight and BLOCK bit
+/// are the limit's to set.
+fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
     let seed = inp.seeds[i];
-    let mut out = SeedOutcome::unvisited(seed, candidate);
-    if !candidate {
-        return out;
-    }
+    let mut out = SeedOutcome::unvisited(seed, true);
     let sigma = inp.noise.sigma;
     let win = window_of(inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, sigma, sc);
     out.visited = true;
@@ -382,8 +384,7 @@ fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, candidate: bool, sc: &mut
     if inp.extended.get(i).copied().unwrap_or(false) {
         o.mark_extended();
     }
-    // Task 7a visits every candidate, so every fit is in the block, at weight 1 (Task 7b sets it from the limit)
-    o.fit.flags |= StarFlags::BLOCK;
+    out.fitted = true;
     out.reason = o.reason;
     out.fit = o.fit;
     out.half = o.half;
@@ -410,23 +411,38 @@ pub(crate) struct Fitted {
     pub lm_evals: usize,
 }
 
-/// Every candidate visited: windows, the screen and the fits in parallel (each seed reads only the seed list, so the
-/// order of the work moves no bit), then the frame figures. The list is never cut.
+/// The limit's visit (rule D, `limit`): the candidates in chunks, each chunk's windows, screens and fits in parallel
+/// (each seed reads only the seed list, so the order of the work moves no bit), the scan in visit order cutting at the
+/// N-th voter; the block's fits at weight 1 with BLOCK, the rest's at R / visited; then the frame figures. The list is
+/// never cut: an unvisited seed and a non-candidate stay `Unfitted`.
 pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> Fitted {
     let n = inp.seeds.len();
     let cand = limit::candidates(inp.data, inp.mask, inp.w, inp.h, inp.seeds, inp.sat_level);
-    let mut is_cand = vec![false; n];
+    let mut stars: Vec<SeedOutcome> = inp.seeds.iter().map(|&s| SeedOutcome::unvisited(s, false)).collect();
     for &i in &cand {
-        is_cand[i] = true;
+        stars[i].candidate = true;
     }
     let grid = SeedGrid::new(inp.seeds, inp.w, inp.h);
-    let stars: Vec<SeedOutcome> = install_in_span(pool, || {
-        (0..n)
-            .into_par_iter()
-            .map_init(RingScratch::default, |sc, i| outcome_of(inp, &grid, i, is_cand[i], sc))
-            .collect()
-    });
-    let visited = stars.iter().filter(|s| s.visited).count();
+    let visits = limit::run_limit(
+        &cand,
+        inp.max_stars,
+        |idx: &[usize]| {
+            install_in_span(pool, || {
+                idx.par_iter().map_init(RingScratch::default, |sc, &i| outcome_of(inp, &grid, i, sc)).collect()
+            })
+        },
+        |o: &SeedOutcome| o.voter(),
+    );
+    debug_assert!(visits.kept.iter().all(|k| k.seed < n));
+    let (candidates, visited, whole) = (visits.candidates, visits.visited, visits.whole);
+    for k in visits.kept {
+        let mut o = k.result;
+        o.fit.weight = k.weight;
+        if k.block && o.fitted {
+            o.fit.flags |= StarFlags::BLOCK;
+        }
+        stars[k.seed] = o;
+    }
     let mut refused = RefusalCounts::default();
     for s in &stars {
         if let Some(r) = s.reason {
@@ -435,9 +451,9 @@ pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> 
     }
     let frame = frame_of(&stars, inp.extended);
     Fitted {
-        candidates: cand.len(),
+        candidates,
         visited,
-        whole: visited == cand.len(),
+        whole,
         refused,
         lm_iters: stars.iter().map(|s| s.lm_iters).sum(),
         lm_evals: stars.iter().map(|s| s.lm_evals).sum(),
@@ -447,8 +463,8 @@ pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> 
 }
 
 /// The frame figures over the list (spec §4.5). The voters are the accepted fits carrying VOTER, extended seeds
-/// included; under [`MIN_VOTERS`] every figure is `None`. With every weight 1 the weighted median is the plain median,
-/// which is what Task 7a computes (Task 7b adds the weights).
+/// included; under [`MIN_VOTERS`] every figure is `None`. Each figure is the median weighted by the voters' weights
+/// (the star limit's R / visited; Horvitz & Thompson 1952, Kuk 1988), the plain median when every weight is 1.
 pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggregates {
     let voters: Vec<&StarFit> = stars.iter().filter(|s| s.voter()).map(|s| &s.fit).collect();
     let extended_seeds = extended.iter().take(stars.len()).filter(|&&e| e).count();
@@ -459,12 +475,13 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
         ..FrameAggregates::default()
     };
     if f.measured() {
-        let mut eff: Vec<f64> = voters.iter().filter_map(|v| v.fwhm_eff).filter(|x| x.is_finite()).collect();
+        let mut eff: Vec<(f64, f64)> =
+            voters.iter().filter_map(|v| v.fwhm_eff.map(|e| (e, v.weight))).filter(|p| p.0.is_finite()).collect();
         if eff.len() >= MIN_VOTERS {
-            f.fwhm_px = Some(median(&mut eff));
+            f.fwhm_px = limit::weighted_median(&mut eff);
         }
-        let mut pre: Vec<f64> = voters.iter().map(|v| (v.fwhm_x * v.fwhm_y).sqrt()).collect();
-        f.fwhm_prepixel_px = Some(median(&mut pre));
+        let mut pre: Vec<(f64, f64)> = voters.iter().map(|v| ((v.fwhm_x * v.fwhm_y).sqrt(), v.weight)).collect();
+        f.fwhm_prepixel_px = limit::weighted_median(&mut pre);
     }
     f
 }
@@ -579,6 +596,7 @@ pub fn measure_plane(
         noise: &noise,
         gain,
         sat_level,
+        max_stars: opts.max_stars,
     };
     assemble(&inp, gain_source, sky, detection, pool)
 }
@@ -721,7 +739,7 @@ mod tests {
     }
 
     fn quiet_inputs<'a>(d: &'a [f32], seeds: &'a [Seed], extended: &'a [bool], noise: &'a NoiseModel) -> Inputs<'a> {
-        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, gain: 1.0, sat_level: f64::INFINITY }
+        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, gain: 1.0, sat_level: f64::INFINITY, max_stars: 9000 }
     }
 
     fn noise_of(sigma: f64) -> NoiseModel {
@@ -799,11 +817,100 @@ mod tests {
             noise: &pm.noise,
             gain: pm.gain,
             sat_level: f64::INFINITY,
+            max_stars: 9000,
         };
         let again = fit_seeds(&inp, None);
         assert!(again.stars[first].fit.flags.extended());
         assert!(again.stars[first].voter(), "an extended seed votes (R6 is reverted)");
         assert_eq!(again.frame.voters, pm.frame.voters);
         assert_eq!(again.frame.extended_seeds, 1);
+    }
+
+    fn limited(n: usize) -> MeasureOptions {
+        MeasureOptions { domain: raw(), ..MeasureOptions::with_limit(n) }
+    }
+
+    /// Every field of every outcome and the frame's figures, as the shortest text that round-trips each float: two
+    /// measurements print the same text exactly when every float has the same bits.
+    fn bits_text(pm: &PlaneMeasurement) -> String {
+        format!("{:?}\n{:?}\n{} {} {}", pm.stars, pm.frame, pm.candidates, pm.visited, pm.whole)
+    }
+
+    #[test]
+    fn a_frame_with_fewer_voters_than_n_is_whole_and_bit_identical_to_uncapped() {
+        let d = scene(30, |k| 900.0 + 40.0 * k as f64, 21);
+        let uncapped = measure_plane(&d, W, H, &limited(1_000_000), None);
+        let capped = measure_plane(&d, W, H, &limited(1000), None);
+        assert!(uncapped.whole && capped.whole);
+        assert!(uncapped.frame.voters >= 20 && uncapped.frame.voters < 1000);
+        assert!(capped.stars.iter().filter(|s| s.visited).all(|s| s.fit.weight == 1.0));
+        assert_eq!(bits_text(&capped), bits_text(&uncapped));
+    }
+
+    #[test]
+    fn the_block_holds_the_first_half_voters_at_weight_1_with_the_block_bit() {
+        let d = scene(48, |k| 900.0 + 40.0 * k as f64, 22);
+        let all = measure_plane(&d, W, H, &limited(1_000_000), None);
+        let total = all.frame.voters;
+        assert!(total >= 40, "voters {total}");
+        let pm = measure_plane(&d, W, H, &limited(20), None);
+        assert!(!pm.whole && pm.visited < pm.candidates);
+        // N voters are kept, the first ceil(N / 2) of them in list order are the block
+        assert_eq!(pm.voters().count(), 20);
+        let block: Vec<&SeedOutcome> = pm.stars.iter().filter(|s| s.visited && s.fit.weight == 1.0).collect();
+        let tenth = pm.stars.iter().enumerate().filter(|(_, s)| s.voter()).map(|(i, _)| i).nth(9).unwrap();
+        for (i, s) in pm.stars.iter().enumerate() {
+            if !s.visited {
+                assert!(s.reason == Some(RefusalReason::Unfitted) && !s.fit.flags.block(), "seed {i}");
+            } else if i <= tenth {
+                // the block: every candidate in front of its 10th voter, at weight 1, BLOCK on the fits that ran
+                assert_eq!(s.fit.weight, 1.0, "seed {i}");
+                assert_eq!(s.fit.flags.block(), s.fitted, "seed {i}");
+            } else {
+                assert!(!s.fit.flags.block(), "seed {i}: a rest fit has no BLOCK bit");
+            }
+        }
+        assert!(block.len() >= 10, "the block visited {} seeds", block.len());
+        // a block fit is the uncapped fit of the same seed
+        for (i, s) in pm.stars.iter().enumerate().take(tenth + 1) {
+            assert_eq!(format!("{:?}", s.fit), format!("{:?}", all.stars[i].fit), "seed {i}");
+        }
+    }
+
+    #[test]
+    fn a_rest_fit_weighs_r_over_visited() {
+        let d = scene(48, |k| 900.0 + 40.0 * k as f64, 23);
+        let pm = measure_plane(&d, W, H, &limited(20), None);
+        let tenth = pm.stars.iter().enumerate().filter(|(_, s)| s.voter()).map(|(i, _)| i).nth(9).unwrap();
+        let block_visits = pm.stars[..=tenth].iter().filter(|s| s.visited).count();
+        let rest_visits = pm.visited - block_visits;
+        let r = pm.candidates - block_visits;
+        assert!(rest_visits >= 10 && rest_visits < r);
+        let want = r as f64 / rest_visits as f64;
+        let rest: Vec<&SeedOutcome> = pm.stars.iter().skip(tenth + 1).filter(|s| s.visited).collect();
+        assert_eq!(rest.len(), rest_visits);
+        assert!(rest.iter().all(|s| s.fit.weight.to_bits() == want.to_bits() && want > 1.0));
+        // the frame figure is the weighted median of the voters' effective widths
+        let mut eff: Vec<(f64, f64)> = pm.voters().map(|v| (v.fit.fwhm_eff.unwrap(), v.fit.weight)).collect();
+        let want_fwhm = limit::weighted_median(&mut eff).unwrap();
+        assert_eq!(pm.frame.fwhm_px.unwrap().to_bits(), want_fwhm.to_bits());
+    }
+
+    #[test]
+    fn the_driver_gives_the_same_bits_on_one_and_four_threads() {
+        let d = scene(48, |k| 900.0 + 40.0 * k as f64, 24);
+        let pool = |n: usize| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+        let (one, four) = (pool(1), pool(4));
+        for n in [1_000_000usize, 50, 20] {
+            let a = measure_plane(&d, W, H, &limited(n), Some(&one));
+            let b = measure_plane(&d, W, H, &limited(n), Some(&four));
+            let c = measure_plane(&d, W, H, &limited(n), None);
+            assert_eq!(bits_text(&a), bits_text(&b), "N {n}: 1 against 4 threads");
+            assert_eq!(bits_text(&a), bits_text(&c), "N {n}: 1 thread against the global pool");
+            let kept: Vec<(usize, u64)> =
+                a.stars.iter().enumerate().filter(|(_, s)| s.visited).map(|(i, s)| (i, s.fit.weight.to_bits())).collect();
+            assert!(!kept.is_empty());
+            assert_eq!(a.whole, n != 20, "N {n}");
+        }
     }
 }

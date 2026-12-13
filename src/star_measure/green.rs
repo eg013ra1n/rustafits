@@ -108,6 +108,7 @@ pub fn measure_green_sites(
         noise: &noise,
         gain,
         sat_level,
+        max_stars: opts.max_stars,
     };
     plane::assemble(&inp, gain_source, sky, Some(report), pool)
 }

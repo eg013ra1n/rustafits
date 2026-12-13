@@ -171,7 +171,14 @@ fn main() -> Result<()> {
         std::fs::File::create(&file)
             .and_then(|mut f| f.write_all(dump(&pm).as_bytes()))
             .with_context(|| file.display().to_string())?;
-        eprintln!("ok\t{label}\t{}\tvoters {}", pm.seeds, pm.frame.voters);
+        eprintln!(
+            "ok\t{label}\t{}\tvoters {}\tvisited {}\twhole {}\tfwhm_px {}",
+            pm.seeds,
+            pm.frame.voters,
+            pm.visited,
+            pm.whole,
+            pm.frame.fwhm_px.map_or("NaN".to_string(), |f| format!("{f:.5}"))
+        );
         written += 1;
     }
     eprintln!("written {written}, skipped {skipped}");
