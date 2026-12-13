@@ -13,8 +13,10 @@
 //!   was infinite for the amplitude's box `[1e-12, ∞)`, so `p ≤ lo + span` held for every amplitude and a start above
 //!   the star's peak could never come down. A bound is reached only when it is finite, with the tolerance from the
 //!   box's width (or `1e-9 × max(|bound|, 1)` when the other side is open).
-//! - **The solution carries its normal matrix.** [`LmResult::normal`] is `A = JᵀWJ` at the returned parameters over
-//!   every pixel of weight above zero, which the covariance of a voter's widths reads.
+//! - **The solution's normal matrix is read where it is used.** [`normal_at`] is `A = JᵀWJ` at the returned parameters
+//!   over every pixel of weight above zero, which the covariance of a voter's widths reads; it is formed once, for a
+//!   voter, from the final model's evaluation ([`Samples::model_at`]), as the record's `voter_sigma` forms it from its
+//!   final buffers, not after every solve.
 //!
 //! # References
 //!
@@ -101,9 +103,6 @@ pub(crate) struct LmResult {
     /// The steps and the cost settled (or no downhill step was left: at a minimum for this tolerance); false when
     /// `MAX_ITER` ran out or the solve ended on a bound.
     pub(crate) converged: bool,
-    /// `A = JᵀWJ` at the returned parameters over every pixel of weight above zero; the first `np` rows and columns.
-    pub(crate) normal: [[f64; 8]; 8],
-    pub(crate) np: usize,
     /// The acceptance bound the solve sat at for 3 accepted steps, if one ended it.
     pub(crate) exit: Option<BoundExit>,
 }
@@ -218,14 +217,40 @@ fn eval(s: &Samples, kind: Kind, p: &[f64; 8], use_w: bool, c: &mut Cache) -> f6
     cost
 }
 
+/// The model at `p` for every pixel with the profile it was summed from ([`Samples::model_at`]): [`normal_at`] reads
+/// it.
+pub(crate) struct ModelAt(Cache);
+
+impl ModelAt {
+    /// The model per pixel.
+    pub(crate) fn model(&self) -> &[f64] {
+        &self.0.model
+    }
+}
+
 impl Samples {
     /// The model at `p` for every pixel, the zero-weight ones included (the clip rounds read the residual of a pixel
     /// they have left out).
     pub(crate) fn model(&self, kind: Kind, p: &[f64; 8]) -> Vec<f64> {
+        self.model_at(kind, p).0.model
+    }
+
+    /// [`Samples::model`] with the per-sample profile kept for [`normal_at`].
+    pub(crate) fn model_at(&self, kind: Kind, p: &[f64; 8]) -> ModelAt {
         let mut c = Cache::sized(self);
         eval(self, kind, p, false, &mut c);
-        c.model
+        ModelAt(c)
     }
+}
+
+/// `A = JᵀWJ` at `p` over every pixel of weight above zero (the first `kind.np()` rows and columns), from `m`, the
+/// model evaluated at the same `p` on the same samples. A pixel's model and its samples' profile are summed the same
+/// way whatever its weight, so this is the matrix the solver forms at `p` with the weights `s` holds: the matrix of
+/// the last solve when nothing has reweighted `s` since.
+pub(crate) fn normal_at(s: &Samples, kind: Kind, p: &[f64; 8], m: &ModelAt) -> [[f64; 8]; 8] {
+    let (mut jtj, mut jtr) = ([[0.0; 8]; 8], [0.0; 8]);
+    normal_eq(s, kind, p, &m.0, &mut jtj, &mut jtr);
+    jtj
 }
 
 /// `JᵀWJ` and `JᵀWr` at `p` from the cached profile of its last evaluation.
@@ -476,15 +501,11 @@ pub(crate) fn lm_with(
             }
         }
     }
-    // `cur` holds the profile and the model at `p` (every exit leaves it so): the normal matrix at the solution
-    normal_eq(s, kind, p, &cur, &mut jtj, &mut jtr);
     LmResult {
         iters,
         evals,
         chi2: cost,
         converged,
-        normal: jtj,
-        np,
         exit,
     }
 }
@@ -645,7 +666,7 @@ mod tests {
             let mut p = [95.0, 700.0, 0.0, 0.0, 3.0, 3.0, 0.0, 0.0];
             let r = lm(&mut p, &lo, &hi, &s, kind);
             assert!(r.converged, "{kind:?}: {r:?}");
-            assert_eq!(r.np, 7);
+            assert_eq!(kind.np(), 7);
             assert!(
                 (p[4] - truth[4]).abs() < 0.02 && (p[5] - truth[5]).abs() < 0.02,
                 "{kind:?}: {p:?}"
@@ -653,32 +674,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_normal_matrix_is_returned_at_the_solution() {
-        let truth = moffat_truth();
-        let s = star(Kind::MoffatFree, &truth, 3.0);
-        let (lo, hi) = bounds();
-        let mut p = [95.0, 700.0, 0.0, 0.0, 3.0, 3.0, 0.0, 4.0f64.ln()];
-        let r = lm(&mut p, &lo, &hi, &s, Kind::MoffatFree);
-        assert_eq!(r.np, 8);
-        for q in 0..8 {
-            assert!(r.normal[q][q] > 0.0, "diagonal {q}");
-            for q2 in 0..8 {
-                assert_eq!(r.normal[q][q2], r.normal[q2][q], "({q}, {q2})");
-            }
-        }
-        // it is the matrix at the returned parameters, not at the last iteration's start
-        let mut c = Cache::sized(&s);
-        eval(&s, Kind::MoffatFree, &p, true, &mut c);
+    /// The solver's own `JᵀWJ` at `p`: the normal pass over the cache of a weighted evaluation there.
+    fn solver_normal(s: &Samples, kind: Kind, p: &[f64; 8]) -> [[f64; 8]; 8] {
+        let mut c = Cache::sized(s);
+        eval(s, kind, p, true, &mut c);
         let (mut jtj, mut jtr) = ([[0.0; 8]; 8], [0.0; 8]);
-        normal_eq(&s, Kind::MoffatFree, &p, &c, &mut jtj, &mut jtr);
-        assert_eq!(jtj, r.normal);
-        // seven parameters leave the eighth row and column empty
-        let s7 = star(Kind::MoffatFixed(4.0), &truth, 3.0);
-        let mut p7 = [95.0, 700.0, 0.0, 0.0, 3.0, 3.0, 0.0, 0.0];
-        let r7 = lm(&mut p7, &lo, &hi, &s7, Kind::MoffatFixed(4.0));
-        assert_eq!(r7.np, 7);
-        assert!((0..8).all(|q| r7.normal[7][q] == 0.0 && r7.normal[q][7] == 0.0));
+        normal_eq(s, kind, p, &c, &mut jtj, &mut jtr);
+        jtj
+    }
+
+    #[test]
+    fn the_normal_matrix_at_the_solution_is_the_solvers_own() {
+        let truth = moffat_truth();
+        let (lo, hi) = bounds();
+        for kind in [Kind::MoffatFree, Kind::MoffatFixed(4.0), Kind::MoffatFixed(2.5), Kind::Gauss] {
+            let mut s = star(kind, &truth, 3.0);
+            // pixels of weight 0 (their model is NaN in the solver's cache, a number in the final model's) and a wild
+            // value in one of them
+            s.w[40] = 0.0;
+            s.w[7] = 0.0;
+            s.d[40] = 1e9;
+            let mut p = [95.0, 700.0, 0.0, 0.0, 3.0, 3.0, 0.0, if kind == Kind::MoffatFree { 4.0f64.ln() } else { 0.0 }];
+            lm(&mut p, &lo, &hi, &s, kind);
+            let a = normal_at(&s, kind, &p, &s.model_at(kind, &p));
+            assert_eq!(a, solver_normal(&s, kind, &p), "{kind:?}");
+            let np = kind.np();
+            for q in 0..np {
+                assert!(a[q][q] > 0.0, "{kind:?}: diagonal {q}");
+                for q2 in 0..np {
+                    assert_eq!(a[q][q2], a[q2][q], "{kind:?}: ({q}, {q2})");
+                }
+            }
+            // seven parameters leave the eighth row and column empty
+            if np == 7 {
+                assert!((0..8).all(|q| a[7][q] == 0.0 && a[q][7] == 0.0), "{kind:?}");
+            }
+            // the final model is the model the solver sums
+            let m = s.model_at(kind, &p);
+            assert_eq!(m.model().to_vec(), s.model(kind, &p));
+        }
     }
 
     #[test]
@@ -686,16 +720,23 @@ mod tests {
         let truth = moffat_truth();
         let mut s = star(Kind::MoffatFree, &truth, 3.0);
         let (lo, hi) = bounds();
-        let mut p0 = [95.0, 700.0, 0.0, 0.0, 3.0, 3.0, 0.0, 4.0f64.ln()];
-        let full = lm(&mut p0.clone(), &lo, &hi, &s, Kind::MoffatFree);
+        let p0 = [95.0, 700.0, 0.0, 0.0, 3.0, 3.0, 0.0, 4.0f64.ln()];
+        let kind = Kind::MoffatFree;
+        let normal = |s: &Samples, p: &[f64; 8]| normal_at(s, kind, p, &s.model_at(kind, p));
+        let mut pf = p0;
+        lm(&mut pf, &lo, &hi, &s, kind);
+        let full = normal(&s, &pf);
         // a wild value in a pixel of weight 0 changes nothing
         s.w[40] = 0.0;
-        let before = lm(&mut p0.clone(), &lo, &hi, &s, Kind::MoffatFree);
+        let mut pb = p0;
+        let before = lm(&mut pb, &lo, &hi, &s, kind);
         s.d[40] = 1e9;
-        let after = lm(&mut p0, &lo, &hi, &s, Kind::MoffatFree);
+        let mut pa = p0;
+        let after = lm(&mut pa, &lo, &hi, &s, kind);
         assert_eq!(before.chi2, after.chi2);
-        assert_eq!(before.normal, after.normal);
-        assert_ne!(full.normal, before.normal);
+        assert_eq!(pb, pa);
+        assert_eq!(normal(&s, &pb), normal(&s, &pa));
+        assert_ne!(full, normal(&s, &pb));
     }
 
     #[test]

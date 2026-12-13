@@ -49,7 +49,7 @@
 //!   the Astronomical Society of the Pacific*, 102, 932. doi:10.1086/132719 (the window's half-flux radius).
 
 use super::eff::eff_fwhm_at;
-use super::lm::{cholesky_solve, lm, lm_with, BoundExit, Conv, Kind};
+use super::lm::{cholesky_solve, lm, lm_with, normal_at, BoundExit, Conv, Kind};
 use super::samples::Samples;
 use super::window::{brighter_nb, median, nb_masked, RingScratch, SeedGrid, Window, WindowStatus, HALF_MAX};
 use super::{canonical_theta, present, Seed, StarFit, StarFlags};
@@ -95,7 +95,9 @@ const GROW_SNR: f64 = 5.0;
 /// The tight polish is for a fit with this aperture SNR (or one within `2 × NARROW_MIN` of the narrow test).
 const POLISH_SNR: f64 = 20.0;
 // Every voter is polished: a fit below `POLISH_SNR` has an aperture SNR under ν₀ and is `Faint`, so the matrix σ_d reads
-// (the last solve's, `StarOutcome`'s `normal`) is the polish's, as the record's recomputation at the end is.
+// is the polish's, as the record's recomputation at the end (`voter_sigma`) is. Nothing reweights the samples after the
+// polish, so the matrix is formed once, for a voter, from the final model at `par` (`lm::normal_at`), not after every
+// solve.
 const _: () = assert!(POLISH_SNR <= NU0);
 /// The Gaussian limit: the reduced Pearson χ² must be within this many σ (`bhi_gauss`), Δχ² at least `GLIM_LRT`, the
 /// fit's SNR at least `GLIM_SNR`.
@@ -383,9 +385,6 @@ fn fit_in(
     let mut n_ring;
     let mut conv;
     let mut exit: Option<BoundExit>;
-    // `A = JᵀWJ` of the last solve of the final pass (the polish when there is one): the voter's covariance (spec §4.5)
-    let mut normal: [[f64; 8]; 8];
-    let mut np_fit: usize;
     loop {
         let hw = half as f64;
         let r_in2 = (hw + 0.5).powi(2);
@@ -516,7 +515,6 @@ fn fit_in(
         evals += o.evals;
         conv = o.converged;
         exit = o.exit;
-        (normal, np_fit) = (o.normal, o.np);
         if exit.is_none() {
             // stage A clipped nothing of the next round's set: a round whose clip set is still empty needs no refit,
             // the polish below refits with its weights
@@ -536,7 +534,6 @@ fn fit_in(
                 iters += o.iters;
                 evals += o.evals;
                 conv = o.converged;
-                (normal, np_fit) = (o.normal, o.np);
                 if o.exit.is_some() {
                     exit = o.exit;
                     break;
@@ -558,7 +555,6 @@ fn fit_in(
             evals += o.evals;
             conv = o.converged;
             exit = o.exit;
-            (normal, np_fit) = (o.normal, o.np);
         }
         // the window follows the star: a width that needs more than the window holds is refit once in a window grown
         // from it, and again while the width sits outside it
@@ -635,7 +631,8 @@ fn fit_in(
         });
     }
     // the final model on every valid pixel, and the clip at the final fit's own σ
-    let model = s.model(kind, &par);
+    let model_at = s.model_at(kind, &par);
+    let model = model_at.model();
     let pf2 = (PEAK_FLOOR * par[1].max(0.0)).powi(2);
     let clip: Vec<bool> = (0..n)
         .map(|j| {
@@ -779,7 +776,9 @@ fn fit_in(
     if out.no_vote.is_none() && snr.is_finite() {
         out.fit.flags |= StarFlags::VOTER;
         out.fit.fwhm_eff = Some(eff_fwhm_at(par[4], par[5], par[6], beta_of(kind, &par)));
-        out.fit.sigma_d = sigma_of_matrix(&normal, np_fit, par[4], par[5]);
+        // `A = JᵀWJ` of the polish, the last solve (spec §4.5): the voter's covariance
+        let normal = normal_at(&s, kind, &par, &model_at);
+        out.fit.sigma_d = sigma_of_matrix(&normal, kind.np(), par[4], par[5]);
     } else if out.no_vote.is_none() {
         out.no_vote = Some(NoVote::Faint);
     }
