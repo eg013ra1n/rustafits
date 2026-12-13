@@ -76,14 +76,16 @@ use super::seeds::{field_width_of, own_halfmax_width, FieldWidth};
 use crate::stats::{mad_about, median_in_place, MAD_TO_SIGMA};
 
 // Task 5 of the one-yardstick port: the fit's numerical core lands beside the released path (`fit_one` below keeps
-// the point model and `Sampling`); nothing calls it until `measure_plane` switches to the new driver (Task 7a), and
-// Task 8 deletes the old path.
+// the point model and `Sampling`), and Task 6a's window (`window`, with `super::gain`'s frame gain); nothing calls
+// them until `measure_plane` switches to the new driver (Tasks 6b and 7a), and Task 8 deletes the old path.
 #[cfg_attr(not(test), allow(dead_code))]
 mod eff;
 #[cfg_attr(not(test), allow(dead_code))]
 mod lm;
 #[cfg_attr(not(test), allow(dead_code))]
 mod samples;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) mod window;
 
 /// `2√(2 ln 2)`: a Gaussian's FWHM per σ (the start width [`FitDiagnostics::width_start`] reports).
 const GAUSSIAN_FWHM_PER_SIGMA: f64 = 2.354_820_045_030_949_3;
