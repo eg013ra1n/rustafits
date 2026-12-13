@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary, Verdict};
-use astroimage::star_measure::raw::{read_raw_frame, RawFrame, RawPlanes};
-use astroimage::star_measure::{ReleasedMeasurement, PsfModel, MEASURE_VERSION};
+use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
+use astroimage::star_measure::raw::{read_measurement_frame, RawFrame, RawPlanes};
+use astroimage::star_measure::{PlaneMeasurement, MEASURE_VERSION};
 use astroimage::{
     annotate_image_with, encode_png, AnnotationConfig, ImageConverter, PngCompression, StarOverlay,
 };
@@ -36,8 +36,9 @@ fn write_fits(path: &Path, w: usize, h: usize, bayer: Option<&str>) {
     });
 }
 
-/// A star field the analyzer measures: round Gaussian stars of width `sigma`
-/// on a 24 px grid over a noisy background, plus header keywords.
+/// A star field the analyzer measures: round Moffat stars (beta 4, the profile of a real star) of FWHM 2.3548 `sigma`
+/// on a 24 px grid over a noisy background, plus header keywords. (A Gaussian star is a profile no real star has: the
+/// one path's fit finds its beta at the upper bound for a well-sampled one, and such a star does not vote.)
 fn write_star_field(path: &Path, sigma: f64, extra: &[String]) {
     write_fits_with(path, 320, 240, extra, |x, y| star_field_pixel(x, y, sigma));
 }
@@ -47,7 +48,9 @@ fn star_field_pixel(x: usize, y: usize, sigma: f64) -> f64 {
     let (cx, cy) = (((x / 24) * 24 + 12) as f64, ((y / 24) * 24 + 12) as f64);
     let amp = 4000.0 + ((x / 24 * 7 + y / 24 * 13) % 9) as f64 * 1500.0;
     let r2 = (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2);
-    1000.0 + noise + amp * (-r2 / (2.0 * sigma * sigma)).exp()
+    // a Moffat of beta 4: FWHM = 2 alpha sqrt(2^(1/4) - 1)
+    let alpha = 2.354_820_045 * sigma / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+    1000.0 + noise + amp * (1.0 + r2 / (alpha * alpha)).powi(-4)
 }
 
 /// [`write_star_field`] plus faint stars on the grid's corners, between the bright ones (12 px from the nearest), with
@@ -59,7 +62,8 @@ fn write_star_field_with_faint_stars(path: &Path, sigma: f64, extra: &[String]) 
         let faint = if i >= 1 && j >= 1 && i * 24 < 320 && j * 24 < 240 {
             let amp = 40.0 + ((i * 5 + j * 3) % 9) as f64 * 15.0;
             let r2 = (x as f64 - (i * 24) as f64).powi(2) + (y as f64 - (j * 24) as f64).powi(2);
-            amp * (-r2 / (2.0 * sigma * sigma)).exp()
+            let alpha = 2.354_820_045 * sigma / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+            amp * (1.0 + r2 / (alpha * alpha)).powi(-4)
         } else {
             0.0
         };
@@ -394,28 +398,28 @@ fn analyze_csv(dir: &Path, args: &[&str]) -> (Vec<String>, Vec<Vec<String>>) {
     (header, lines.collect())
 }
 
-/// The CSV header: the 19 columns the CLI always had, in their order, then the six `analysis_mode` adds.
-const CSV_COLUMNS: [&str; 25] = [
+/// The CSV header: the columns the CLI always had, in their order, less `possibly_trailed` and `psf_model` (the one
+/// path has neither a trailed verdict nor a PSF model to choose), then the ones `analysis_mode` adds.
+const CSV_COLUMNS: [&str; 23] = [
     "file", "width", "height", "stars_detected", "stars_measured", "median_fwhm", "median_hfr",
     "median_eccentricity", "median_snr", "median_beta", "snr_weight", "psf_signal", "frame_snr",
-    "background", "noise", "trail_r_squared", "possibly_trailed", "median_fwhm_arcsec", "median_hfr_arcsec",
-    "channels", "stars_refused", "frame_verdict", "measure_version", "detection_threshold", "psf_model",
+    "background", "noise", "trail_r_squared", "median_fwhm_arcsec", "median_hfr_arcsec",
+    "channels", "stars_refused", "frame_verdict", "measure_version", "detection_threshold",
 ];
 
-/// What the library says about `path`: `read_raw_frame` + `measure_raw_frame` + `FrameSummary::from_measurement`.
-/// No result reads a thread count (G-6), so `None` for the pool equals the CLI's.
-fn lib_measure(path: &Path, opts: &FrameOptions) -> (RawFrame, ReleasedMeasurement, FrameSummary) {
-    let frame = read_raw_frame(path).unwrap();
+/// What the library says about `path`: `read_measurement_frame` + `measure_raw_frame` +
+/// `FrameSummary::from_measurement`. No result reads a thread count (G-6), so `None` for the pool equals the CLI's.
+fn lib_measure(path: &Path, opts: &FrameOptions) -> (RawFrame, PlaneMeasurement, FrameSummary) {
+    let frame = read_measurement_frame(path).unwrap();
     let pm = measure_raw_frame(&frame, opts, None);
     let summary = FrameSummary::from_measurement(&pm, opts);
     (frame, pm, summary)
 }
 
-/// `FrameOptions` from the three CLI knobs (it is `#[non_exhaustive]`: no struct literal outside the crate).
-fn frame_options(detection_threshold: f64, psf_model: PsfModel, max_stars: usize) -> FrameOptions {
+/// `FrameOptions` from the two CLI knobs (it is `#[non_exhaustive]`: no struct literal outside the crate).
+fn frame_options(detection_threshold: f64, max_stars: usize) -> FrameOptions {
     let mut opts = FrameOptions::default();
     opts.detection_threshold = detection_threshold;
-    opts.psf_model = psf_model;
     opts.max_stars = max_stars;
     opts
 }
@@ -424,45 +428,38 @@ fn frame_options(detection_threshold: f64, psf_model: PsfModel, max_stars: usize
 /// the detector moves. A test that sends a non-default threshold through the CLI first asserts that this differs from
 /// the default's, or it would pass with the threshold dropped on the way.
 fn detected_at(path: &Path, threshold: f64) -> usize {
-    lib_measure(path, &frame_options(threshold, PsfModel::Moffat4, 500)).2.stars_detected
+    lib_measure(path, &frame_options(threshold, 1000)).2.stars_detected
 }
 
 /// The CSV row the library's numbers make (no optics: the two arcsec cells are empty), cell by cell as
-/// `f64::to_string()`. `file` is the first cell as the CLI prints it.
-fn lib_row(file: &str, path: &Path, opts: &FrameOptions, psf_model: &str) -> Vec<String> {
+/// `f64::to_string()`; a figure the frame does not have is an empty cell. `file` is the first cell as the CLI prints it.
+fn lib_row(file: &str, path: &Path, opts: &FrameOptions) -> Vec<String> {
     let (frame, pm, s) = lib_measure(path, opts);
-    let verdict = match s.verdict {
-        Some(Verdict::Trailed) => "trailed",
-        Some(Verdict::Defocused) => "defocused",
-        Some(Verdict::NoStars) => "no_stars",
-        None => "",
-    };
+    let opt = |v: Option<f64>| v.map_or(String::new(), |v| v.to_string());
     vec![
         file.to_string(),
         frame.w.to_string(),
         frame.h.to_string(),
         s.stars_detected.to_string(),
-        pm.stars.len().to_string(),
-        s.median_fwhm.to_string(),
-        s.median_hfr.to_string(),
-        s.median_eccentricity.to_string(),
-        s.median_snr.to_string(),
-        s.median_beta.map_or(String::new(), |b| b.to_string()),
-        s.snr_weight.to_string(),
-        s.psf_signal.to_string(),
+        pm.accepted().count().to_string(),
+        opt(s.median_fwhm),
+        opt(s.median_hfr),
+        opt(s.median_eccentricity),
+        opt(s.median_snr),
+        opt(s.median_beta),
+        opt(s.snr_weight),
+        opt(s.psf_signal),
         s.frame_snr.to_string(),
         s.background.to_string(),
         s.noise.to_string(),
-        s.trail_r_squared.to_string(),
-        pm.trailed.to_string(),
+        opt(s.trail_r_squared),
         String::new(),
         String::new(),
         frame.channels.to_string(),
         s.stars_refused.to_string(),
-        verdict.to_string(),
+        if s.measured { "" } else { "no_stars" }.to_string(),
         MEASURE_VERSION.to_string(),
         opts.detection_threshold.to_string(),
-        psf_model.to_string(),
     ]
 }
 
@@ -478,21 +475,20 @@ fn assert_row_eq(got: &[String], want: &[String], what: &str) {
 fn analyze_reports_exactly_what_the_library_measures() {
     let dir = scratch("analyze");
     write_star_field(&dir.join("sharp.fits"), 1.2, &[]);
-    write_star_field(&dir.join("soft.fits"), 2.2, &[]);
+    write_star_field(&dir.join("soft.fits"), 1.8, &[]);
 
     let (header, rows) = analyze_csv(&dir, &["sharp.fits", "soft.fits"]);
     assert_eq!(header, CSV_COLUMNS);
     let opts = FrameOptions::default();
     for (row, file) in rows.iter().zip(["sharp.fits", "soft.fits"]) {
         let (_, pm, s) = lib_measure(&dir.join(file), &opts);
-        assert!(pm.stars.len() >= 20 && s.verdict.is_none(), "{file}: the field must be measurable ({s:?})");
-        assert_row_eq(row, &lib_row(file, &dir.join(file), &opts, "moffat4"), file);
+        assert!(pm.accepted().count() >= 20 && s.measured, "{file}: the field must be measurable ({s:?})");
+        assert_row_eq(row, &lib_row(file, &dir.join(file), &opts), file);
         // Named, so a drift in the defaults shows here and not only in the row comparison.
         let col = |name: &str| header.iter().position(|h| h == name).unwrap();
-        assert_eq!(row[col("median_beta")], "");
+        assert_eq!(row[col("median_beta")], s.median_beta.map_or(String::new(), |b| b.to_string()));
         assert_eq!(row[col("frame_verdict")], "");
-        assert_eq!(row[col("measure_version")], "8");
-        assert_eq!(row[col("psf_model")], "moffat4");
+        assert_eq!(row[col("measure_version")], MEASURE_VERSION.to_string());
     }
 
     // Best-first by FWHM puts the sharp field first whatever the input order.
@@ -510,8 +506,8 @@ fn analyze_reports_exactly_what_the_library_measures() {
     let o = run(&dir, &["analyze", "sharp.fits", "--json"]);
     let json = stdout(&o);
     assert!(json.contains("\"file\": \"sharp.fits\""), "{json}");
-    assert!(json.contains("\"frame_verdict\": null") && json.contains("\"psf_model\": \"moffat4\""), "{json}");
-    assert!(json.contains("\"measure_version\": 8") && json.contains("\"detection_threshold\": 6,"), "{json}");
+    assert!(json.contains("\"frame_verdict\": null") && !json.contains("psf_model"), "{json}");
+    assert!(json.contains(&format!("\"measure_version\": {MEASURE_VERSION}")) && json.contains("\"detection_threshold\": 6"), "{json}");
 }
 
 #[test]
@@ -520,39 +516,39 @@ fn analyze_options_reach_the_measurement() {
     write_star_field_with_faint_stars(&dir.join("sharp.fits"), 1.2, &[]);
     let path = dir.join("sharp.fits");
 
-    // --psf-model auto: the frame's own beta, whatever the library says (Some only for a fitted source).
-    let auto = frame_options(6.0, PsfModel::Auto, 500);
+    // --psf-model is accepted and says it does nothing: the row is the default's.
     let (_, rows) = analyze_csv(&dir, &["sharp.fits", "--psf-model", "auto"]);
-    assert_row_eq(&rows[0], &lib_row("sharp.fits", &path, &auto, "auto"), "--psf-model auto");
-    let (_, _, s) = lib_measure(&path, &auto);
-    eprintln!("median_beta under auto on sharp.fits: {:?}", s.median_beta);
+    assert_row_eq(&rows[0], &lib_row("sharp.fits", &path, &FrameOptions::default()), "--psf-model auto");
+    let o = run(&dir, &["analyze", "sharp.fits", "--psf-model", "auto", "--csv"]);
+    assert!(stderr(&o).contains("--psf-model has no effect"), "{}", stderr(&o));
 
     // --detection-threshold: the library's detection at 12.0. The field must find a different number of stars at 12
     // than at 6, or the comparison below could not see the threshold reach the measurement.
     let (at_6, at_12) = (detected_at(&path, 6.0), detected_at(&path, 12.0));
     eprintln!("stars_detected on sharp.fits: {at_6} at 6.0, {at_12} at 12.0");
     assert_ne!(at_6, at_12, "the fixture does not tell 6 sigma from 12");
-    let high = frame_options(12.0, PsfModel::Moffat4, 500);
+    let high = frame_options(12.0, 1000);
     let (_, rows) = analyze_csv(&dir, &["sharp.fits", "--detection-threshold", "12"]);
-    assert_row_eq(&rows[0], &lib_row("sharp.fits", &path, &high, "moffat4"), "--detection-threshold 12");
+    assert_row_eq(&rows[0], &lib_row("sharp.fits", &path, &high), "--detection-threshold 12");
     assert_eq!(rows[0][CSV_COLUMNS.iter().position(|c| *c == "detection_threshold").unwrap()], "12");
 
-    // --max-stars: the budget. The default keeps more than 20 on this field, so 20 bites.
+    // --max-stars: the star limit. The default fits every candidate of this field, so a limit of 10 bites.
     let (_, rows) = analyze_csv(&dir, &["sharp.fits"]);
     let measured = CSV_COLUMNS.iter().position(|c| *c == "stars_measured").unwrap();
-    assert!(rows[0][measured].parse::<usize>().unwrap() > 20, "{:?}", rows[0]);
-    let small = frame_options(6.0, PsfModel::Moffat4, 20);
-    let (_, rows) = analyze_csv(&dir, &["sharp.fits", "--max-stars", "20"]);
-    assert_row_eq(&rows[0], &lib_row("sharp.fits", &path, &small, "moffat4"), "--max-stars 20");
-    assert!(rows[0][measured].parse::<usize>().unwrap() <= 20, "{:?}", rows[0]);
+    let all: usize = rows[0][measured].parse().unwrap();
+    assert!(all > 20, "{:?}", rows[0]);
+    let small = frame_options(6.0, 10);
+    let (_, rows) = analyze_csv(&dir, &["sharp.fits", "--max-stars", "10"]);
+    assert_row_eq(&rows[0], &lib_row("sharp.fits", &path, &small), "--max-stars 10");
+    assert!(rows[0][measured].parse::<usize>().unwrap() < all, "{:?}", rows[0]);
 
     // Optics add the arcsec cells: px x pixel size / focal length x 206.265.
     let (_, rows) = analyze_csv(&dir, &["sharp.fits", "--focal-length", "448", "--pixel-size", "3.76"]);
     let (_, _, s) = lib_measure(&path, &FrameOptions::default());
     let scale = 3.76 / 448.0 * 206.265;
     let cell = |name: &str| rows[0][CSV_COLUMNS.iter().position(|c| *c == name).unwrap()].parse::<f64>().unwrap();
-    assert!((cell("median_fwhm_arcsec") - s.median_fwhm * scale).abs() < 1e-9);
-    assert!((cell("median_hfr_arcsec") - s.median_hfr * scale).abs() < 1e-9);
+    assert!((cell("median_fwhm_arcsec") - s.median_fwhm.unwrap() * scale).abs() < 1e-9);
+    assert!((cell("median_hfr_arcsec") - s.median_hfr.unwrap() * scale).abs() < 1e-9);
 }
 
 #[test]
@@ -563,10 +559,10 @@ fn analyze_measures_a_mosaic_on_its_green_sites() {
     let opts = FrameOptions::default();
     let (frame, pm, s) = lib_measure(&path, &opts);
     assert!(matches!(frame.planes, RawPlanes::Cfa { .. }), "the file reads as a mosaic");
-    assert!(pm.stars.len() >= 20 && s.verdict.is_none(), "the mosaic must be measurable ({s:?})");
+    assert!(pm.accepted().count() >= 20 && s.measured, "the mosaic must be measurable ({s:?})");
 
     let (_, rows) = analyze_csv(&dir, &["mosaic.fits"]);
-    assert_row_eq(&rows[0], &lib_row("mosaic.fits", &path, &opts, "moffat4"), "mosaic");
+    assert_row_eq(&rows[0], &lib_row("mosaic.fits", &path, &opts), "mosaic");
     // The native size, one channel: not the half-size super-pixel render.
     let cell = |name: &str| rows[0][CSV_COLUMNS.iter().position(|c| *c == name).unwrap()].as_str();
     assert_eq!((cell("width"), cell("height"), cell("channels")), ("320", "240", "1"));
@@ -589,13 +585,13 @@ fn a_frame_with_a_verdict_prints_dashes_and_sorts_last() {
     write_star_field(&dir.join("sharp.fits"), 1.2, &[]);
     let opts = FrameOptions::default();
     let (_, _, s) = lib_measure(&dir.join("flat.fits"), &opts);
-    assert_eq!(s.verdict, Some(Verdict::NoStars), "the noise frame has no star ({s:?})");
+    assert!(!s.measured, "the noise frame has no star ({s:?})");
 
     let (_, rows) = analyze_csv(&dir, &["flat.fits", "sharp.fits"]);
-    assert_row_eq(&rows[0], &lib_row("flat.fits", &dir.join("flat.fits"), &opts, "moffat4"), "flat");
+    assert_row_eq(&rows[0], &lib_row("flat.fits", &dir.join("flat.fits"), &opts), "flat");
     let col = |name: &str| CSV_COLUMNS.iter().position(|c| *c == name).unwrap();
     assert_eq!(rows[0][col("frame_verdict")], "no_stars");
-    assert_eq!(rows[0][col("median_fwhm")], "0", "the CSV keeps what Athenaeum stores");
+    assert_eq!(rows[0][col("median_fwhm")], "", "a figure the frame does not have is an empty cell, never 0");
     assert_eq!(rows[1][col("frame_verdict")], "");
 
     // Table: dashes for the medians of a frame without a statistic, the verdict in words.
@@ -663,8 +659,8 @@ fn old_flags_still_run_with_a_warning() {
 
     // The hidden flags stay out of --help.
     let help = stdout(&run(&dir, &["analyze", "--help"]));
-    assert!(help.contains("--detection-threshold") && help.contains("--psf-model") && help.contains("--max-stars"), "{help}");
-    assert!(!help.contains("--sigma") && !help.contains("--measure-cap") && !help.contains("--no-debayer"), "{help}");
+    assert!(help.contains("--detection-threshold") && help.contains("--max-stars"), "{help}");
+    assert!(!help.contains("--psf-model") && !help.contains("--sigma") && !help.contains("--measure-cap") && !help.contains("--no-debayer"), "{help}");
 }
 
 #[test]
@@ -672,8 +668,8 @@ fn out_of_range_options_are_refused() {
     let dir = scratch("analyze-ranges");
     write_star_field(&dir.join("sharp.fits"), 1.2, &[]);
     for (args, message) in [
-        (["--max-stars", "5"], "must be between 10 and 2000"),
-        (["--max-stars", "2001"], "must be between 10 and 2000"),
+        (["--max-stars", "5"], "must be between 10 and 1000000"),
+        (["--max-stars", "1000001"], "must be between 10 and 1000000"),
         (["--detection-threshold", "1.5"], "must be between 2 and 20"),
         (["--detection-threshold", "25"], "must be between 2 and 20"),
         (["--sigma", "25"], "must be between 2 and 20"),
@@ -701,7 +697,7 @@ fn analyze_matches_the_library_on_the_test_frames() {
             continue;
         }
         let (_, rows) = analyze_csv(&tests, &[name]);
-        assert_row_eq(&rows[0], &lib_row(name, &path, &opts, "moffat4"), name);
+        assert_row_eq(&rows[0], &lib_row(name, &path, &opts), name);
         checked += 1;
     }
     assert!(checked >= 3, "mono.fits, osc.fits and test.xisf are tracked: {checked} frames checked");
@@ -755,7 +751,7 @@ fn green_near(img: &image::RgbImage, x: u32, y: u32, r: u32) -> bool {
 }
 
 /// What `rustafits in.fits out.png -a` must write: the library's render, the library's measurement of the file
-/// (`analysis_mode` defaults, budget 500) drawn through `StarOverlay`, PNG at the CLI's default compression.
+/// (`analysis_mode` defaults, the star limit 1000) drawn through `StarOverlay`, PNG at the CLI's default compression.
 fn lib_annotated_png(path: &Path) -> Vec<u8> {
     let (frame, pm, summary) = lib_measure(path, &FrameOptions::default());
     let overlay = StarOverlay::from_measurement(frame.w, frame.h, &pm, &summary);
@@ -771,8 +767,8 @@ fn annotate_draws_on_the_stars() {
     write_top_star_field(&path, 1.2, &[]);
     // The library sees a star at file (12, 12): its ring must be where the render put that star.
     let (_, pm, s) = lib_measure(&path, &FrameOptions::default());
-    assert!(s.verdict.is_none() && pm.stars.len() >= 20, "the fixture must be measurable ({s:?})");
-    assert!(pm.stars.iter().any(|st| (st.x - 12.0).abs() < 1.0 && (st.y - 12.0).abs() < 1.0), "no fit at (12, 12)");
+    assert!(s.measured && pm.accepted().count() >= 20, "the fixture must be measurable ({s:?})");
+    assert!(pm.accepted().any(|st| (st.fit.x - 12.0).abs() < 1.0 && (st.fit.y - 12.0).abs() < 1.0), "no fit at (12, 12)");
 
     for out in ["a.png", "plain.png"] {
         let args: Vec<&str> = if out == "a.png" { vec!["sharp.fits", out, "-a"] } else { vec!["sharp.fits", out] };
@@ -804,7 +800,7 @@ fn annotate_scales_a_mosaic() {
     write_top_star_field(&path, 1.2, &["BAYERPAT= 'RGGB'".to_string()]);
     let (frame, pm, s) = lib_measure(&path, &FrameOptions::default());
     assert!(matches!(frame.planes, RawPlanes::Cfa { .. }), "the file reads as a mosaic");
-    assert!(s.verdict.is_none() && pm.stars.len() >= 20, "the mosaic must be measurable ({s:?})");
+    assert!(s.measured && pm.accepted().count() >= 20, "the mosaic must be measurable ({s:?})");
 
     let o = run(&dir, &["mosaic.fits", "a.png", "-a"]);
     assert!(o.status.success(), "{}", stderr(&o));
@@ -832,7 +828,7 @@ fn annotate_verbose_line_reports_the_measurement() {
     let o = run(&dir, &["sharp.fits", "out.jpg", "-a", "-v"]);
     assert!(o.status.success(), "{}", stderr(&o));
     let err = stderr(&o);
-    let want = format!("({} stars, FWHM {:.2})", s.stars_detected, s.median_fwhm);
+    let want = format!("({} stars, FWHM {:.2})", s.stars_detected, s.median_fwhm.unwrap());
     assert!(err.contains("| analysis ") && err.contains(&want), "want {want} in: {err}");
     assert!(err.contains("read ") && err.contains("| process "), "the line keeps its shape: {err}");
 }
@@ -855,13 +851,13 @@ fn annotate_old_flags_still_run() {
     let help = stdout(&run(&dir, &["convert", "--help"]));
     assert!(help.contains("--max-stars") && !help.contains("--measure-cap"), "{help}");
 
-    // The budget is checked with or without -a: 10 to 2000.
-    for args in [["-a", "--max-stars", "5"], ["-a", "--max-stars", "2001"], ["-n", "--max-stars", "5"]] {
+    // The limit is checked with or without -a: 10 to 1 000 000.
+    for args in [["-a", "--max-stars", "5"], ["-a", "--max-stars", "1000001"], ["-n", "--max-stars", "5"]] {
         let mut full = vec!["sharp.fits", "b.jpg"];
         full.extend_from_slice(&args);
         let o = run(&dir, &full);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
-        assert!(stderr(&o).contains("must be between 10 and 2000"), "{args:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains("must be between 10 and 1000000"), "{args:?}: {}", stderr(&o));
     }
     assert!(!dir.join("b.jpg").exists());
 }

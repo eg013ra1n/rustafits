@@ -458,6 +458,14 @@ pub enum SeedSpec {
 /// writes `..Default::default()`, ruling F14). `'a` is the borrowed [`Self::footprint`]'s (F-5 round 4).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FitStarsOptions<'a> {
+    /// What the plane handed to [`fit_stars_at`] is (its native units and its stated gain): the call prepares the plane as
+    /// [`measure_plane`] does, so the noise, the sky, the saturation level and the gain are the ones the measure path
+    /// would have read on it.
+    pub domain: Domain,
+    /// The level from which a pixel is saturated, in the working units: `None` = [`measure_plane`]'s own rule (the plane's
+    /// maximum when at least two pixels sit at it, else none). A caller that already has the measurement's level
+    /// (a refit on a plane this module measured) passes it.
+    pub sat_level: Option<f64>,
     pub fit: FitParams,
     /// `mask[i] == false` makes pixel `i` absent, like a non-finite one, in the fit's region and aperture (Plan C's
     /// CFA green sites); `None` = every pixel present.
@@ -495,8 +503,10 @@ pub struct FitStarsOptions<'a> {
     /// disc) and the aperture correction's growth radius `5F` scales with (Task 10b, ruling B3's arm: LN's pair-common
     /// geometry hands both sides `max(F_R, F_T)`); `None` = the plane's own frame FWHM. Never read by a fit.
     pub ring_fwhm: Option<f64>,
-    /// The plane's gain in e- per ADU of the working-unit plane (F-6, Task 11, [`Domain::gain_e_per_working_adu`]): the
-    /// SNR's shot term; `None` omits it. Never read by a fit.
+    /// The plane's gain in e- per ADU of the working-unit plane ([`Domain::gain_e_per_working_adu`]): the fit's shot
+    /// term and the SNR's. [`fit_stars_at`] reads the frame's gain as [`measure_plane`] does (`gain::frame_gain`)
+    /// unless the caller already has it (a gain the Measure stage stated, say); the released refits keep `None` = no shot
+    /// term in the SNR.
     pub gain_e_per_working_adu: Option<f64>,
     /// The plane's pixel-noise correlation and shot spreading the SNR's aperture noise reads (F-6, Task 11); the
     /// default is white (`kappa` 1, no spreading), which is what LN's and every refit's SNR is.
@@ -2260,13 +2270,38 @@ fn saturation_plane(
         .with_max_count(max_count)
 }
 
-/// The refit entry point LN uses (PA-6): every seed fitted at `beta`. The plane is in the module's working units
+/// Fit the given positions by the one path's fit (spec §4.8, §4.9): each seed is fitted as asked (its own window, the fit
+/// of record), outside the screen and outside the star limit, and then run through the post-fit steps the measure path
+/// runs on its voters ([`correct_at_ring`]: ring sky, aperture SNR, aperture correction, half-flux radius). The
+/// plane is native, in `opts.domain`, and is prepared as [`measure_plane`] prepares one: its background mesh, noise
+/// model, sky, saturation level (`opts.sat_level` when the caller has it) and gain (`opts.gain_e_per_working_adu` when
+/// the caller has it). The fits are in working units. Seeds in the order the caller gives; a seed earlier in the list
+/// is a brighter neighbour of a later one (its pixels are left out of the window's rings). `opts.mask` makes pixels
+/// absent; `opts.flux_correction`, `full_scale`, `footprint`, `ring_fwhm` and `aperture_noise` are the aperture
+/// correction's inputs (`full_scale`, when given, replaces the plane's own saturation plane in `c`'s clip screen).
+/// Every fit's `theta` is the angle as the solver left it, as the voters' of [`measure_plane`].
+pub fn fit_stars_at(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    opts: &FitStarsOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> FitOutcome {
+    plane::fit_at(plane, w, h, seeds, opts, pool)
+}
+
+/// The released refit entry (Task 8b deletes it with the released fit): every seed fitted at `beta` by the released fit.
+/// [`fit_stars_at`] is the one path's.
+///
+/// (Released text:) the refit entry point LN used (PA-6): every seed fitted at `beta`. The plane is in the module's working units
 /// (ADU-scaled), exactly as `fit_stars_with_beta` takes it. `opts.mask` makes pixels absent in the region and the
 /// aperture; `opts.field_width` (else [`seeds::field_width_of`] the seeds) sizes every star's width-start box (Task
 /// 6b, PA-12) and is reported as `FitOutcome.field_width`; `opts.diagnostics` keeps one record per seed in
 /// `FitOutcome.diagnostics`; `opts.flux_correction` says where the fits' aperture correction comes from (F-5: the
 /// plane's own by default), `opts.full_scale` and `opts.footprint` what it reads (F-5 round 4).
-pub fn fit_stars_at(
+#[cfg(test)]
+pub(crate) fn fit_stars_at_beta(
     plane: &[f32],
     w: usize,
     h: usize,
@@ -2511,7 +2546,7 @@ mod tests {
             .iter()
             .map(|v| v * ADU_SCALE)
             .collect();
-        let own = fit_stars_at(
+        let own = fit_stars_at_beta(
             &data,
             480,
             560,
@@ -2520,7 +2555,7 @@ mod tests {
             &FitStarsOptions::default(),
             None,
         );
-        let given = fit_stars_at(
+        let given = fit_stars_at_beta(
             &data,
             480,
             560,
@@ -2577,8 +2612,8 @@ mod tests {
             peak: 1.0,
             flux: 1.0,
         });
-        let with = fit_stars_at(&data, w, h, &with_seeds, 4.0, &opts, None);
-        let without = fit_stars_at(&data, w, h, &seeds_of(&stars), 4.0, &opts, None);
+        let with = fit_stars_at_beta(&data, w, h, &with_seeds, 4.0, &opts, None);
+        let without = fit_stars_at_beta(&data, w, h, &seeds_of(&stars), 4.0, &opts, None);
         // The premise: the clipped star is fitted, and its amplitude tops the range (plane max 1.0, sky ≥ 0.05).
         let fit = with
             .fits
@@ -3217,7 +3252,7 @@ mod tests {
             })
             .collect();
         // Plan A Task 6a (ruling F14): `fit_stars_at` takes `&FitStarsOptions` in place of `&FitParams`.
-        let a = fit_stars_at(
+        let a = fit_stars_at_beta(
             &data,
             220,
             180,
@@ -3661,7 +3696,7 @@ mod tests {
         let fw = seeds::field_width_of(&working(&data), 400, 340, &seeds, None);
         assert_eq!(fw.from_stars, 30);
         assert!((fw.fwhm_px / 5.0 - 1.0).abs() < 0.10, "{fw:?}");
-        let out = fit_stars_at(
+        let out = fit_stars_at_beta(
             &working(&data),
             400,
             340,
@@ -3947,7 +3982,7 @@ mod tests {
         let mut unit = moffat_field(480, 400, &stars, 4.0, 0.05);
         add_noise(&mut unit, 0.002, 34);
         let data: Vec<f32> = unit.iter().map(|v| v * ADU_SCALE).collect();
-        let own = fit_stars_at(
+        let own = fit_stars_at_beta(
             &data,
             480,
             400,
@@ -3956,7 +3991,7 @@ mod tests {
             &FitStarsOptions::default(),
             None,
         );
-        let common = fit_stars_at(
+        let common = fit_stars_at_beta(
             &data,
             480,
             400,
@@ -3989,8 +4024,8 @@ mod tests {
         let data: Vec<f32> = unit.iter().map(|v| v * ADU_SCALE).collect();
         let seeds = seeds_of(&stars);
         let opts = FitStarsOptions::default();
-        let mut own = fit_stars_at(&data, 480, 400, &seeds, 4.0, &opts, None);
-        let at = fit_stars_at(
+        let mut own = fit_stars_at_beta(&data, 480, 400, &seeds, 4.0, &opts, None);
+        let at = fit_stars_at_beta(
             &data,
             480,
             400,
@@ -4119,7 +4154,7 @@ mod tests {
         fn only_a_call_that_asks_for_the_verdict_refuses_a_trailed_planes_fits() {
             let (data, seeds) = trail_plane_fixture(540, 420, 5, 120, 42);
             let scaled: Vec<f32> = data.iter().map(|v| v * ADU_SCALE).collect();
-            let off = fit_stars_at(
+            let off = fit_stars_at_beta(
                 &scaled,
                 540,
                 420,
@@ -4140,7 +4175,7 @@ mod tests {
                 trail_verdict: true,
                 ..Default::default()
             };
-            let on = fit_stars_at(&scaled, 540, 420, &seeds, 4.0, &opts, None);
+            let on = fit_stars_at_beta(&scaled, 540, 420, &seeds, 4.0, &opts, None);
             assert!(on.trailed);
             assert!(on.fits.is_empty());
             assert_eq!(on.aperture_correction, None);
@@ -4205,7 +4240,7 @@ mod tests {
             }
             let mut out = None;
             let logs = crate::test_support::captured_logs(|| {
-                out = Some(fit_stars_at(
+                out = Some(fit_stars_at_beta(
                     &data,
                     64,
                     64,
@@ -4298,7 +4333,7 @@ mod tests {
             let mut mask = vec![true; 64 * 64];
             mask[pixel] = false;
             let fit = |data: &[f32], mask: Option<&Vec<bool>>| {
-                let out = fit_stars_at(
+                let out = fit_stars_at_beta(
                     data,
                     64,
                     64,
@@ -4338,7 +4373,7 @@ mod tests {
                 star_snr(data, 64, 64, f, None, mask, &ApertureNoise::WHITE)
             };
             let fit_with = |mask: Option<Vec<bool>>| {
-                let out = fit_stars_at(
+                let out = fit_stars_at_beta(
                     &data,
                     64,
                     64,
@@ -4802,7 +4837,7 @@ mod tests {
             // Task 10b (ruling F14 edit): each call reads its ring skies at its own frame FWHM, and the flagged star
             // leaves the measure path's statistic but not the no-verdict call's; at the measure path's ring width
             // the no-verdict call's ring sky is the same read, so the whole record still compares bit for bit.
-            let free = fit_stars_at(
+            let free = fit_stars_at_beta(
                 &working,
                 w,
                 h,
@@ -5000,7 +5035,7 @@ mod tests {
             field_width: Some(4.0),
             ..Default::default()
         };
-        let out = fit_stars_at(&working, 340, 300, &seeds, 4.0, &opts, None);
+        let out = fit_stars_at_beta(&working, 340, 300, &seeds, 4.0, &opts, None);
         let blended = |o: &FitOutcome| {
             o.refused
                 .by_reason

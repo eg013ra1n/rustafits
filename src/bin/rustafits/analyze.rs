@@ -1,15 +1,15 @@
 //! `rustafits analyze` — star metrics per frame, for culling subs.
 //!
 //! The numbers are Athenaeum's Analysis numbers: the frame is measured by `star_measure::analysis_mode` with its
-//! defaults (6.0 σ matched-filter threshold, Moffat 4, a budget of 500 stars), so a file reads the same here as in
-//! the Analysis tab; only the flags given override. A frame the module judges trailed, defocused or without stars has
-//! no medians to show: the table prints `-` for them and `--sort` ranks the frame after every other.
+//! defaults (6.0 σ matched-filter threshold, the Analysis star limit of 1000 voters), so a file reads the same here as in
+//! the Analysis tab; only the flags given override. A frame with fewer than 10 voters is not measured and has no
+//! medians to show: the table prints `-` for them and `--sort` ranks the frame after every other.
 
 use std::path::PathBuf;
 
 use anyhow::Result;
-use astroimage::star_measure::analysis_mode::{FrameOptions, Verdict};
-use astroimage::star_measure::{PsfModel, DEFAULT_THRESHOLD, MEASURE_VERSION};
+use astroimage::star_measure::analysis_mode::{FrameOptions, DEFAULT_STAR_LIMIT};
+use astroimage::star_measure::{DEFAULT_THRESHOLD, MEASURE_VERSION};
 use clap::{Args, ValueEnum};
 
 use crate::batch::{self, file_name};
@@ -30,7 +30,7 @@ pub struct AnalyzeArgs {
     #[arg(short, long)]
     recursive: bool,
 
-    /// Sort rows best-first by a metric (default: input order); a metric sort puts frames with a verdict last
+    /// Sort rows best-first by a metric (default: input order); a metric sort puts frames that are not measured last
     #[arg(short, long, value_enum, value_name = "METRIC")]
     sort: Option<SortKey>,
 
@@ -50,12 +50,8 @@ pub struct AnalyzeArgs {
     #[arg(long, value_name = "SIGMA", value_parser = threshold_parser)]
     detection_threshold: Option<f64>,
 
-    /// Star profile: Moffat with beta fixed at 4, or the frame's own beta
-    #[arg(long, value_enum, value_name = "MODEL", default_value_t = PsfChoice::Moffat4)]
-    psf_model: PsfChoice,
-
-    /// Star budget: the brightest good stars measured per frame, 10-2000
-    #[arg(long, value_name = "N", value_parser = budget_parser, default_value_t = 500)]
+    /// Star limit: the voters the measurement fits at most per frame, 10-1000000
+    #[arg(long, value_name = "N", value_parser = budget_parser, default_value_t = DEFAULT_STAR_LIMIT)]
     max_stars: usize,
 
     /// Focal length in mm: adds FWHM/HFR in arcsec (with --pixel-size)
@@ -91,32 +87,10 @@ pub struct AnalyzeArgs {
     /// Ignored since 1.8.0; kept for old scripts (hidden).
     #[arg(long, hide = true)]
     no_debayer: bool,
-}
 
-/// `--psf-model`: the two models the Analysis tab offers.
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum PsfChoice {
-    /// Moffat with beta fixed at 4 (the Analysis tab's default)
-    Moffat4,
-    /// The frame's own beta, fitted
-    Auto,
-}
-
-impl PsfChoice {
-    fn model(self) -> PsfModel {
-        match self {
-            PsfChoice::Moffat4 => PsfModel::Moffat4,
-            PsfChoice::Auto => PsfModel::Auto,
-        }
-    }
-
-    /// The name the flag takes and the `psf_model` column prints.
-    fn name(self) -> &'static str {
-        match self {
-            PsfChoice::Moffat4 => "moffat4",
-            PsfChoice::Auto => "auto",
-        }
-    }
+    /// Ignored since 2.0.0: the star profile is always the fitted Moffat with its own beta; kept for old scripts (hidden).
+    #[arg(long, value_name = "MODEL", hide = true)]
+    psf_model: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -141,7 +115,6 @@ enum SortKey {
 #[derive(Clone, Copy)]
 struct Context {
     detection_threshold: f64,
-    psf: PsfChoice,
     /// (focal length mm, pixel size µm) when both were given.
     optics: Option<(f64, f64)>,
 }
@@ -159,6 +132,9 @@ pub fn run(args: AnalyzeArgs) -> Result<bool> {
     if args.no_debayer {
         warn_ignored("--no-debayer", NO_DEBAYER_WHY);
     }
+    if args.psf_model.is_some() {
+        eprintln!("warning: --psf-model has no effect since 2.0.0: the star profile is the fitted Moffat, its beta free");
+    }
 
     let inputs = batch::collect_inputs(&args.paths, args.recursive)?;
     let pool = batch::thread_pool(args.threads)?;
@@ -167,7 +143,6 @@ pub fn run(args: AnalyzeArgs) -> Result<bool> {
 
     let ctx = Context {
         detection_threshold: args.detection_threshold.or(args.sigma).unwrap_or(DEFAULT_THRESHOLD),
-        psf: args.psf_model,
         optics: args.focal_length.zip(args.pixel_size),
     };
     let opts = frame_options(&ctx, args.max_stars);
@@ -213,62 +188,61 @@ pub fn run(args: AnalyzeArgs) -> Result<bool> {
 fn frame_options(ctx: &Context, max_stars: usize) -> FrameOptions {
     let mut opts = FrameOptions::default();
     opts.detection_threshold = ctx.detection_threshold;
-    opts.psf_model = ctx.psf.model();
     opts.max_stars = max_stars;
     opts
 }
 
-/// Best-first; a frame with a verdict (it has no medians) after every frame without one, in input order.
+/// Best-first; a frame that is not measured (it has no medians), or lacks the metric, after every other, in input order.
 fn sort_rows(rows: &mut [Row], key: SortKey) {
-    let metric = |m: &Measured| -> f64 {
+    let metric = |m: &Measured| -> Option<f64> {
         let s = &m.summary;
+        if !s.measured {
+            return None;
+        }
         match key {
-            SortKey::Name => 0.0,
-            SortKey::Stars => -(s.stars_detected as f64),
+            SortKey::Name => Some(0.0),
+            SortKey::Stars => Some(-(s.stars_detected as f64)),
             SortKey::Fwhm => s.median_fwhm,
             SortKey::Hfr => s.median_hfr,
             SortKey::Ecc => s.median_eccentricity,
-            SortKey::Snr => -s.median_snr,
-            SortKey::Weight => -s.snr_weight,
+            SortKey::Snr => s.median_snr.map(|v| -v),
+            SortKey::Weight => s.snr_weight.map(|v| -v),
         }
     };
     match key {
         SortKey::Name => rows.sort_by(|a, b| a.0.cmp(&b.0)),
-        // `sort_by` is stable: two frames with a verdict compare equal and keep their input order.
-        _ => rows.sort_by(|a, b| match (a.1.summary.verdict.is_some(), b.1.summary.verdict.is_some()) {
-            (false, false) => metric(&a.1).total_cmp(&metric(&b.1)),
-            (a_verdict, b_verdict) => a_verdict.cmp(&b_verdict),
+        // `sort_by` is stable: two frames without the metric compare equal and keep their input order.
+        _ => rows.sort_by(|a, b| match (metric(&a.1), metric(&b.1)) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
         }),
     }
 }
 
-/// px -> arcsec at the plate scale (the legacy formula); `None` without optics or for a frame with a verdict.
-fn arcsec(px: f64, m: &Measured, optics: Option<(f64, f64)>) -> Option<f64> {
+/// px -> arcsec at the plate scale (the legacy formula); `None` without optics or for a figure that is absent.
+fn arcsec(px: Option<f64>, optics: Option<(f64, f64)>) -> Option<f64> {
     let (focal_mm, pixel_um) = optics?;
-    if m.summary.verdict.is_some() || !(focal_mm > 0.0 && pixel_um > 0.0) {
+    if !(focal_mm > 0.0 && pixel_um > 0.0) {
         return None;
     }
-    Some(px * (pixel_um / focal_mm * 206.265))
+    Some(px? * (pixel_um / focal_mm * 206.265))
 }
 
-/// The table's VERDICT cell.
-fn verdict_cell(v: Option<Verdict>) -> &'static str {
-    match v {
-        Some(Verdict::Trailed) => "trailed",
-        Some(Verdict::Defocused) => "defocused",
-        Some(Verdict::NoStars) => "no stars",
-        None => "-",
+/// The table's VERDICT cell: the one frame state the figures leave out, fewer than 10 voters.
+fn verdict_cell(measured: bool) -> &'static str {
+    if measured {
+        "-"
+    } else {
+        "no stars"
     }
 }
 
-/// The `frame_verdict` value (Athenaeum's `FrameVerdict`, snake_case); `None` without a verdict.
-fn verdict_key(v: Option<Verdict>) -> Option<&'static str> {
-    match v {
-        Some(Verdict::Trailed) => Some("trailed"),
-        Some(Verdict::Defocused) => Some("defocused"),
-        Some(Verdict::NoStars) => Some("no_stars"),
-        None => None,
-    }
+/// The `frame_verdict` value (Athenaeum's `FrameVerdict`, snake_case); empty for a frame that is measured. The judge's
+/// other verdicts read the figures against peers and are not made here.
+fn verdict_key(measured: bool) -> Option<&'static str> {
+    (!measured).then_some("no_stars")
 }
 
 fn fixed(v: f64, decimals: usize) -> String {
@@ -277,6 +251,11 @@ fn fixed(v: f64, decimals: usize) -> String {
     } else {
         "-".to_string()
     }
+}
+
+/// [`fixed`] of a figure that may be absent: `-`.
+fn fixed_opt(v: Option<f64>, decimals: usize) -> String {
+    v.map_or_else(|| "-".to_string(), |v| fixed(v, decimals))
 }
 
 fn print_summary(rows: &[Row], ctx: &Context) {
@@ -290,25 +269,23 @@ fn print_summary(rows: &[Row], ctx: &Context) {
         .iter()
         .map(|(file, m)| {
             let s = &m.summary;
-            // No fit stands in the frame statistic: the medians are 0.0 (PC-7), which is not a measurement.
-            let metric = |text: String| if s.verdict.is_some() { "-".to_string() } else { text };
             let mut row = vec![
                 file.clone(),
                 s.stars_detected.to_string(),
-                metric(fixed(s.median_fwhm, 2)),
-                metric(fixed(s.median_hfr, 2)),
+                fixed_opt(s.median_fwhm, 2),
+                fixed_opt(s.median_hfr, 2),
             ];
             if with_arcsec {
-                row.push(arcsec(s.median_fwhm, m, ctx.optics).map_or("-".into(), |v| fixed(v, 2)));
-                row.push(arcsec(s.median_hfr, m, ctx.optics).map_or("-".into(), |v| fixed(v, 2)));
+                row.push(arcsec(s.median_fwhm, ctx.optics).map_or("-".into(), |v| fixed(v, 2)));
+                row.push(arcsec(s.median_hfr, ctx.optics).map_or("-".into(), |v| fixed(v, 2)));
             }
             row.extend([
-                metric(fixed(s.median_eccentricity, 3)),
-                metric(fixed(s.median_snr, 1)),
-                metric(format_weight(s.snr_weight)),
+                fixed_opt(s.median_eccentricity, 3),
+                fixed_opt(s.median_snr, 1),
+                s.snr_weight.map_or("-".into(), format_weight),
                 fixed(s.background, 0),
                 fixed(s.noise, 1),
-                verdict_cell(s.verdict).into(),
+                verdict_cell(s.measured).into(),
             ]);
             row
         })
@@ -326,17 +303,17 @@ fn format_weight(v: f64) -> String {
     format!("{v:.digits$}")
 }
 
-/// The columns of the CSV and the keys of the JSON. The first 19 are the ones this command always had, in their
-/// order, so a script that reads by position keeps working; the six after them are what `analysis_mode` adds.
-const COLUMNS: [&str; 25] = [
+/// The columns of the CSV and the keys of the JSON, in the order this command always had them less the two the one
+/// path has no meaning for any more (`possibly_trailed` and `psf_model`). A figure the frame does not have (fewer than
+/// 10 voters) is an empty cell, `null` in JSON.
+const COLUMNS: [&str; 23] = [
     "file", "width", "height", "stars_detected", "stars_measured", "median_fwhm", "median_hfr",
     "median_eccentricity", "median_snr", "median_beta", "snr_weight", "psf_signal", "frame_snr",
-    "background", "noise", "trail_r_squared", "possibly_trailed", "median_fwhm_arcsec", "median_hfr_arcsec",
-    "channels", "stars_refused", "frame_verdict", "measure_version", "detection_threshold", "psf_model",
+    "background", "noise", "trail_r_squared", "median_fwhm_arcsec", "median_hfr_arcsec",
+    "channels", "stars_refused", "frame_verdict", "measure_version", "detection_threshold",
 ];
 
-/// Every scalar metric, unrounded (`{}` of the f64), for CSV. A frame with a verdict keeps its 0.0 medians: that is
-/// what Athenaeum stores for it.
+/// Every scalar metric, unrounded (`{}` of the f64), for CSV. A figure the frame does not have is an empty cell.
 fn full_precision(rows: &[Row], ctx: &Context) -> (Vec<&'static str>, Vec<Vec<String>>) {
     let opt = |v: Option<f64>| v.map_or(String::new(), |v| v.to_string());
     let cells = rows
@@ -348,27 +325,25 @@ fn full_precision(rows: &[Row], ctx: &Context) -> (Vec<&'static str>, Vec<Vec<St
                 m.frame_w.to_string(),
                 m.frame_h.to_string(),
                 s.stars_detected.to_string(),
-                m.pm.stars.len().to_string(),
-                s.median_fwhm.to_string(),
-                s.median_hfr.to_string(),
-                s.median_eccentricity.to_string(),
-                s.median_snr.to_string(),
+                m.pm.accepted().count().to_string(),
+                opt(s.median_fwhm),
+                opt(s.median_hfr),
+                opt(s.median_eccentricity),
+                opt(s.median_snr),
                 opt(s.median_beta),
-                s.snr_weight.to_string(),
-                s.psf_signal.to_string(),
+                opt(s.snr_weight),
+                opt(s.psf_signal),
                 s.frame_snr.to_string(),
                 s.background.to_string(),
                 s.noise.to_string(),
-                s.trail_r_squared.to_string(),
-                m.pm.trailed.to_string(),
-                opt(arcsec(s.median_fwhm, m, ctx.optics)),
-                opt(arcsec(s.median_hfr, m, ctx.optics)),
+                opt(s.trail_r_squared),
+                opt(arcsec(s.median_fwhm, ctx.optics)),
+                opt(arcsec(s.median_hfr, ctx.optics)),
                 m.channels.to_string(),
                 s.stars_refused.to_string(),
-                verdict_key(s.verdict).unwrap_or_default().to_string(),
+                verdict_key(s.measured).unwrap_or_default().to_string(),
                 MEASURE_VERSION.to_string(),
                 ctx.detection_threshold.to_string(),
-                ctx.psf.name().to_string(),
             ]
         })
         .collect();
@@ -384,34 +359,32 @@ fn print_json(rows: &[Row], ctx: &Context) {
             "  {{\"file\": {}, \"width\": {}, \"height\": {}, \"stars_detected\": {}, \"stars_measured\": {}, \
              \"median_fwhm\": {}, \"median_hfr\": {}, \"median_eccentricity\": {}, \"median_snr\": {}, \
              \"median_beta\": {}, \"snr_weight\": {}, \"psf_signal\": {}, \"frame_snr\": {}, \
-             \"background\": {}, \"noise\": {}, \"trail_r_squared\": {}, \"possibly_trailed\": {}, \
+             \"background\": {}, \"noise\": {}, \"trail_r_squared\": {}, \
              \"median_fwhm_arcsec\": {}, \"median_hfr_arcsec\": {}, \"channels\": {}, \"stars_refused\": {}, \
-             \"frame_verdict\": {}, \"measure_version\": {}, \"detection_threshold\": {}, \"psf_model\": {}}}{}",
+             \"frame_verdict\": {}, \"measure_version\": {}, \"detection_threshold\": {}}}{}",
             json_str(file),
             m.frame_w,
             m.frame_h,
             s.stars_detected,
-            m.pm.stars.len(),
-            json_num(s.median_fwhm),
-            json_num(s.median_hfr),
-            json_num(s.median_eccentricity),
-            json_num(s.median_snr),
+            m.pm.accepted().count(),
+            opt(s.median_fwhm),
+            opt(s.median_hfr),
+            opt(s.median_eccentricity),
+            opt(s.median_snr),
             opt(s.median_beta),
-            json_num(s.snr_weight),
-            json_num(s.psf_signal),
+            opt(s.snr_weight),
+            opt(s.psf_signal),
             json_num(s.frame_snr),
             json_num(s.background),
             json_num(s.noise),
-            json_num(s.trail_r_squared),
-            m.pm.trailed,
-            opt(arcsec(s.median_fwhm, m, ctx.optics)),
-            opt(arcsec(s.median_hfr, m, ctx.optics)),
+            opt(s.trail_r_squared),
+            opt(arcsec(s.median_fwhm, ctx.optics)),
+            opt(arcsec(s.median_hfr, ctx.optics)),
             m.channels,
             s.stars_refused,
-            verdict_key(s.verdict).map_or("null".to_string(), json_str),
+            verdict_key(s.measured).map_or("null".to_string(), json_str),
             MEASURE_VERSION,
             json_num(ctx.detection_threshold),
-            json_str(ctx.psf.name()),
             if i + 1 < rows.len() { "," } else { "" }
         );
     }

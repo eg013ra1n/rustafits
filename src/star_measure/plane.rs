@@ -35,7 +35,7 @@ use super::fit::one::{fit_one, StarOutcome, NU0};
 use super::fit::window::{
     brighter_nb, median, nb_masked, window_of, RingScratch, SeedGrid, Window, WindowStatus, HALF_MAX,
 };
-use super::fit::{Seed, StarFit, StarFlags};
+use super::fit::{self, Seed, StarFit, StarFlags};
 use super::frame::{FrameAggregates, MIN_VOTERS};
 use super::gain::{frame_gain, GainSource};
 use super::seeds::DetectionReport;
@@ -406,7 +406,22 @@ fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> 
         inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, inp.noise, inp.gain, inp.sat_level, sc,
     );
     o.fit.pre_snr = Some(pre);
-    if inp.extended.get(i).copied().unwrap_or(false) {
+    take_fit(&mut out, o, inp.extended.get(i).copied().unwrap_or(false));
+    out
+}
+
+/// The major axis's angle as the solver left it: `par[6]`, plus π/2 when the second width is the larger.
+pub(crate) fn theta_solved(o: &StarOutcome) -> f64 {
+    if o.par[5] > o.par[4] {
+        o.par[6] + std::f64::consts::FRAC_PI_2
+    } else {
+        o.par[6]
+    }
+}
+
+/// What a fit adds to its seed's outcome: the fit and its bookkeeping, `extended` marking an extended seed.
+fn take_fit(out: &mut SeedOutcome, mut o: StarOutcome, extended: bool) {
+    if extended {
         o.mark_extended();
     }
     out.fitted = true;
@@ -415,13 +430,103 @@ fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> 
     out.half = o.half;
     out.n_pix = o.n_pix;
     out.n_clipped = o.n_clipped;
-    out.theta_solved = if o.par[5] > o.par[4] { o.par[6] + std::f64::consts::FRAC_PI_2 } else { o.par[6] };
+    out.theta_solved = theta_solved(&o);
     out.lm_iters = o.iters;
     out.lm_evals = o.evals;
     out.chi2 = o.chi2;
     out.chi2_pearson = o.chi2_pearson;
     out.dchi2 = o.dchi2;
+}
+
+/// Seed `i` as a given position: its window and its fit, outside the screen and the limit (spec §4.9: a given position
+/// is fitted as asked). A window that could not be made ends it, as in [`outcome_of`]; a saturated start window does not:
+/// the fit leaves the clipped pixels out and flags the star. Its weight is 1.
+pub(crate) fn outcome_given(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
+    let mut out = SeedOutcome::unvisited(inp.seeds[i], false);
+    out.fit.weight = 1.0;
+    let win = window_of(inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, inp.noise.sigma, sc);
+    out.visited = true;
+    out.s_half = win.s_half;
+    out.half = win.half;
+    match win.status {
+        WindowStatus::NoFlux => {
+            out.reason = Some(RefusalReason::NoFlux);
+            return out;
+        }
+        WindowStatus::Border => {
+            out.reason = Some(RefusalReason::Border);
+            return out;
+        }
+        WindowStatus::Ok => {}
+    }
+    let mut o = fit_one(
+        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, inp.noise, inp.gain, inp.sat_level, sc,
+    );
+    o.fit.weight = 1.0;
+    take_fit(&mut out, o, inp.extended.get(i).copied().unwrap_or(false));
     out
+}
+
+/// The plane's own inputs for fitting given positions, as [`measure_plane`] prepares them and nothing else of it: the
+/// working copy, the background mesh, the noise model, the sky, the saturation plane, the saturation level and the
+/// gain. `opts.sat_level` and `opts.gain_e_per_working_adu` win when the caller already has them.
+pub(crate) fn fit_at(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    opts: &super::FitStarsOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> super::FitOutcome {
+    use super::fit::Correction;
+    let mask_bad = super::mask_mismatch(opts.mask.as_deref(), w, h);
+    let mask = if mask_bad { None } else { opts.mask.as_deref() };
+    let seeds: &[Seed] = if mask_bad { &[] } else { seeds };
+    if seeds.is_empty() {
+        return figures::blank_outcome(Vec::new(), Vec::new(), 0, f64::NAN);
+    }
+    let working = domain::to_working_units(plane, &opts.domain);
+    let mesh = install_in_span(pool, || domain::background_mesh(&working, w, h, mask, true));
+    let noise = domain::noise_model_timed(&working, w, h, Some(&mesh), pool, None).0;
+    let sky = domain::sky_level(plane, w, h, &opts.domain, ScaleEstimator::Bwmv);
+    let saturation = install_in_span(pool, || saturation_plane(&working, mask, &noise, &sky, &opts.domain, false));
+    let sat_level = opts.sat_level.unwrap_or(if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY });
+    let gain = match opts.gain_e_per_working_adu.filter(|g| g.is_finite() && *g > 0.0) {
+        Some(g) => g,
+        None => frame_gain(&working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool).0,
+    };
+    let inp = Inputs { data: &working, mask, w, h, seeds, extended: &[], noise: &noise, gain, sat_level, max_stars: usize::MAX };
+    let grid = SeedGrid::new(seeds, w, h);
+    let stars: Vec<SeedOutcome> = install_in_span(pool, || {
+        (0..seeds.len()).into_par_iter().map_init(RingScratch::default, |sc, i| outcome_given(&inp, &grid, i, sc)).collect()
+    });
+    let mut refused = RefusalCounts::default();
+    for s in &stars {
+        if let Some(r) = s.reason {
+            refused.add(r);
+        }
+    }
+    let idx: Vec<usize> = (0..stars.len()).filter(|&i| stars[i].accepted()).collect();
+    let fits: Vec<StarFit> = idx.iter().map(|&i| figures::production_fit(&stars[i].fit, stars[i].theta_solved)).collect();
+    // the ring width and the aperture correction's radius: the caller's, else the mean width of the fits the statistic reads
+    let field_fwhm = opts.ring_fwhm.filter(|f| f.is_finite() && *f > 0.0).unwrap_or_else(|| {
+        super::photometry::ring_fwhm_of(fits.iter().filter(|f| f.flags.in_statistic())).unwrap_or(f64::NAN)
+    });
+    let mut outcome = figures::blank_outcome(fits, idx, seeds.len(), field_fwhm);
+    outcome.refused = refused;
+    // a caller that states its own clip (`full_scale`) has no use for the plane's saturation plane
+    let correction = Correction {
+        flux: opts.flux_correction,
+        saturation: opts.full_scale.is_none().then_some(&saturation),
+        full_scale: opts.full_scale,
+        footprint: opts.footprint,
+        ring_fwhm: opts.ring_fwhm,
+        gain: Some(gain),
+        noise: opts.aperture_noise,
+        ..Default::default()
+    };
+    fit::correct_at_ring(&working, mask, w, h, seeds, &mut outcome, &correction, pool);
+    outcome
 }
 
 /// What the fits of one plane came to, before the plane's own facts are added.
@@ -1480,5 +1585,80 @@ mod tests {
             assert!(!kept.is_empty());
             assert_eq!(a.whole, n != 20, "N {n}");
         }
+    }
+
+    fn given_opts() -> crate::star_measure::FitStarsOptions<'static> {
+        crate::star_measure::FitStarsOptions { domain: raw(), ..Default::default() }
+    }
+
+    /// A given position is fitted by `fit_one` itself: the same window, the plane's noise and gain as the measure path
+    /// reads them, so a lone seed's fit equals `fit_one`'s bit for bit (the angle is the solver's, as the voters').
+    #[test]
+    fn fit_stars_at_runs_the_one_fit() {
+        let d = scene(24, |k| 800.0 + 30.0 * k as f64, 31);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        let i = pm.stars.iter().position(|s| s.voter()).expect("a voter");
+        let seed = pm.stars[i].seed;
+        let out = crate::star_measure::fit_stars_at(&d, W, H, &[seed], &given_opts(), None);
+        assert_eq!((out.fits.len(), out.seeds, out.fit_seeds.clone()), (1, 1, vec![0]));
+        let working = domain::to_working_units(&d, &raw());
+        let seeds = [seed];
+        let grid = SeedGrid::new(&seeds, W, H);
+        let mut sc = RingScratch::default();
+        let win = window_of(&working, None, W, H, &seeds, &grid, 0, pm.noise.sigma, &mut sc);
+        let want = fit_one(&working, None, W, H, &seeds, &grid, 0, &win, &pm.noise, pm.gain, f64::INFINITY, &mut sc);
+        assert!(want.reason.is_none());
+        let (a, b) = (&out.fits[0], &want.fit);
+        for (name, x, y) in [
+            ("x", a.x, b.x),
+            ("y", a.y, b.y),
+            ("background", a.background, b.background),
+            ("amplitude", a.amplitude, b.amplitude),
+            ("fwhm_x", a.fwhm_x, b.fwhm_x),
+            ("fwhm_y", a.fwhm_y, b.fwhm_y),
+            ("beta", a.beta, b.beta),
+        ] {
+            assert_eq!(x.to_bits(), y.to_bits(), "{name}: {x} against {y}");
+        }
+        // the post-fit steps ran: a ring sky, an SNR and a half-flux radius
+        assert!(a.sky_ring.is_finite() && a.snr.is_finite() && a.hfr.is_finite(), "{:?}", (a.sky_ring, a.snr, a.hfr));
+    }
+
+    /// A given position is fitted as asked: a seed the screen left `Unfitted`, one the limit did not visit and one whose
+    /// start window holds a clipped pixel are all fitted.
+    #[test]
+    fn fit_stars_at_bypasses_the_screen_and_the_limit() {
+        // faint seeds under 0.6 nu0 beside bright ones
+        let d = scene(40, |k| if k < 20 { 3000.0 } else { 30.0 }, 13);
+        let pm = measure_plane(&d, W, H, &opts(), None);
+        let screened: Vec<Seed> = pm
+            .stars
+            .iter()
+            .filter(|s| s.visited && s.reason == Some(RefusalReason::Unfitted) && !s.fit.flags.saturated())
+            .map(|s| s.seed)
+            .collect();
+        assert!(screened.len() >= 5, "faint seeds the screen skipped: {}", screened.len());
+        let out = crate::star_measure::fit_stars_at(&d, W, H, &screened, &given_opts(), None);
+        assert_eq!(out.refused.by_reason.get(&RefusalReason::Unfitted), None, "no seed is left unfitted");
+        assert_eq!(out.fits.len() + out.refused.total(), screened.len(), "every given seed has its outcome");
+        assert!(out.fits.len() >= 2, "the faint seeds are fitted: {} of {}", out.fits.len(), screened.len());
+        // the limit: a star limit of 20 leaves seeds unvisited; given, they are fitted
+        let d = scene(48, |k| 800.0 + 30.0 * k as f64, 12);
+        let limited = measure_plane(&d, W, H, &MeasureOptions { domain: raw(), ..MeasureOptions::with_limit(20) }, None);
+        let rest: Vec<Seed> = limited.stars.iter().filter(|s| !s.visited).map(|s| s.seed).collect();
+        assert!(rest.len() >= 5, "seeds the limit did not visit: {}", rest.len());
+        let out = crate::star_measure::fit_stars_at(&d, W, H, &rest, &given_opts(), None);
+        assert!(out.fits.len() >= rest.len() / 2, "{} fits of {}", out.fits.len(), rest.len());
+        // a saturated start window: fitted, flagged, not `Unfitted`
+        let stars = [star(100.0, 100.0, 3000.0, 4.0)];
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut d, NOISE, 15);
+        d[100 * W + 105] = 65535.0;
+        d[104 * W + 100] = 65535.0;
+        let seed = Seed { x: 100.0, y: 100.0, peak: 3000.0, flux: 3000.0 };
+        let out = crate::star_measure::fit_stars_at(&d, W, H, &[seed], &given_opts(), None);
+        assert_eq!(out.refused.by_reason.get(&RefusalReason::Unfitted), None);
+        assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
+        assert!(out.fits[0].flags.saturated(), "the clipped pixels are left out and the star flagged");
     }
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
@@ -24,19 +24,19 @@ struct Row {
     kept: usize,
     w: usize,
     h: usize,
-    trailed: bool,
+    measured: bool,
 }
 
 fn measure(path: &Path, opts: &FrameOptions, pool: &Arc<ThreadPool>) -> Result<Row> {
-    let mut frame = read_raw_frame(path)?;
+    let mut frame = read_measurement_frame(path)?;
     frame.drop_unmeasured_planes();
     let pm = measure_raw_frame(&frame, opts, Some(pool));
     Ok(Row {
         summary: FrameSummary::from_measurement(&pm, opts),
-        kept: pm.stars.len(),
+        kept: pm.accepted().count(),
         w: frame.w,
         h: frame.h,
-        trailed: pm.trailed,
+        measured: pm.frame.measured(),
     })
 }
 
@@ -70,7 +70,7 @@ fn main() -> Result<ExitCode> {
 
     println!(
         "{:<12} {:>5} {:>5} {:>6} {:>6} {:>6} {:>6} {:>7} {:>8} {:>8} {:>6} {:>6} {:>6} {:>7}",
-        "FILE", "DET", "KEPT", "FWHM", "ECC", "SNR", "HFR", "SNR_W", "PSF_SIG", "FR_SNR", "W", "H", "R²", "TRAIL?"
+        "FILE", "DET", "KEPT", "FWHM", "ECC", "SNR", "HFR", "SNR_W", "PSF_SIG", "FR_SNR", "W", "H", "R²", "MEAS?"
     );
     println!("{}", "-".repeat(124));
 
@@ -85,22 +85,24 @@ fn main() -> Result<ExitCode> {
         match row {
             Ok(r) => {
                 let s = &r.summary;
+                // an absent figure (a frame that is not measured) is a dash, never 0
+                let f = |v: Option<f64>, d: usize| v.map_or("-".to_string(), |v| format!("{v:.d$}"));
                 println!(
-                    "{:<12} {:>5} {:>5} {:>6.2} {:>6.3} {:>6.1} {:>6.2} {:>7.3} {:>8.1} {:>8.1} {:>6} {:>6} {:>6.3} {:>7}",
+                    "{:<12} {:>5} {:>5} {:>6} {:>6} {:>6} {:>6} {:>7} {:>8} {:>8.1} {:>6} {:>6} {:>6} {:>7}",
                     short,
                     s.stars_detected,
                     r.kept,
-                    s.median_fwhm,
-                    s.median_eccentricity,
-                    s.median_snr,
-                    s.median_hfr,
-                    s.snr_weight,
-                    s.psf_signal,
+                    f(s.median_fwhm, 2),
+                    f(s.median_eccentricity, 3),
+                    f(s.median_snr, 1),
+                    f(s.median_hfr, 2),
+                    f(s.snr_weight, 3),
+                    f(s.psf_signal, 1),
                     s.frame_snr,
                     r.w,
                     r.h,
-                    s.trail_r_squared,
-                    if r.trailed { "YES" } else { "no" },
+                    f(s.trail_r_squared, 3),
+                    if r.measured { "yes" } else { "NO" },
                 );
             }
             Err(e) => {

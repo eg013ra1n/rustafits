@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use astroimage::star_measure::analysis_mode::FrameOptions;
+use astroimage::star_measure::analysis_mode::{FrameOptions, DEFAULT_STAR_LIMIT};
 use astroimage::{
     annotate_image_with, encode_jpeg, encode_png, AnnotationConfig, ImageConverter, OutputFormat,
     PngCompression, ProcessedImage, StarOverlay, ThreadPool,
@@ -104,8 +104,8 @@ pub struct ConvertArgs {
     #[arg(short, long)]
     annotate: bool,
 
-    /// Star budget for --annotate: the brightest good stars drawn, 10-2000
-    #[arg(long, default_value_t = 500, value_name = "N", value_parser = budget_parser)]
+    /// Star limit for --annotate: the voters the measurement fits at most, 10-1000000
+    #[arg(long, default_value_t = DEFAULT_STAR_LIMIT, value_name = "N", value_parser = budget_parser)]
     max_stars: usize,
 
     // Flag of the pre-1.8.0 analyzer, kept so old scripts still run (gone in 2.0).
@@ -353,7 +353,7 @@ struct Report {
     /// is inside `analysis`.
     read: Duration,
     /// `--annotate`: the measurement's time (its own read of the file included), the stars detected, the median FWHM.
-    analysis: Option<(Duration, usize, f64)>,
+    analysis: Option<(Duration, usize, Option<f64>)>,
     process: Duration,
     encode: Duration,
     write: Duration,
@@ -371,7 +371,8 @@ impl Report {
             ms(self.read)
         );
         if let Some((d, stars, fwhm)) = self.analysis {
-            s += &format!(" | analysis {:.0} ms ({stars} stars, FWHM {fwhm:.2})", ms(d));
+            let fwhm = fwhm.map_or("-".to_string(), |f| format!("{f:.2}"));
+            s += &format!(" | analysis {:.0} ms ({stars} stars, FWHM {fwhm})", ms(d));
         }
         s += &format!(
             " | process {:.0} ms | encode {:.0} ms | write {:.0} ms",

@@ -1,15 +1,22 @@
-//! The list entry's machinery (forced-list zero point, R-OSP-19): the fits and the aperture sums of a caller's list of
-//! positions on a plane this module has already measured. The public face is the list entry of [`super::analysis_mode`]
-//! and its types; everything here is crate-private.
+//! The list entry's machinery (forced-list zero point, R-OSP-19; spec §4.8): the fits and the aperture sums of a
+//! caller's list of positions on a plane this module has already measured. The public face is the list entry of
+//! [`super::analysis_mode`] and its types; everything here is crate-private.
 //!
-//! Both fit passes use the budget path's halves ([`super::measure_budget`]) on the same plane: the saturation plane from
-//! the measurement's own noise and sky, the verdict pass over the pass's seeds at the measurement's field width, then
-//! [`fit::fit_after_passes`] at the measurement's β with the plane's mask. The near-clip class reads the MEASURED plane's
-//! clip floor ([`ReleasedMeasurement::clip_floor`]), never one re-derived from the list's seeds (a list holds few or no
-//! clipped stars, so its own evidence would miss a floor the plane shows). [`super::fit_stars_at`] is not used: it runs
-//! no saturation verdict and masks no detected neighbour in the ring sky, and a list star needs both. No aperture
-//! correction is measured ([`super::FluxCorrection::Given`] of 1, so no growth curve runs; the ring sky and the SNR pass
-//! still do). The sums are [`photometry::aperture_sums`], on the same working plane.
+//! A list star is not refitted at a frame β and field width any more. A position within the match radius of an accepted
+//! star of the measurement takes that star's fit (the nearest one); an unmatched one is fitted once, at its position, by
+//! the one fit ([`fit_one`]) with a window of its own growth curve, outside the screen and the limit, on the
+//! measurement's own noise, gain and saturation level. Every fit then goes through the post-fit steps the measure path
+//! runs on its voters ([`fit::correct_at_ring`]): the ring sky (the detected seeds, except a list star's own detection,
+//! keep their `3F` discs out), the aperture SNR and the half-flux radius, with no aperture correction measured
+//! ([`FluxCorrection::Given`] of 1, so no growth curve runs). The near-clip class is the plane's saturation level (the
+//! plane's maximum when at least two pixels sit at it), never one re-derived from the list's seeds. The sums are
+//! [`photometry::aperture_sums`], on the same working plane.
+//!
+//! # References
+//!
+//! - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and
+//!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616. (The
+//!   aperture SNR of a list fit.)
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -21,12 +28,14 @@ use crate::geometry::kdtree::KdTree2;
 use crate::star_measure::analysis_mode::{
     ListAperture, ListFit, ListMeasurement, ListPlacement, ListRequest, ListTimings,
 };
+use crate::star_measure::fit::one::fit_one;
+use crate::star_measure::fit::window::{window_of, RingScratch, SeedGrid, WindowStatus};
 use crate::star_measure::fit::{self, Correction, NeighbourSplit, Neighbours};
+use crate::star_measure::figures::{blank_outcome, production_fit};
 use crate::star_measure::photometry::SaturationPlane;
 use crate::star_measure::{
-    domain, install_in_span, mask_mismatch, photometry, prepare_passes, saturation_plane,
-    ApertureNoise, Domain, FitParams, FluxCorrection, Passes, ReleasedMeasurement, PsfModel,
-    RefusalCounts, Seed, SnrNoise, StarFlags,
+    domain, install_in_span, mask_mismatch, photometry, saturation_plane, ApertureNoise, Domain, FluxCorrection,
+    PlaneMeasurement, RefusalCounts, RefusalReason, Seed, StarFit, StarFlags,
 };
 
 /// The plane a list is fitted on, as the measurement read it: the pixels, the domain and the mask of the pixels that
@@ -48,7 +57,7 @@ pub(crate) struct ListPlane<'a> {
 /// taken: a second detection near a list star is a neighbour. The candidates come from `tree` (over `detected`, asked a
 /// hair wider than `radius`), and the distance and the tie are judged on the candidates as ever: `hypot`, `<= radius`,
 /// the lower index, so the answer does not depend on the tree's own rounding of the boundary.
-fn own_detections(
+pub(crate) fn own_detections(
     detected: &[Seed],
     tree: &KdTree2,
     listed: &[Seed],
@@ -98,14 +107,18 @@ pub(crate) struct Pass {
     pub(crate) aperture_stars: usize,
 }
 
-/// What both passes need of the plane and the detected seeds before the list is known: the working copy, its saturation
-/// plane (a scan of every pixel) and a tree over the detected seeds. None of it reads the request, so
+/// What both passes need of the plane and the measurement before the list is known: the working copy, its saturation
+/// plane (a scan of every pixel), a tree over the detected seeds and a tree over the accepted stars' fitted centres.
+/// None of it reads the request, so
 /// [`measure_raw_frame_and_list`](super::analysis_mode::measure_raw_frame_and_list) builds it on the pool while the
 /// caller's callback builds the list.
 pub(crate) struct Prebuilt<'a> {
     working: Cow<'a, [f32]>,
     saturation: SaturationPlane,
     tree: KdTree2,
+    /// The measurement's accepted stars (indices into `pm.stars`) and a tree over their fitted centres.
+    accepted: Vec<usize>,
+    fit_tree: KdTree2,
 }
 
 impl<'a> Prebuilt<'a> {
@@ -113,7 +126,7 @@ impl<'a> Prebuilt<'a> {
     /// why when the list is measured).
     pub(crate) fn new(
         input: &'a ListPlane<'a>,
-        pm: &ReleasedMeasurement,
+        pm: &PlaneMeasurement,
         detected: &[Seed],
     ) -> Option<Self> {
         let (w, h) = (input.w, input.h);
@@ -144,10 +157,14 @@ impl<'a> Prebuilt<'a> {
             );
             (working, both)
         };
+        let accepted: Vec<usize> = (0..pm.stars.len()).filter(|&j| pm.stars[j].accepted()).collect();
+        let centres: Vec<(f64, f64)> = accepted.iter().map(|&j| (pm.stars[j].fit.x, pm.stars[j].fit.y)).collect();
         Some(Prebuilt {
             working,
             saturation,
             tree,
+            accepted,
+            fit_tree: KdTree2::build(&centres),
         })
     }
 }
@@ -155,12 +172,14 @@ impl<'a> Prebuilt<'a> {
 /// What both passes share: the validated request's tolerance, the working copy of the plane and its saturation plane.
 pub(crate) struct PassContext<'a> {
     input: &'a ListPlane<'a>,
-    pm: &'a ReleasedMeasurement,
+    pm: &'a PlaneMeasurement,
     detected: &'a [Seed],
     tol: f64,
     working: Cow<'a, [f32]>,
     saturation: SaturationPlane,
     tree: KdTree2,
+    accepted: Vec<usize>,
+    fit_tree: KdTree2,
     pool: Option<&'a Arc<rayon::ThreadPool>>,
 }
 
@@ -170,7 +189,7 @@ impl<'a> PassContext<'a> {
     /// thread's pool, when the caller did not).
     pub(crate) fn new(
         input: &'a ListPlane<'a>,
-        pm: &'a ReleasedMeasurement,
+        pm: &'a PlaneMeasurement,
         detected: &'a [Seed],
         tol: f64,
         pool: Option<&'a Arc<rayon::ThreadPool>>,
@@ -208,6 +227,8 @@ impl<'a> PassContext<'a> {
             working,
             saturation,
             tree,
+            accepted,
+            fit_tree,
         } = match pre {
             Some(p) => p,
             None => install_in_span(pool, || Prebuilt::new(input, pm, detected))?,
@@ -220,21 +241,21 @@ impl<'a> PassContext<'a> {
             working,
             saturation,
             tree,
+            accepted,
+            fit_tree,
             pool,
         })
     }
 
-    /// The plane's near-clip floor in working units: `bg + clip_floor·range` of the saturation plane, `None` when the
-    /// plane shows no clipped evidence.
+    /// The level from which a pixel of the plane is clipped, in working units: the plane's maximum when at least two
+    /// pixels sit at it (the level the measurement's own fits left out), `None` when the plane shows no clipped evidence.
     pub(crate) fn clip_level(&self) -> Option<f64> {
-        self.pm
-            .clip_floor
-            .map(|r| self.saturation.bg + r * self.saturation.range)
+        (self.saturation.max_count >= 2).then_some(self.saturation.plane_max)
     }
 
-    /// Fit `positions` (seeds, in request order): a position off the plane or not finite keeps its refused row. Kept:
-    /// accepted, not saturated (the verdict pass's saturated and near-clip classes), centred within the tolerance of its
-    /// seed.
+    /// Fit `positions` (seeds, in request order): a position off the plane or not finite keeps its refused row. A
+    /// position takes the fit of the nearest accepted star of the measurement within the tolerance; an unmatched one is
+    /// fitted once at its position. Kept: accepted, not saturated, centred within the tolerance of its seed.
     pub(crate) fn fit(&self, positions: &[(f64, f64)]) -> Pass {
         let (w, h) = (self.input.w, self.input.h);
         let mask = self.input.mask;
@@ -245,7 +266,7 @@ impl<'a> PassContext<'a> {
         let mut fits: Vec<ListFit> = (0..positions.len()).map(|_| refused_fit()).collect();
 
         // The seeds: a position on the plane (a refused one keeps its NaN row), the working plane at its nearest present
-        // pixel less the sky median as its peak and flux, which the verdict pass reads for its plateau tests.
+        // pixel less the sky median as its peak and flux, which the window of an unmatched position reads.
         let mut seeds: Vec<Seed> = Vec::with_capacity(positions.len());
         let mut request_of: Vec<usize> = Vec::with_capacity(positions.len());
         for (r, &(x, y)) in positions.iter().enumerate() {
@@ -295,12 +316,9 @@ impl<'a> PassContext<'a> {
         }
 
         // The ring sky reads every detected seed except a list star's own detection (the nearest one within
-        // max(tolerance, 1 F_field), R2), then the list.
-        let own_radius = if pm.field_width.fwhm_px.is_finite() {
-            tol.max(pm.field_width.fwhm_px)
-        } else {
-            tol
-        };
+        // max(tolerance, 1 F_frame), R2), then the list; the window of an unmatched position masks the same seeds.
+        let frame_fwhm = pm.frame.fwhm_px.filter(|f| f.is_finite() && *f > 0.0);
+        let own_radius = frame_fwhm.map_or(tol, |f| tol.max(f));
         let own = own_detections(self.detected, &self.tree, &seeds, own_radius);
         let mut neighbour_seeds: Vec<Seed> = self
             .detected
@@ -313,79 +331,80 @@ impl<'a> PassContext<'a> {
         neighbour_seeds.extend_from_slice(&seeds);
         let of_fit: Vec<usize> = (first..first + seeds.len()).collect();
 
-        let fit_params = FitParams::default();
-        let (bg, range) = (saturation.bg, saturation.range);
-        let passes = prepare_passes(
-            working,
-            w,
-            h,
-            &fit_params,
-            mask,
-            self.pool,
-            &seeds,
-            pm.field_width,
-            saturation,
-            // R3: the near-clip class is the plane's own floor, `(floor - bg) / range` in range units on the measurement.
-            Some((pm.clip_floor.map(|r| bg + r * range), pm.clip_evidence)),
-        );
-        let Passes {
-            fit_field,
-            passes,
-            saturation,
-            ..
-        } = passes;
-        let rho = if pm.snr_noise == SnrNoise::Read {
-            pm.detection
-                .as_ref()
-                .and_then(|d| d.noise_correlation.as_ref())
-                .map(|c| c.rho())
-        } else {
-            None
-        };
-        let ring_fwhm = pm.frame.fwhm_px;
-        let fit_call = || {
-            fit::fit_after_passes(
+        // Each position: the nearest accepted star of the measurement within the tolerance takes its fit, else the
+        // position is fitted once, with its own window, on the measurement's noise, gain and saturation level.
+        let sat_level = self.clip_level().unwrap_or(f64::INFINITY);
+        let matched: Vec<Option<usize>> = seeds
+            .iter()
+            .map(|s| self.fit_tree.nearest_within(s.x, s.y, tol).map(|(k, _)| self.accepted[k]))
+            .collect();
+        let grid = matched.iter().any(Option::is_none).then(|| SeedGrid::new(&neighbour_seeds, w, h));
+        let start = |sc: &mut RingScratch, k: usize| -> Result<StarFit, RefusalReason> {
+            if let Some(j) = matched[k] {
+                return Ok(production_fit(&pm.stars[j].fit, pm.stars[j].theta_solved));
+            }
+            let grid = grid.as_ref().expect("a grid for the unmatched positions");
+            let win = window_of(working, mask, w, h, &neighbour_seeds, grid, of_fit[k], pm.noise.sigma, sc);
+            match win.status {
+                WindowStatus::NoFlux => return Err(RefusalReason::NoFlux),
+                WindowStatus::Border => return Err(RefusalReason::Border),
+                WindowStatus::Ok => {}
+            }
+            let o = fit_one(
                 working,
+                mask,
                 w,
                 h,
-                &seeds,
-                PsfModel::Fixed(pm.beta),
-                &fit_params,
-                mask,
-                fit_field,
-                Some(&passes),
-                Correction {
-                    // The list measures no `c`: the unit correction is given, so no growth curve runs (the ring sky and
-                    // the SNR pass still do; the caller reads the SNR).
-                    flux: FluxCorrection::Given(1.0),
-                    saturation: Some(&saturation),
-                    ring_fwhm,
-                    gain: pm.snr_gain,
-                    noise: ApertureNoise {
-                        rho,
-                        shot_spread: pm.shot_spread,
-                    },
-                    neighbours: Some(Neighbours {
-                        seeds: &neighbour_seeds,
-                        of_fit: &of_fit,
-                    }),
-                    split: Some(NeighbourSplit {
-                        detected: self.detected,
-                        tree: &self.tree,
-                        own: &own,
-                    }),
-                    blend_refusal: true,
-                    report_aperture: false,
-                    ..Default::default()
-                },
-                None,
-                false,
-                false,
-                false,
-                &[],
-            )
+                &neighbour_seeds,
+                grid,
+                of_fit[k],
+                &win,
+                &pm.noise,
+                pm.gain,
+                sat_level,
+                sc,
+            );
+            match o.reason {
+                Some(reason) => Err(reason),
+                None => Ok(production_fit(&o.fit, crate::star_measure::plane::theta_solved(&o))),
+            }
         };
-        let outcome = install_in_span(self.pool, fit_call);
+        let started: Vec<Result<StarFit, RefusalReason>> = install_in_span(self.pool, || {
+            (0..seeds.len()).into_par_iter().map_init(RingScratch::default, |sc, k| start(sc, k)).collect()
+        });
+        let mut refused = RefusalCounts::default();
+        let (mut starts, mut fit_seeds): (Vec<StarFit>, Vec<usize>) = (Vec::new(), Vec::new());
+        for (k, r) in started.into_iter().enumerate() {
+            match r {
+                Ok(f) => {
+                    starts.push(f);
+                    fit_seeds.push(k);
+                }
+                Err(reason) => refused.add(reason),
+            }
+        }
+        let mut outcome = blank_outcome(starts, fit_seeds, seeds.len(), frame_fwhm.unwrap_or(f64::NAN));
+        outcome.refused = refused;
+        let correction = Correction {
+            // The list measures no `c`: the unit correction is given, so no growth curve runs (the ring sky and the SNR
+            // pass still do; the caller reads the SNR).
+            flux: FluxCorrection::Given(1.0),
+            saturation: Some(&saturation),
+            ring_fwhm: frame_fwhm,
+            gain: Some(pm.gain),
+            noise: ApertureNoise::WHITE,
+            neighbours: Some(Neighbours {
+                seeds: &neighbour_seeds,
+                of_fit: &of_fit,
+            }),
+            split: Some(NeighbourSplit {
+                detected: self.detected,
+                tree: &self.tree,
+                own: &own,
+            }),
+            ..Default::default()
+        };
+        fit::correct_at_ring(working, mask, w, h, &seeds, &mut outcome, &correction, self.pool);
         for (f, &fit_seed) in outcome.fits.iter().zip(&outcome.fit_seeds) {
             let r = request_of[fit_seed];
             let (px, py) = positions[r];
@@ -466,7 +485,7 @@ impl<'a> PassContext<'a> {
 /// geometry. A `place` that returns `None`, or an unusable placement (logged), ends the list with the first fits alone.
 pub(crate) fn measure_list<P>(
     input: &ListPlane<'_>,
-    pm: &ReleasedMeasurement,
+    pm: &PlaneMeasurement,
     detected: &[Seed],
     req: &ListRequest,
     place: P,
@@ -492,7 +511,7 @@ where
         refits: Vec::new(),
         apertures: Vec::new(),
         clip_level,
-        beta: pm.beta,
+        beta: pm.frame.beta,
         ring_fwhm: first.ring_fwhm,
         refused: first.refused,
         refit_refused: RefusalCounts::default(),

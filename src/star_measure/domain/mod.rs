@@ -62,6 +62,13 @@ pub enum Domain {
     },
 }
 
+impl Default for Domain {
+    /// A calibrated plane with no stated gain (the record's `MeasureOptions::with_limit` value).
+    fn default() -> Self {
+        Domain::Calibrated { gain_e_per_unit: None }
+    }
+}
+
 impl Domain {
     /// The domain's gain in e- per ADU of the WORKING-unit plane (Task 11, ruling R11-6): a calibrated plane's
     /// `gain_e_per_unit` (e- per calibrated unit, `EGAIN x ATH_CSCL`) over [`ADU_SCALE`], a raw plane's

@@ -133,7 +133,7 @@ pub(crate) fn psf_signal(peak: f64, noise: f64) -> Option<f64> {
 /// amplitude, the two widths, angle and β are the fit's own; a Gaussian-limit star takes β [`GAUSS_BETA`], the Moffat's
 /// limit, so its model flux is the Gaussian's; the FWTMs follow from the widths and β. `theta` is the angle as the solver
 /// left it ([`SeedOutcome::theta_solved`]), not [`StarFit::theta`] folded: the record's `to_fit` takes the unfolded one.
-fn production_fit(f: &StarFit, theta: f64) -> StarFit {
+pub(crate) fn production_fit(f: &StarFit, theta: f64) -> StarFit {
     let beta = if f.beta.is_finite() { f.beta } else { GAUSS_BETA };
     let per_alpha = 2.0 * (2f64.powf(1.0 / beta) - 1.0).sqrt();
     let (ax, ay) = (f.fwhm_x / per_alpha, f.fwhm_y / per_alpha);
@@ -175,24 +175,17 @@ fn production_fit(f: &StarFit, theta: f64) -> StarFit {
     g
 }
 
-/// The plane's voters after production's post-fit steps ([`fit::correct_at_ring`]): each carries its ring sky, aperture
-/// SNR at the frame's gain, `signal` and HFR, and its weight under the star limit; in list order. `None` when the ring
-/// pass changed the fit count (logged).
-pub(crate) fn corrected_voters(
-    inp: &Inputs,
-    ctx: &Context,
-    stars: &[SeedOutcome],
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> Option<Corrected> {
-    // the kept fits: the accepted ones, in seed order
-    let idx: Vec<usize> = (0..stars.len()).filter(|&si| stars[si].accepted()).collect();
-    let mut outcome = FitOutcome {
-        fits: idx.iter().map(|&si| production_fit(&stars[si].fit, stars[si].theta_solved)).collect(),
+/// A [`FitOutcome`] holding `fits` (the one path's fits as production fits, [`production_fit`]) of the seeds `fit_seeds`,
+/// out of `seeds` handed in, with no ring, no correction and no verdict yet: what [`fit::correct_at_ring`] reads and
+/// completes. `field_fwhm` is the width its aperture correction's radius scales with.
+pub(crate) fn blank_outcome(fits: Vec<StarFit>, fit_seeds: Vec<usize>, seeds: usize, field_fwhm: f64) -> FitOutcome {
+    FitOutcome {
+        fits,
         beta: f64::NAN,
         beta_source: BetaSource::Fixed,
-        seeds: inp.seeds.len(),
+        seeds,
         refused: RefusalCounts::default(),
-        field_width: FieldWidth { fwhm_px: ctx.field_fwhm, from_stars: 0 },
+        field_width: FieldWidth { fwhm_px: field_fwhm, from_stars: 0 },
         diagnostics: Vec::new(),
         defocused: false,
         defocus_donuts: 0,
@@ -205,10 +198,29 @@ pub(crate) fn corrected_voters(
         aperture_screens: Default::default(),
         reported_aperture: Default::default(),
         ring_sky_missing: 0,
-        fit_seeds: idx.clone(),
+        fit_seeds,
         ring_fwhm: None,
         blend_refused: Vec::new(),
-    };
+    }
+}
+
+/// The plane's voters after production's post-fit steps ([`fit::correct_at_ring`]): each carries its ring sky, aperture
+/// SNR at the frame's gain, `signal` and HFR, and its weight under the star limit; in list order. `None` when the ring
+/// pass changed the fit count (logged).
+pub(crate) fn corrected_voters(
+    inp: &Inputs,
+    ctx: &Context,
+    stars: &[SeedOutcome],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Option<Corrected> {
+    // the kept fits: the accepted ones, in seed order
+    let idx: Vec<usize> = (0..stars.len()).filter(|&si| stars[si].accepted()).collect();
+    let mut outcome = blank_outcome(
+        idx.iter().map(|&si| production_fit(&stars[si].fit, stars[si].theta_solved)).collect(),
+        idx.clone(),
+        inp.seeds.len(),
+        ctx.field_fwhm,
+    );
     // the gain the fits used, whether the header gave it or the cell estimate did
     let gain = (inp.gain.is_finite() && inp.gain > 0.0).then_some(inp.gain);
     let correction = Correction {

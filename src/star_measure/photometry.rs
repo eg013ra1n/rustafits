@@ -987,10 +987,29 @@ fn ring_sky_by(
     })
 }
 
+/// The ring width a plane reads when the caller gives none: the mean FWHM of `fits` (the ones the frame statistic
+/// reads: neither saturated nor extended), each weighted by `res_min / residual` (residuals floored at 1e-6), `None`
+/// without a fit. A fit of the one path carries no residual (NaN, floored), so every weight is 1 and this is the plain
+/// mean; the released fit's residual weights are kept here until that path goes.
+pub(crate) fn ring_fwhm_of<'a>(fits: impl IntoIterator<Item = &'a StarFit>) -> Option<f64> {
+    let fits: Vec<&StarFit> = fits.into_iter().collect();
+    if fits.is_empty() {
+        return None;
+    }
+    let res_min = fits.iter().map(|f| f.residual.max(1e-6)).fold(f64::INFINITY, f64::min);
+    let (mut sw, mut sf) = (0.0, 0.0);
+    for f in fits {
+        let w = res_min / f.residual.max(1e-6);
+        sw += w;
+        sf += w * f.fwhm();
+    }
+    Some(sf / sw)
+}
+
 /// Every kept fit's B_i, σ_i and n_i (Task 10b, F-10, ruling B2: once per accepted fit, after the duplicate drop), at
 /// the ring width `F` returned: the caller's `given` (LN's pair-common arm, [`super::FitStarsOptions::ring_fwhm`];
 /// one that is not a positive number is refused with a `warn!`), else the plane's frame FWHM over the kept fits
-/// neither saturated nor extended ([`super::frame::frame_shape`], the `ReleasedFrame::fwhm_px` statistic). The
+/// neither saturated nor extended ([`ring_fwhm_of`]). The
 /// seeds' `3F` discs are built once ([`SeedMask`]). `statistic` (Plan A Task 13b): per fit-call seed, whether the seed is in
 /// the frame-statistic population (a) - the plane's own `F` then reads those fits alone; `None` = every fit. A fit without a ring (fewer than 8 present pixels, or no `F`: no
 /// fit in the statistic) keeps NaN, NaN, 0 and is counted in the returned `missing`. `pool` as the fit's.
@@ -1018,13 +1037,12 @@ pub(super) fn ring_skies(
         return (None, 0);
     }
     let own = || {
-        super::frame::frame_shape(
+        ring_fwhm_of(
             kept.iter()
                 .filter(|(seed, _)| statistic.map_or(true, |s| s[*seed]))
                 .map(|(_, f)| f)
                 .filter(|f| f.flags.in_statistic()),
         )
-        .map(|(f, _)| f)
     };
     let fwhm = match given {
         Some(f) if f.is_finite() && f > 0.0 => Some(f),
@@ -3671,7 +3689,7 @@ mod snr_hfr_tests {
     use super::*;
     use crate::star_measure::tests::median;
     use crate::star_measure::{
-        fit_stars_at, measure_plane_released, FitStarsOptions, ReleasedOptions, PixelNoise, SeedSpec,
+        fit_stars_at_beta, measure_plane_released, FitStarsOptions, ReleasedOptions, PixelNoise, SeedSpec,
         SnrNoise, ADU_SCALE,
     };
     use crate::test_support::{add_noise, gaussian_field, moffat_field, MoffatStar};
@@ -3742,7 +3760,7 @@ mod snr_hfr_tests {
             let mut noisy = clean.clone();
             add_noise(&mut noisy, sigma_px as f32, k);
             let data = scaled(&noisy);
-            let out = fit_stars_at(&data, 80, 80, &[seed], 4.0, &opts, None);
+            let out = fit_stars_at_beta(&data, 80, 80, &[seed], 4.0, &opts, None);
             assert_eq!(out.fits.len(), 1, "draw {k}");
             let f = out.fits[0];
             assert!(
@@ -3778,7 +3796,7 @@ mod snr_hfr_tests {
         let mut clean = moffat_field(80, 80, &[s], 4.0, 0.05);
         add_noise(&mut clean, 0.002, 5);
         let data = scaled(&clean);
-        let with = fit_stars_at(
+        let with = fit_stars_at_beta(
             &data,
             80,
             80,
@@ -3790,7 +3808,7 @@ mod snr_hfr_tests {
             },
             None,
         );
-        let without = fit_stars_at(
+        let without = fit_stars_at_beta(
             &data,
             80,
             80,
@@ -3865,7 +3883,7 @@ mod snr_hfr_tests {
             ring_fwhm: Some(f_true()),
             ..Default::default()
         };
-        let out = fit_stars_at(&data, 80, 80, &[seed], 4.0, &opts, None);
+        let out = fit_stars_at_beta(&data, 80, 80, &[seed], 4.0, &opts, None);
         assert_eq!(out.fits.len(), 1, "the edge star fits: {:?}", out.refused);
         let f = out.fits[0];
         let (snr, terms) = star_snr(&data, 80, 80, &f, None, None, &ApertureNoise::WHITE);
@@ -3952,7 +3970,7 @@ mod snr_hfr_tests {
                 flux: 1.0,
             })
             .collect();
-        let out = fit_stars_at(
+        let out = fit_stars_at_beta(
             &data,
             240,
             330,

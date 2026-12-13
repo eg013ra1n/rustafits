@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_raw_frame;
+use astroimage::star_measure::raw::read_measurement_frame;
 use astroimage::star_measure::seeds::{MAX_THRESHOLD, MIN_THRESHOLD};
-use astroimage::star_measure::ReleasedMeasurement;
+use astroimage::star_measure::PlaneMeasurement;
 use astroimage::ThreadPool;
 
-/// The star budget's range, as Athenaeum's `AnalysisConfig::validate` has it.
+/// The star limit's range, the host range of the one path (spec §4.9): 10 to 1 000 000 voters.
 const MIN_BUDGET: usize = 10;
-const MAX_BUDGET: usize = 2000;
+const MAX_BUDGET: usize = 1_000_000;
 
 /// Why `--measure-cap` does nothing, for the one notice both commands print (see [`warn_ignored`]).
 pub(crate) const MEASURE_CAP_WHY: &str = "the star budget is --max-stars";
@@ -31,19 +31,16 @@ pub(crate) struct Measured {
     pub channels: usize,
     /// The file is bottom-up; star positions are in file row order, so a render flips them.
     pub flip_vertical: bool,
-    pub pm: ReleasedMeasurement,
+    pub pm: PlaneMeasurement,
     pub summary: FrameSummary,
 }
 
 /// Read `path`, measure it with `opts` on `pool` and summarise it.
 pub(crate) fn measure_file(path: &Path, opts: &FrameOptions, pool: &Arc<ThreadPool>) -> Result<Measured> {
-    let mut frame = read_raw_frame(path)?;
+    let mut frame = read_measurement_frame(path)?;
     frame.drop_unmeasured_planes();
-    let mut pm = measure_raw_frame(&frame, opts, Some(pool));
+    let pm = measure_raw_frame(&frame, opts, Some(pool));
     let summary = FrameSummary::from_measurement(&pm, opts);
-    // The seeds are not kept: no command reads them (`stars_detected` is in the summary) and a dense frame has tens
-    // of thousands, about a megabyte per frame held until the last file is printed.
-    pm.detected = Vec::new();
     Ok(Measured {
         frame_w: frame.w,
         frame_h: frame.h,
@@ -54,7 +51,7 @@ pub(crate) fn measure_file(path: &Path, opts: &FrameOptions, pool: &Arc<ThreadPo
     })
 }
 
-/// `--max-stars`: the budget, 10 to 2000.
+/// `--max-stars`: the star limit, 10 to 1 000 000.
 pub(crate) fn budget_parser(s: &str) -> Result<usize, String> {
     let n: usize = s.parse().map_err(|e| format!("{e}"))?;
     if (MIN_BUDGET..=MAX_BUDGET).contains(&n) {
@@ -81,7 +78,7 @@ pub(crate) fn warn_ignored(flag: &str, why: &str) {
 }
 
 /// The line for a file that failed: `error: {e:#}`, with `{path}: ` in front only when the message does not already
-/// name the file (`read_raw_frame` puts the path in its errors, and the file would otherwise appear twice).
+/// name the file (`read_measurement_frame` puts the path in its errors, and the file would otherwise appear twice).
 fn file_error_line(path: &Path, e: &anyhow::Error) -> String {
     let message = format!("{e:#}");
     if message.contains(&path.display().to_string()) {

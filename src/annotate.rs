@@ -2,7 +2,7 @@
 
 use crate::analysis::AnalysisResult;
 use crate::star_measure::analysis_mode::FrameSummary;
-use crate::star_measure::ReleasedMeasurement;
+use crate::star_measure::PlaneMeasurement;
 use crate::types::ProcessedImage;
 
 /// Color scheme for star annotations.
@@ -130,20 +130,20 @@ pub struct StarOverlay {
 }
 
 impl StarOverlay {
-    /// The overlay of an Analysis-mode measurement: one [`OverlayStar`] per accepted fit in `pm.stars` (saturated and
-    /// extended fits included, the stars the frame's numbers were computed on), converted from f64, and
-    /// `summary.median_fwhm` as the frame median. `frame_w` and `frame_h` are the measured frame's size
+    /// The overlay of an Analysis-mode measurement: one [`OverlayStar`] per accepted fit of `pm` (saturated and
+    /// extended fits included; the voters are among them), converted from f64, and `summary.median_fwhm` as the frame
+    /// median (0.0 when the frame is not measured). `frame_w` and `frame_h` are the measured frame's size
     /// (`RawFrame::w`, `RawFrame::h`), also for a mosaic measured on its green sites.
     pub fn from_measurement(
         frame_w: usize,
         frame_h: usize,
-        pm: &ReleasedMeasurement,
+        pm: &PlaneMeasurement,
         summary: &FrameSummary,
     ) -> StarOverlay {
         StarOverlay {
             stars: pm
-                .stars
-                .iter()
+                .accepted()
+                .map(|s| &s.fit)
                 .map(|fit| OverlayStar {
                     x: fit.x as f32,
                     y: fit.y as f32,
@@ -156,7 +156,7 @@ impl StarOverlay {
                 .collect(),
             width: frame_w,
             height: frame_h,
-            median_fwhm: summary.median_fwhm as f32,
+            median_fwhm: summary.median_fwhm.unwrap_or(0.0) as f32,
         }
     }
 }
@@ -977,10 +977,10 @@ mod tests {
 
         let overlay = StarOverlay::from_measurement(frame.w, frame.h, &pm, &summary);
         assert_eq!((overlay.width, overlay.height), (w, h));
-        assert_eq!(overlay.median_fwhm, summary.median_fwhm as f32);
+        assert_eq!(overlay.median_fwhm, summary.median_fwhm.unwrap() as f32);
         assert!(overlay.median_fwhm > 0.0);
-        assert_eq!(overlay.stars.len(), pm.stars.len(), "every accepted fit is drawn");
-        for (star, fit) in overlay.stars.iter().zip(&pm.stars) {
+        assert_eq!(overlay.stars.len(), pm.accepted().count(), "every accepted fit is drawn");
+        for (star, fit) in overlay.stars.iter().zip(pm.accepted().map(|s| &s.fit)) {
             assert_eq!(star.x, fit.x as f32);
             assert_eq!(star.y, fit.y as f32);
             assert_eq!(star.fwhm_x, fit.fwhm_x as f32);

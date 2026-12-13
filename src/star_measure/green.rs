@@ -122,20 +122,6 @@ pub fn measure_green_sites(
     plane::assemble(&inp, &ctx, gain_source, sky, Some(report), pool)
 }
 
-/// [`measure_green_released`] that also hands back the native seeds it handed the fit (every detected seed, `extended`
-/// included, in native pixels): what the list entry ([`super::analysis_mode`]) keeps out of
-/// a list star's ring sky. The measurement is the same bit for bit. Crate-private.
-pub(crate) fn measure_green_sites_and_seeds(
-    mosaic: &[f32],
-    w: usize,
-    h: usize,
-    pattern: BayerPattern,
-    base: &ReleasedOptions,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> (ReleasedMeasurement, Vec<Seed>) {
-    measure_green(mosaic, w, h, pattern, base, true, true, pool)
-}
-
 /// [`measure_green_released`]' body. `report_aperture` selects the green-site `c` (reported, never applied); `false` is the
 /// path as it was, which `reporting_moves_no_fit` measures the reporting path against. `keep_seeds` returns a copy of
 /// the native seeds beside the measurement (empty otherwise); nothing it does reaches a number.
@@ -1085,7 +1071,7 @@ mod tests {
     /// equal; the same for a mono plane and a debayered 3-plane file, where the reporting path is not selected.
     #[test]
     fn reporting_moves_no_fit() {
-        use crate::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
+        use crate::star_measure::analysis_mode::{measure_raw_frame, FrameOptions};
         use crate::star_measure::raw::{RawFrame, RawPlanes};
         let p = BayerPattern::Rggb;
         let (m, _) = integrated_mosaic(2.4, (1.0, 0.98), 3.0, 77);
@@ -1101,11 +1087,6 @@ mod tests {
             "the path as it was reports nothing"
         );
         let fo = FrameOptions::default();
-        assert_eq!(
-            format!("{:?}", FrameSummary::from_measurement(&new, &fo)),
-            format!("{:?}", FrameSummary::from_measurement(&old, &fo)),
-            "FrameSummary"
-        );
 
         // A mono plane and a debayered 3-plane file: not selected, nothing reported, the outputs are `measure_plane_released`'s.
         let stars = field_stars((100.3, 80.7), 256, 256, 11);

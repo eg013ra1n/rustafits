@@ -262,12 +262,12 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
         GainSource::Fallback => "fallback",
     };
     let point_like = pm.seeds.saturating_sub(pm.extended_seeds).to_string();
-    // the voters' trail R^2 (the probe's `oy_trail_r2`, S6): `trail_r_squared` of the voters' angles as the solver left them (the production fit's, unfolded) at the frame figure, 0 when it is
-    // not a number (the probe's `finite_or_zero`); a frame that is not measured has no voters in the probe's table either
+    // the voters' trail R^2 (the probe's `oy_trail_r2`, S6): `trail_r_squared` of the voters' angles as the solver left them (the production fit's, unfolded) at the frame's fitted (pre-pixel) width, 0 when it
+    // is not a number (the probe's `finite_or_zero`); a frame that is not measured has none (`none`, as in the probe's table)
     let trail_r2 = {
         let thetas: Vec<f64> = pm.stars.iter().filter(|q| q.voter()).map(|q| q.theta_solved).collect();
-        let r = astroimage::star_measure::trail::trail_r_squared(&thetas, fr.fwhm_px.unwrap_or(0.0));
-        if r.is_finite() { r } else { 0.0 }
+        let r = astroimage::star_measure::trail::trail_r_squared(&thetas, fr.fwhm_prepixel_px.unwrap_or(0.0));
+        fr.measured().then(|| if r.is_finite() { r } else { 0.0 })
     };
     let mut cells: Vec<String> = vec![config.to_string(), label.to_string(), plane.to_string(), w.to_string(), h.to_string()];
     if runs.is_some() {
@@ -298,7 +298,7 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
         full(fr.snr_weight),
         full(fr.psf_signal),
         point_like.clone(),
-        full(Some(trail_r2)),
+        full(trail_r2),
         u8::from(pm.whole).to_string(),
         voters.to_string(),
         ext_voters.to_string(),

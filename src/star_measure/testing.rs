@@ -94,7 +94,7 @@ impl crate::star_measure::analysis_mode::ListMeasurement {
             refits,
             apertures,
             clip_level: None,
-            beta: 4.0,
+            beta: Some(4.0),
             ring_fwhm: Some(3.0),
             refused: crate::star_measure::RefusalCounts::default(),
             refit_refused: crate::star_measure::RefusalCounts::default(),

@@ -12,20 +12,18 @@
 //! skipped with a line on stderr. `OUTDIR/<safe label>.tsv`, the label with every character that is not a letter, a
 //! digit, `-` or `_` replaced by `_`. `--cfa-only` writes the Bayer frames and skips the mono ones.
 //!
-//! A mono frame is measured by `measure_plane_released` as a mono plane is measured everywhere: a plane stated White, the matched
-//! filter at 6 sigma, every seed kept, and `Mode::Brightest { k: 1 }` so the fit stays out of the way of the list. A
-//! Bayer mosaic goes through `measure_green_released` with the same options and the seeds are read from its per-seed
-//! diagnostics (the native seeds handed to the fit, in the list's order).
+//! A mono frame is measured by `measure_plane` as a mono plane is measured everywhere: a plane stated White, the matched
+//! filter at 6 sigma, the list never cut, and a star limit of 0 so the fit stays out of the way of the list (no seed is
+//! visited). A Bayer mosaic goes through `measure_green_sites` with the same options; the seeds of both are read from the
+//! measurement's per-seed outcomes (`stars[i].seed`, native pixels, in the list's order).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use astroimage::star_measure::green::measure_green_released;
+use astroimage::star_measure::green::measure_green_sites;
 use astroimage::star_measure::raw::{read_raw_frame, RawPlanes};
-use astroimage::star_measure::{
-    measure_plane_released, Domain, ReleasedOptions, Mode, PixelNoise, SeedSpec, DEFAULT_THRESHOLD,
-};
+use astroimage::star_measure::{measure_plane, Domain, MeasureOptions, PixelNoise};
 use astroimage::{BayerPattern, ImageConverter, PixelData};
 
 /// A frame's pixels and domain, read as the lab's probe reads it (`--egain-cal 1`).
@@ -78,6 +76,14 @@ fn read_frame(path: &Path) -> Result<(Frame, usize, usize, Domain)> {
     }
 }
 
+fn to_rows(pm: &astroimage::star_measure::PlaneMeasurement) -> Vec<(f64, f64, bool)> {
+    pm.stars
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.seed.x, s.seed.y, pm.seed_extended.get(i).copied().unwrap_or(false)))
+        .collect()
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(list), Some(out)) = (args.next(), args.next()) else {
@@ -101,35 +107,11 @@ fn main() -> Result<()> {
         if cfa_only && matches!(frame, Frame::Mono(_)) {
             continue;
         }
-        let opts = ReleasedOptions {
-            domain,
-            max_stars: 1_000_000,
-            seeds: SeedSpec::MatchedFilter {
-                threshold: DEFAULT_THRESHOLD,
-            },
-            mode: Mode::Brightest { k: 1 },
-            pixel_noise: PixelNoise::White,
-            diagnostics: matches!(frame, Frame::Cfa(..)),
-            ..Default::default()
-        };
-        // (x, y, extended) per seed; an empty flag list is all false
+        let opts = MeasureOptions { domain, pixel_noise: PixelNoise::White, ..MeasureOptions::with_limit(0) };
+        // (x, y, extended) per seed
         let seeds: Vec<(f64, f64, bool)> = match &frame {
-            Frame::Mono(plane) => {
-                let pm = measure_plane_released(plane, w, h, &opts, None);
-                pm.detected
-                    .iter()
-                    .enumerate()
-                    .map(|(i, d)| (d.x, d.y, pm.seed_extended.get(i).copied().unwrap_or(false)))
-                    .collect()
-            }
-            Frame::Cfa(mosaic, pattern) => {
-                let pm = measure_green_released(mosaic, w, h, *pattern, &opts, None);
-                pm.diagnostics
-                    .iter()
-                    .enumerate()
-                    .map(|(i, d)| (d.x, d.y, pm.seed_extended.get(i).copied().unwrap_or(false)))
-                    .collect()
-            }
+            Frame::Mono(plane) => to_rows(&measure_plane(plane, w, h, &opts, None)),
+            Frame::Cfa(mosaic, pattern) => to_rows(&measure_green_sites(mosaic, w, h, *pattern, &opts, None)),
         };
         let safe: String = label
             .chars()

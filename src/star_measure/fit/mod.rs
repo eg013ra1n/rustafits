@@ -2918,7 +2918,7 @@ pub(super) fn correct_at_ring(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::star_measure::{fit_stars_at, FitStarsOptions};
+    use crate::star_measure::{fit_stars_at_beta, FitStarsOptions};
     use crate::test_support::{
         add_donut_gain, add_noise, gaussian_field, moffat_field, ring_samples, MoffatStar,
     };
@@ -3759,7 +3759,7 @@ mod tests {
         let (stars, seeds) = grid(40, 3.0, 6.0, 20f64.to_radians());
         let data = moffat_field(360, 240, &stars, 4.0, 0.05);
         // Plan A Task 6a (ruling F14): `fit_stars_at` takes `&FitStarsOptions` in place of `&FitParams`.
-        let out = fit_stars_at(
+        let out = fit_stars_at_beta(
             &data,
             360,
             240,
@@ -3809,7 +3809,7 @@ mod tests {
         let far = moffat_field(3100, 2100, &[star(3000.25, 2000.75, 0.3)], 4.0, 0.05);
         let bright = moffat_field(80, 80, &[star(30.25, 20.75, 0.3 * K)], 4.0, 0.05 * K as f32);
         let f = |d: &[f32], w, h, x, y, p, flux| {
-            fit_stars_at(
+            fit_stars_at_beta(
                 d,
                 w,
                 h,
@@ -4047,7 +4047,7 @@ mod tests {
             defocus_verdict,
             ..Default::default()
         };
-        let out = fit_stars_at(data, w, h, seeds, 4.0, &opts, None);
+        let out = fit_stars_at_beta(data, w, h, seeds, 4.0, &opts, None);
         let d = out.diagnostics.clone();
         (out, d)
     }
