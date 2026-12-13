@@ -32,6 +32,9 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use tracing::{debug, warn};
 
+mod event_mask;
+use event_mask::{event_overlay, EventOverlay};
+
 use super::beta::BETA_BOUNDS;
 use super::domain::{self, BackgroundMesh, NoiseModel, NoiseSource};
 use super::fit::{Seed, WIDTH_START_MIN_PEAK_SNR};
@@ -43,6 +46,12 @@ use crate::stats::{for_each_stratified, mad_about, median_in_place, MAD_TO_SIGMA
 
 /// `2√(2 ln 2)`: a Gaussian's FWHM per σ.
 const GAUSSIAN_FWHM_PER_SIGMA: f64 = 2.354_820_045_030_949_3;
+
+/// The width pool's small-sample rule (E5j; spec §4.2, rule W): a pool of fewer than this many readable half-maximum
+/// reads is not trusted. It is treated as a pool that read nothing, and the detector's own no-read path takes over
+/// ([`FieldWidth::unmeasured`], 3 px, and [`WidthEnvelope::at`]): two reads give their mean, a width no star has, and
+/// one or two set the envelope by chance. Nothing is invented; an empty pool has always taken this path.
+const POOL_N_MIN: usize = 5;
 
 /// The matched filter's threshold in units of the detection noise σ_f (ruling R-OSP-2): the filtered plane's measured
 /// σ through Task 10, the propagated σ_f(x) from Task 10b (ruling A1; K unchanged, the two agree on a structure-free
@@ -1093,6 +1102,7 @@ pub fn detect(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -1115,6 +1125,11 @@ pub fn detect(
 /// a quarter wider), so replacing a healthy read by the hint moved every read of such an image. `None` = the pool's own
 /// mode, the rule everywhere else. A hint that is not a positive number, or is under the narrowest star a half-maximum
 /// read gives (1.607 px), is refused with a `warn!` that names it and the pool's own width is read.
+///
+/// `event_mask` (spec §4.2, rule M): the plane is a mono plane, so its single-pixel events (a hot pixel, one pixel of a
+/// hot pair, a cosmic-ray hit) are in-painted before pass 2, the width reads, the centroids and the knot tests read it
+/// ([`event_mask`]). It takes effect only on a plane stated [`PixelNoise::White`] (the 3×3 median of route E runs there
+/// too); [`detect`] and a mosaic's green-site sum never ask for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn detect_with(
     plane: &[f32],
@@ -1130,6 +1145,7 @@ pub(crate) fn detect_with(
     saturation: Option<&SaturationPlane>,
     sub: Option<&SubSteps>,
     width_hint: Option<f64>,
+    event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
     if plane.len() != w * h || mask.is_some_and(|m| m.len() != w * h) || w < 3 || h < 3 {
         warn!(
@@ -1203,6 +1219,7 @@ pub(crate) fn detect_with(
             saturation,
             sub,
             width_hint,
+            event_mask,
         )
     };
     super::install_in_span(pool, run)
@@ -1222,6 +1239,7 @@ fn detect_on(
     saturation: Option<&SaturationPlane>,
     sub: Option<&SubSteps>,
     width_hint: Option<f64>,
+    event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
     let prep_span = substeps::span(sub, Step::DetectPrep);
     let present_at = |i: usize| plane[i].is_finite() && mask.map_or(true, |m| m[i]);
@@ -1235,7 +1253,7 @@ fn detect_on(
         noise: noise_map,
     } = mesh;
     let bg = background(plane, w, h, mask, model.as_deref());
-    let d: Vec<f32> = (0..w * h)
+    let mut d: Vec<f32> = (0..w * h)
         .into_par_iter()
         .map(|i| if present_at(i) { plane[i] - bg[i] } else { 0.0 })
         .collect();
@@ -1244,21 +1262,6 @@ fn detect_on(
     let count: Option<Vec<f32>> = present
         .as_ref()
         .map(|p| p.iter().map(|&k| if k { 1.0 } else { 0.0 }).collect());
-    let det = Detection {
-        d: &d,
-        present: present.as_deref(),
-        w,
-        h,
-        sigma_plane,
-        threshold,
-    };
-    let full = Grid {
-        sum: &d,
-        count: count.as_deref(),
-        w,
-        h,
-        step: 1,
-    };
 
     // The detection noise (ruling A1): σ_f(x) = the mesh's noise map × the noise's gain at each pass's kernel and
     // grid, the gain from the noise's own correlation, read once per plane.
@@ -1326,6 +1329,36 @@ fn detect_on(
             })
         })
         .flatten();
+    // The event mask (rule M): pass 1 searches the median plane above, built from `d` as it was; from here the events
+    // of `d` are in-painted in `d`, so pass 2, the neighbour test, the centroids and the knot tests read the in-painted
+    // plane, and the width reads take the in-painted values through the sparse event list (no copy of the working
+    // plane). `near_clip` and the fit read the plane as it was. The noise correlation above read `d` as it was too.
+    let overlay: Option<EventOverlay> = (event_mask && median_on).then(|| {
+        event_overlay(
+            &mut d,
+            plane,
+            present.as_deref(),
+            noise_map.as_deref(),
+            sigma_plane,
+            w,
+            h,
+        )
+    });
+    let det = Detection {
+        d: &d,
+        present: present.as_deref(),
+        w,
+        h,
+        sigma_plane,
+        threshold,
+    };
+    let full = Grid {
+        sum: &d,
+        count: count.as_deref(),
+        w,
+        h,
+        step: 1,
+    };
     drop(prep_span);
 
     // Pass 1: the 3-px kernel; its readable candidates give the field width.
@@ -1359,8 +1392,26 @@ fn detect_on(
     let widths_span = substeps::span(sub, Step::DetectWidths);
     let first_seeds = sort_and_merge(first.seeds);
     let at: Vec<(f64, f64)> = first_seeds.iter().map(|(s, _)| (s.x, s.y)).collect();
-    let reads = readable_widths(plane, w, h, &at, mask);
+    let reads = match &overlay {
+        Some(o) => readable_widths_ov(plane, o, w, h, &at, mask),
+        None => readable_widths(plane, w, h, &at, mask),
+    };
     drop(at);
+    // The small-pool rule (W): under POOL_N_MIN readable reads the pool is treated as one that read nothing.
+    let reads = if reads.len() < POOL_N_MIN {
+        if !reads.is_empty() {
+            debug!(
+                reads = reads.len(),
+                n_min = POOL_N_MIN,
+                width = w,
+                height = h,
+                "width pool under the small-pool bound; the no-read path takes over"
+            );
+        }
+        Vec::new()
+    } else {
+        reads
+    };
     let mut widths: Vec<f64> = reads.iter().map(|&(width, _)| width).collect();
     let (pool_field, pool_mode_px) = field_width_of_reads(&mut widths);
     drop(widths);
@@ -2531,10 +2582,28 @@ fn halfmax_read(
     box_r: usize,
     mask: Option<&[bool]>,
 ) -> Option<HalfmaxRead> {
-    if box_r == 0 || !x.is_finite() || !y.is_finite() || plane.len() != w * h {
+    if plane.len() != w * h {
         return None;
     }
-    let present = |i: usize| plane[i].is_finite() && mask.map_or(true, |m| m[i]);
+    halfmax_read_g(&|i| plane[i], w, h, x, y, box_r, mask)
+}
+
+/// [`halfmax_read`] on the plane `get` reads (a pixel index → its value, `w * h` pixels): the same arithmetic, so a
+/// getter that returns the plane's own values gives the same read bit for bit. The event mask's width reads take the
+/// in-painted plane through a getter over the sparse event list instead of a copy of the plane.
+fn halfmax_read_g<G: Fn(usize) -> f32>(
+    get: &G,
+    w: usize,
+    h: usize,
+    x: f64,
+    y: f64,
+    box_r: usize,
+    mask: Option<&[bool]>,
+) -> Option<HalfmaxRead> {
+    if box_r == 0 || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let present = |i: usize| get(i).is_finite() && mask.map_or(true, |m| m[i]);
     let (sx, sy) = (x.round() as i64, y.round() as i64);
     let mut best: Option<(i64, i64, f32)> = None;
     for yy in sy - HALFMAX_PEAK_SEARCH_PX..=sy + HALFMAX_PEAK_SEARCH_PX {
@@ -2543,8 +2612,8 @@ fn halfmax_read(
                 continue;
             }
             let i = yy as usize * w + xx as usize;
-            if present(i) && best.map_or(true, |(_, _, v)| plane[i] > v) {
-                best = Some((xx, yy, plane[i]));
+            if present(i) && best.map_or(true, |(_, _, v)| get(i) > v) {
+                best = Some((xx, yy, get(i)));
             }
         }
     }
@@ -2558,13 +2627,13 @@ fn halfmax_read(
     for d in -r..=r {
         for (dx, dy) in [(d, -r), (d, r)] {
             if present(at(dx, dy)) {
-                rim.push(plane[at(dx, dy)]);
+                rim.push(get(at(dx, dy)));
             }
         }
         if d > -r && d < r {
             for (dx, dy) in [(-r, d), (r, d)] {
                 if present(at(dx, dy)) {
-                    rim.push(plane[at(dx, dy)]);
+                    rim.push(get(at(dx, dy)));
                 }
             }
         }
@@ -2596,11 +2665,13 @@ fn halfmax_read(
                 continue;
             }
             let i = at(dx, dy);
-            if !present(i) {
+            // (one read of the pixel, for the presence test and the sum: the overlay's getter is not free)
+            let v = get(i);
+            if !(v.is_finite() && mask.map_or(true, |m| m[i])) {
                 continue;
             }
             let ring = &mut rings[(dist / 0.5) as usize];
-            ring.0 += plane[i] as f64;
+            ring.0 += v as f64;
             ring.1 += dist;
             ring.2 += 1;
         }
@@ -2695,6 +2766,76 @@ fn readable_widths(
 ) -> Vec<(f64, f64)> {
     at.par_iter()
         .filter_map(|&(x, y)| own_halfmax_read(plane, w, h, x, y, mask))
+        .filter(|r| r.snr >= WIDTH_START_MIN_PEAK_SNR)
+        .map(|r| (r.width, r.snr))
+        .collect()
+}
+
+/// [`halfmax_read`] on the plane as the event mask in-painted it (`ov`, over `plane`). The read touches only the pixels
+/// within `box_r + HALFMAX_PEAK_SEARCH_PX` of the seed's pixel: when none of them is an event the read is made on
+/// `plane` itself, otherwise on a copy of that rectangle (the image's own part of it) with the events' values put in,
+/// read as a plane of its own with the seed's coordinates shifted by the rectangle's corner (every bounds test of the
+/// read gives the same answer: a crop edge that is not the image's edge is farther from the box than the box's reach).
+/// The result is the read of the in-painted plane, bit for bit. A `mask` is indexed by the image's pixels: that read
+/// goes through the per-pixel getter.
+#[allow(clippy::too_many_arguments)]
+fn halfmax_read_ov(
+    plane: &[f32],
+    ov: &EventOverlay,
+    w: usize,
+    h: usize,
+    x: f64,
+    y: f64,
+    box_r: usize,
+    mask: Option<&[bool]>,
+) -> Option<HalfmaxRead> {
+    if box_r == 0 || !x.is_finite() || !y.is_finite() || plane.len() != w * h {
+        return None;
+    }
+    if mask.is_some() {
+        return halfmax_read_g(&|i| ov.value(plane, i), w, h, x, y, box_r, mask);
+    }
+    let (sx, sy) = (x.round() as i64, y.round() as i64);
+    let reach = HALFMAX_PEAK_SEARCH_PX + box_r as i64;
+    let (x0, x1) = ((sx - reach).max(0), (sx + reach + 1).min(w as i64));
+    let (y0, y1) = ((sy - reach).max(0), (sy + reach + 1).min(h as i64));
+    if x0 >= x1 || y0 >= y1 || !ov.any_in(w, x0 as usize, x1 as usize, y0 as usize, y1 as usize) {
+        return halfmax_read_g(&|i| plane[i], w, h, x, y, box_r, None);
+    }
+    let crop = ov.crop(plane, w, x0 as usize, x1 as usize, y0 as usize, y1 as usize);
+    let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    halfmax_read_g(&|i| crop[i], cw, ch, x - x0 as f64, y - y0 as f64, box_r, None)
+}
+
+/// [`own_halfmax_read`] on the in-painted plane ([`halfmax_read_ov`]).
+fn own_halfmax_read_ov(
+    plane: &[f32],
+    ov: &EventOverlay,
+    w: usize,
+    h: usize,
+    x: f64,
+    y: f64,
+    mask: Option<&[bool]>,
+) -> Option<HalfmaxRead> {
+    let first = halfmax_read_ov(plane, ov, w, h, x, y, HALFMAX_BOX_PX, mask)?;
+    if first.width < HALFMAX_REMEASURE_FROM_PX {
+        return Some(first);
+    }
+    let wide = ((3.0 * first.width).ceil() as usize).min(HALFMAX_BOX_MAX_PX);
+    Some(halfmax_read_ov(plane, ov, w, h, x, y, wide, mask).unwrap_or(first))
+}
+
+/// [`readable_widths`] on the plane the event mask in-painted ([`halfmax_read_ov`]).
+fn readable_widths_ov(
+    plane: &[f32],
+    ov: &EventOverlay,
+    w: usize,
+    h: usize,
+    at: &[(f64, f64)],
+    mask: Option<&[bool]>,
+) -> Vec<(f64, f64)> {
+    at.par_iter()
+        .filter_map(|&(x, y)| own_halfmax_read_ov(plane, ov, w, h, x, y, mask))
         .filter(|r| r.snr >= WIDTH_START_MIN_PEAK_SNR)
         .map(|r| (r.width, r.snr))
         .collect()
@@ -2814,13 +2955,26 @@ mod tests {
         h
     }
 
-    /// `detect_on` as `detect_with` calls it (the mesh from the plane), on the calling thread.
+    /// `detect_on` as `detect_with` calls it for a mono plane (the mesh from the plane; the event mask on a plane stated
+    /// White, as `measure_plane` asks), on the calling thread.
     fn detect_plane(
         scaled: &[f32],
         w: usize,
         h: usize,
         mask: Option<&[bool]>,
         pixel_noise: PixelNoise,
+    ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
+        detect_plane_with(scaled, w, h, mask, pixel_noise, pixel_noise == PixelNoise::White)
+    }
+
+    /// [`detect_plane`] with the event mask's switch given.
+    fn detect_plane_with(
+        scaled: &[f32],
+        w: usize,
+        h: usize,
+        mask: Option<&[bool]>,
+        pixel_noise: PixelNoise,
+        event_mask: bool,
     ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
         let (noise, _) = domain::noise_model(scaled, w, h, None);
         let mesh = domain::background_mesh(scaled, w, h, mask, true);
@@ -2837,6 +2991,7 @@ mod tests {
             None,
             None,
             None,
+            event_mask,
         )
     }
 
@@ -2937,6 +3092,7 @@ mod tests {
             None,
             None,
             hint,
+            true,
         )
     }
 
@@ -3542,19 +3698,28 @@ mod tests {
         }
     }
 
-    /// M5: the White digest with a few single-pixel events on the fixture, pinned at the fix head (route E, r1). It
-    /// pins d_M's effect bit for bit, which the event-free `NEW_WHITE_DIGEST` cannot.
+    /// M5: the White digest with a few single-pixel events on the fixture, pinned at the fix head (route E, r1), with
+    /// the event mask off. It pins d_M's effect bit for bit, which the event-free `NEW_WHITE_DIGEST` cannot, and shows
+    /// the mask off is the detector as it was.
     const EVENTS_WHITE_DIGEST: u64 = 0xf919_0ffb_6e50_1fa9;
+    /// The same plane with the event mask on, as `measure_plane` detects a White plane (rule M): the events are
+    /// in-painted before pass 2, the centroids and the knot tests read them. Pinned at the port (task 2).
+    const EVENTS_WHITE_MASKED_DIGEST: u64 = 0xb9fc_517f_0e02_9d97;
 
     #[test]
     fn the_white_plane_detector_digest_with_single_pixel_events_is_pinned() {
         let (mut data, w, h) = fixture_field(7, 1.0, 0.002);
         let placed = add_single_pixel_events(&mut data, (w, h), &[], 0.002, 100.0, 17);
         assert!(placed >= 30, "{placed}");
-        let out = detect_plane(&working(&data), w, h, None, PixelNoise::White);
-        let digest = detect_digest(&out);
-        assert!(!out.1.at_floor(), "{:?}", out.1);
-        assert_eq!(digest, EVENTS_WHITE_DIGEST, "{digest:#018x}");
+        let scaled = working(&data);
+        let unmasked = detect_plane_with(&scaled, w, h, None, PixelNoise::White, false);
+        assert!(!unmasked.1.at_floor(), "{:?}", unmasked.1);
+        let digest = detect_digest(&unmasked);
+        assert_eq!(digest, EVENTS_WHITE_DIGEST, "unmasked {digest:#018x}");
+        let masked = detect_plane(&scaled, w, h, None, PixelNoise::White);
+        assert!(!masked.1.at_floor(), "{:?}", masked.1);
+        let digest = detect_digest(&masked);
+        assert_eq!(digest, EVENTS_WHITE_MASKED_DIGEST, "masked {digest:#018x}");
     }
 
     /// M2: a mask that leaves no 3x3 window three present pixels around a present centre (only the R sites of a Bayer
@@ -3636,6 +3801,100 @@ mod tests {
             digest, NEW_WHITE_DIGEST,
             "White digest {digest:#018x} (69b4710b: {OLD_WHITE_DIGEST:#018x})"
         );
+    }
+
+    /// `n` Gaussian stars of FWHM `fwhm` (amplitude 0.3) spread on a 256 x 192 plane, background 0.08, noise 0.002.
+    fn few_star_plane(n: usize, fwhm: f64) -> (Vec<f32>, usize, usize) {
+        let (w, h) = (256usize, 192usize);
+        let stars: Vec<(f64, f64, f64)> = (0..n)
+            .map(|k| (40.3 + 45.0 * k as f64, 60.6 + 23.0 * (k % 3) as f64, 0.3))
+            .collect();
+        let mut data = gaussian_field(w, h, &stars, fwhm / GAUSSIAN_FWHM_PER_SIGMA, 0.08);
+        add_noise(&mut data, 0.002, 11);
+        (data, w, h)
+    }
+
+    #[test]
+    fn a_pool_of_four_reads_takes_the_no_read_path() {
+        let (data, w, h) = few_star_plane(4, 5.0);
+        let scaled = working(&data);
+        // the setup: four stars, all four readable
+        let out = detect_plane(&scaled, w, h, None, PixelNoise::White);
+        let at: Vec<(f64, f64)> = out.0.iter().map(|s| (s.x, s.y)).collect();
+        assert_eq!(readable_widths(&scaled, w, h, &at, None).len(), 4);
+        // the rule: under POOL_N_MIN reads the first pass's width stands, as when no star read
+        assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX, "{:?}", out.1);
+        assert_eq!(out.1.from_stars, 0);
+        assert_eq!(out.2.envelope.fwhm_px, FIRST_PASS_FWHM_PX);
+    }
+
+    #[test]
+    fn a_pool_of_five_reads_keeps_its_width() {
+        let (data, w, h) = few_star_plane(5, 4.0);
+        let scaled = working(&data);
+        let out = detect_plane(&scaled, w, h, None, PixelNoise::White);
+        assert_eq!(out.1.from_stars, POOL_N_MIN, "{:?}", out.1);
+        assert!((out.1.fwhm_px - 4.0).abs() < 0.4, "{:?}", out.1);
+    }
+
+    #[test]
+    fn the_small_pool_rule_runs_on_a_plane_not_stated_white_too() {
+        let (data, w, h) = few_star_plane(4, 5.0);
+        let out = detect_plane(&working(&data), w, h, None, PixelNoise::Mixed);
+        assert_eq!(out.1.from_stars, 0, "{:?}", out.1);
+        assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX);
+    }
+
+    /// Eight bright stars (FWHM 4.2 px) and one faint star (peak 12 sigma) at (200.3, 150.6) on a 320 x 240 plane
+    /// of noise 0.002; and the same with a hot pixel two pixels from the faint star's centre.
+    fn field_with_hot_pixel() -> (Vec<f32>, Vec<f32>, usize, usize, (f64, f64)) {
+        let (w, h) = (320usize, 240usize);
+        let sigma = 4.2 / GAUSSIAN_FWHM_PER_SIGMA;
+        let mut stars: Vec<(f64, f64, f64)> = (0..8)
+            .map(|k| (35.4 + 36.0 * k as f64, 40.2 + 70.0 * (k % 3) as f64, 0.3))
+            .collect();
+        stars.push((200.3, 150.6, 0.024));
+        let mut clean = gaussian_field(w, h, &stars, sigma, 0.08);
+        add_noise(&mut clean, 0.002, 5);
+        let mut hot = clean.clone();
+        hot[151 * w + 202] += 0.6;
+        (clean, hot, w, h, (200.3, 150.6))
+    }
+
+    #[test]
+    fn the_mask_runs_only_on_white_planes() {
+        let (_, data, w, h, _) = field_with_hot_pixel();
+        let scaled = working(&data);
+        for noise in [PixelNoise::Mixed, PixelNoise::Unknown] {
+            let on = detect_digest(&detect_plane_with(&scaled, w, h, None, noise, true));
+            let off = detect_digest(&detect_plane_with(&scaled, w, h, None, noise, false));
+            assert_eq!(on, off, "{noise:?}: a plane not stated White is never masked");
+        }
+        // on a White plane the mask is a switch of the caller's: off, the detection is the unmasked one; on, a hot
+        // pixel is in-painted before the centroids read it
+        let off = detect_plane_with(&scaled, w, h, None, PixelNoise::White, false);
+        let on = detect_plane_with(&scaled, w, h, None, PixelNoise::White, true);
+        assert_ne!(detect_digest(&on), detect_digest(&off), "a hot pixel beside a faint star moves its read");
+    }
+
+    #[test]
+    fn a_hot_pixel_beside_a_faint_star_leaves_the_masked_centroid_where_the_clean_plane_has_it() {
+        let (clean, hot, w, h, (sx, sy)) = field_with_hot_pixel();
+        let near = |o: &(Vec<Seed>, FieldWidth, DetectionReport)| {
+            let s = o
+                .0
+                .iter()
+                .min_by(|a, b| (a.x - sx).hypot(a.y - sy).total_cmp(&(b.x - sx).hypot(b.y - sy)))
+                .copied()
+                .expect("the star is seeded");
+            (s.x, s.y)
+        };
+        let clean_at = near(&detect_plane(&working(&clean), w, h, None, PixelNoise::White));
+        let masked = near(&detect_plane_with(&working(&hot), w, h, None, PixelNoise::White, true));
+        let unmasked = near(&detect_plane_with(&working(&hot), w, h, None, PixelNoise::White, false));
+        let off = |a: (f64, f64)| (a.0 - clean_at.0).hypot(a.1 - clean_at.1);
+        assert!(off(masked) < 0.05, "masked {masked:?} clean {clean_at:?}");
+        assert!(off(unmasked) > 3.0 * off(masked), "unmasked {unmasked:?} masked {masked:?}");
     }
 
     #[test]

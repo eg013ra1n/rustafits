@@ -1538,6 +1538,9 @@ fn prepare_head(
                 Some(&saturation),
                 Some(&sub),
                 opts.detect_width_hint,
+                // The event mask (spec §4.2, rule M): a plane stated White and measured here is a mono plane; a
+                // mosaic's green-site sum detects through `seeds::detect`, which never asks for it.
+                pixel_noise == PixelNoise::White,
             );
             timings.detect_ms =
                 t.elapsed().as_millis() as u64 + if opts.noise.is_some() { mesh_ms } else { 0 };
