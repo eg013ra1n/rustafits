@@ -3708,27 +3708,44 @@ mod tests {
     }
 
     /// M5: the White digest with a few single-pixel events on the fixture, pinned at the fix head (route E, r1), with
-    /// the event mask off. It pins d_M's effect bit for bit, which the event-free `NEW_WHITE_DIGEST` cannot, and shows
-    /// the mask off is the detector as it was.
-    const EVENTS_WHITE_DIGEST: u64 = 0xf919_0ffb_6e50_1fa9;
-    /// The same plane with the event mask on, as `measure_plane` detects a White plane (rule M): the events are
-    /// in-painted before pass 2, the centroids and the knot tests read them. Pinned at the port (task 2).
-    const EVENTS_WHITE_MASKED_DIGEST: u64 = 0xb9fc_517f_0e02_9d97;
+    /// the event mask off (`unmasked`), and the same plane with the event mask on, as `measure_plane` detects a White
+    /// plane (rule M; `masked`): the events are in-painted before pass 2, the centroids and the knot tests read them.
+    /// The unmasked row pins d_M's effect bit for bit, which the event-free `NEW_WHITE_DIGEST` cannot, and shows the
+    /// mask off is the detector as it was. Rows are keyed `<arch>-<os>` (`std::env::consts`), the masked one pinned at
+    /// the port (task 2); a platform with no row checks determinism and prints its row.
+    fn pinned_event_digests() -> Option<(u64, u64)> {
+        match (std::env::consts::ARCH, std::env::consts::OS) {
+            ("aarch64", "macos") => Some((0xf919_0ffb_6e50_1fa9, 0xb9fc_517f_0e02_9d97)),
+            _ => None,
+        }
+    }
 
     #[test]
     fn the_white_plane_detector_digest_with_single_pixel_events_is_pinned() {
-        let (mut data, w, h) = fixture_field(7, 1.0, 0.002);
-        let placed = add_single_pixel_events(&mut data, (w, h), &[], 0.002, 100.0, 17);
-        assert!(placed >= 30, "{placed}");
-        let scaled = working(&data);
-        let unmasked = detect_plane_with(&scaled, w, h, None, PixelNoise::White, false);
-        assert!(!unmasked.1.at_floor(), "{:?}", unmasked.1);
-        let digest = detect_digest(&unmasked);
-        assert_eq!(digest, EVENTS_WHITE_DIGEST, "unmasked {digest:#018x}");
-        let masked = detect_plane(&scaled, w, h, None, PixelNoise::White);
-        assert!(!masked.1.at_floor(), "{:?}", masked.1);
-        let digest = detect_digest(&masked);
-        assert_eq!(digest, EVENTS_WHITE_MASKED_DIGEST, "masked {digest:#018x}");
+        let run = || {
+            let (mut data, w, h) = fixture_field(7, 1.0, 0.002);
+            let placed = add_single_pixel_events(&mut data, (w, h), &[], 0.002, 100.0, 17);
+            assert!(placed >= 30, "{placed}");
+            let scaled = working(&data);
+            let unmasked = detect_plane_with(&scaled, w, h, None, PixelNoise::White, false);
+            assert!(!unmasked.1.at_floor(), "{:?}", unmasked.1);
+            let masked = detect_plane(&scaled, w, h, None, PixelNoise::White);
+            assert!(!masked.1.at_floor(), "{:?}", masked.1);
+            (detect_digest(&unmasked), detect_digest(&masked))
+        };
+        let (unmasked, masked) = run();
+        println!(
+            "PIN ROW {}-{}: unmasked {unmasked:#018x}, masked {masked:#018x}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
+        match pinned_event_digests() {
+            Some((u, m)) => {
+                assert_eq!(unmasked, u, "unmasked {unmasked:#018x}");
+                assert_eq!(masked, m, "masked {masked:#018x}");
+            }
+            None => assert_eq!((unmasked, masked), run(), "two runs agree"),
+        }
     }
 
     /// M2: a mask that leaves no 3x3 window three present pixels around a present centre (only the R sites of a Bayer

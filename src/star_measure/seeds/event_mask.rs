@@ -567,9 +567,13 @@ mod tests {
         let mut d = plane.clone();
         let o = event_overlay(&mut d, &plane, None, None, 10.0, w, h);
         assert_eq!(o.len(), 2);
-        // one pass, read on the plane as it was: neither value was taken from the other's in-painted value
+        // one pass, read on the plane as it was: each value is the median of the ORIGINAL 8 neighbours (the other hot
+        // pixel among them), never one taken from the other's in-painted value
+        let before = plane.clone();
         for i in [20 * w + 20, 20 * w + 21] {
-            assert!(o.value(&plane, i) < 100.0, "{}", o.value(&plane, i));
+            let want = median_of_8(&before, w, i);
+            assert_eq!(o.value(&plane, i).to_bits(), want.to_bits(), "plane value at {i}");
+            assert_eq!(d[i].to_bits(), want.to_bits(), "d value at {i}");
         }
     }
 
