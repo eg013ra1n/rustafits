@@ -181,12 +181,57 @@ fn scan_candidates(
         .collect()
 }
 
+/// The pre-test candidates of every interior row (index `y - 2`), as [`scan_candidates`] returns them.
+pub(super) type Candidates = Vec<Vec<u32>>;
+
+/// The detection plane `d`, the plane less its background `bg` (a pixel that is not finite, or outside `mask`, is 0),
+/// built row by row; with `scan` (the noise map and the plane's σ) each interior row's pre-test candidates are scanned
+/// while the row is warm, the record's `e5b::build_d`. The candidates are those [`scan_candidates`] reads from the
+/// finished plane: the same rows, the same test, in row order.
+pub(super) fn build_d(
+    plane: &[f32],
+    bg: &[f32],
+    mask: Option<&[bool]>,
+    w: usize,
+    h: usize,
+    scan: Option<(Option<&[f32]>, f32)>,
+) -> (Vec<f32>, Option<Candidates>) {
+    let mut d = vec![0f32; w * h];
+    if w == 0 {
+        return (d, scan.map(|_| Vec::new()));
+    }
+    let rows: Vec<Vec<u32>> = d
+        .par_chunks_mut(w)
+        .enumerate()
+        .map(|(y, row)| {
+            let base = y * w;
+            for (x, v) in row.iter_mut().enumerate() {
+                let i = base + x;
+                if plane[i].is_finite() && mask.map_or(true, |m| m[i]) {
+                    *v = plane[i] - bg[i];
+                }
+            }
+            let mut out = Vec::new();
+            if let Some((noise_map, sigma_plane)) = scan {
+                if y >= 2 && y + 2 < h && w >= 5 {
+                    scan_row(&row[2..w - 2], noise_map.map(|m| &m[base + 2..base + w - 2]), sigma_plane, &mut out);
+                }
+            }
+            out
+        })
+        .collect();
+    let cands = scan.map(|_| rows.into_iter().skip(2).take(h.saturating_sub(4)).collect());
+    (d, cands)
+}
+
 /// One event: the pixel's index, its in-painted value on `d` and on the plane.
 type Event = (usize, f32, f32);
 
 /// The events of `d` (background-subtracted, absent pixels 0) with their in-painted values on `d` and on `plane`, in
 /// pixel order, and the count of pixels over the pre-test. A pixel within 2 px of the edge, or whose 5×5 holds an
-/// absent pixel, is never an event.
+/// absent pixel, is never an event. `cands` are the pre-test candidates when the plane's build scanned them
+/// ([`build_d`]), else they are scanned here.
+#[allow(clippy::too_many_arguments)]
 fn find(
     d: &[f32],
     plane: &[f32],
@@ -195,11 +240,13 @@ fn find(
     sigma_plane: f32,
     w: usize,
     h: usize,
+    cands: Option<Candidates>,
 ) -> (Vec<Event>, usize) {
     if w < 5 || h < 5 {
         return (Vec::new(), 0);
     }
-    let cands = scan_candidates(d, noise_map, sigma_plane, w, h);
+    let cands = cands.unwrap_or_else(|| scan_candidates(d, noise_map, sigma_plane, w, h));
+    debug_assert_eq!(cands.len(), h - 4);
     let is_present = |i: usize| present.map_or(true, |p| p[i]);
     let rows: Vec<(Vec<Event>, usize)> = (2..h - 2)
         .into_par_iter()
@@ -397,7 +444,9 @@ impl EventOverlay {
 /// The event mask on one detection plane: the events of `d` (the plane less its background, absent pixels 0) are
 /// in-painted in `d` in place, and the overlay the width reads take the plane's in-painted values from is returned.
 /// `plane` is read as it was; `present` marks the present pixels (`None`: all); `noise_map` is the mesh's noise map
-/// and `sigma_plane` the plane's own σ where the map is absent or not positive there.
+/// and `sigma_plane` the plane's own σ where the map is absent or not positive there. `cands` are `d`'s pre-test
+/// candidates when its build scanned them with the same map and σ ([`build_d`]), else `None`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn event_overlay(
     d: &mut [f32],
     plane: &[f32],
@@ -406,9 +455,10 @@ pub(crate) fn event_overlay(
     sigma_plane: f32,
     w: usize,
     h: usize,
+    cands: Option<Candidates>,
 ) -> EventOverlay {
     let started = std::time::Instant::now();
-    let (events, pretest) = find(d, plane, present, noise_map, sigma_plane, w, h);
+    let (events, pretest) = find(d, plane, present, noise_map, sigma_plane, w, h, cands);
     let mut bits = vec![0u64; (w * h).div_ceil(64)];
     let mut ev = Vec::with_capacity(events.len());
     for &(i, vd, vp) in &events {
@@ -548,7 +598,7 @@ mod tests {
         plane[i] += 200.0 * 10.0;
         let before = plane.clone();
         let mut d = plane.clone();
-        let o = event_overlay(&mut d, &plane, None, None, 10.0, w, h);
+        let o = event_overlay(&mut d, &plane, None, None, 10.0, w, h, None);
         assert_eq!(o.len(), 1);
         let want = median_of_8(&before, w, i);
         assert_eq!(o.value(&plane, i).to_bits(), want.to_bits());
@@ -565,7 +615,7 @@ mod tests {
         plane[20 * w + 20] += 2000.0;
         plane[20 * w + 21] += 2000.0;
         let mut d = plane.clone();
-        let o = event_overlay(&mut d, &plane, None, None, 10.0, w, h);
+        let o = event_overlay(&mut d, &plane, None, None, 10.0, w, h, None);
         assert_eq!(o.len(), 2);
         // one pass, read on the plane as it was: each value is the median of the ORIGINAL 8 neighbours (the other hot
         // pixel among them), never one taken from the other's in-painted value
@@ -595,7 +645,7 @@ mod tests {
                     }
                 }
                 let mut d = plane.clone();
-                let o = event_overlay(&mut d, &plane, None, None, 1.0, w, h);
+                let o = event_overlay(&mut d, &plane, None, None, 1.0, w, h, None);
                 worst = worst.max(o.len());
             }
         }
@@ -611,8 +661,71 @@ mod tests {
         present[22 * w + 22] = false;
         let mut d = plane.clone();
         d[22 * w + 22] = 0.0;
-        let o = event_overlay(&mut d, &plane, Some(&present), None, 10.0, w, h);
+        let o = event_overlay(&mut d, &plane, Some(&present), None, 10.0, w, h, None);
         assert_eq!(o.len(), 0);
+    }
+
+    #[test]
+    fn the_fused_build_gives_the_planes_and_the_candidates_of_the_separate_passes() {
+        // a plane with stars, hot pixels, non-finite pixels and a mask; the noise map with holes, zeros and NaNs
+        for (w, h) in [(53usize, 37usize), (5, 5), (4, 9), (9, 4), (16, 7), (1, 1)] {
+            let mut plane = field(w, h, 2.0);
+            let bg: Vec<f32> = (0..w * h).map(|i| 100.0 + (i % 7) as f32 * 0.25).collect();
+            for (k, v) in plane.iter_mut().enumerate() {
+                *v += bg[k];
+                if k % 97 == 13 {
+                    *v += 80.0;
+                }
+                if k % 131 == 7 {
+                    *v = f32::NAN;
+                }
+                if k % 151 == 3 {
+                    *v = f32::INFINITY;
+                }
+            }
+            let mask: Vec<bool> = (0..w * h).map(|i| i % 89 != 5).collect();
+            let map: Vec<f32> = (0..w * h)
+                .map(|i| match i % 41 {
+                    0 => f32::NAN,
+                    1 => 0.0,
+                    2 => -1.0,
+                    _ => 1.5 + (i % 5) as f32 * 0.5,
+                })
+                .collect();
+            for m in [None, Some(&mask[..])] {
+                let present_at = |i: usize| plane[i].is_finite() && m.map_or(true, |m| m[i]);
+                let want: Vec<f32> = (0..w * h).map(|i| if present_at(i) { plane[i] - bg[i] } else { 0.0 }).collect();
+                for nm in [None, Some(&map[..])] {
+                    for sigma in [2.0f32, 0.5] {
+                        let (d, cands) = build_d(&plane, &bg, m, w, h, Some((nm, sigma)));
+                        assert_eq!(
+                            d.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "{w}x{h}"
+                        );
+                        let cands = cands.expect("scanned");
+                        if w >= 5 && h >= 5 {
+                            assert_eq!(cands, scan_candidates(&d, nm, sigma, w, h), "{w}x{h}");
+                            let present: Vec<bool> = (0..w * h).map(present_at).collect();
+                            let (mut d1, mut d2) = (d.clone(), d.clone());
+                            let a = event_overlay(&mut d1, &plane, Some(&present), nm, sigma, w, h, Some(cands));
+                            let b = event_overlay(&mut d2, &plane, Some(&present), nm, sigma, w, h, None);
+                            assert_eq!(a.ev, b.ev);
+                            assert_eq!(a.bits, b.bits);
+                            assert_eq!(
+                                d1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                d2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                            );
+                        } else {
+                            assert!(cands.iter().all(|r| r.is_empty()), "{w}x{h}");
+                        }
+                    }
+                }
+                let (d, cands) = build_d(&plane, &bg, m, w, h, None);
+                assert!(cands.is_none());
+                assert_eq!(d.len(), want.len());
+            }
+        }
     }
 
     #[test]
@@ -623,7 +736,7 @@ mod tests {
             plane[y * w + x] += 150.0;
         }
         let mut d = plane.clone();
-        let o = event_overlay(&mut d, &plane, None, None, 1.0, w, h);
+        let o = event_overlay(&mut d, &plane, None, None, 1.0, w, h, None);
         // every one of the five is 2 px or more inside the plane
         assert_eq!(o.len(), 5);
         let mut copy = plane.clone();

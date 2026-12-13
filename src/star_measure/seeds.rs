@@ -33,7 +33,7 @@ use rayon::prelude::*;
 use tracing::{debug, warn};
 
 mod event_mask;
-use event_mask::{event_overlay, EventOverlay};
+use event_mask::{build_d, event_overlay, EventOverlay};
 mod osc_plane;
 pub(crate) use osc_plane::detect_osc;
 mod rescue;
@@ -1226,10 +1226,10 @@ fn detect_on(
         noise: noise_map,
     } = mesh;
     let bg = background(plane, w, h, mask, model.as_deref());
-    let mut d: Vec<f32> = (0..w * h)
-        .into_par_iter()
-        .map(|i| if present_at(i) { plane[i] - bg[i] } else { 0.0 })
-        .collect();
+    // the event mask's pre-test candidates are scanned as each row of `d` is built (the record's fused build)
+    let median_on = pixel_noise == PixelNoise::White;
+    let scan = (event_mask && median_on).then_some((noise_map.as_deref(), sigma_plane));
+    let (mut d, mut cands) = build_d(plane, &bg, mask, w, h, scan);
     drop(bg);
     drop(model);
     let count: Option<Vec<f32>> = present
@@ -1271,7 +1271,6 @@ fn detect_on(
     let none = |field: FieldWidth| (Vec::new(), field, DetectionReport::none());
     // The 3×3 median of the detection plane (route E): only on a plane its caller states White (a debayered plane's
     // events are blobs the median keeps, and its correlated noise has no derived median gain).
-    let median_on = pixel_noise == PixelNoise::White;
     let med: Option<MedianPlane> = median_on
         .then(|| {
             let started = std::time::Instant::now();
@@ -1315,6 +1314,7 @@ fn detect_on(
             sigma_plane,
             w,
             h,
+            cands.take(),
         )
     });
     let det = Detection {
