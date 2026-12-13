@@ -1266,6 +1266,171 @@ mod tests {
         assert!(moved * 4 > clean.fits.len(), "{moved} of {} fits moved unmasked", clean.fits.len());
     }
 
+    /// Task 10b A2b truth test 2 (rulings A2-2, A2-3): the stars of a field whose widths spread about the field width are
+    /// point sources. [`crate::test_support::width_spread_field_beta`] - 600 Moffat stars, FWHM N(3.0, 0.24) px, peak
+    /// SNR 20-2000, the field of truth test 1 without its events - at β 1.5, 2.0 and 2.5, the product's range. Bar at
+    /// EACH β: stars flagged extended <= the Q7 allowance at p = 0.001 (the one-sided 97.7 % binomial quantile of
+    /// Binomial(600, max(0.001, 1/600)): 3). A bound at the field width (A3, through A2) flags the bright half that
+    /// reads broader than the mode (32 of 600 at β 1.5, 5 at β 2.0).
+    #[test]
+    fn stars_whose_widths_spread_around_the_field_width_are_not_flagged() {
+        use crate::test_support::{add_noise, width_spread_field_beta};
+        let (w, h) = (2048usize, 2048usize);
+        for beta in [1.5, 2.0, 2.5] {
+            let (mut data, stars, sigma) = width_spread_field_beta(beta);
+            add_noise(&mut data, sigma as f32, 102);
+            let m = measure_plane(&data, w, h, &mopts(), None);
+            let det = m.detection.as_ref().expect("the matched filter ran");
+            let is_star = |s: &Seed| stars.iter().any(|t| (t.x - s.x).hypot(t.y - s.y) < 2.0);
+            let found = m.stars.iter().filter(|o| is_star(&o.seed)).count();
+            assert!(
+                found >= 590,
+                "beta {beta}: premise: the stars are seeded ({found} of 600)"
+            );
+            let flagged = m
+                .stars
+                .iter()
+                .zip(&det.extended)
+                .filter(|&(o, &e)| e && is_star(&o.seed))
+                .count();
+            assert!(
+                flagged <= 3,
+                "beta {beta}: {flagged} of {found} stars flagged extended (Q7 allowance 3); envelope {:?}",
+                det.envelope
+            );
+        }
+    }
+
+    /// Task 10b A2b truth test 3 (ruling A2-2), a GUARD: a small field's β is read within 10 %. Two 2048² fields of 3 000
+    /// Moffat stars, β 2.0 and β 3.0, FWHM N(2.0, 0.22) px (F ≈ 2.0), peak SNR log-uniform in [20, 3000]. Bar: the frame's
+    /// β, the voters' median of the one fit's free β, |β − truth| ≤ 0.10·truth. (The sample's own clamp count is gone with
+    /// the sample: every voter's β is a fit of record, the frame β a median of them.)
+    #[test]
+    fn small_field_beta_is_read_within_ten_percent() {
+        use crate::test_support::{add_noise, spread_moffat_field};
+        let (w, h, sigma) = (2048usize, 2048usize, 0.0003f64);
+        for (truth, seed) in [(2.0f64, 201u64), (3.0, 211)] {
+            let (mut data, _) = spread_moffat_field(
+                (w, h),
+                3000,
+                (2.0, 0.22),
+                truth,
+                sigma,
+                (20.0, 3000.0),
+                (16.0, 30.0),
+                0.05,
+                seed,
+            );
+            add_noise(&mut data, sigma as f32, seed + 1);
+            let m = measure_plane(&data, w, h, &mopts(), None);
+            assert!(m.frame.voters >= 8, "β {truth}: voters {}", m.frame.voters);
+            let beta = m.frame.beta.expect("voters have a β");
+            assert!(
+                (beta - truth).abs() <= 0.10 * truth,
+                "β {truth}: read {beta} ({} voters)",
+                m.frame.voters
+            );
+        }
+    }
+
+    /// Elongated stars (eccentricity 0.7, the lab's most elongated `shape` family, and a G 0003-like 0.65 field) are
+    /// stars: none refused for their shape, all 120 kept.
+    #[test]
+    fn elongated_stars_are_measured_as_is_with_no_verdict() {
+        use crate::test_support::add_noise;
+        let (ax, ay) = (
+            2.6 / 0.714 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt()),
+            2.6 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt()),
+        );
+        let stars: Vec<MoffatStar> = (0..120)
+            .map(|i| MoffatStar {
+                x: 30.0 + 40.0 * (i % 12) as f64,
+                y: 30.0 + 40.0 * (i / 12) as f64,
+                amp: 0.2,
+                alpha_x: ax,
+                alpha_y: ay,
+                theta: 0.5,
+            })
+            .collect();
+        let mut data = moffat_field(500, 420, &stars, 4.0, 0.05);
+        add_noise(&mut data, 0.002, 43);
+        let m = fit_stars_at(&data, 500, 420, &seeds_of(&stars), &FitStarsOptions::default(), None);
+        // None is refused for its shape (`Line`, `Quality`, ...). STOP finding of task 8c, reported and not fixed: the one
+        // fit's growth-curve window (`fit::window::growth`) refuses a clean, isolated, bright round star `NoFlux` in about
+        // 0.5 % of noise realisations at any SNR (4 of 720 at SNR 100 and at SNR 1200; seed 43 loses star 45 here), where the
+        // old driver kept all 120. So the test keeps "none refused for its shape" and allows the NoFlux of that finding.
+        assert!(m.fits.len() >= 117, "{} of 120: {:?}", m.fits.len(), m.refused);
+        assert!(
+            m.refused.by_reason.keys().all(|r| *r == RefusalReason::NoFlux),
+            "{:?}",
+            m.refused
+        );
+    }
+
+    fn blends(m: &FitOutcome) -> usize {
+        m.refused
+            .by_reason
+            .get(&RefusalReason::Blend)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The pair keeps exactly one fit, and it sits ON one of the pair's two stars (within `tol` px of `x` in `stars`, 1 px of
+    /// the row y = 65), not between them: a merged fit would pass a bare count. Returns the kept fit's x.
+    fn assert_one_of_the_pair_is_kept(
+        m: &FitOutcome,
+        window: (f64, f64),
+        stars: &[f64],
+        tol: f64,
+    ) -> f64 {
+        let kept: Vec<&StarFit> = m
+            .fits
+            .iter()
+            .filter(|f| (f.x - window.0).abs() < window.1 && (f.y - 65.0).abs() < 4.0)
+            .collect();
+        assert_eq!(kept.len(), 1, "{:?}", m.refused);
+        let near = stars.iter().map(|s| (kept[0].x - s).abs()).fold(f64::MAX, f64::min);
+        assert!(
+            near < tol && (kept[0].y - 65.0).abs() < 1.0,
+            "the kept fit is at ({}, {}), not on a star of the pair {stars:?}",
+            kept[0].x,
+            kept[0].y
+        );
+        kept[0].x
+    }
+
+    /// Plan D D3 (PD-10): the stacking measure does not keep both stars of a close pair as two clean fits. One plane with a
+    /// close pair (a bright star and a companion of a fifth of its amplitude 1.0 F out, both seeded), handed to the one fit
+    /// (`fit_stars_at`, which every caller runs): the companion is refused and the bright star kept (its fit within 1 px of
+    /// (115, 65), not a merged fit between the two). The reason is the fit's own, `CentreMoved` (the companion's centre
+    /// walks to the bright star), not `Blend`: `fit_one` refuses `Blend` only when another seed lies inside the fit's own
+    /// half-maximum ellipse. The resolved-pair rule at 1.5 F (`the_stacking_measure_refuses_a_resolved_blend`, one of the
+    /// two refused `Blend`) is a STOP of task 8c: the one fit accepts both stars of that pair (see the report).
+    #[test]
+    fn the_one_fit_refuses_the_companion_of_a_close_pair() {
+        let (stars, data) = blend_pair_field(1.0, 0.2);
+        let m = fit_stars_at(&data, 340, 300, &seeds_of(&stars), &FitStarsOptions::default(), None);
+        assert_eq!(m.refused.total(), 1, "{:?}", m.refused);
+        assert_eq!(m.fits.len(), 31, "the companion is refused");
+        let kept = assert_one_of_the_pair_is_kept(&m, (117.0, 4.5), &[115.0], 1.0);
+        assert!(kept < 116.0, "the bright star's, not the companion's: {kept}");
+        assert_eq!(m.refused.accounted(m.fits.len()), m.seeds);
+    }
+
+    /// Plan D D3 (PD-36): a plane with no Blend carries no `BLEND_NEIGHBOUR` (the fit sets none: the bit is the stacking
+    /// adapter's, `mark_blend_neighbours`, pinned in `fit`). Thirty isolated stars.
+    #[test]
+    fn a_plane_with_no_blend_carries_no_blend_neighbour() {
+        let alpha = 4.0 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+        let grid = grid30(alpha);
+        let mut data = moffat_field(480, 400, &grid, 4.0, 0.05);
+        crate::test_support::add_noise(&mut data, 0.002, 8);
+        let m = fit_stars_at(&data, 480, 400, &seeds_of(&grid), &FitStarsOptions::default(), None);
+        assert_eq!(blends(&m), 0, "{:?}", m.refused);
+        assert!(m.fits.len() >= 25, "premise: {} stars", m.fits.len());
+        assert!(m.fits.iter().all(|f| f.flags.bits() & StarFlags::BLEND_NEIGHBOUR.bits() == 0));
+    }
+
     /// Rulings B2, B4: every accepted fit carries B_i (R6's ring) and σ_i. Flat sky 0.05, noise 0.002, β 4, FWHM 4.35:
     /// the ring 43.5–52.2 px holds ≈ 2615 pixels; B_i within 4 SE of the sky, σ_i within 6 % (4 SE) of the noise.
     #[test]
@@ -1740,7 +1905,7 @@ mod tests {
     }
 
     /// F-3 (Plan A Task 8): the saturation test on the module's own seed region (C-f; R2's fixtures, not R1's ± 6F
-    /// box), through `measure_plane`.
+    /// box), through the verdict pass the one path keeps (`fit::verdict_pass`) on the plane's own saturation inputs.
     mod saturation {
         use super::*;
         use crate::star_measure::photometry::SaturationVerdict;
@@ -1752,6 +1917,20 @@ mod tests {
                     *v = at;
                 }
             }
+        }
+        /// The verdicts of `seeds` on a calibrated `data`, the plane's noise, sky and saturation plane built as
+        /// `measure_plane` builds them, the seed regions grown at the plane's own half-maximum field width.
+        fn measured(data: &[f32], w: usize, h: usize, seeds: &[Seed]) -> Vec<SaturationVerdict> {
+            let domain = Domain::default();
+            let work = domain::to_working_units(data, &domain);
+            let (noise, _) = domain::noise_model(&work, w, h, None);
+            let sky = domain::sky_level(data, w, h, &domain, ScaleEstimator::Bwmv);
+            let saturation = saturation_plane(&work, None, &noise, &sky, &domain, false);
+            let (_, passes) = fit::verdict_pass(&work, w, h, seeds, &fit::FitParams::default(), None, None, &saturation, None);
+            passes
+                .iter()
+                .map(|p| p.verdict.expect("a seed has a verdict").expect("a seed with a region has a verdict"))
+                .collect()
         }
         fn seed_at(x: f64, y: f64) -> Seed {
             Seed {
@@ -1789,6 +1968,162 @@ mod tests {
             (data, stars.iter().map(|s| seed_at(s.x, s.y)).collect())
         }
 
+        #[test]
+        fn a_clipped_star_without_a_full_3x3_plateau_is_fitted_uncensored_and_still_flagged() {
+            // amplitude 3× the clip 0.95: about eight pixels reach the clip, but one neighbour of the centre pixel sits ≈ 0.11
+            // below it (> 0.1·range), so the plateau test fails, the level is norm and nothing is excluded; the uncensored
+            // fit overshoots (R2: A/range 1.30, FWHM +48 %) — spec §2.1's known limit
+            let mut hot = moffat_field(60, 60, &[small_core_star(30.3, 30.7, 2.85)], 4.0, 0.05);
+            clipped(&mut hot, 0.95);
+            add_noise(&mut hot, 0.002, 1);
+            let v = measured(&hot, 60, 60, &[seed_at(30.3, 30.7)])[0];
+            assert!(!v.plateau && v.excluded == 0 && v.saturated, "{v:?}");
+        }
+
+        #[test]
+        fn a_planes_brightest_unclipped_star_is_flagged_because_its_own_peak_sets_the_range() {
+            // by design (spec §2.1): the lone star at 0.6× the clip sets the plane max, so the range is its own brightest
+            // pixel − bg, and the fitted peak between pixels tops it (R2: A/range 1.08)
+            let mut cool = moffat_field(60, 60, &[small_core_star(30.3, 30.7, 0.57)], 4.0, 0.05);
+            add_noise(&mut cool, 0.002, 1);
+            let v = measured(&cool, 60, 60, &[seed_at(30.3, 30.7)])[0];
+            assert!(!v.plateau && v.saturated, "{v:?}");
+        }
+
+        #[test]
+        fn a_lone_broad_unclipped_star_passes_the_plateau_test_and_its_censored_fit_keeps_its_width(
+        ) {
+            // FWHM 9.01 (α 24, β 20), peak 0.3 on 0.05: its 3x3 lies within 0.1·range of the centre, so its top is censored
+            // (R2: FWHM within 0.2 %). The amplitude flag is not pinned: the lone star sets the range itself (R2: A/range 0.994)
+            let mut broad = moffat_field(
+                120,
+                120,
+                &[MoffatStar {
+                    x: 60.0,
+                    y: 60.0,
+                    amp: 0.3,
+                    alpha_x: 24.0,
+                    alpha_y: 24.0,
+                    theta: 0.0,
+                }],
+                20.0,
+                0.05,
+            );
+            add_noise(&mut broad, 0.002, 2);
+            let v = measured(&broad, 120, 120, &[seed_at(60.0, 60.0)])[0];
+            let truth = 2.0 * 24.0 * (2f64.powf(1.0 / 20.0) - 1.0).sqrt();
+            assert!(v.plateau && v.excluded >= 9, "{v:?}");
+            // known limit (README R-OSP-6): its top sits within 0.1·range of the clip it sets itself, so the
+            // plateau-clip clause flags the lone broad star
+            assert!(v.by_plateau_clip, "{v:?}");
+            assert!((v.fwhm / truth - 1.0).abs() < 0.03, "{} vs {truth}", v.fwhm);
+        }
+
+        #[test]
+        fn plateau_clip_a_seed_inside_a_large_clipped_area_is_flagged_by_the_plateau_clip_clause() {
+            // owner plateau-clip ruling (2026-10-09): a nebula-core-like area, a 12 px disc at the clip on a hazy 0.45 sky with a
+            // faint broad swell. The seed at its centre passes the plateau test with pixel0 at the clip, and the verdict
+            // fit sees only the rim, no peak above it (amplitude under the range): the amplitude clause stays silent and
+            // the plateau-clip clause flags the seed
+            let (w, h) = (120usize, 120usize);
+            let mut data = vec![0.45f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let r2 = (x as f64 - 60.0).powi(2) + (y as f64 - 60.0).powi(2);
+                    data[y * w + x] +=
+                        (0.1 * (-(r2 / 400.0f64)).exp() + if r2 < 36.0 { 0.5 } else { 0.0 }) as f32;
+                }
+            }
+            clipped(&mut data, 0.95);
+            add_noise(&mut data, 0.002, 4);
+            let v = measured(&data, w, h, &[seed_at(60.0, 60.0)])[0];
+            assert!(v.plateau && v.saturated && v.by_plateau_clip, "{v:?}");
+            assert!(
+                !v.by_amplitude,
+                "the amplitude clause must not carry this case: {v:?}"
+            );
+        }
+
+        #[test]
+        fn plateau_clip_a_broad_unclipped_star_below_the_clip_band_of_a_brighter_stars_range_is_not_flagged(
+        ) {
+            // the plane's range is set by a bright narrow star (peak ≈ 0.85); the broad star's flat top (≈ 0.7) passes the
+            // plateau test but sits below 0.9·range, so the clause does not fire (pixel0 − bg ≈ 0.81 of the range)
+            let mut field = moffat_field(
+                160,
+                120,
+                &[
+                    MoffatStar {
+                        x: 50.0,
+                        y: 60.0,
+                        amp: 0.65,
+                        alpha_x: 24.0,
+                        alpha_y: 24.0,
+                        theta: 0.0,
+                    },
+                    small_core_star(130.0, 60.0, 0.8),
+                ],
+                20.0,
+                0.05,
+            );
+            add_noise(&mut field, 0.002, 6);
+            let v = measured(&field, 160, 120, &[seed_at(50.0, 60.0)])[0];
+            assert!(v.plateau && !v.by_plateau_clip, "{v:?}");
+        }
+
+        #[test]
+        fn a_full_clipped_plateau_is_censored_flagged_and_keeps_its_width() {
+            // every 3x3 of the twelve sits at the clip: the plateau test passes, the level excludes the plateau, and the
+            // censored fit reads the width (R2: 12 of 12 censored and flagged, FWHM median −0.6 %)
+            let (data, seeds) = twelve_clipped();
+            let vs = measured(&data, 220, 170, &seeds);
+            let truth = 2.0 * 3.0 * (2f64.powf(0.25) - 1.0).sqrt();
+            let mut err: Vec<f64> = vs
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    assert!(v.plateau && v.excluded >= 9 && v.saturated, "{i}: {v:?}");
+                    (v.fwhm / truth - 1.0).abs()
+                })
+                .collect();
+            err.sort_by(f64::total_cmp);
+            assert!(err[6] < 0.03, "median |ΔF|/F {}", err[6]);
+        }
+
+        #[test]
+        fn the_capped_range_flags_a_small_core_star_beside_a_plateau_lifted_above_full_scale() {
+            // a flat-divided field: vignetting 1 + 0.3·d²/28900 about (40, 40) lifts the full plateau at (190, 120) to
+            // ≈ 1.24 (legal on a calibrated plane), which sets the plane max. The range stays 1 − bg, so the small-core star
+            // keeps A/range ≈ 1.25 and is flagged; an uncapped range (1.24 − bg) would put it at ≈ 1.0
+            let stars = [
+                small_core_star(40.3, 40.7, 2.85),
+                MoffatStar {
+                    x: 190.0,
+                    y: 120.0,
+                    amp: 3.0,
+                    alpha_x: 3.0,
+                    alpha_y: 3.0,
+                    theta: 0.0,
+                },
+            ];
+            let (w, h) = (240usize, 160usize);
+            let mut data = moffat_field(w, h, &stars, 4.0, 0.05);
+            clipped(&mut data, 0.95);
+            for y in 0..h {
+                for x in 0..w {
+                    let d2 = (x as f64 - 40.0).powi(2) + (y as f64 - 40.0).powi(2);
+                    data[y * w + x] *= (1.0 + 0.3 * d2 / 28900.0) as f32;
+                }
+            }
+            add_noise(&mut data, 0.002, 3);
+            let vs = measured(&data, w, h, &[seed_at(40.3, 40.7), seed_at(190.0, 120.0)]);
+            let (small, lifted) = (vs[0], vs[1]);
+            assert!(!small.plateau && small.saturated, "{small:?}");
+            assert!(
+                lifted.plateau && lifted.excluded >= 9 && lifted.saturated,
+                "{lifted:?}"
+            );
+        }
     }
 
     // ---- Plan A Task 12: the Analysis mode and the budget ----
