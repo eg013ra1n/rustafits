@@ -296,6 +296,20 @@ pub(crate) struct EventOverlay {
 }
 
 impl EventOverlay {
+    /// The overlay of `ev` (`(pixel index, in-painted value)`, ascending by index) on a plane of `len` pixels.
+    pub(super) fn from_events(len: usize, ev: Vec<(usize, f32)>) -> EventOverlay {
+        let mut bits = vec![0u64; len.div_ceil(64)];
+        for &(i, _) in &ev {
+            bits[i >> 6] |= 1u64 << (i & 63);
+        }
+        EventOverlay { bits, ev }
+    }
+
+    /// The events, ascending by pixel index: `(pixel index, in-painted value)`.
+    pub(super) fn events(&self) -> &[(usize, f32)] {
+        &self.ev
+    }
+
     /// The number of events.
     pub(crate) fn len(&self) -> usize {
         self.ev.len()

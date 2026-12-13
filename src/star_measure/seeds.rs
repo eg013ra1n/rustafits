@@ -34,6 +34,10 @@ use tracing::{debug, warn};
 
 mod event_mask;
 use event_mask::{event_overlay, EventOverlay};
+mod osc_plane;
+pub(crate) use osc_plane::detect_osc;
+#[cfg(test)]
+pub(crate) use osc_plane::super_sum;
 
 use super::beta::BETA_BOUNDS;
 use super::domain::{self, BackgroundMesh, NoiseModel, NoiseSource};
@@ -1070,6 +1074,11 @@ fn background<'m>(
 /// propagated noise's gain 1 by derivation, nothing read from the plane; [`PixelNoise::Mixed`] (debayered,
 /// resampled, integrated) and [`PixelNoise::Unknown`] read the gain from the plane's own noise correlation. Every
 /// caller states its truth ([`super::MeasureOptions::pixel_noise`]).
+///
+/// This function never runs the event mask (rule M, spec §4.2): it is [`detect_with`] with the mask off. Of the
+/// planes the module detects, only a mono plane stated [`PixelNoise::White`] through `prepare_head` (so
+/// [`super::measure_plane`]) is masked; a Bayer mosaic is masked on its native pixels before its super-pixel plane is
+/// made (`osc_plane`), and a plane detected here is not.
 ///
 /// The plane is in the module's working units (ADU-scaled); `mask[i] == false` marks pixel `i` absent like a
 /// non-finite one. Two candidates whose centroids land within 1 px are one star (the brighter is kept). With a

@@ -1,8 +1,10 @@
 //! The CFA green-site path of the one star path (Plan C, Task C3, ruling PC-4).
 //!
-//! A Bayer mosaic is measured on its green sites. Detection runs on the 2x2 sum of the two green sites of each block
-//! (G1 + G2, ruling R-PC-3: the fit reads green only, so R / B sky, chromatic focus and R / B hot pixels cannot move a
-//! seed; the sum's noise is white); every seed is mapped to native pixels, and those the matched filter flagged
+//! A Bayer mosaic is measured on its green sites. Detection runs on the 2x2 sum of the four sites of each block
+//! (R + G1 + G2 + B, spec §4.2 rule O, plane 2: the sum's noise is white and it keeps all of a star's light), after
+//! the event mask has run on the native mosaic (`seeds::osc_plane`); the fit reads green only, so R / B sky, chromatic
+//! focus and the fit's own pixels are unchanged (ruling R-PC-3 still holds for the fit). Every seed is mapped to
+//! native pixels, and those the matched filter flagged
 //! extended (knots, R-PC-8) are handed to the fit flagged: fitted, and kept out of the frame statistic as on the mono
 //! path; the fit runs on the native mosaic with the green-site mask; the plane's sky and noise are read from one
 //! green phase. `c` is not applied here (Analysis star fluxes on an OSC frame stay uncorrected, PC-4); since the OSC zero point it is
@@ -19,7 +21,7 @@
 
 use std::sync::Arc;
 
-use crate::processing::cfa::{green_mask, green_phase, green_sum};
+use crate::processing::cfa::{green_mask, green_phase};
 use crate::BayerPattern;
 use tracing::error;
 
@@ -34,17 +36,6 @@ use crate::star_measure::{
 /// super-pixel plane is at `2s + SUPERPIXEL_CENTRE_OFFSET` natively. Pinned at seed level by
 /// `the_super_pixel_offset_is_half_a_pixel_at_seed_level` (the fit's position test cannot: the fitted centre is free).
 pub const SUPERPIXEL_CENTRE_OFFSET: f64 = 0.5;
-
-/// A super-pixel-plane seed in native pixels: positions x2 plus the centre offset; the peak is a 2-site sum, so one
-/// site's is a half (the flux stays: the fit re-measures it).
-pub fn native_seed(s: &Seed) -> Seed {
-    Seed {
-        x: 2.0 * s.x + SUPERPIXEL_CENTRE_OFFSET,
-        y: 2.0 * s.y + SUPERPIXEL_CENTRE_OFFSET,
-        peak: s.peak / 2.0,
-        flux: s.flux,
-    }
-}
 
 /// Measure a Bayer mosaic on its green sites (PC-4); `base` carries the domain, PSF model, threshold
 /// ([`SeedSpec::MatchedFilter`], else the default), detection cap, fit parameters and mode. `aperture_correction` of the
@@ -113,25 +104,14 @@ fn measure_green(
         );
     }
 
-    // Detection: the G1 + G2 sum, white noise by construction. The `fieldWidthAtFloor` warn fires in `detect`, in
-    // super-pixel units; the handed width does not carry the flag.
-    let (sum, sw, sh) = green_sum(mosaic, w, h, pattern);
-    let sum_working = domain::to_working_units(&sum, &base.domain);
-    let (sum_noise, _) = domain::noise_model(&sum_working, sw, sh, pool);
-    let (found, width, report) = seeds::detect(
-        &sum_working,
-        sw,
-        sh,
-        &sum_noise,
-        threshold,
-        base.max_stars,
-        None,
-        pool,
-        PixelNoise::White,
-    );
+    // Detection: the R + G1 + G2 + B super-pixel sum after the native event mask (white noise by construction). The
+    // `fieldWidthAtFloor` warn fires in `detect`, in super-pixel units; the handed width does not carry the flag.
     // Knots (ruling A3, amended by R-PC-8) ride with their flag: `SeedSpec::Given` + `given_extended` fits them like the
-    // mono path and keeps them out of `c`'s qualifiers and the frame statistic. Then native pixels, `native_seed`.
-    let native: Vec<Seed> = found.iter().map(native_seed).collect();
+    // mono path and keeps them out of `c`'s qualifiers and the frame statistic. The seeds come back in native pixels.
+    let working = domain::to_working_units(mosaic, &base.domain);
+    let (native, width, report) =
+        seeds::detect_osc(&working, w, h, threshold, base.max_stars, pool);
+    drop(working);
     let kept_seeds = if keep_seeds { native.clone() } else { Vec::new() };
     let given_extended = report.extended;
     let field_width = FieldWidth {
@@ -331,10 +311,12 @@ mod tests {
         assert_eq!(ma.sky.median.to_bits(), mb.sky.median.to_bits());
         assert_eq!(ma.noise.sigma.to_bits(), mb.noise.sigma.to_bits());
         assert!(!ma.stars.is_empty());
-        // Seeds come from the two green sites only (R-PC-3), so R / B never reach a seed, the fit, the sky or the noise:
-        // the accepted fits are identical bit for bit.
+        // Detection reads all four sites since rule O (spec §4.2), so R / B reach the seed list: the constant 5000 on
+        // them lifts the sum plane and moves it by rounding only, never the seeds. The sky, the noise and the fit read
+        // the green sites only (R-PC-3): the same seeds, and the same fits to rounding of the handed field width.
         assert_eq!(ma.seeds, mb.seeds);
-        assert_eq!(ma.field_width, mb.field_width);
+        assert!((ma.field_width.fwhm_px / mb.field_width.fwhm_px - 1.0).abs() < 1e-5);
+        assert_eq!(ma.field_width.from_stars, mb.field_width.from_stars);
         // The 3 F aperture sum (Plan D D2c, PD-30) is NaN on a mosaic by design: its disc holds the absent R / B sites. A NaN
         // is not equal to itself, so it is checked on both sides and left out of the comparison of the rest.
         assert!(ma.stars.iter().chain(&mb.stars).all(|f| f.ap_sum.is_nan()));
@@ -342,7 +324,15 @@ mod tests {
         let without_sum = |s: &[StarFit]| -> Vec<StarFit> {
             s.iter().map(|f| StarFit { ap_sum: 0.0, ..*f }).collect()
         };
-        assert_eq!(without_sum(&ma.stars), without_sum(&mb.stars));
+        let (sa, sb) = (without_sum(&ma.stars), without_sum(&mb.stars));
+        assert_eq!(sa.len(), sb.len());
+        for (a, b) in sa.iter().zip(&sb) {
+            assert!(
+                (a.x - b.x).hypot(a.y - b.y) < 1e-3
+                    && ((a.fwhm_x + a.fwhm_y) / (b.fwhm_x + b.fwhm_y) - 1.0).abs() < 1e-3,
+                "{a:?} vs {b:?}"
+            );
+        }
     }
 
     #[test]
@@ -374,9 +364,9 @@ mod tests {
     #[test]
     fn an_odd_mosaic_leaves_its_last_row_and_column_out_of_detection_only() {
         let (w, h) = (257, 255);
-        let (sum, sw, sh) = green_sum(&vec![1.0; w * h], w, h, BayerPattern::Rggb);
+        let (sum, sw, sh) = seeds::super_sum(&vec![1.0; w * h], w, h);
         assert_eq!((sw, sh, sum.len()), (128, 127, 128 * 127));
-        assert!(sum.iter().all(|&v| v == 2.0));
+        assert!(sum.iter().all(|&v| v == 4.0));
         // A pin of the stride (`w`, not `2 * sw`) and of the unshifted grid: a wrong stride would shear every row and
         // shift this star's seed. The star sits ~10 px from the odd column (the module's border rule), so the test does
         // not use the last column itself; the fit lands at its native position.
@@ -396,7 +386,7 @@ mod tests {
     }
 
     /// R-PC-10b: the green-site Analysis path (`Mode::Budget`, through `measure_plane`) keeps the Blend refusal. A
-    /// resolved pair (1.75 F apart, both seeded on the green sum) has a fit refused `Blend` on every layout, and
+    /// resolved pair (1.75 F apart, both seeded on the super-pixel sum) has a fit refused `Blend` on every layout, and
     /// neither star of it is an accepted fit. Plan D D3 (PD-10): the same mosaic under `Mode::All` (the stacking
     /// Measure's mode) is refused the same way; before D3 it refused none as `Blend`. (The pair's other fit is refused
     /// `RegionTooSmall`: the merged blob outgrows the region.)
@@ -446,24 +436,34 @@ mod tests {
         }
     }
 
-    /// The detection source of `measure_green_sites`: seeds on the G1 + G2 sum, in native pixels.
-    fn native_seeds(m: &[f32], w: usize, h: usize, p: BayerPattern) -> (Vec<Seed>, Vec<bool>) {
+    /// The detection source of `measure_green_sites`: seeds on the R + G1 + G2 + B sum after the native event mask, in
+    /// native pixels, with the matched filter's `extended` flags.
+    fn native_seeds(m: &[f32], w: usize, h: usize, _p: BayerPattern) -> (Vec<Seed>, Vec<bool>) {
         let b = base();
-        let (sum, sw, sh) = green_sum(m, w, h, p);
-        let working = domain::to_working_units(&sum, &b.domain);
-        let (noise, _) = domain::noise_model(&working, sw, sh, None);
-        let (found, _, report) = seeds::detect(
-            &working,
-            sw,
-            sh,
-            &noise,
-            DEFAULT_THRESHOLD,
-            b.max_stars,
-            None,
-            None,
-            PixelNoise::White,
-        );
-        (found.iter().map(native_seed).collect(), report.extended)
+        let working = domain::to_working_units(m, &b.domain);
+        let (seeds, _, report) =
+            seeds::detect_osc(&working, w, h, DEFAULT_THRESHOLD, b.max_stars, None);
+        (seeds, report.extended)
+    }
+
+    /// Spec §4.2 rule O: a star on a mosaic is one seed, whatever the layout and wherever it falls on the cell grid
+    /// (a G1 + G2 plane saw it through half of the sites; the four-site plane must not see it twice, nor its colour
+    /// pattern as a second star).
+    #[test]
+    fn a_green_site_star_is_detected_once() {
+        let truths = [(40.0, 40.0), (90.5, 50.0), (50.0, 90.5), (91.5, 91.5)];
+        let stars: Vec<MoffatStar> = truths.iter().map(|&(x, y)| star(x, y, 3000.0, 4.0)).collect();
+        for p in LAYOUTS {
+            let m = mosaic(p, 128, 128, &stars, 5);
+            let (seeds, _) = native_seeds(&m, 128, 128, p);
+            for &(tx, ty) in &truths {
+                let n = seeds
+                    .iter()
+                    .filter(|s| (s.x - tx).hypot(s.y - ty) < 6.0)
+                    .count();
+                assert_eq!(n, 1, "{p:?}: {n} seeds within 6 px of ({tx}, {ty}): {seeds:?}");
+            }
+        }
     }
 
     /// I2: the 0.5 offset pinned where it is applied. A star at a block centre (2i + 0.5) or at a block corner
@@ -560,8 +560,9 @@ mod tests {
         );
     }
 
-    /// R-PC-8: a bright broad star (1.3 F at SNR 300, the injector's rung that the significance test flags) among F-width
-    /// stars is fitted and flagged `extended`; the frame statistic is within 1 % of the run without it.
+    /// R-PC-8: a bright broad star (1.5 F, SNR in the hundreds) among F-width stars is fitted and flagged `extended`; the
+    /// frame statistic is within 1 % of the run without it. The rung was 1.3 F while detection read the G1 + G2 sum; on
+    /// the four-site sum of rule O the significance test flags from 1.5 F (1.3 F is seeded, not flagged).
     #[test]
     fn a_bright_broad_star_on_a_mosaic_is_fitted_and_flagged() {
         let p = BayerPattern::Rggb;
@@ -579,7 +580,7 @@ mod tests {
         }
         let plain = mosaic(p, w, h, &stars, 5);
         let broad = (90.3, 94.8);
-        stars.push(star(broad.0, broad.1, 20000.0, 1.3 * 4.0));
+        stars.push(star(broad.0, broad.1, 20000.0, 1.5 * 4.0));
         let with = mosaic(p, w, h, &stars, 5);
         let near = |x: f64, y: f64| (x - broad.0).hypot(y - broad.1) < 4.0;
         let (a, b) = (

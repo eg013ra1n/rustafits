@@ -1861,7 +1861,7 @@ mod tests {
     }
 
     /// G8: the first callback's measurement carries a mosaic's matched-filter seeds in `detected`, as on a mono plane, in
-    /// the frame's own pixels (each within 0.5 px of an injected star), each peak about 0.8 of a green site's
+    /// the frame's own pixels (each within 0.5 px of an injected star), each peak about 0.55 of a green site's
     /// background-subtracted value (the plane's working units, the units of `noise.sigma`). The returned measurement leaves `detected` empty,
     /// as the measurement without a list does.
     #[test]
@@ -1906,7 +1906,8 @@ mod tests {
                     .find(|d| (d.x - st.0).hypot(d.y - st.1) < 0.5)
                     .unwrap();
                 // The brightest green site within 1.5 px, less the green sky (1000 / 1003): a site's own value (measured: the
-                // seed's peak is 0.79 to 0.80 of it).
+                // seed's peak is 0.5 to 0.7 of it, median 0.56: the plane is the four-site sum of rule O and a seed's peak a
+                // quarter of it; it was a half of the G1 + G2 sum, 0.79 to 0.80).
                 let mut top = f64::NEG_INFINITY;
                 for yy in (st.1 - 1.5).ceil() as usize..=(st.1 + 1.5).floor() as usize {
                     for xx in (st.0 - 1.5).ceil() as usize..=(st.0 + 1.5).floor() as usize {
@@ -1926,7 +1927,7 @@ mod tests {
             }
             let median = crate::star_measure::tests::median(ratios.iter().copied());
             assert!(
-                (0.6..1.2).contains(&median),
+                (0.45..0.8).contains(&median),
                 "{pattern:?}: the seed peak over a green site's value: median {median} over {ratios:?}"
             );
         }
