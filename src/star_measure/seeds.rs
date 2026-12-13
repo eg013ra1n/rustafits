@@ -1067,8 +1067,8 @@ fn background<'m>(
 /// envelope, [`WidthEnvelope`], A2b) then drop the structure seeds and flag the extended ones ([`DetectionReport`]);
 /// truncated to `max_stars`. A `NoiseModel` with `source ==
 /// NoiseSource::None` returns no seeds and one `warn!` (Review Focus 4). Public; a Bayer mosaic's four-site super-pixel
-/// plane is detected by `detect_osc`, which runs the native event mask first. Standalone it has no saturation plane, so no seed is exempt from the knot tests as
-/// near the clip; [`super::measure_plane`] hands its own.
+/// plane is detected by `detect_osc`, which runs the native event mask first. Standalone it has no saturation plane,
+/// so no seed is exempt from the knot tests as near the clip; [`super::measure_plane`] hands its own.
 ///
 /// `pixel_noise` is the caller's statement of the noise's spatial correlation (ruling C-10): [`PixelNoise::White`]
 /// (sensor pixels: raw or calibrated mono, an undebayered CFA plane, Plan C's super-pixel plane) makes the
@@ -3893,6 +3893,25 @@ mod tests {
         let out = detect_plane(&working(&data), w, h, None, PixelNoise::Mixed);
         assert_eq!(out.1.from_stars, 0, "{:?}", out.1);
         assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX);
+    }
+
+    /// Rule R through detection: three stars of FWHM 20 px, fewer than `POOL_N_MIN` readable, so rule W leaves the
+    /// field at its 3 px: pass 2 splits each star into fragments and the knot tests call them structure. Only the
+    /// own-scale rescue (`rescue::rescue`, in `detect_on`) brings back one seed per star.
+    #[test]
+    fn rule_r_gives_a_wide_star_on_the_small_pool_field_one_seed() {
+        let (w, h) = (256usize, 192usize);
+        let at = [(60.3, 60.6, 0.01), (130.3, 110.6, 0.01), (200.3, 70.6, 0.01)];
+        let mut data = gaussian_field(w, h, &at, 20.0 / GAUSSIAN_FWHM_PER_SIGMA, 0.08);
+        add_noise(&mut data, 0.002, 11);
+        let out = detect_plane(&working(&data), w, h, None, PixelNoise::White);
+        assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX, "the small pool leaves the field at 3 px: {:?}", out.1);
+        assert!(out.2.structure_dropped > 0, "pass 2 split the stars into fragments: {:?}", out.2.structure_dropped);
+        assert_eq!(out.0.len(), at.len(), "one seed per star: {:?}", out.0);
+        assert_eq!(stars_found(&out.0, &at), at.len(), "{:?}", out.0);
+        for s in &out.0 {
+            assert!(at.iter().any(|&(x, y, _)| (s.x - x).hypot(s.y - y) < 1.0), "a seed off its star's centre: {s:?}");
+        }
     }
 
     /// Eight bright stars (FWHM 4.2 px) and one faint star (peak 12 sigma) at (200.3, 150.6) on a 320 x 240 plane

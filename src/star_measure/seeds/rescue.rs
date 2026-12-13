@@ -14,8 +14,9 @@
 //!    is the ladder's first maximum, refined by a parabola in log width. A response that falls at the first step has
 //!    no scale wider than the field (the record's verdict stands); one that is not falling at the ladder's top
 //!    ([`F_TOP_PX`]) is wider than any star the fit's window holds, or sits on such a source (the record's verdict
-//!    stands; the top is read first). From a kernel σ of 2 px up the sums run on 2^L × 2^L block sums (L the largest
-//!    with at least [`BLOCKS_PER_SIGMA`] blocks per σ, at most [`MAX_LEVEL`]), the kernel read at each block's centre.
+//!    stands; the top is read first). From a kernel σ of 4 px up (level 1 needs [`BLOCKS_PER_SIGMA`] = 2 blocks per σ of
+//!    2 px blocks) the sums run on 2^L × 2^L block sums (L the largest with at least [`BLOCKS_PER_SIGMA`] blocks per σ,
+//!    at most [`MAX_LEVEL`]), the kernel read at each block's centre.
 //! 2. **Its own centre.** The iterated Gaussian-windowed centroid at that scale (σ = scale / 2.355; the windowed
 //!    position of Bertin & Arnouts 1996, here our own code), on block sums with at least
 //!    [`CENTROID_BLOCKS_PER_SIGMA`] blocks per σ. A centroid that walks beyond half the scale from the seed is another
@@ -541,11 +542,21 @@ mod tests {
 
     #[test]
     fn a_response_still_rising_at_the_ladder_top_keeps_the_record_verdict() {
-        // a source far wider than any star the fit holds: the response has not fallen at F_TOP_PX
+        // a compact 4 px star on a source far wider than any star the fit holds: the response has a maximum low on the
+        // ladder (near the star's own width) and rises again toward the top, where the wide source takes over. Without
+        // the top-first check the loop would stop at the low maximum and call the seed a 4 px star; with it the
+        // record's verdict stands.
         let n = 401;
-        let d = star(n, 200.0, 200.0, 140.0, 1.0);
+        let wide = star(n, 200.0, 200.0, 140.0, 1.0);
+        let compact = star(n, 200.0, 200.0, 4.0, 25.0);
+        let d: Vec<f32> = wide.iter().zip(&compact).map(|(a, b)| a + b).collect();
         let c = ctx(&d, n);
         let pyramid = Pyramid::new(&c);
+        // the scenario checks itself: a maximum at rung 4 (6 px), a fall to rung 8, then a rise to the top
+        let at = |k: i32| response(&c, Some(&pyramid), 200.0, 200.0, 1.5 * SQRT_2.powi(k));
+        let top = ((F_TOP_PX / 1.5).log2() * 2.0 + 1e-9).floor() as i32;
+        assert!(at(4) > at(3) && at(4) > at(5), "no maximum at rung 4: {} {} {}", at(3), at(4), at(5));
+        assert!(at(top) > at(top - 1), "the response is not rising at the top: {} {}", at(top - 1), at(top));
         assert_eq!(own_scale(&c, Some(&pyramid), 200.0, 200.0), None);
         let mut seeds = vec![seed(200.0, 200.0)];
         let mut verdicts = vec![KnotVerdict::Structure];
@@ -582,7 +593,13 @@ mod tests {
         let before = seeds.clone();
         let verdicts_before = verdicts.clone();
         let counts = rescue(&c, &mut seeds, &mut verdicts);
-        assert_eq!(counts.rescued, 1);
+        // three structure seeds: one rescued, one dropped as its fragment, none withdrawn, and the kept fragment dropped
+        // (the record's test pinned (rescued, fragments, kept_dropped, withdrawn) = (1, 1, 1, 0) as well)
+        assert_eq!(
+            counts,
+            Counts { structure: 3, rescued: 1, withdrawn: 0, fragments: 1, kept_dropped: 1 },
+            "{counts:?}"
+        );
         assert_eq!(seeds.len(), before.len());
         for (k, (a, b)) in seeds.iter().zip(&before).enumerate() {
             assert_eq!(a.1, b.1, "filter SNR of seed {k}");

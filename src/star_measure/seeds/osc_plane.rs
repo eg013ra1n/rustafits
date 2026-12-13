@@ -552,4 +552,21 @@ mod tests {
         let want = super_sum(&c, w, h).0;
         assert!(s.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-2), "patched sum");
     }
+
+    /// Rule R through the mosaic detection: three stars of FWHM 40 px native, 20 px on the super-pixel sum the detector
+    /// reads, and a pool under `POOL_N_MIN`, so rule W leaves the field at 3 px and pass 2 splits each star into
+    /// fragments; only the own-scale rescue brings back one seed per star.
+    #[test]
+    fn rule_r_gives_a_wide_mosaic_star_one_seed() {
+        let (w, h) = (512, 384);
+        let at = [(120.0, 120.0, 40.0, 10.0), (260.0, 220.0, 40.0, 10.0), (400.0, 140.0, 40.0, 10.0)];
+        let m = scene(w, h, &at, 5);
+        let (seeds, width, report) = detect_osc(&m, w, h, 6.0, 24576, None);
+        assert_eq!(width.fwhm_px, 3.0, "the small pool leaves the field at 3 px (super-pixel units): {width:?}");
+        assert!(report.structure_dropped > 0, "pass 2 split the stars into fragments: {}", report.structure_dropped);
+        assert_eq!(seeds.len(), at.len(), "one seed per star: {seeds:?}");
+        for &(x, y, ..) in &at {
+            assert!(seeds.iter().any(|s| (s.x - x).hypot(s.y - y) < 2.0), "no seed on the star at ({x}, {y}): {seeds:?}");
+        }
+    }
 }

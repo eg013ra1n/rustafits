@@ -551,8 +551,10 @@ pub struct PlaneMeasurement {
     /// the knots, fitted and kept out of the statistic. Over all the plane's seeds, not just the fitted ones.
     pub extended_seeds: usize,
     /// The `extended` flag of each of the plane's seeds, in seed order (the matched filter's, or
-    /// [`MeasureOptions::given_extended`]); empty when no seed is flagged or the flags were not given. Read by the lab's
-    /// seed dump, which holds the detector's flags to the record's.
+    /// [`MeasureOptions::given_extended`]). On the detection path the vector is as long as the seeds (all false when no
+    /// seed is flagged); on a mosaic it follows the given native seeds, not `detected`; empty for given seeds without
+    /// flags (or with a mismatched list, which is warned). Read by the lab's seed dump, which holds the detector's flags
+    /// to the record's.
     pub seed_extended: Vec<bool>,
     /// The seeds the module's own matched filter found ([`SeedSpec::MatchedFilter`]); empty for given seeds, which
     /// the caller already holds (Task 7: the stacking adapter returns them to the lab's probe).

@@ -1,8 +1,9 @@
 //! The detector's seed lists as files: one `seed_x<TAB>seed_y<TAB>extended` table per mono or Bayer frame, in the
 //! detection list's order (flux rank, brightest first), at the precision the lab's per-star dumps use (two decimals);
 //! `extended` is the detection report's knot flag of the seed, 1 or 0. The port's identity proof reads them against the
-//! pinned probe's dumps (`port/tools/cmp_port.py` for the positions, plan one-yardstick Tasks 2-4; the flag against
-//! the dump's `flags & 4`, Task 4).
+//! pinned probe's dumps (`port/tools/cmp_port.py` for the positions, plan one-yardstick Tasks 2-4; the flag by its
+//! count: per frame, the number of extended seeds against the probe's `v1_ext_seeds`, Task 4; the dump's `flags & 4` is
+//! `F_BETA_HI`, not this flag).
 //!
 //!     cargo run -p rustafits --example seed_dump --release -- LIST OUTDIR [--cfa-only]
 //!

@@ -40,9 +40,9 @@ pub const SUPERPIXEL_CENTRE_OFFSET: f64 = 0.5;
 /// Measure a Bayer mosaic on its green sites (PC-4); `base` carries the domain, PSF model, threshold
 /// ([`SeedSpec::MatchedFilter`], else the default), detection cap, fit parameters and mode. `aperture_correction` of the
 /// result is `None` (`c` = 1: no fit's flux is corrected); the green-site `c` is reported, not applied, in
-/// `reported_aperture_correction` / `_stars` / `_se`. Every seed the matched filter found on the four-site sum is handed to the fit in native pixels with
-/// its `extended` flag (R-PC-8); `PlaneMeasurement::detected` stays empty (given seeds), `seeds` / `extended_seeds`
-/// count them.
+/// `reported_aperture_correction` / `_stars` / `_se`. Every seed the matched filter found on the four-site sum is
+/// handed to the fit in native pixels with its `extended` flag (R-PC-8); `PlaneMeasurement::detected` stays empty
+/// (given seeds), `seeds` / `extended_seeds` count them.
 ///
 /// # Panics
 /// When `mosaic.len() != w * h` (the reader guarantees it).
