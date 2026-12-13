@@ -3089,6 +3089,7 @@ mod tests {
                 flags: Default::default(),
                 fwhm_eff: 0.0,
                 pre_snr: 0.0,
+                sigma_d: None,
                 weight: 1.0,
             };
             f.fwtm_x = 2.0 * ax * (10f64.powf(1.0 / beta) - 1.0).sqrt();
@@ -3138,6 +3139,7 @@ mod tests {
             flags: Default::default(),
             fwhm_eff: 0.0,
             pre_snr: 0.0,
+            sigma_d: None,
             weight: 1.0,
         }
     }

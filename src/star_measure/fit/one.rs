@@ -44,7 +44,7 @@
 //!   the Astronomical Society of the Pacific*, 102, 932. doi:10.1086/132719 (the window's half-flux radius).
 
 use super::eff::eff_fwhm_at;
-use super::lm::{lm, lm_with, BoundExit, Conv, Kind};
+use super::lm::{cholesky_solve, lm, lm_with, BoundExit, Conv, Kind};
 use super::samples::Samples;
 use super::window::{
     brighter_nb, median, nb_masked, window_of, RingScratch, SeedGrid, WindowStatus, HALF_MAX,
@@ -180,6 +180,7 @@ impl StarOutcome {
             flags: StarFlags::default(),
             fwhm_eff: 0.0,
             pre_snr: 0.0,
+            sigma_d: None,
             weight: 1.0,
         };
         StarOutcome {
@@ -200,6 +201,12 @@ impl StarOutcome {
             ap_pixels: 0,
             ring_pixels: 0,
         }
+    }
+
+    /// The detection flagged the seed extended: the flag is the detection's report and nothing else (spec §4.5, R6 is
+    /// reverted): the fit's vote is the ordinary rule's, whatever the flag says.
+    pub(crate) fn mark_extended(&mut self) {
+        self.fit.flags |= StarFlags::EXTENDED;
     }
 
     fn refuse(mut self, r: RefusalReason) -> StarOutcome {
@@ -334,6 +341,9 @@ pub(crate) fn fit_one(
     let mut n_ring;
     let mut conv;
     let mut exit: Option<BoundExit>;
+    // `A = JᵀWJ` of the last solve of the final pass (the polish when there is one): the voter's covariance (spec §4.5)
+    let mut normal = [[0.0f64; 8]; 8];
+    let mut np_fit = 0usize;
     loop {
         let hw = half as f64;
         let r_in2 = (hw + 0.5).powi(2);
@@ -460,6 +470,7 @@ pub(crate) fn fit_one(
         evals += o.evals;
         conv = o.converged;
         exit = o.exit;
+        (normal, np_fit) = (o.normal, o.np);
         if exit.is_none() {
             // stage A clipped nothing of the next round's set: a round whose clip set is still empty needs no refit,
             // the polish below refits with its weights
@@ -479,6 +490,7 @@ pub(crate) fn fit_one(
                 iters += o.iters;
                 evals += o.evals;
                 conv = o.converged;
+                (normal, np_fit) = (o.normal, o.np);
                 if o.exit.is_some() {
                     exit = o.exit;
                     break;
@@ -501,6 +513,7 @@ pub(crate) fn fit_one(
             evals += o.evals;
             conv = o.converged;
             exit = o.exit;
+            (normal, np_fit) = (o.normal, o.np);
         }
         let _ = exact;
         // the window follows the star: a width that needs more than the window holds is refit once in a window grown
@@ -646,6 +659,7 @@ pub(crate) fn fit_one(
         }
     }
     out.n_clipped = clip.iter().filter(|&&c| c).count();
+    out.fit.residual = residual_of(&s.d, &model, &clip, par[1]);
     let dof = nfree.saturating_sub(8).max(1);
     out.chi2 = chi / dof as f64;
     let (mut glim_bad, mut glim_weak) = (false, false);
@@ -721,10 +735,79 @@ pub(crate) fn fit_one(
     if out.no_vote.is_none() && snr.is_finite() {
         out.fit.flags |= StarFlags::VOTER;
         out.fit.fwhm_eff = eff_fwhm_at(par[4], par[5], par[6], beta_of(kind, &par));
+        out.fit.sigma_d = sigma_of_matrix(&normal, np_fit, par[4], par[5]);
     } else if out.no_vote.is_none() {
         out.no_vote = Some(NoVote::Faint);
     }
     out
+}
+
+/// The fit's residual (spec §5.3): `sqrt(Σ (d - m)² / n) / A` over the `n` pixels the final fit weighs (a clipped
+/// pixel weighs 0), unweighted, with `d` the data, `m` the model at the solution and `A` the fitted amplitude: today's
+/// `sqrt(cost / n) / amplitude`. NaN when no pixel is left.
+fn residual_of(d: &[f64], model: &[f64], clip: &[bool], amp: f64) -> f64 {
+    let (mut sum, mut n) = (0.0, 0usize);
+    for j in 0..d.len() {
+        if !clip[j] {
+            sum += (d[j] - model[j]).powi(2);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return f64::NAN;
+    }
+    (sum / n as f64).sqrt() / amp
+}
+
+/// σ_d (one component of the ellipticity χ = d·e^{2iθ}) from the normal matrix `a = JᵀWJ` of the final fit (`np`
+/// parameters; the widths at indices 4 and 5, the angle at 6) at the widths `fx`, `fy`: `√(v / 2)` with `v` from
+/// [`chi_variance`]. `None` when `v` is not finite or not positive (spec §4.5).
+pub(crate) fn sigma_of_matrix(a: &[[f64; 8]; 8], np: usize, fx: f64, fy: f64) -> Option<f64> {
+    let v = chi_variance(a, np, fx, fy);
+    if v.is_finite() && v > 0.0 {
+        Some((0.5 * v).sqrt())
+    } else {
+        None
+    }
+}
+
+/// The total variance of χ = d·e^{2iθ}, both components: `Var(d) + 4 d² Var(θ)`, from the covariance `a⁻¹` (NaN when
+/// `a` is not positive definite or a diagonal entry is not finite and positive). The inverse is taken on the
+/// unit-diagonal scaling of `a` (`s_q = √a_qq`, `U_ij = a_ij / (s_i s_j)`), so the very different scales of the
+/// amplitude, the background and the angle do not matter; the columns of `U⁻¹` for f_x, f_y and θ come from a
+/// Cholesky solve over all `np` parameters, and `C_ik = (U⁻¹)_ik / (s_i s_k)`. `Var(d)` is the delta method on the
+/// (f_x, f_y) block of `C` with `d = 1 - f_min / f_maj`.
+pub(crate) fn chi_variance(a: &[[f64; 8]; 8], np: usize, fx: f64, fy: f64) -> f64 {
+    let mut s = [1.0f64; 8];
+    for q in 0..np {
+        if !(a[q][q] > 0.0) || !a[q][q].is_finite() {
+            return f64::NAN;
+        }
+        s[q] = a[q][q].sqrt();
+    }
+    let mut u = [[0.0f64; 8]; 8];
+    for i in 0..np {
+        for j in 0..np {
+            u[i][j] = a[i][j] / (s[i] * s[j]);
+        }
+    }
+    let mut c = [[0.0f64; 3]; 3];
+    for k in 0..3 {
+        let mut e = [0.0f64; 8];
+        e[4 + k] = 1.0;
+        let x = match cholesky_solve(&u, &e, np) {
+            Some(x) => x,
+            None => return f64::NAN,
+        };
+        for i in 0..3 {
+            c[i][k] = x[4 + i] / (s[4 + i] * s[4 + k]);
+        }
+    }
+    let (fmaj, fmin) = if fx >= fy { (fx, fy) } else { (fy, fx) };
+    let d = 1.0 - fmin / fmaj;
+    let g = if fx >= fy { [fy / (fx * fx), -1.0 / fx] } else { [-1.0 / fy, fx / (fy * fy)] };
+    let var_d = g[0] * g[0] * c[0][0] + 2.0 * g[0] * g[1] * c[0][1] + g[1] * g[1] * c[1][1];
+    var_d + 4.0 * d * d * c[2][2]
 }
 
 /// The solution into the outcome's fit: position (the seed pixel's plus the offsets), widths sorted major first with the
@@ -1122,4 +1205,109 @@ mod tests {
         v.push((R::NoConverge, scene(d, 200, vec![seed(100.2, 100.6, 2.0)])));
         v
     }
+
+    #[test]
+    fn an_extended_seed_votes_by_the_ordinary_rule() {
+        let plain = one(96, 48.3, 47.6, 135.0, moffat(4.5, 3.0), 3);
+        assert_eq!(plain.reason, None, "{plain:?}");
+        assert!(plain.fit.flags.voter() && plain.no_vote.is_none());
+        let mut o = plain.clone();
+        o.mark_extended();
+        assert!(o.fit.flags.extended(), "the report is kept");
+        assert!(o.fit.flags.voter(), "an extended seed's vote is not withdrawn: {:?}", o.fit.flags);
+        assert_eq!(o.no_vote, None);
+        // nothing else moved
+        let names: Vec<_> = o.fit.flags.names().into_iter().filter(|n| *n != "extended").collect();
+        assert_eq!(names, plain.fit.flags.names());
+        assert_eq!((o.fit.snr, o.fit.fwhm_eff, o.fit.sigma_d), (plain.fit.snr, plain.fit.fwhm_eff, plain.fit.sigma_d));
+    }
+
+    #[test]
+    fn residual_is_the_unweighted_rms_over_the_amplitude() {
+        // a 5 x 5 stamp: the model is flat 10; the data differs by +1 on 8 pixels and -1 on 8, 8 are exact, and one
+        // pixel (a cosmic ray, clipped) is off by 1000
+        let model = vec![10.0; 25];
+        let mut d = model.clone();
+        let mut clip = vec![false; 25];
+        for (j, v) in d.iter_mut().enumerate() {
+            if j < 8 {
+                *v += 1.0;
+            } else if j < 16 {
+                *v -= 1.0;
+            }
+        }
+        d[24] += 1000.0;
+        clip[24] = true;
+        // 16 of the 24 unclipped pixels differ by 1: sqrt(16 / 24) / 5
+        let want = (16.0f64 / 24.0).sqrt() / 5.0;
+        let got = residual_of(&d, &model, &clip, 5.0);
+        assert!((got - want).abs() < 1e-15, "{got} vs {want}");
+        // with the clipped pixel counted it would read far larger
+        assert!(residual_of(&d, &model, &vec![false; 25], 5.0) > 10.0 * want);
+        // the fit's own residual is that quantity: about the noise over the amplitude for a clean star
+        let o = one(96, 48.3, 47.6, 135.0, moffat(4.5, 3.0), 3);
+        assert_eq!(o.reason, None);
+        let r = o.fit.residual;
+        assert!(r.is_finite() && r > 0.5 * SIGMA / 135.0 && r < 2.0 * SIGMA / 135.0, "residual {r}");
+        // a fit that never reached the model leaves it unmeasured, NaN, never 0
+        let miss = one(96, 48.3, 47.6, 0.0, moffat(4.5, 3.0), 3);
+        assert!(miss.reason.is_some() && miss.fit.residual.is_nan(), "{:?}", miss.reason);
+    }
+
+    fn diag(vals: [f64; 7]) -> [[f64; 8]; 8] {
+        let mut a = [[0.0; 8]; 8];
+        for (q, v) in vals.iter().enumerate() {
+            a[q][q] = *v;
+        }
+        a
+    }
+
+    #[test]
+    fn sigma_d_is_none_when_the_matrix_is_singular() {
+        // the control: the same shape, healthy, gives one
+        assert!(sigma_of_matrix(&diag([1.0, 1.0, 1.0, 1.0, 1e4, 1e4, 1e2]), 7, 3.0, 2.0).is_some());
+        let a = diag([1.0, 1.0, 1.0, 1.0, 1e4, 1e4, 0.0]);
+        assert_eq!(sigma_of_matrix(&a, 7, 3.0, 2.0), None);
+        let b = diag([1.0, 1.0, 1.0, 1.0, 1e4, f64::NAN, 1.0]);
+        assert_eq!(sigma_of_matrix(&b, 7, 3.0, 2.0), None);
+        // not positive definite though every diagonal is positive: a pivot fails
+        let mut c = diag([1.0, 1.0, 1.0, 1.0, 1e4, 1e4, 1e2]);
+        c[4][5] = 2e4;
+        c[5][4] = 2e4;
+        assert_eq!(sigma_of_matrix(&c, 7, 3.0, 2.0), None);
+        assert!(chi_variance(&c, 7, 3.0, 2.0).is_nan());
+        // a round star at an exact zero variance gives no positive v
+        let z = diag([1.0, 1.0, 1.0, 1.0, f64::INFINITY, f64::INFINITY, 1e2]);
+        assert_eq!(sigma_of_matrix(&z, 7, 3.0, 3.0), None);
+    }
+
+    #[test]
+    fn the_variance_of_chi_follows_the_delta_method() {
+        // var(fx) = 1e-4, var(fy) = 4e-4, var(theta) = 1e-2 (the information is the inverse)
+        let a = diag([1.0, 1.0, 1.0, 1.0, 1e4, 2.5e3, 1e2]);
+        let (fx, fy) = (3.0, 2.0);
+        let d = 1.0 - fy / fx;
+        let g = [fy / (fx * fx), -1.0 / fx];
+        let want = g[0] * g[0] * 1e-4 + g[1] * g[1] * 4e-4 + 4.0 * d * d * 1e-2;
+        let got = chi_variance(&a, 7, fx, fy);
+        assert!((got - want).abs() < 1e-15 * want.max(1.0), "{got} {want}");
+        // the axes swapped: the same variance
+        let b = diag([1.0, 1.0, 1.0, 1.0, 2.5e3, 1e4, 1e2]);
+        assert!((chi_variance(&b, 7, fy, fx) - want).abs() < 1e-15 * want.max(1.0));
+        let s = sigma_of_matrix(&a, 7, fx, fy).unwrap();
+        assert!((s - (0.5 * want).sqrt()).abs() < 1e-15);
+    }
+
+    #[test]
+    fn a_voter_carries_its_own_sigma_d() {
+        let o = one(96, 48.3, 47.6, 135.0, moffat(4.5, 3.0), 3);
+        assert!(o.fit.flags.voter());
+        let s = o.fit.sigma_d.expect("a voter's covariance is usable");
+        // a round star of SNR about 50 reads an ellipticity noise of the order 1 / SNR
+        assert!(s > 0.2 / o.fit.snr && s < 5.0 / o.fit.snr, "sigma_d {s} at snr {}", o.fit.snr);
+        // a refused fit and a non-voter carry none
+        let miss = one(96, 48.3, 47.6, 0.0, moffat(4.5, 3.0), 3);
+        assert_eq!(miss.fit.sigma_d, None);
+    }
+
 }

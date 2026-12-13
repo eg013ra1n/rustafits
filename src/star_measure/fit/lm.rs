@@ -304,7 +304,7 @@ fn normal_eq(
 }
 
 /// Solve `a x = rhs` for the leading `np × np` block by Cholesky; `None` when it is not positive definite.
-fn cholesky_solve(a: &[[f64; 8]; 8], rhs: &[f64; 8], np: usize) -> Option<[f64; 8]> {
+pub(super) fn cholesky_solve(a: &[[f64; 8]; 8], rhs: &[f64; 8], np: usize) -> Option<[f64; 8]> {
     let mut l = [[0.0f64; 8]; 8];
     for i in 0..np {
         for j in 0..=i {

@@ -410,6 +410,12 @@ pub struct StarFit {
     /// ran. Not persisted.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub pre_snr: f64,
+    /// σ_d, the noise of one component of the star's ellipticity χ = d·e^{2iθ}, from the fit's own covariance at its
+    /// solution (spec §4.5; `fit::one::sigma_of_matrix`). Set for a voter; `None` where the matrix cannot give one
+    /// (a diagonal not finite or not positive, a failed Cholesky pivot, a variance not finite or not positive) and
+    /// for every fit that does not vote or was not fitted by the fit of record. Not persisted.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub sigma_d: Option<f64>,
     /// The star's weight in the frame figure under the star limit (spec §4.6): 1 until the driver sets it (Task 7b).
     /// Not persisted.
     #[cfg_attr(feature = "serde", serde(skip, default = "unit_weight"))]
@@ -1864,6 +1870,7 @@ fn accept(
         flags: StarFlags::default(),
         fwhm_eff: 0.0,
         pre_snr: 0.0,
+        sigma_d: None,
         weight: 1.0,
     })
 }
@@ -5001,6 +5008,7 @@ mod tests {
                 flags,
                 fwhm_eff: 0.0,
                 pre_snr: 0.0,
+                sigma_d: None,
                 weight: 1.0,
             };
             // One refused centre at (100, 100); radius 24 px (6 x a field FWHM of 4).

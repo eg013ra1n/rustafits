@@ -327,6 +327,7 @@ mod tests {
             flags,
             fwhm_eff: 0.0,
             pre_snr: 0.0,
+            sigma_d: None,
             weight: 1.0,
         }
     }
