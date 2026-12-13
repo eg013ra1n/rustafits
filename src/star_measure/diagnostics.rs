@@ -61,11 +61,39 @@ pub enum RefusalReason {
     /// Plan D D3, PD-10); LN's refits never do, and a mono frame's registration reads Measure's kept fits (an OSC frame
     /// re-detects). Declared last so every earlier reason keeps its `Ord` position.
     Blend,
+    /// The solve ended without settling: it ran out of iterations, or a parameter is not finite (the fit of record,
+    /// `fit::one`). The one-yardstick port's reasons from here on, declared last so every earlier reason keeps its
+    /// `Ord` position.
+    NoConverge,
+    /// The fitted amplitude is not positive, or the seed's 3 × 3 block does not rise above the window's sky.
+    Amp,
+    /// The minor axis is under 0.3 of the major: a line, not a star (tested early, before a window is grown for it).
+    Line,
+    /// The window cannot hold the fitted star and cannot grow: its half-size is under twice the fitted FWHM, at the
+    /// half cap or the frame's edge.
+    Runaway,
+    /// The reduced χ² against the fit's noise and its 3 % model-error floor is above 3.
+    Quality,
+    /// More than max(2, n/20) of the pixels inside the fitted core are clipped.
+    Clipped,
+    /// The sky of the window's outer ring is not flat: its scatter is above 1.3 × the expected σ, or its slope times
+    /// the window's length is above 1.5 σ.
+    SkyNotFlat,
+    /// The star needs a window grown a second time and its aperture SNR is under 5: a faint wide patch, not a star.
+    WideFaint,
+    /// The window (or the grown window it needs) crosses the frame's edge.
+    Border,
+    /// The seed's growth curve holds no flux above its sky.
+    NoFlux,
+    /// A fit at a bound of β is refused for it. Named for the probe's column; no refusal of the fit of record makes it.
+    BetaBound,
+    /// A seed the screen skipped, or one the star limit did not visit (spec §4.6); set by the driver, never by the fit.
+    Unfitted,
 }
 
 impl RefusalReason {
     /// Every reason, in declaration (and `Ord`) order.
-    pub const ALL: [RefusalReason; 15] = [
+    pub const ALL: [RefusalReason; 27] = [
         RefusalReason::OutsideImage,
         RefusalReason::TooFewPixels,
         RefusalReason::Donut,
@@ -81,6 +109,18 @@ impl RefusalReason {
         RefusalReason::MostlySaturated,
         RefusalReason::Trailed,
         RefusalReason::Blend,
+        RefusalReason::NoConverge,
+        RefusalReason::Amp,
+        RefusalReason::Line,
+        RefusalReason::Runaway,
+        RefusalReason::Quality,
+        RefusalReason::Clipped,
+        RefusalReason::SkyNotFlat,
+        RefusalReason::WideFaint,
+        RefusalReason::Border,
+        RefusalReason::NoFlux,
+        RefusalReason::BetaBound,
+        RefusalReason::Unfitted,
     ];
 
     /// The serialized (camelCase) name: the key of `ChannelMeasurement::refused_by_reason` and the `reason` of a
@@ -102,6 +142,18 @@ impl RefusalReason {
             RefusalReason::MostlySaturated => "mostlySaturated",
             RefusalReason::Trailed => "trailed",
             RefusalReason::Blend => "blend",
+            RefusalReason::NoConverge => "noConverge",
+            RefusalReason::Amp => "amp",
+            RefusalReason::Line => "line",
+            RefusalReason::Runaway => "runaway",
+            RefusalReason::Quality => "quality",
+            RefusalReason::Clipped => "clipped",
+            RefusalReason::SkyNotFlat => "skyNotFlat",
+            RefusalReason::WideFaint => "wideFaint",
+            RefusalReason::Border => "border",
+            RefusalReason::NoFlux => "noFlux",
+            RefusalReason::BetaBound => "betaBound",
+            RefusalReason::Unfitted => "unfitted",
         }
     }
 }

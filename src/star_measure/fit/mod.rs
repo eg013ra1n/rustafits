@@ -85,6 +85,8 @@ mod lm;
 #[cfg_attr(not(test), allow(dead_code))]
 mod samples;
 #[cfg_attr(not(test), allow(dead_code))]
+mod one;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) mod window;
 
 /// `2√(2 ln 2)`: a Gaussian's FWHM per σ (the start width [`FitDiagnostics::width_start`] reports).
@@ -218,6 +220,16 @@ impl StarFlags {
     /// [`StarFlags::in_statistic`], [`StarFlags::in_common_set`] and every sum leave it out. Set only by the stacking Measure
     /// (`finish_working`), never by the Analysis budget path, never by LN's refits.
     pub const BLEND_NEIGHBOUR: StarFlags = StarFlags(16);
+    /// The fit of record accepted the star and it votes for the frame figure (spec §4.5): its aperture SNR is at least
+    /// ν₀ and it carries none of saturated, faint, β fixed, Gaussian-limit refused or weak, β at the upper bound.
+    /// Set by `fit::one`; the released path never sets it.
+    pub const VOTER: StarFlags = StarFlags(32);
+    /// The star is one of the star limit's block: the ⌈N/2⌉ brightest voters, at weight 1 (spec §4.6). Set by the
+    /// driver (Task 7), never by one star's fit.
+    pub const BLOCK: StarFlags = StarFlags(64);
+    /// The fit of record refit the star as a Gaussian, the Moffat's β → ∞ limit (spec §4.4): its β sat at the upper
+    /// bound and the Gaussian's refit passed its tests. Its [`StarFit::beta`] is NaN.
+    pub const GAUSSIAN: StarFlags = StarFlags(128);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -259,6 +271,21 @@ impl StarFlags {
         self.contains(StarFlags::BLEND_NEIGHBOUR)
     }
 
+    /// [`StarFlags::VOTER`] is set: the fit of record counts the star in the frame figure.
+    pub const fn voter(self) -> bool {
+        self.contains(StarFlags::VOTER)
+    }
+
+    /// [`StarFlags::BLOCK`] is set: the star belongs to the star limit's block.
+    pub const fn block(self) -> bool {
+        self.contains(StarFlags::BLOCK)
+    }
+
+    /// [`StarFlags::GAUSSIAN`] is set: the fit is the Gaussian limit.
+    pub const fn gaussian(self) -> bool {
+        self.contains(StarFlags::GAUSSIAN)
+    }
+
     /// The star is one the frame statistic and `c`'s qualifiers read: neither saturated (F-3) nor extended (F-10, P3).
     pub const fn in_statistic(self) -> bool {
         !self.saturated() && !self.extended()
@@ -271,7 +298,7 @@ impl StarFlags {
     }
 
     /// The named flags set, in bit order, as the probe's star lines write them (`"saturated"`, `"betaAtCap"`,
-    /// `"extended"`, `"siblingPoint"`, `"blendNeighbour"`).
+    /// `"extended"`, `"siblingPoint"`, `"blendNeighbour"`, `"voter"`, `"block"`, `"gaussian"`).
     pub fn names(self) -> Vec<&'static str> {
         [
             (StarFlags::SATURATED, "saturated"),
@@ -279,6 +306,9 @@ impl StarFlags {
             (StarFlags::EXTENDED, "extended"),
             (StarFlags::SIBLING_POINT, "siblingPoint"),
             (StarFlags::BLEND_NEIGHBOUR, "blendNeighbour"),
+            (StarFlags::VOTER, "voter"),
+            (StarFlags::BLOCK, "block"),
+            (StarFlags::GAUSSIAN, "gaussian"),
         ]
         .into_iter()
         .filter(|(f, _)| self.contains(*f))
@@ -370,11 +400,30 @@ pub struct StarFit {
     /// Task 4 (whose byte is 0) reads none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub flags: StarFlags,
+    /// The effective FWHM of the fit's PSF: the model convolved with the 1 × 1 px box, the half maximum read along both
+    /// axes, their geometric mean (Anderson & King 2000; the fit of record, `fit::one`). 0 (not measured) unless the star
+    /// votes, and on every fit of the released path (0 keeps `StarFit`'s equality: a NaN is not equal to itself). Not
+    /// persisted.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub fwhm_eff: f64,
+    /// The aperture SNR the star's seed had before its fit (the screen's, spec §4.6); 0 (not measured) where no screen
+    /// ran. Not persisted.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub pre_snr: f64,
+    /// The star's weight in the frame figure under the star limit (spec §4.6): 1 until the driver sets it (Task 7b).
+    /// Not persisted.
+    #[cfg_attr(feature = "serde", serde(skip, default = "unit_weight"))]
+    pub weight: f64,
 }
 
 #[cfg(feature = "serde")]
 fn not_measured() -> f64 {
     f64::NAN
+}
+
+#[cfg(feature = "serde")]
+fn unit_weight() -> f64 {
+    1.0
 }
 
 impl StarFit {
@@ -1813,6 +1862,9 @@ fn accept(
         snr: f64::NAN,
         hfr: f64::NAN,
         flags: StarFlags::default(),
+        fwhm_eff: 0.0,
+        pre_snr: 0.0,
+        weight: 1.0,
     })
 }
 
@@ -4947,6 +4999,9 @@ mod tests {
                 snr: f64::NAN,
                 hfr: f64::NAN,
                 flags,
+                fwhm_eff: 0.0,
+                pre_snr: 0.0,
+                weight: 1.0,
             };
             // One refused centre at (100, 100); radius 24 px (6 x a field FWHM of 4).
             let refused = [(100.0, 100.0)];

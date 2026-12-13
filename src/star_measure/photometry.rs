@@ -3087,6 +3087,9 @@ mod tests {
                 snr: f64::NAN,
                 hfr: f64::NAN,
                 flags: Default::default(),
+                fwhm_eff: 0.0,
+                pre_snr: 0.0,
+                weight: 1.0,
             };
             f.fwtm_x = 2.0 * ax * (10f64.powf(1.0 / beta) - 1.0).sqrt();
             f.fwtm_y = 2.0 * ay * (10f64.powf(1.0 / beta) - 1.0).sqrt();
@@ -3133,6 +3136,9 @@ mod tests {
             snr: f64::NAN,
             hfr: f64::NAN,
             flags: Default::default(),
+            fwhm_eff: 0.0,
+            pre_snr: 0.0,
+            weight: 1.0,
         }
     }
 

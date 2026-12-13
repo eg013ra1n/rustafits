@@ -97,7 +97,7 @@ impl SeedGrid {
     }
 
     /// Calls `f` with the index of every seed in a cell within `reach` px of `(x, y)` (the cells' square, not the disc).
-    fn near(&self, x: f64, y: f64, reach: f64, mut f: impl FnMut(usize)) {
+    pub(super) fn near(&self, x: f64, y: f64, reach: f64, mut f: impl FnMut(usize)) {
         let c0 = (((x - reach) / SEED_CELL_PX).floor().max(0.0)) as usize;
         let c1 = ((((x + reach) / SEED_CELL_PX).floor().max(0.0)) as usize).min(self.cols - 1);
         let r0 = (((y - reach) / SEED_CELL_PX).floor().max(0.0)) as usize;
@@ -327,7 +327,7 @@ pub(crate) fn brighter_nb(
 /// Whether the pixel at offset `(qx, qy)` from the seed is a neighbour's: `|q - u| < rho |q|` for one of `nb`, that is
 /// `(1 - rho²) |q|² - 2 q·u + |u|² < 0` (`rho = 1`: the bisector, `q·u > |u|² / 2`).
 #[inline]
-fn nb_masked(nb: &[(f64, f64, f64)], qx: f64, qy: f64) -> bool {
+pub(super) fn nb_masked(nb: &[(f64, f64, f64)], qx: f64, qy: f64) -> bool {
     nb.iter().any(|&(ux, uy, rho2)| (1.0 - rho2) * (qx * qx + qy * qy) - 2.0 * (qx * ux + qy * uy) + (ux * ux + uy * uy) < 0.0)
 }
 

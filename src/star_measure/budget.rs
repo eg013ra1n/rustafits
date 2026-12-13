@@ -325,6 +325,9 @@ mod tests {
             snr,
             hfr: 1.0,
             flags,
+            fwhm_eff: 0.0,
+            pre_snr: 0.0,
+            weight: 1.0,
         }
     }
 
