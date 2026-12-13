@@ -100,7 +100,7 @@ pub fn bwmv_scale_about(values: &[f32], m: f32, mad: f32) -> f32 {
     (bwmv.sqrt() as f32) * BWMV_TO_SIGMA
 }
 
-fn stddev_about_mean(v: &[f32]) -> f64 {
+pub(crate) fn stddev_about_mean(v: &[f32]) -> f64 {
     let n = v.len();
     if n < 2 {
         return 0.0;

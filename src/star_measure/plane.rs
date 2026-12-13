@@ -512,7 +512,7 @@ fn given_stats(
 ) -> GivenStats {
     let mesh = install_in_span(pool, || domain::background_mesh(working, w, h, mask, true));
     let noise = domain::noise_model_timed(working, w, h, Some(&mesh), pool, None).0;
-    let sky = domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator);
+    let sky = install_in_span(pool, || domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator));
     let saturation = install_in_span(pool, || saturation_plane(working, mask, &noise, &sky, &opts.domain, opts.colour));
     let sat_level = opts.sat_level.unwrap_or(if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY });
     let gain = match opts.gain_e_per_working_adu.filter(|g| g.is_finite() && *g > 0.0) {
@@ -867,7 +867,7 @@ pub fn measure_plane(
         install_in_span(pool, || domain::background_mesh(&working, w, h, mask, true))
     });
     let noise = domain::noise_model_timed(&working, w, h, mesh.as_ref(), pool, None).0;
-    let sky = domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator);
+    let sky = install_in_span(pool, || domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator));
     let saturation = install_in_span(pool, || saturation_plane(&working, mask, &noise, &sky, &opts.domain, opts.colour));
     let (found, field_fwhm, extended, detection) = if mask_bad {
         (Vec::new(), f64::NAN, Vec::new(), None)

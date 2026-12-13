@@ -11,6 +11,7 @@
 
 mod mesh;
 mod mrs;
+mod sky;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -337,6 +338,10 @@ pub struct SkyLevel {
 /// the noise-scale factors on `[NOISE_CLIP_LO, NOISE_CLIP_HI]` (today's bytes, today's numbers); `RawAdu { clip }` →
 /// `[1, clip − 1]` with the noise-scale factors on `[2, clip − 2]`, the same one- and two-count margins in the
 /// plane's own ADU.
+///
+/// The `stats` chain's numbers by the record's way of reading them (`sky`): the sample and its filters gathered in
+/// parallel in order, every median by the exact histogram select, every sum the released serial sum, the independent
+/// ones side by side. It runs on the caller's rayon pool.
 pub fn sky_level(
     native: &[f32],
     w: usize,
@@ -344,41 +349,47 @@ pub fn sky_level(
     domain: &Domain,
     est: ScaleEstimator,
 ) -> SkyLevel {
-    let sample = stats::stratified_sample(native, w, h);
+    let sample = sky::stratified_sample(native, w, h);
     let (lo, hi, noise_lo, noise_hi) = match domain {
         Domain::Calibrated { .. } => (CLIP_LO, CLIP_HI, NOISE_CLIP_LO, NOISE_CLIP_HI),
         Domain::RawAdu { clip, .. } => (1.0, (clip - 1.0) as f32, 2.0, (clip - 2.0) as f32),
     };
-    let clipped = stats::clip_sample(&sample, lo, hi);
-    let (median, mad, median_mean_dev) = if clipped.is_empty() {
-        match domain {
-            Domain::Calibrated { .. } => warn!(
-                samples = sample.len(),
-                "no in-range samples after clipping; the plane may not be in [0, 1]"
-            ),
-            Domain::RawAdu { clip, .. } => warn!(
-                samples = sample.len(),
-                clip = *clip,
-                "no in-range samples after clipping; the plane may not be in [1, clip - 1] ADU"
-            ),
+    let clipped = sky::clip(&sample, lo, hi);
+    // the exact median of the clipped sample: the sky's median and `location_scale`'s location
+    let m = (!clipped.is_empty()).then(|| mrs::median_exact(&clipped));
+    let ((mad_avg, ls), noise) = rayon::join(
+        || {
+            rayon::join(
+                || m.map(|m| rayon::join(|| sky::mad_about(&clipped, m), || stats::avg_dev_about(&clipped, m))),
+                || m.and_then(|m| sky::location_scale(&clipped, m, est)),
+            )
+        },
+        || sky::noise_scale_factors_within(&sample, noise_lo, noise_hi),
+    );
+    let (median, mad, median_mean_dev) = match (m, mad_avg) {
+        (Some(m), Some((mad, avg))) => (m as f64, mad as f64, avg as f64),
+        _ => {
+            match domain {
+                Domain::Calibrated { .. } => warn!(
+                    samples = sample.len(),
+                    "no in-range samples after clipping; the plane may not be in [0, 1]"
+                ),
+                Domain::RawAdu { clip, .. } => warn!(
+                    samples = sample.len(),
+                    clip = *clip,
+                    "no in-range samples after clipping; the plane may not be in [1, clip - 1] ADU"
+                ),
+            }
+            (0.0, 0.0, 0.0)
         }
-        (0.0, 0.0, 0.0)
-    } else {
-        let m = mrs::median_exact(&clipped);
-        (
-            m as f64,
-            stats::mad_about(&clipped, m) as f64,
-            stats::avg_dev_about(&clipped, m) as f64,
-        )
     };
-    let ls = stats::location_scale(&clipped, est).unwrap_or(LocationScale {
+    let ls = ls.unwrap_or(LocationScale {
         location: median as f32,
         scale: 0.0,
     });
-    let (noise_scale_low, noise_scale_high) =
-        stats::noise_scale_factors_within(&sample, noise_lo, noise_hi)
-            .map(|(a, b)| (a as f64, b as f64))
-            .unwrap_or((0.0, 0.0));
+    let (noise_scale_low, noise_scale_high) = noise
+        .map(|(a, b)| (a as f64, b as f64))
+        .unwrap_or((0.0, 0.0));
     SkyLevel {
         median,
         mad,
@@ -968,6 +979,82 @@ mod tests {
                 sky.median.to_bits(),
                 (stats::median_of(&clipped) as f64).to_bits()
             );
+        }
+    }
+
+    /// The released `sky_level` body: the serial `stats` chain the fast one (`sky`) is held to, bit for bit.
+    fn sky_level_released(native: &[f32], w: usize, h: usize, domain: &Domain, est: ScaleEstimator) -> SkyLevel {
+        let sample = stats::stratified_sample(native, w, h);
+        let (lo, hi, noise_lo, noise_hi) = match domain {
+            Domain::Calibrated { .. } => (CLIP_LO, CLIP_HI, NOISE_CLIP_LO, NOISE_CLIP_HI),
+            Domain::RawAdu { clip, .. } => (1.0, (clip - 1.0) as f32, 2.0, (clip - 2.0) as f32),
+        };
+        let clipped = stats::clip_sample(&sample, lo, hi);
+        let (median, mad, median_mean_dev) = if clipped.is_empty() {
+            (0.0, 0.0, 0.0)
+        } else {
+            let m = stats::median_of(&clipped);
+            (m as f64, stats::mad_about(&clipped, m) as f64, stats::avg_dev_about(&clipped, m) as f64)
+        };
+        let ls = stats::location_scale(&clipped, est).unwrap_or(LocationScale { location: median as f32, scale: 0.0 });
+        let (noise_scale_low, noise_scale_high) = stats::noise_scale_factors_within(&sample, noise_lo, noise_hi)
+            .map(|(a, b)| (a as f64, b as f64))
+            .unwrap_or((0.0, 0.0));
+        SkyLevel {
+            median,
+            mad,
+            median_mean_dev,
+            location: ls.location as f64,
+            scale: ls.scale as f64,
+            noise_scale_low,
+            noise_scale_high,
+        }
+    }
+
+    fn sky_bits(s: &SkyLevel) -> [u64; 7] {
+        [s.median, s.mad, s.median_mean_dev, s.location, s.scale, s.noise_scale_low, s.noise_scale_high].map(f64::to_bits)
+    }
+
+    /// The sky statistic gathered and read in parallel is the released serial chain's, bit for bit: raw and calibrated
+    /// planes with NaN, zero and saturated pixels, a plane whose sample passes the histogram select's parallel size
+    /// (2^18), small and degenerate planes (constant, nothing in range, under 4 and under 8 samples), every estimator,
+    /// on 1 and 4 threads.
+    #[test]
+    fn the_sky_level_is_the_released_chains_bit_for_bit() {
+        let raw = Domain::RawAdu { clip: 65535.0, full_scale: 65535.0, gain_e_per_adu: None };
+        let cal = Domain::Calibrated { gain_e_per_unit: None };
+        let big = scene(2100, 2100, 41);
+        let big_cal: Vec<f32> = big.iter().map(|v| v / 65535.0).collect();
+        let small = scene(37, 23, 5);
+        let constant = vec![1234.0f32; 64 * 64];
+        let zeros = vec![0.0f32; 64 * 64];
+        let mut few = vec![0.0f32; 16 * 16];
+        for (k, i) in [0usize, 4, 8, 12, 64 + 1, 64 + 5].into_iter().enumerate() {
+            few[i] = 100.0 + 7.0 * k as f32;
+        }
+        let mut three = vec![f32::NAN; 16 * 16];
+        for (k, i) in [0usize, 4, 8].into_iter().enumerate() {
+            three[i] = 50.0 + k as f32;
+        }
+        let cases: [(&str, &[f32], usize, usize, &Domain); 7] = [
+            ("big raw", &big, 2100, 2100, &raw),
+            ("big calibrated", &big_cal, 2100, 2100, &cal),
+            ("small raw", &small, 37, 23, &raw),
+            ("constant", &constant, 64, 64, &raw),
+            ("zeros", &zeros, 64, 64, &raw),
+            ("six samples", &few, 16, 16, &raw),
+            ("three samples", &three, 16, 16, &raw),
+        ];
+        assert!(stats::stratified_sample(&big, 2100, 2100).len() >= 1 << 18, "premise: the parallel select runs");
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            for (what, plane, w, h, domain) in cases {
+                for est in [ScaleEstimator::Bwmv, ScaleEstimator::Mad, ScaleEstimator::AvgDev] {
+                    let fast = pool.install(|| sky_level(plane, w, h, domain, est));
+                    let released = sky_level_released(plane, w, h, domain, est);
+                    assert_eq!(sky_bits(&fast), sky_bits(&released), "{what} {est:?} on {threads} threads: {fast:?} vs {released:?}");
+                }
+            }
         }
     }
 }

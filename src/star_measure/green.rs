@@ -28,7 +28,7 @@ use tracing::error;
 use crate::star_measure::gain::{frame_gain};
 use crate::star_measure::figures;
 use crate::star_measure::plane::{self, Inputs, MeasureOptions, PlaneMeasurement};
-use crate::star_measure::{domain, seeds, NoiseSource, PixelNoise};
+use crate::star_measure::{domain, install_in_span, seeds, NoiseSource, PixelNoise};
 
 /// Native-pixel offset of a super-pixel seed. The module's pixel-centre convention puts a pixel's centre at its integer
 /// coordinate, so super-pixel `i` (native columns `2i`, `2i + 1`) is centred at native `2i + 0.5`: a seed at `s` on the
@@ -56,7 +56,7 @@ pub fn measure_green_sites(
 ) -> PlaneMeasurement {
     assert_eq!(mosaic.len(), w * h, "mosaic does not match its geometry");
     let (phase, pw, ph) = green_phase(mosaic, w, h, pattern);
-    let sky = domain::sky_level(&phase, pw, ph, &opts.domain, opts.scale_estimator);
+    let sky = install_in_span(pool, || domain::sky_level(&phase, pw, ph, &opts.domain, opts.scale_estimator));
     let phase_working = domain::to_working_units(&phase, &opts.domain);
     let (noise, _) = domain::noise_model(&phase_working, pw, ph, pool);
     if noise.source == NoiseSource::None {
