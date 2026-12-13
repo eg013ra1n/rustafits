@@ -4352,7 +4352,7 @@ mod snr_hfr_tests {
 mod b4_tests {
     use super::*;
     use crate::star_measure::tests::seeds_of;
-    use crate::star_measure::{StarFlags, ADU_SCALE};
+    use crate::star_measure::StarFlags;
     use crate::test_support::{add_noise, moffat_field, MoffatStar};
 
     const PITCH: f64 = 100.0;
