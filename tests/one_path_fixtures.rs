@@ -1,8 +1,12 @@
-//! The one star path against the record, on two small committed fixtures (plan one-yardstick Task 7c; spec section 8.2).
+//! The one star path against the record, on three small committed fixtures (plan one-yardstick Task 7c; spec section 8.2).
 //!
-//! `tests/fixtures/one_path/` holds a 512 x 512 mono and a 512 x 512 OSC crop of lab frames, and the outputs of the pinned
-//! lab probe (`oy_probe-3aaab3a`, run at the flags of record) on them at N 1 000 000 and N 20: `expected-N<n>.tsv` is the
-//! probe's summary table (both frames), `expected_dumps/<set>-N<n>/` its per-star dumps. The expected files are the
+//! `tests/fixtures/one_path/` holds a 512 x 512 mono, a 512 x 512 OSC crop and a 512 x 512 RAW crop of lab frames, and the
+//! outputs of the pinned lab probe (`oy_probe-3aaab3a`, run at the flags of record) on them at N 1 000 000 and N 20:
+//! `expected-N<n>.tsv` is the probe's summary table (all frames), `expected_dumps/<set>-N<n>/` its per-star dumps. The
+//! first two are BITPIX -32 files with an `EGAIN` (a calibrated frame, `v1_domain cal`, `gain_src header`); the third,
+//! `mono_raw_lab_512`, is the lab generator's integer-ADU frame (BITPIX 16, BZERO 32768, a bias pedestal near 3277 ADU)
+//! with NO `EGAIN`: a raw frame whose gain is the frame's own estimate (`v1_domain raw`, `gain_src cells`), the path of
+//! the V2 frames (Task 7z, Task 7c review finding 3). The expected files are the
 //! PROBE's, never the port's own output (ruling 7a-IDENTITY): the record is the truth.
 //!
 //! - `the_one_path_reproduces_the_record_on_the_fixtures`: `star_dump`'s own measurement and formatting of both fixtures
@@ -11,7 +15,8 @@
 //!   saturated status; on an accepted voter row `sig_cov`) and every summary column the port writes, as text. The probe's
 //!   libm gave these digits: aarch64-macos only, skipped elsewhere with a printed line (spec 8.2, platforms).
 //! - `the_fixture_bits_are_pinned_per_platform`: an FNV-1a 64 digest of every `to_bits` of every `StarFit` field, every
-//!   outcome field and every aggregate (weights and flags included), per fixture and N, in rows keyed `<arch>-<os>`
+//!   outcome field, every aggregate (weights and flags included) and every field of the `PlaneMeasurement` (sky, noise,
+//!   detection report, refusal counts, clip floor, `rho`, shot spread), per fixture and N, in rows keyed `<arch>-<os>`
 //!   (as `starloom/tests/stage_goldens.rs` keeps its rows). A platform with no row checks that two runs agree and prints
 //!   the row it would record; the Linux and Windows rows come from CI logs (Task 9).
 
@@ -22,10 +27,10 @@ mod star_dump;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use astroimage::star_measure::{FrameAggregates, PlaneMeasurement, Seed, SeedOutcome, StarFit};
+use astroimage::star_measure::{FrameAggregates, NoiseModel, PlaneMeasurement, Seed, SeedOutcome, SkyLevel, StarFit};
 
 const LIMITS: [usize; 2] = [1_000_000, 20];
-const SETS: [&str; 2] = ["mono_lab_512", "osc_lab_512"];
+const SETS: [&str; 3] = ["mono_lab_512", "osc_lab_512", "mono_raw_lab_512"];
 
 fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path")
@@ -285,14 +290,59 @@ fn frame_bits(f: &FrameAggregates) -> Vec<String> {
     out
 }
 
-/// Every outcome, the frame's figures, the limit's counts, the gain and the aperture correction of a measurement, as bits.
+/// Every field of a measurement as bits: every outcome, the frame's figures, the plane's sky and noise, the detection's
+/// report, the limit's counts, the refusal counts, the gain, the aperture correction and the list entry's inputs (the clip
+/// floor, `rho` and the shot spread). The destructuring names every field: a field added to `PlaneMeasurement` stops this
+/// compiling until it is listed. The detection report has a field the test cannot name (crate-private), so it goes in as
+/// its `Debug` text, which prints every field of it and a float as its shortest round-trip digits (its own bits, a NaN's
+/// payload apart).
 fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
-    let mut out: Vec<String> = pm.stars.iter().flat_map(outcome_bits).collect();
-    out.extend(frame_bits(&pm.frame));
-    out.push(format!("{} {} {} {} {} {} {}", pm.seeds, pm.found, pm.candidates, pm.visited, pm.whole, pm.lm_iters, pm.lm_evals));
-    out.push(format!("{} {:?}", bits(pm.gain), pm.gain_source));
-    out.extend([pm.aperture_correction, pm.aperture_se, pm.reported_aperture_correction, pm.reported_aperture_se].map(opt_bits));
-    out.push(format!("{:?} {}", pm.aperture_stars, pm.reported_aperture_stars));
+    let PlaneMeasurement {
+        stars,
+        frame,
+        noise,
+        sky,
+        seeds,
+        found,
+        candidates,
+        visited,
+        whole,
+        gain,
+        gain_source,
+        seed_extended,
+        extended_seeds,
+        detection,
+        refused,
+        lm_iters,
+        lm_evals,
+        aperture_correction,
+        aperture_se,
+        aperture_stars,
+        reported_aperture_correction,
+        reported_aperture_stars,
+        reported_aperture_se,
+        clip_floor,
+        clip_evidence,
+        rho,
+        shot_spread,
+    } = pm;
+    let mut out: Vec<String> = stars.iter().flat_map(outcome_bits).collect();
+    out.extend(frame_bits(frame));
+    let NoiseModel { sigma, source, m_star, n_star } = *noise;
+    out.extend([sigma, m_star, n_star].map(bits));
+    out.push(format!("{source:?}"));
+    let SkyLevel { median, mad, median_mean_dev, location, scale, noise_scale_low, noise_scale_high } = *sky;
+    out.extend([median, mad, median_mean_dev, location, scale, noise_scale_low, noise_scale_high].map(bits));
+    out.push(format!("{seeds} {found} {candidates} {visited} {whole} {lm_iters} {lm_evals} {extended_seeds}"));
+    out.push(format!("{} {:?}", bits(*gain), gain_source));
+    out.push(seed_extended.iter().map(|&e| if e { '1' } else { '0' }).collect());
+    out.push(format!("{refused:?}"));
+    out.push(format!("{detection:?}"));
+    out.extend([aperture_correction, aperture_se, reported_aperture_correction, reported_aperture_se].map(|v| opt_bits(*v)));
+    out.push(format!("{aperture_stars:?} {reported_aperture_stars}"));
+    out.push(format!("{} {clip_evidence}", opt_bits(*clip_floor)));
+    out.push(rho.map_or_else(|| "none".to_string(), |r| r.iter().flatten().map(|v| bits(*v)).collect::<Vec<_>>().join(" ")));
+    out.push(bits(*shot_spread));
     out
 }
 
@@ -308,14 +358,17 @@ fn fnv1a(parts: &[String]) -> u64 {
     h
 }
 
-/// The digests of both fixtures at both N, in the order `mono N 1000000`, `osc N 1000000`, `mono N 20`, `osc N 20`.
+/// The digests of the fixtures at both N, in the order of `SETS` at N 1000000, then at N 20.
 fn digests() -> Vec<u64> {
     LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of(&measure(s, n).pm)))).collect()
 }
 
 /// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9).
-fn pinned() -> HashMap<&'static str, [u64; 4]> {
-    HashMap::from([("aarch64-macos", [0x0213ac8ba0eebc06, 0x8abd5b058926c69a, 0x3eb21e442c4456f7, 0x1774c54c34449e3b])])
+fn pinned() -> HashMap<&'static str, [u64; 6]> {
+    HashMap::from([(
+        "aarch64-macos",
+        [0xe5550d502770fc45, 0xa7586116612b63fd, 0x0779e461fa63d473, 0x2605bf75cec652b9, 0xbd7bc02050ed733d, 0xbb5ef046347e9eb5],
+    )])
 }
 
 #[test]
@@ -331,4 +384,26 @@ fn the_fixture_bits_are_pinned_per_platform() {
             println!("no pinned row for {key}: determinism checked only; record the row above");
         }
     }
+}
+
+/// `--runs N` writes the wall time where the probe does: right after `oy_ecc`, in the header and in every row.
+#[test]
+fn the_timed_table_puts_oy_ms_after_oy_ecc() {
+    let head: Vec<String> = star_dump::table_header(true).trim_end().split('\t').map(String::from).collect();
+    let ms = col(&head, "oy_ms");
+    assert_eq!(ms, col(&head, "oy_ecc") + 1, "{head:?}");
+    let plain: Vec<String> = star_dump::table_header(false).trim_end().split('\t').map(String::from).collect();
+    let mut without = head.clone();
+    without.remove(ms);
+    assert_eq!(without, plain, "the timed header is the plain one with `oy_ms` added");
+    let run = match star_dump::measure_file("mono_lab_512", dir().join("mono_lab_512.fits").to_str().unwrap(), "cli", 20, false, Some(1))
+        .expect("the table has a column for every refusal")
+    {
+        star_dump::Measured::Run(r) => *r,
+        _ => panic!("skipped"),
+    };
+    let cells: Vec<&str> = run.row.split('\t').collect();
+    assert_eq!(cells.len(), head.len(), "one cell per column");
+    assert!(cells[ms].parse::<f64>().is_ok(), "a wall time in ms: {}", cells[ms]);
+    assert_eq!(cells[col(&head, "oy_ecc")], run.row.split('\t').nth(col(&plain, "oy_ecc")).unwrap());
 }

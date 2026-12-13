@@ -29,7 +29,7 @@
 //! v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc`, `v1_domain v1_gain` and the header's time and site `v1_dateobs v1_exptime
 //! v1_lat v1_lon v1_elev`; the probe's `{:e}` spelling, `none` for an absent value). No timing column and no `prod_*` column is
 //! written unless `--runs N` is given: the measurement is then run N times (N >= 1; the table and dumps are the last run's)
-//! and the column `oy_ms` carries the median wall time of one run in ms. The probe's `oy_trail_r2w` and `oy_s6_hfr_n` are
+//! and the column `oy_ms` (after `oy_ecc`, where the probe writes it) carries the median wall time of one run in ms. The probe's `oy_trail_r2w` and `oy_s6_hfr_n` are
 //! not written (`oy_trail_r2` is: the voters' trail R^2, Task 8; the weighted one is the probe's own variant), the port keeps no count of the voters with a finite HFR, and the probe's
 //! per-stage times and its production-path columns (`prod_*`) have no counterpart on the one path. `v1_ext_withdrawn` is `0`
 //! on every frame: the port withdraws no extended seed's vote (the record's `--v1-ext-vote 1`).
@@ -158,14 +158,12 @@ impl Facts {
 /// The probe's summary-table header (`timed`: with the `oy_ms` column of `--runs N`).
 pub fn table_header(timed: bool) -> String {
     let mut head: Vec<String> = ["config", "label", "plane", "w", "h"].map(String::from).to_vec();
+    head.extend("oy_frame oy_voting oy_accepted oy_fitted oy_seeds oy_found oy_beta oy_ecc".split(' ').map(String::from));
+    // the probe's order: the wall time follows `oy_ecc`
     if timed {
         head.push("oy_ms".to_string());
     }
-    head.extend(
-        "oy_frame oy_voting oy_accepted oy_fitted oy_seeds oy_found oy_beta oy_ecc lm_iters lm_evals gain gain_src oy_frame_eff"
-            .split(' ')
-            .map(String::from),
-    );
+    head.extend("lm_iters lm_evals gain gain_src oy_frame_eff".split(' ').map(String::from));
     head.extend(REASONS.iter().map(|r| format!("r_{r}")));
     head.extend(
         ("oy_shape_n oy_shape_cov oy_hfr oy_snr oy_snr_weight oy_psf_signal oy_stars_detected oy_trail_r2 oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c \
@@ -270,10 +268,6 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
         fr.measured().then(|| if r.is_finite() { r } else { 0.0 })
     };
     let mut cells: Vec<String> = vec![config.to_string(), label.to_string(), plane.to_string(), w.to_string(), h.to_string()];
-    if runs.is_some() {
-        times.sort_by(f64::total_cmp);
-        cells.push(format!("{:.0}", times[times.len() / 2]));
-    }
     cells.extend([
         five(fr.fwhm_prepixel_px),
         fr.voters.to_string(),
@@ -283,6 +277,13 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
         pm.found.to_string(),
         three(fr.beta),
         three(fr.eccentricity),
+    ]);
+    // the probe's order: the wall time follows `oy_ecc`
+    if runs.is_some() {
+        times.sort_by(f64::total_cmp);
+        cells.push(format!("{:.0}", times[times.len() / 2]));
+    }
+    cells.extend([
         pm.lm_iters.to_string(),
         pm.lm_evals.to_string(),
         format!("{:.4}", pm.gain),
