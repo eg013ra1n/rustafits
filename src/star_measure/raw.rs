@@ -131,15 +131,28 @@ fn read_inner(path: &Path) -> Result<RawFrame> {
         .map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
     let xisf = header.format == FileFormat::Xisf;
     let facts = header_facts(path, xisf)?;
-    let (meta, pixels) =
-        ImageConverter::read_raw(path).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
-    raw_frame_from(path, xisf, &facts, meta, pixels)
+    let (meta, pixels) = read_measurement_pixels(path, xisf)?;
+    raw_frame_from(path, xisf, header.sample_type, &facts, meta, pixels)
 }
 
-/// The raw frame of pixels already read from `path` ([`read_inner`]'s second half).
+/// The pixels of `path` as a measurement reads them. An XISF integer sample is in the file's own ADU, as a FITS integer
+/// sample is, so that the header's `EGAIN` and `DATAMAX` and the pixels share a unit (`UInt8` is not x 257 and `UInt32` is
+/// not >> 16, as the display reader brings them); the display reader itself is not touched.
+fn read_measurement_pixels(path: &Path, xisf: bool) -> Result<(crate::ImageMetadata, PixelData)> {
+    if xisf {
+        crate::formats::xisf::read_xisf_file_adu(path)
+            .map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))
+    } else {
+        ImageConverter::read_raw(path).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))
+    }
+}
+
+/// The raw frame of pixels already read from `path` ([`read_inner`]'s second half). `sample_type` is the header's
+/// (`u8`, `u16`, `u32`, `f32`, `f64`): an XISF file arrives as float whatever it holds.
 fn raw_frame_from(
     path: &Path,
     xisf: bool,
+    sample_type: &str,
     facts: &HeaderFacts,
     meta: crate::ImageMetadata,
     pixels: PixelData,
@@ -186,9 +199,16 @@ fn raw_frame_from(
                 .copied()
                 .filter(|x| x.is_finite())
                 .fold(f32::NEG_INFINITY, f32::max);
-            if xisf {
-                // The reader's contract: Float32 XISF is already x65535 (UInt8 is x257 and UInt32 is >> 16 by the
-                // reader, so a DATAMAX in file units is off by that factor for them; only the samples are rescaled).
+            if xisf && sample_type == "u8" {
+                // An XISF integer sample is in the file's ADU ([`read_measurement_pixels`]): UInt8 is a 255 full scale,
+                // as a BITPIX 8 FITS file is, and DATAMAX is in the same unit.
+                (v, 255.0, false)
+            } else if xisf && sample_type == "u32" {
+                // UInt32 takes the integer-FITS rule wider than 16 bits (BITPIX 32): the file's values, 65535 or the
+                // finite maximum when that is larger.
+                (v, finite_max_full_scale(path, max), false)
+            } else if xisf {
+                // The reader's contract: a Float32 XISF (and UInt16, as is) is already x65535.
                 (v, finite_max_full_scale(path, max), true)
             } else if facts.bitpix == Some(32) {
                 // Integer FITS wider than 16 bits takes the float rule without the unit range (R-PC-2).
@@ -282,18 +302,24 @@ pub fn read_measurement_frame(path: &Path) -> Result<RawFrame> {
 fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
     let header = ImageConverter::read_header(path)
         .map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
-    let (meta, pixels) =
-        ImageConverter::read_raw(path).map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
+    let xisf = header.format == FileFormat::Xisf;
+    let (meta, pixels) = read_measurement_pixels(path, xisf)?;
     if meta.channels != 1 {
         bail!("{}: {} channels, a measurement frame has one", path.display(), meta.channels);
     }
     let (w, h) = (meta.width, meta.height);
-    let xisf = header.format == FileFormat::Xisf;
     match pixels {
         PixelData::Float32(v) if matches!(header.sample_type, "f32" | "f64") => {
             // an XISF float arrives in the u16-like ADU range: back to the unit range the calibrated domain states
             let v: Vec<f32> = if xisf { v.iter().map(|x| x / UNIT_SCALE).collect() } else { v };
             let gain_e_per_unit = read_header_key_map(path)
+                .map_err(|e| {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %format!("{e:#}"),
+                        "calibrated frame header keywords unreadable; no stated gain"
+                    );
+                })
                 .ok()
                 .and_then(|m| m.number("EGAIN"))
                 .filter(|g| g.is_finite() && *g > 0.0)
@@ -313,7 +339,7 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
         }
         pixels => {
             let facts = header_facts(path, xisf)?;
-            raw_frame_from(path, xisf, &facts, meta, pixels)
+            raw_frame_from(path, xisf, header.sample_type, &facts, meta, pixels)
         }
     }
 }
@@ -1113,9 +1139,10 @@ mod tests {
         assert_eq!(domain_of(&f), (true, None));
     }
 
-    /// The rule on an XISF file reads the header's sample format, since the reader returns every format as float in the
-    /// u16-like ADU range: a float format is a calibrated frame back in the unit range (divided by 65535); an integer
-    /// one is a raw frame in the reader's ADU range, with `EGAIN` as the file says it.
+    /// The rule on an XISF file reads the header's sample format, since the reader returns every format as float: a float
+    /// format is a calibrated frame back in the unit range (divided by 65535); an integer one is a raw frame in the
+    /// file's own ADU (a measurement reads the values the file holds, as a FITS integer file does), with `EGAIN` as the
+    /// file says it.
     #[test]
     fn an_xisf_is_decided_by_its_sample_format() {
         let dir = tempfile::tempdir().unwrap();
@@ -1124,21 +1151,22 @@ mod tests {
             ("Float32", lef32(&[0.0, 0.25, 0.5, 1.0])),
             ("Float64", lef64(&[0.0, 0.25, 0.5, 1.0])),
         ];
-        let integer: [(&str, Vec<u8>); 3] = [
-            ("UInt8", vec![0, 10, 100, 255]),
-            ("UInt16", le16(&[0, 1000, 40000, 65535])),
-            ("UInt32", le32(&[0, 1000, 40000, 65535])),
+        let integer: [(&str, Vec<u8>, [f32; 4]); 3] = [
+            ("UInt8", vec![0, 10, 100, 255], [0.0, 10.0, 100.0, 255.0]),
+            ("UInt16", le16(&[0, 1000, 40000, 65535]), [0.0, 1000.0, 40000.0, 65535.0]),
+            ("UInt32", le32(&[0, 1000, 40000, 65535]), [0.0, 1000.0, 40000.0, 65535.0]),
         ];
-        // DOMAIN RULING r2 (changed from 7y, which pinned these three `Calibrated`): the integer formats are raw
-        for (format, data) in integer {
+        // DOMAIN RULING r2 (changed from 7y, which pinned these three `Calibrated`): the integer formats are raw, in the
+        // file's ADU (task 7z: f025d37 pinned UInt8 as [0, 2570, 25700, 65535] and UInt32 as zeros, the display
+        // reader's x 257 and >> 16, under a gain stated in the file's units)
+        for (format, data, want) in integer {
             let p = dir.path().join(format!("{format}.xisf"));
             write_xisf(&p, "2:2:1", format, &egain, &data);
-            let (_, pixels) = ImageConverter::read_raw(&p).unwrap();
-            let PixelData::Float32(read) = pixels else { panic!("{format}: the XISF reader returns float") };
             let f = read_measurement_frame(&p).unwrap();
             assert_eq!(domain_of(&f), (true, Some(0.8)), "{format}");
-            assert_eq!(mono(&f), &read[..], "{format}: the reader's ADU range, not rescaled");
+            assert_eq!(mono(&f), &want[..], "{format}: the file's ADU, not rescaled");
             assert_eq!(f.domain, read_raw_frame(&p).unwrap().domain, "{format}");
+            assert_eq!(mono(&read_raw_frame(&p).unwrap()), &want[..], "{format}: read_raw_frame reads the same values");
         }
         for (format, data) in cases {
             let p = dir.path().join(format!("{format}.xisf"));
@@ -1156,6 +1184,49 @@ mod tests {
         assert_eq!(domain_of(&read_measurement_frame(&p).unwrap()), (true, None));
         write_xisf(&p, "2:2:1", "Float32", "", &lef32(&[0.1, 0.2, 0.3, 0.4]));
         assert_eq!(domain_of(&read_measurement_frame(&p).unwrap()), (false, None));
+    }
+
+    /// The header's `EGAIN` and `DATAMAX` are in the file's units, and so are the pixels of an integer XISF: UInt8 has a
+    /// full scale of 255 (a `DATAMAX` of 255 clips at 255, not at the display reader's 65535), UInt32 reads its values
+    /// (small ones are not zero, large ones are kept) with the integer-FITS full-scale rule, UInt16 as ever. The display
+    /// reader still returns the x 257 and >> 16 ranges.
+    #[test]
+    fn an_integer_xisf_reads_in_file_adu_with_its_egain_and_datamax() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = |datamax: &str| format!("{}{}", keyword("EGAIN", "0.8"), keyword("DATAMAX", datamax));
+        // UInt8: the file's values, a full scale of 255, the gain as the file says it, DATAMAX 255 = the full scale
+        let p = dir.path().join("u8.xisf");
+        write_xisf(&p, "2:2:1", "UInt8", &keys("255"), &[0, 10, 100, 255]);
+        let f = read_measurement_frame(&p).unwrap();
+        assert_eq!(mono(&f), &[0.0, 10.0, 100.0, 255.0]);
+        assert_eq!(raw(&f), (255.0, 255.0, Some(0.8)));
+        assert_eq!(raw(&read_raw_frame(&p).unwrap()), (255.0, 255.0, Some(0.8)));
+        // a DATAMAX under the full scale is the clip
+        write_xisf(&p, "2:2:1", "UInt8", &keys("200"), &[0, 10, 100, 255]);
+        assert_eq!(raw(&read_measurement_frame(&p).unwrap()), (200.0, 255.0, Some(0.8)));
+        // UInt16 as ever
+        let p16 = dir.path().join("u16.xisf");
+        write_xisf(&p16, "2:2:1", "UInt16", &keys("60000"), &le16(&[0, 1000, 40000, 65535]));
+        assert_eq!(raw(&read_measurement_frame(&p16).unwrap()), (60000.0, 65535.0, Some(0.8)));
+        // UInt32 with small values is not zero (>> 16 made it so), and DATAMAX is read in the file's units
+        let p32 = dir.path().join("u32.xisf");
+        write_xisf(&p32, "2:2:1", "UInt32", &keys("50000"), &le32(&[0, 1000, 40000, 65535]));
+        let f = read_measurement_frame(&p32).unwrap();
+        assert_eq!(mono(&f), &[0.0, 1000.0, 40000.0, 65535.0]);
+        assert_eq!(raw(&f), (50000.0, 65535.0, Some(0.8)));
+        // UInt32 values above 16 bits are kept, the full scale follows the maximum as an integer FITS file's does
+        write_xisf(&p32, "2:2:1", "UInt32", &keys("4000000"), &le32(&[0, 70000, 1_000_000, 4_000_000]));
+        let f = read_measurement_frame(&p32).unwrap();
+        assert_eq!(mono(&f), &[0.0, 70000.0, 1_000_000.0, 4_000_000.0]);
+        assert_eq!(raw(&f), (4_000_000.0, 4_000_000.0, Some(0.8)));
+        // the display reader is not touched
+        let (_, pixels) = ImageConverter::read_raw(&p).unwrap();
+        let PixelData::Float32(display) = pixels else { panic!("the XISF reader returns float") };
+        assert_eq!(display, vec![0.0, 2570.0, 25700.0, 65535.0]);
+        write_xisf(&p32, "2:2:1", "UInt32", &keys("50000"), &le32(&[0, 1000, 70000, 4_294_967_295]));
+        let (_, pixels) = ImageConverter::read_raw(&p32).unwrap();
+        let PixelData::Float32(display) = pixels else { panic!("the XISF reader returns float") };
+        assert_eq!(display, vec![0.0, 0.0, 1.0, 65535.0]);
     }
 
     /// A Bayer float file is a calibrated mosaic in the same domain; an integer one is a raw mosaic; the pattern rides along.
