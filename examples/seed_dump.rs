@@ -1,6 +1,8 @@
-//! The detector's seed lists as files: one `seed_x<TAB>seed_y` table per mono or Bayer frame, in the detection list's
-//! order (flux rank, brightest first), at the precision the lab's per-star dumps use (two decimals). The port's identity
-//! proof reads them against the pinned probe's dumps (`port/tools/cmp_port.py`, plan one-yardstick Tasks 2-4).
+//! The detector's seed lists as files: one `seed_x<TAB>seed_y<TAB>extended` table per mono or Bayer frame, in the
+//! detection list's order (flux rank, brightest first), at the precision the lab's per-star dumps use (two decimals);
+//! `extended` is the detection report's knot flag of the seed, 1 or 0. The port's identity proof reads them against the
+//! pinned probe's dumps (`port/tools/cmp_port.py` for the positions, plan one-yardstick Tasks 2-4; the flag against
+//! the dump's `flags & 4`, Task 4).
 //!
 //!     cargo run -p rustafits --example seed_dump --release -- LIST OUTDIR [--cfa-only]
 //!
@@ -109,17 +111,24 @@ fn main() -> Result<()> {
             diagnostics: matches!(frame, Frame::Cfa(..)),
             ..Default::default()
         };
-        let seeds: Vec<(f64, f64)> = match &frame {
-            Frame::Mono(plane) => measure_plane(plane, w, h, &opts, None)
-                .detected
-                .iter()
-                .map(|d| (d.x, d.y))
-                .collect(),
-            Frame::Cfa(mosaic, pattern) => measure_green_sites(mosaic, w, h, *pattern, &opts, None)
-                .diagnostics
-                .iter()
-                .map(|d| (d.x, d.y))
-                .collect(),
+        // (x, y, extended) per seed; an empty flag list is all false
+        let seeds: Vec<(f64, f64, bool)> = match &frame {
+            Frame::Mono(plane) => {
+                let pm = measure_plane(plane, w, h, &opts, None);
+                pm.detected
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (d.x, d.y, pm.seed_extended.get(i).copied().unwrap_or(false)))
+                    .collect()
+            }
+            Frame::Cfa(mosaic, pattern) => {
+                let pm = measure_green_sites(mosaic, w, h, *pattern, &opts, None);
+                pm.diagnostics
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (d.x, d.y, pm.seed_extended.get(i).copied().unwrap_or(false)))
+                    .collect()
+            }
         };
         let safe: String = label
             .chars()
@@ -131,9 +140,9 @@ fn main() -> Result<()> {
                 }
             })
             .collect();
-        let mut s = String::from("seed_x\tseed_y\n");
-        for (x, y) in &seeds {
-            s.push_str(&format!("{x:.2}\t{y:.2}\n"));
+        let mut s = String::from("seed_x\tseed_y\textended\n");
+        for (x, y, e) in &seeds {
+            s.push_str(&format!("{x:.2}\t{y:.2}\t{}\n", u8::from(*e)));
         }
         let file = out.join(format!("{safe}.tsv"));
         std::fs::File::create(&file)

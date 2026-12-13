@@ -550,6 +550,10 @@ pub struct PlaneMeasurement {
     /// How many of the plane's seeds carry the `extended` flag (the matched filter's, or [`MeasureOptions::given_extended`]):
     /// the knots, fitted and kept out of the statistic. Over all the plane's seeds, not just the fitted ones.
     pub extended_seeds: usize,
+    /// The `extended` flag of each of the plane's seeds, in seed order (the matched filter's, or
+    /// [`MeasureOptions::given_extended`]); empty when no seed is flagged or the flags were not given. Read by the lab's
+    /// seed dump, which holds the detector's flags to the record's.
+    pub seed_extended: Vec<bool>,
     /// The seeds the module's own matched filter found ([`SeedSpec::MatchedFilter`]); empty for given seeds, which
     /// the caller already holds (Task 7: the stacking adapter returns them to the lab's probe).
     pub detected: Vec<Seed>,
@@ -1877,6 +1881,7 @@ fn finish_working(
         sky,
         seeds: seeds.len(),
         extended_seeds,
+        seed_extended: flags.to_vec(),
         detected: if detected { seeds } else { Vec::new() },
         field_width,
         refused,
@@ -2133,6 +2138,7 @@ fn measure_budget(
         sky,
         seeds: seeds.len(),
         extended_seeds,
+        seed_extended: all_extended.to_vec(),
         detected: if detected { seeds } else { Vec::new() },
         field_width,
         refused,

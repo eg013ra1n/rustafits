@@ -36,6 +36,7 @@ mod event_mask;
 use event_mask::{event_overlay, EventOverlay};
 mod osc_plane;
 pub(crate) use osc_plane::detect_osc;
+mod rescue;
 #[cfg(test)]
 pub(crate) use osc_plane::super_sum;
 
@@ -1570,7 +1571,7 @@ fn detect_on(
         PassNoise::Measured => KnotSigma::Measured(second.sigma_f_measured),
     };
     let bounds = knot_bounds(field.fwhm_px, envelope.fwhm_px);
-    let verdicts: Vec<KnotVerdict> = seeds
+    let mut verdicts: Vec<KnotVerdict> = seeds
         .par_iter()
         .map(|(s, _)| {
             let _leaf = substeps::leaf(sub, Step::DetectKnots);
@@ -1584,6 +1585,28 @@ fn detect_on(
             )
         })
         .collect();
+    // The own-scale rescue (rule R): each seed the knot tests called structure is re-read at its own scale; the seeds'
+    // order and every other seed stay, only verdicts flip and a rescued seed takes its own centre, peak and flux.
+    let mut seeds = seeds;
+    {
+        let sigma_at = |s: &Seed, fwhm: f64| -> f64 {
+            let at = match pass_noise(fwhm, 1) {
+                PassNoise::Propagated { map, gain, .. } => KnotSigma::Propagated { map, gain },
+                PassNoise::Measured => KnotSigma::Measured(second.sigma_f_measured),
+            };
+            at.at(s, w, h, second.sigma_f_measured)
+        };
+        let ctx = rescue::Ctx {
+            d: &d,
+            present: present.as_deref(),
+            w,
+            h,
+            field: field.fwhm_px,
+            threshold,
+            sigma_at: &sigma_at,
+        };
+        rescue::rescue(&ctx, &mut seeds, &mut verdicts);
+    }
     let mut kept = Vec::with_capacity(seeds.len());
     let mut extended = Vec::with_capacity(seeds.len());
     let mut filter_snr = Vec::with_capacity(seeds.len());
