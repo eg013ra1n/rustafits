@@ -1916,7 +1916,7 @@ pub const BLEND_SEED_GUARD: f64 = 0.5;
 /// R-PC-10b, the stacking Measure's since Plan D D3, PD-10); never LN's refits. Returns the fitted centre of every fit it
 /// refused, in `accepted` order (empty when it is off or refused none): a refused fit leaves the kept list, and the frame-common star
 /// set still needs to know where it was (Plan D D3, PD-36: [`mark_blend_neighbours`]).
-fn refuse_blends(
+pub(super) fn refuse_blends(
     accepted: &mut Vec<(usize, StarFit)>,
     outcomes: &mut [Outcome],
     seeds: &[Seed],

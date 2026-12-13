@@ -111,6 +111,8 @@ fn rgb_options(base: MeasureOptions) -> MeasureOptions {
     MeasureOptions {
         colour: true,
         pixel_noise: PixelNoise::Mixed,
+        // a debayered RGGB plane's green: every second pixel is a site
+        cfa_site_share: Some(0.5),
         ..base
     }
 }
@@ -954,6 +956,7 @@ mod tests {
                 domain: RAW,
                 colour: true,
                 pixel_noise: PixelNoise::Mixed,
+                cfa_site_share: Some(0.5),
                 ..MeasureOptions::with_limit(o.max_stars)
             },
             None,
@@ -1552,6 +1555,167 @@ mod tests {
         assert!(list.fits[1..].iter().filter(|f| f.kept).count() >= 20);
     }
 
+    /// Ruling L: the list keeps production's blend refusal. A fat list star (FWHM 6 on a field of FWHM 3) with a second
+    /// detection inside its half-maximum contour (2.4 px off, past the guard of half the frame's width) is two stars and
+    /// is refused `Blend`; the same list on the detections as measured keeps it. Its own detection never counts.
+    #[test]
+    fn a_list_star_next_to_a_detected_neighbour_is_refused_blend() {
+        use crate::star_measure::list::{measure_list, ListPlane};
+        use crate::star_measure::RefusalReason;
+        let (w, h) = (400, 400);
+        let stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
+        let fat = (200.3, 200.7, 60000.0);
+        let mut p = integrated(w, h, &stars, 3.0);
+        for (v, f) in p.iter_mut().zip(integrated(w, h, &[fat], 6.0)) {
+            *v += f + 1000.0;
+        }
+        add_noise(&mut p, 4.0, 6);
+        let frame = raw(RawPlanes::Mono(p), w, h, 1);
+        let pm = measure_raw_frame(&frame, &FrameOptions::default(), None);
+        let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
+        let RawPlanes::Mono(plane) = &frame.planes else {
+            unreachable!()
+        };
+        let input = ListPlane { plane, w, h, domain: RAW, mask: None };
+        let req = ListRequest::new(vec![(fat.0, fat.1)], 1.0);
+        let alone = measure_list(&input, &pm, &detected, &req, |_| None, None, None).expect("measured");
+        assert!(alone.fits[0].accepted && alone.fits[0].kept, "premise: the fat star is kept alone: {:?}", alone.fits[0]);
+        assert!(!alone.fits[0].flags.saturated());
+        let fwhm = pm.frame.fwhm_px.expect("a measured frame");
+        let mut with = detected.clone();
+        with.push(Seed { x: fat.0 + 2.4, y: fat.1, peak: 500.0, flux: 500.0 });
+        assert!(2.4 >= 0.5 * fwhm && 2.4 < 0.5 * 6.0, "premise: past the guard, inside the contour (F {fwhm})");
+        let blended = measure_list(&input, &pm, &with, &req, |_| None, None, None).expect("measured");
+        assert!(!blended.fits[0].accepted && !blended.fits[0].kept, "{:?}", blended.fits[0]);
+        assert_eq!(blended.refused.by_reason.get(&RefusalReason::Blend), Some(&1), "{:?}", blended.refused);
+    }
+
+    /// Ruling L: the near-clip class reads the MEASURED plane's clip floor. A list star whose 3 x 3 maximum stands between
+    /// the plane's floor and its clip level, with no plateau, is classed near-clip (saturated, not kept) although no list
+    /// star is clipped; the control star of the same list, well below the floor, is kept. The plane's floor is the
+    /// measurement's own ([`PlaneMeasurement::clip_floor`]).
+    #[test]
+    fn a_list_star_near_the_clip_floor_is_classed_near_clip_though_no_list_star_is_clipped() {
+        use crate::star_measure::list::{measure_list, ListPlane};
+        let (w, h) = (400, 400);
+        let stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
+        // star 1 is bright but unclipped: its peak (60000 over the sky) stands 5000 under the plane's floor
+        let peak_of_unit = integrated(w, h, &[(stars[1].0, stars[1].1, 1.0)], 3.0).iter().fold(0.0f32, |m, &v| m.max(v));
+        let build = |nudge: Option<f32>| {
+            let mut all = stars.clone();
+            all[0].2 = 400000.0; // clipped: a tied maximum, the plane's evidence
+            all[1].2 = 60000.0 / f64::from(peak_of_unit);
+            // clipped before the noise and after it: the clipped core's pixels fall a few ADU short of the clip, so the
+            // plane's floor (its lowest certified core) lies under the clip level
+            let mut p: Vec<f32> = integrated(w, h, &all, 3.0).iter().map(|&v| (v + 1000.0).min(65535.0)).collect();
+            add_noise(&mut p, 4.0, 6);
+            p.iter_mut().for_each(|v| *v = v.min(65535.0));
+            if let Some(t) = nudge {
+                // star 1's centre pixel at `t`, between the plane's floor and its clip level
+                let (cx, cy) = (all[1].0.round() as usize, all[1].1.round() as usize);
+                p[cy * w + cx] = t;
+            }
+            raw(RawPlanes::Mono(p), w, h, 1)
+        };
+        let o = FrameOptions::default();
+        let base = measure_raw_frame(&build(None), &o, None);
+        let floor = base.clip_floor.expect("premise: the plane shows a clip floor");
+        assert!(floor > 0.9 && floor < 1.0 && base.clip_evidence >= 1, "{floor} {}", base.clip_evidence);
+        let level = (base.sky.median + floor * (65535.0 - base.sky.median)) as f32;
+        let target = 0.5 * (level + 65535.0);
+        let frame = build(Some(target));
+        let pm = measure_raw_frame(&frame, &o, None);
+        let RawPlanes::Mono(plane) = &frame.planes else {
+            unreachable!()
+        };
+        let input = ListPlane { plane, w, h, domain: RAW, mask: None };
+        let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
+        let listed: Vec<(f64, f64)> = stars[1..4].iter().map(|s| (s.0, s.1)).collect();
+        let list = measure_list(&input, &pm, &detected, &ListRequest::new(listed, 1.0), |_| None, None, None)
+            .expect("measured");
+        assert!(list.clip_level.is_some_and(|l| l < 65535.0 && l > 65000.0), "{:?}", list.clip_level);
+        let near = list.fits[0];
+        assert!(near.accepted, "premise: the near-clip star is fitted: {near:?}");
+        assert!(near.flags.saturated() && !near.kept, "near-clip class: {near:?}");
+        assert!(list.fits[1..].iter().all(|f| f.accepted && f.kept && !f.flags.saturated()), "{:?}", &list.fits[1..]);
+    }
+
+    /// Ruling L: the list SNR reads the measurement's `rho` and `shot_spread` (the aperture noise of the released path).
+    /// A plane whose measurement says the noise is correlated, or the shot noise spread over two pixels, gives every list
+    /// star a lower SNR than the white reading of the same pixels; the measurement carries both as the released path did
+    /// (a debayered green plane: share 0.5, the matched filter's own read).
+    #[test]
+    fn the_list_snr_reads_rho_and_shot_spread() {
+        use crate::star_measure::list::{measure_list, ListPlane};
+        let (w, h) = (400, 400);
+        let stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
+        let mut p: Vec<f32> = integrated(w, h, &stars, 3.0).iter().map(|&v| v + 1000.0).collect();
+        add_noise(&mut p, 4.0, 6);
+        let frame = raw(RawPlanes::Mono(p.clone()), w, h, 1);
+        let pm = measure_raw_frame(&frame, &FrameOptions::default(), None);
+        assert_eq!((pm.rho, pm.shot_spread), (None, 1.0), "a sensor plane is white and its pixels are sites");
+        let rgb = raw(RawPlanes::Rgb([p.clone(), p.clone(), p.clone()]), w, h, 3);
+        let green = measure_raw_frame(&rgb, &FrameOptions::default(), None);
+        assert_eq!(green.shot_spread, 2.0, "share 0.5");
+        assert!(green.rho.is_some_and(|r| r[2][2] == 1.0), "the matched filter's read: {:?}", green.rho);
+        let RawPlanes::Mono(plane) = &frame.planes else {
+            unreachable!()
+        };
+        let input = ListPlane { plane, w, h, domain: RAW, mask: None };
+        let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
+        let req = ListRequest::new(stars.iter().map(|s| (s.0, s.1)).collect(), 1.0);
+        let snrs = |pm: &PlaneMeasurement| -> Vec<f64> {
+            let l = measure_list(&input, pm, &detected, &req, |_| None, None, None).expect("measured");
+            l.fits.iter().map(|f| if f.kept { f.snr } else { f64::NAN }).collect()
+        };
+        let white = snrs(&pm);
+        assert!(white.iter().filter(|s| s.is_finite()).count() >= 20);
+        let mut spread = pm.clone();
+        spread.shot_spread = 2.0;
+        let mut correlated = pm.clone();
+        let mut rho = [[0.0f64; 5]; 5];
+        for (i, row) in rho.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = 0.4f64.powi((i as i32 - 2).abs() + (j as i32 - 2).abs());
+            }
+        }
+        correlated.rho = Some(rho);
+        for (name, other) in [("shot_spread", snrs(&spread)), ("rho", snrs(&correlated))] {
+            let mut lower = 0;
+            for (a, b) in white.iter().zip(&other) {
+                if a.is_finite() && b.is_finite() {
+                    assert!(b < a, "{name}: {b} against {a}");
+                    lower += 1;
+                }
+            }
+            assert!(lower >= 20, "{name}: {lower} stars compared");
+        }
+    }
+
+    /// Ruling L: the measurement reports the plane's clip floor and its evidence (the released rule), none on a clip-free
+    /// plane.
+    #[test]
+    fn the_measurement_reports_the_planes_clip_floor() {
+        let (w, h) = (400, 400);
+        let mut stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
+        let build = |clipped: bool| {
+            let mut all = stars.clone();
+            if clipped {
+                all[0].2 = 400000.0;
+            }
+            let mut p: Vec<f32> = integrated(w, h, &all, 3.0).iter().map(|&v| (v + 1000.0).min(65535.0)).collect();
+            add_noise(&mut p, 4.0, 6);
+            p.iter_mut().for_each(|v| *v = v.min(65535.0));
+            raw(RawPlanes::Mono(p), w, h, 1)
+        };
+        let clean = measure_raw_frame(&build(false), &FrameOptions::default(), None);
+        assert_eq!((clean.clip_floor, clean.clip_evidence), (None, 0));
+        let clipped = measure_raw_frame(&build(true), &FrameOptions::default(), None);
+        let floor = clipped.clip_floor.expect("a floor on a clipped plane");
+        assert!(floor > 0.9 && floor <= 1.0 && clipped.clip_evidence >= 1, "{floor} {}", clipped.clip_evidence);
+        stars.clear();
+    }
+
     #[test]
     fn a_far_centre_is_not_kept() {
         let (w, h) = (400, 400);
@@ -1678,7 +1842,8 @@ mod tests {
         }
     }
 
-    /// R3: the list's clip level is the MEASURED plane's (its maximum, where at least two pixels sit at it), never one
+    /// R3: the list's clip level is the MEASURED plane's floor (the lowest of its tied maximum and its certified clipped
+    /// cores, Ruling L: production's near-clip floor), never one
     /// read off the list's own stars. A list of the unclipped stars alone, on a plane with one clipped star, still sees
     /// the plane's level and flags a list star whose window holds a pixel at it; on a clip-free plane the level is `None`.
     #[test]
@@ -1711,12 +1876,14 @@ mod tests {
         assert!(clean.clip_level.is_none(), "premise: a clip-free plane has no level");
         let clipped_plane = build(true);
         let all = run(&clipped_plane, &stars);
-        assert_eq!(all.clip_level, Some(65535.0));
+        // the measured floor (the tied maximum or the lowest certified clipped core, never above the clip level)
+        let floor = all.clip_level.expect("the clipped plane has a floor");
+        assert!((65000.0..=65535.0).contains(&floor), "{floor}");
         assert!(all.fits[0].flags.saturated() && !all.fits[0].kept, "{:?}", all.fits[0]);
         // the list holds none of the clipped star: the plane's level stands all the same
         let rest = stars.split_off(1);
         let without = run(&clipped_plane, &rest);
-        assert_eq!(without.clip_level, Some(65535.0), "the level is the plane's, not the list's");
+        assert_eq!(without.clip_level, Some(floor), "the level is the plane's, not the list's");
         assert!(without.fits.iter().filter(|f| f.kept).count() >= 20);
         assert!(without.fits.iter().all(|f| !f.flags.saturated()));
     }

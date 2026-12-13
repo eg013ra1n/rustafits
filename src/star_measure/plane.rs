@@ -40,7 +40,9 @@ use super::frame::{FrameAggregates, MIN_VOTERS};
 use super::gain::{frame_gain, GainSource};
 use super::seeds::DetectionReport;
 use super::shape;
+use super::photometry::{self, PLATEAU_RANGE};
 use super::{figures, signals};
+use super::FitParams;
 use super::{install_in_span, limit, saturation_plane, seeds, PixelNoise, DEFAULT_THRESHOLD};
 use crate::stats::ScaleEstimator;
 
@@ -82,6 +84,11 @@ pub struct MeasureOptions {
     /// The spatial correlation of the plane's pixel noise, stated by the caller. `White` (a sensor plane, raw or
     /// calibrated) also asks the detection for its event mask (spec §4.2, rule M).
     pub pixel_noise: PixelNoise,
+    /// The share of the plane's pixels that are CFA sites of its own colour: 0.25 / 0.5 / 0.25 for a debayered RGGB
+    /// plane's R / G / B. A flux-preserving interpolation spreads each site's shot noise over `1 / share` pixels, so a
+    /// list star's aperture shot variance is `1 / share` times the white value ([`PlaneMeasurement::shot_spread`]).
+    /// `None` (every plane whose pixels are sites) is 1; no figure of the measurement reads it.
+    pub cfa_site_share: Option<f64>,
 }
 
 impl MeasureOptions {
@@ -97,6 +104,7 @@ impl MeasureOptions {
             mask: None,
             colour: false,
             pixel_noise: PixelNoise::White,
+            cfa_site_share: None,
         }
     }
 }
@@ -226,6 +234,19 @@ pub struct PlaneMeasurement {
     pub reported_aperture_stars: usize,
     /// The standard error of [`Self::reported_aperture_correction`].
     pub reported_aperture_se: Option<f64>,
+    /// The plane's near-clip floor as the released path measured it (Task 10c, R10c-10), as a fraction of the saturation
+    /// range above the sky, `(floor - bg) / range`: the lowest value at which this plane's own clipped evidence shows a
+    /// clip (a tied plane maximum, and the cores of verdicts flagged both by amplitude and by plateau clip). `None`
+    /// when the plane shows none. Reported only: no figure reads it; the list entry classes its stars near-clip by it.
+    pub clip_floor: Option<f64>,
+    /// How many pieces of evidence set [`Self::clip_floor`].
+    pub clip_evidence: usize,
+    /// The plane's pixel-noise correlation `rho` (the matched filter's own read) the aperture SNR's `kappa(A)` sums;
+    /// `None` on a plane stated white and where the read failed. Reported only.
+    pub rho: Option<[[f64; 5]; 5]>,
+    /// The aperture shot noise's spreading by a debayered plane's CFA site share, `1 / share` (1 when the pixels are
+    /// sites). Reported only.
+    pub shot_spread: f64,
 }
 
 impl PlaneMeasurement {
@@ -654,6 +675,8 @@ pub(crate) fn assemble(
     // the voters' HFR, SNR, flux and peak, and the frame's snr_weight and psf_signal (Task 7v)
     let aperture = figures::fill(&mut frame, inp, figures_ctx, &fitted.stars, sky.median, pool);
     let extended_seeds = frame.extended_seeds;
+    let clip = clip_floor_of(inp, figures_ctx, pool);
+    let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
     PlaneMeasurement {
         stars: fitted.stars,
         frame,
@@ -678,7 +701,62 @@ pub(crate) fn assemble(
         reported_aperture_correction: aperture.reported_correction,
         reported_aperture_stars: aperture.reported_stars,
         reported_aperture_se: aperture.reported_se,
+        clip_floor: clip.map(|(f, _)| (f - figures_ctx.sat.bg) / figures_ctx.sat.range),
+        clip_evidence: clip.map_or(0, |(_, n)| n),
+        rho,
+        shot_spread: shot_spread(figures_ctx.cfa_site_share),
     }
+}
+
+/// The plane's near-clip floor and the evidence count behind it, in working units, by the released rule
+/// ([`photometry::derive_clip_floor`]): the tied plane maximum, and the cores of the verdicts flagged both by amplitude
+/// and by plateau clip. The one path runs no verdict pass of its own, so the released verdict pass runs here, on the
+/// seeds whose pixel at the rounded centre stands within the plateau band of the clip: a seed below it has no plateau-clip
+/// clause, so its verdict is no evidence and is not made (the floor is the same one the pass over every seed gives).
+fn clip_floor_of(inp: &Inputs, ctx: &figures::Context, pool: Option<&Arc<rayon::ThreadPool>>) -> Option<(f64, usize)> {
+    let sat = ctx.sat;
+    if !sat.range.is_finite() {
+        return None;
+    }
+    let band = (1.0 - PLATEAU_RANGE) * sat.range;
+    let high: Vec<Seed> = inp
+        .seeds
+        .iter()
+        .filter(|s| {
+            let (px, py) = ((s.x + 0.5).floor(), (s.y + 0.5).floor());
+            if !(px >= 0.0 && py >= 0.0 && px < inp.w as f64 && py < inp.h as f64) {
+                return false;
+            }
+            let i = py as usize * inp.w + px as usize;
+            inp.mask.map_or(true, |m| m[i]) && inp.data[i].is_finite() && f64::from(inp.data[i]) - sat.bg >= band
+        })
+        .copied()
+        .collect();
+    let verdicts = if high.is_empty() || !ctx.field_fwhm.is_finite() {
+        Vec::new()
+    } else {
+        fit::verdict_pass(inp.data, inp.w, inp.h, &high, &FitParams::default(), inp.mask, Some(ctx.field_fwhm), sat, pool).1
+    };
+    photometry::derive_clip_floor(
+        sat,
+        verdicts.iter().filter_map(|p| match &p.verdict {
+            Some(Ok(v)) => Some(v),
+            _ => None,
+        }),
+    )
+}
+
+/// The noise correlation the aperture SNR sums: none on a plane stated white, else the matched filter's own read.
+fn aperture_rho(noise: PixelNoise, detection: Option<&DetectionReport>) -> Option<[[f64; 5]; 5]> {
+    if noise == PixelNoise::White {
+        return None;
+    }
+    detection.and_then(|d| d.noise_correlation.as_ref()).map(|c| c.rho())
+}
+
+/// The shot noise's spreading by a debayered plane's CFA site share: `1 / share`, 1 for no (or an unusable) share.
+fn shot_spread(share: Option<f64>) -> f64 {
+    share.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0).map_or(1.0, |s| 1.0 / s)
 }
 
 /// Measure one mono plane by the one path (spec §4): the plane's background mesh, noise and sky, the saturation plane,
@@ -756,6 +834,8 @@ pub fn measure_plane(
         field_fwhm,
         report_aperture: false,
         working_scale: figures::working_scale(&opts.domain),
+        pixel_noise,
+        cfa_site_share: opts.cfa_site_share,
     };
     assemble(&inp, &ctx, gain_source, sky, detection, pool)
 }
@@ -937,6 +1017,8 @@ mod tests {
             field_fwhm: pm.frame.fwhm_px.unwrap_or(4.0),
             report_aperture: false,
             working_scale: figures::working_scale(domain),
+            pixel_noise: PixelNoise::White,
+            cfa_site_share: None,
         };
         f(&inp, &ctx, stars)
     }

@@ -39,7 +39,7 @@ use super::frame::FrameAggregates;
 use super::limit::weighted_median;
 use super::photometry::{model_flux_in_fwtm, ApertureNoise};
 use super::plane::{Inputs, SeedOutcome};
-use super::{fwtm_from_alpha, BetaSource, FieldWidth, SaturationPlane, StarFit, StarFlags};
+use super::{fwtm_from_alpha, BetaSource, FieldWidth, PixelNoise, SaturationPlane, StarFit, StarFlags};
 
 /// The Moffat's limit a Gaussian-limit star carries as its β in the production steps (the record's `GAUSS_BETA`): its model
 /// flux is then the Gaussian's.
@@ -94,6 +94,10 @@ pub(crate) struct Context<'a> {
     pub report_aperture: bool,
     /// The factor from the native plane's units (the sky median's) to the working units.
     pub working_scale: f64,
+    /// The plane's stated pixel noise (the aperture SNR reads the matched filter's noise correlation unless `White`).
+    pub pixel_noise: PixelNoise,
+    /// The share of the plane's pixels that are CFA sites of its own colour; `None` = every pixel is a site.
+    pub cfa_site_share: Option<f64>,
 }
 
 /// The factor from a domain's native units to its working units.

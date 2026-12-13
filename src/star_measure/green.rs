@@ -118,6 +118,9 @@ pub fn measure_green_sites(
         field_fwhm: 2.0 * width.fwhm_px,
         report_aperture: true,
         working_scale: figures::working_scale(&opts.domain),
+        // a mosaic's pixels are sensor sites: white, every pixel a site of the green plane
+        pixel_noise: PixelNoise::White,
+        cfa_site_share: None,
     };
     plane::assemble(&inp, &ctx, gain_source, sky, Some(report), pool)
 }
