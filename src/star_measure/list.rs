@@ -43,7 +43,7 @@ pub(crate) struct ListPlane<'a> {
 /// Which of `detected` is a list star's own detection: for every seed of `listed`, the NEAREST detected seed within
 /// `radius` px (ties to the lower index). A list star's own detection sits at distance about 0 and would be read as a
 /// neighbour of the star itself, so with `blend_refusal` on every list star would be refused as a `Blend`; `radius` is
-/// larger than the kept tolerance because a mosaic's detection is a `2s + 0.5` centroid of the green-sum plane, up to
+/// larger than the kept tolerance because a mosaic's detection is a `2s + 0.5` centroid of the four-site sum plane, up to
 /// about a pixel off the star's true position, which the list position (a catalogue's) is not. Only the nearest is
 /// taken: a second detection near a list star is a neighbour. The candidates come from `tree` (over `detected`, asked a
 /// hair wider than `radius`), and the distance and the tie are judged on the candidates as ever: `hypot`, `<= radius`,
@@ -460,7 +460,7 @@ impl<'a> PassContext<'a> {
 }
 
 /// Fit `req`'s positions on `input` (`pm` is the plane's own measurement, `detected` its detected seeds in native
-/// pixels: the matched filter's on a mono plane, the green-sum filter's on a mosaic), hand the fits to `place`, fit the
+/// pixels: the matched filter's on a mono plane, the four-site-sum filter's on a mosaic), hand the fits to `place`, fit the
 /// placement's refit positions and sum its aperture positions. `None` (always with a `warn!` or `debug!` that says why)
 /// when the request cannot be measured: no position, no usable tolerance, a plane or mask that does not match its
 /// geometry. A `place` that returns `None`, or an unusable placement (logged), ends the list with the first fits alone.

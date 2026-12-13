@@ -40,7 +40,7 @@ pub const SUPERPIXEL_CENTRE_OFFSET: f64 = 0.5;
 /// Measure a Bayer mosaic on its green sites (PC-4); `base` carries the domain, PSF model, threshold
 /// ([`SeedSpec::MatchedFilter`], else the default), detection cap, fit parameters and mode. `aperture_correction` of the
 /// result is `None` (`c` = 1: no fit's flux is corrected); the green-site `c` is reported, not applied, in
-/// `reported_aperture_correction` / `_stars` / `_se`. Every seed the green-sum matched filter found is handed to the fit in native pixels with
+/// `reported_aperture_correction` / `_stars` / `_se`. Every seed the matched filter found on the four-site sum is handed to the fit in native pixels with
 /// its `extended` flag (R-PC-8); `PlaneMeasurement::detected` stays empty (given seeds), `seeds` / `extended_seeds`
 /// count them.
 ///
@@ -350,8 +350,8 @@ mod tests {
             "accepted fits near the hot red site: {:?}",
             pm.stars.iter().map(|s| (s.x, s.y)).collect::<Vec<_>>()
         );
-        // A pin: the green-only seeds never see the site, so no seed was even attempted there (not merely refused
-        // `NarrowerThanPixel`).
+        // A pin: the native event mask takes the hot red site out before detection, so no seed was even attempted
+        // there (not merely refused `NarrowerThanPixel`).
         assert!(
             !native_seeds(&m, 128, 128, p)
                 .0
@@ -498,7 +498,7 @@ mod tests {
         }
     }
 
-    /// I1 / R-PC-8: a knot (an extended blob, ruling A3) is flagged by the matched filter on the green sum, HANDED to the
+    /// I1 / R-PC-8: a knot (an extended blob, ruling A3) is flagged by the matched filter on the four-site sum, HANDED to the
     /// fit flagged and fitted (as on the mono path), and never enters the frame statistic.
     #[test]
     fn a_knot_does_not_enter_the_cfa_statistic() {
@@ -560,11 +560,9 @@ mod tests {
         );
     }
 
-    /// R-PC-8: a bright broad star (1.5 F, SNR in the hundreds) among F-width stars is fitted and flagged `extended`; the
-    /// frame statistic is within 1 % of the run without it. The rung was 1.3 F while detection read the G1 + G2 sum; on
-    /// the four-site sum of rule O the significance test flags from 1.5 F (1.3 F is seeded, not flagged).
-    #[test]
-    fn a_bright_broad_star_on_a_mosaic_is_fitted_and_flagged() {
+    /// A broad star of `factor` F (amplitude 20000, SNR in the hundreds) among F-width stars on an RGGB mosaic: the
+    /// measurement without it, the measurement with it, and the broad star's position.
+    fn broad_star_runs(factor: f64) -> (PlaneMeasurement, PlaneMeasurement, (f64, f64)) {
         let p = BayerPattern::Rggb;
         let (w, h) = (400, 300);
         let mut stars = Vec::new();
@@ -580,13 +578,22 @@ mod tests {
         }
         let plain = mosaic(p, w, h, &stars, 5);
         let broad = (90.3, 94.8);
-        stars.push(star(broad.0, broad.1, 20000.0, 1.5 * 4.0));
+        stars.push(star(broad.0, broad.1, 20000.0, factor * 4.0));
         let with = mosaic(p, w, h, &stars, 5);
-        let near = |x: f64, y: f64| (x - broad.0).hypot(y - broad.1) < 4.0;
-        let (a, b) = (
+        (
             measure_green_sites(&plain, w, h, p, &base(), None),
             measure_green_sites(&with, w, h, p, &base(), None),
-        );
+            broad,
+        )
+    }
+
+    /// R-PC-8: a bright broad star (1.5 F, SNR in the hundreds) among F-width stars is fitted and flagged `extended`; the
+    /// frame statistic is within 1 % of the run without it. The rung was 1.3 F while detection read the G1 + G2 sum; on
+    /// the four-site sum of rule O the significance test flags from 1.5 F (1.3 F is seeded, not flagged: the next test).
+    #[test]
+    fn a_bright_broad_star_on_a_mosaic_is_fitted_and_flagged() {
+        let (a, b, broad) = broad_star_runs(1.5);
+        let near = |x: f64, y: f64| (x - broad.0).hypot(y - broad.1) < 4.0;
         let star_b = b
             .stars
             .iter()
@@ -595,6 +602,31 @@ mod tests {
         assert!(
             star_b.flags.extended(),
             "premise: the significance test flags it ({:?}, extended seeds {})",
+            star_b.flags,
+            b.extended_seeds
+        );
+        let (fa, fb) = (a.frame.fwhm_px.unwrap(), b.frame.fwhm_px.unwrap());
+        assert!(
+            (fb / fa - 1.0).abs() < 0.01,
+            "frame FWHM {fb} vs {fa} without it"
+        );
+    }
+
+    /// The 1.3 F rung of the test above on the four-site sum: the broad star is seeded and fitted and NOT flagged
+    /// extended, and the frame statistic is still within 1 % of the run without it (what R-PC-8 protects). It pins the
+    /// mosaic's extended flag and field width, which no identity measures, so a later change to either shows here.
+    #[test]
+    fn a_slightly_broad_star_on_a_mosaic_is_seeded_and_not_flagged() {
+        let (a, b, broad) = broad_star_runs(1.3);
+        let near = |x: f64, y: f64| (x - broad.0).hypot(y - broad.1) < 4.0;
+        let star_b = b
+            .stars
+            .iter()
+            .find(|s| near(s.x, s.y))
+            .expect("the 1.3 F star is seeded and fitted");
+        assert!(
+            !star_b.flags.extended(),
+            "pin: not flagged extended at 1.3 F ({:?}, extended seeds {})",
             star_b.flags,
             b.extended_seeds
         );

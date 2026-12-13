@@ -1065,8 +1065,8 @@ fn background<'m>(
 /// descending; the knot tests (ruling A3, [`knot_verdict`]: kernels at the field width, bounds at its star-width
 /// envelope, [`WidthEnvelope`], A2b) then drop the structure seeds and flag the extended ones ([`DetectionReport`]);
 /// truncated to `max_stars`. A `NoiseModel` with `source ==
-/// NoiseSource::None` returns no seeds and one `warn!` (Review Focus 4). Public: Plan C calls it on its own 2×2
-/// super-pixel OSC plane (I-8). Standalone it has no saturation plane, so no seed is exempt from the knot tests as
+/// NoiseSource::None` returns no seeds and one `warn!` (Review Focus 4). Public; a Bayer mosaic's four-site super-pixel
+/// plane is detected by `detect_osc`, which runs the native event mask first. Standalone it has no saturation plane, so no seed is exempt from the knot tests as
 /// near the clip; [`super::measure_plane`] hands its own.
 ///
 /// `pixel_noise` is the caller's statement of the noise's spatial correlation (ruling C-10): [`PixelNoise::White`]
@@ -1138,7 +1138,8 @@ pub fn detect(
 /// `event_mask` (spec §4.2, rule M): the plane is a mono plane, so its single-pixel events (a hot pixel, one pixel of a
 /// hot pair, a cosmic-ray hit) are in-painted before pass 2, the width reads, the centroids and the knot tests read it
 /// ([`event_mask`]). It takes effect only on a plane stated [`PixelNoise::White`] (the 3×3 median of route E runs there
-/// too); [`detect`] and a mosaic's green-site sum never ask for it.
+/// too); [`detect`] never asks for it, and a mosaic's four-site sum is masked on its native pixels by `detect_osc`
+/// (which passes `false` here).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn detect_with(
     plane: &[f32],

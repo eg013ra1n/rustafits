@@ -437,10 +437,11 @@ where
     let mut request = None;
     // The first callback sees the matched filter's seeds in `detected` on a mosaic as on a mono plane (a mosaic hands
     // them to its fit as given seeds, so the measurement itself leaves `detected` empty): the native seeds, in the
-    // frame's own pixels (file row order), each peak the green-sum peak halved, in the plane's working units, the units
-    // of `noise.sigma`: about 0.8 of the star's brightest green site above the sky (the 2 x 2 sum smooths the core;
-    // measured by the test below), which is what a peak-over-sigma floor reads; each flux is the green sites' own sum
-    // (about half the star's all-site flux).
+    // frame's own pixels (file row order), each peak a quarter of the four-site super-pixel sum's, in the plane's
+    // working units, the units of `noise.sigma`: about 0.56 of the star's brightest green site above the sky on the G8
+    // fixture (the 2 x 2 sum smooths the core and holds the R and B sites at their own gains; measured by the test
+    // below; it was about 0.8 while detection read the G1 + G2 sum), which is what a peak-over-sigma floor reads:
+    // Athenaeum's zero-point neighbour rule reads this peak. Each flux is the sum over all four sites.
     // Lent for this call only: the returned measurement is the one without a list.
     {
         let (pm_ref, input_ref) = (&pm, &input);
@@ -1812,7 +1813,7 @@ mod tests {
         );
     }
 
-    /// R2: a mosaic's detection is a `2s + 0.5` centroid of the green-sum plane, up to about a pixel off the star's true
+    /// R2: a mosaic's detection is a `2s + 0.5` centroid of the four-site sum plane, up to about a pixel off the star's true
     /// position, which the list position is not. Every detection moved 1.3 px: each is still its list star's own (the
     /// nearest within max(tolerance, 1 F)), so no list star is a blend of its own detection and the stars are kept.
     #[test]
