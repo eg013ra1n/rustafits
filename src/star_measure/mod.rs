@@ -776,6 +776,739 @@ mod tests {
         data.iter().map(|v| v * ADU_SCALE).collect()
     }
 
+    // ---- Task 8c: the surviving subjects' tests, on the one path (`fit_stars_at`, `correct_at_ring`, `measure_plane`) ----
+
+    /// A raw ADU plane: the plane handed in is the working-unit plane the fits are made in.
+    fn raw() -> Domain {
+        Domain::RawAdu {
+            clip: 65535.0,
+            full_scale: 65535.0,
+            gain_e_per_adu: None,
+        }
+    }
+
+    fn raw_opts() -> FitStarsOptions<'static> {
+        FitStarsOptions {
+            domain: raw(),
+            ..Default::default()
+        }
+    }
+
+    /// The module's default measurement of a calibrated plane: the matched filter's list, no star limit in the way.
+    fn mopts() -> MeasureOptions {
+        MeasureOptions {
+            pixel_noise: PixelNoise::Unknown,
+            ..MeasureOptions::with_limit(1_000_000)
+        }
+    }
+
+    /// An unseeded star brighter than the grid's, off the grid's far corner: it sets the plane's range (the aperture
+    /// correction's clip screen: a fit whose amplitude tops the plane max less the sky is screened, and on a plane of
+    /// equal stars every one of them does), 49 px from the nearest grid star, its wings nothing at that distance.
+    fn range_star(grid: &[MoffatStar]) -> MoffatStar {
+        MoffatStar {
+            x: 445.0,
+            y: 375.0,
+            amp: 0.45,
+            ..grid[0]
+        }
+    }
+
+    /// The 480 x 400 noisy plane of `grid` and its range-setting star.
+    fn grid_plane(grid: &[MoffatStar], noise_seed: u64) -> Vec<f32> {
+        let mut field = grid.to_vec();
+        field.push(range_star(grid));
+        let mut data = moffat_field(480, 400, &field, 4.0, 0.05);
+        crate::test_support::add_noise(&mut data, 0.002, noise_seed);
+        data
+    }
+
+    #[test]
+    fn ln_refit_takes_a_given_correction() {
+        let stars = grid30(5.0);
+        // F-5 round 4 (the fixture defect of STOP 1 on the no-verdict path): the clip screen's range is the plane max
+        // less the sky median, which the 30 equal stars' wings lift, so every one of them fits above it and none
+        // qualifies. One range-setting star (1.5x the grid amplitude, rendered, NOT seeded) sets the plane max; it sits
+        // 140 px below the grid on a taller plane, outside every grid star's 12F disc and isolation radius.
+        let mut field = stars.clone();
+        field.push(MoffatStar {
+            x: 240.0,
+            y: 480.0,
+            amp: 0.45,
+            ..stars[0]
+        });
+        let data: Vec<f32> = moffat_field(480, 560, &field, 4.0, 0.05)
+            .iter()
+            .map(|v| v * ADU_SCALE)
+            .collect();
+        let own = fit_stars_at(&data, 480, 560, &seeds_of(&stars), &raw_opts(), None);
+        let given = fit_stars_at(
+            &data,
+            480,
+            560,
+            &seeds_of(&stars),
+            &FitStarsOptions {
+                flux_correction: FluxCorrection::Given(1.0),
+                ..raw_opts()
+            },
+            None,
+        );
+        assert_eq!(own.fits.len(), 30, "{:?}", own.refused);
+        assert!(
+            own.aperture_correction.unwrap() > 1.05,
+            "{:?}",
+            own.aperture_correction
+        );
+        assert!(
+            (given.fits[0].signal * own.aperture_correction.unwrap() / own.fits[0].signal - 1.0)
+                .abs()
+                < 1e-9
+        );
+    }
+
+    /// F-5 round 3 (owner ruling R6 / C6): a star at the top of the plane's range does not enter the aperture
+    /// correction: the qualifying count and `c` equal those of the same call without its seed (the same plane; the ring
+    /// width given, so every other fit is the same). Two stars of that kind. A clipped one (a flat-topped core at the
+    /// plane max) is refused `Clipped` by the one fit before the screen is reached. An unclipped one brighter than all
+    /// the rest is fitted, its fitted amplitude above the range its own plane gives (`plane max − sky median`: no full
+    /// scale given, round 4): the clip screen takes it out.
+    #[test]
+    fn a_clipped_star_is_screened_out_of_the_aperture_correction_without_a_verdict() {
+        let (w, h) = (480usize, 560usize);
+        let stars = grid30(5.0);
+        // Far below the grid (≥ 143 px from every grid star): its light, seed disc and isolation touch none of them.
+        let at = |amp: f64| MoffatStar {
+            x: 240.0,
+            y: 480.0,
+            amp,
+            ..stars[0]
+        };
+        let opts = FitStarsOptions {
+            ring_fwhm: Some(4.35),
+            ..raw_opts()
+        };
+        for (amp, clip) in [(1.5, true), (0.45, false)] {
+            let star = at(amp);
+            let mut field = stars.clone();
+            field.push(star);
+            let data: Vec<f32> = moffat_field(w, h, &field, 4.0, 0.05)
+                .iter()
+                .map(|v| v.min(1.0) * ADU_SCALE)
+                .collect();
+            let mut with_seeds = seeds_of(&stars);
+            with_seeds.push(Seed {
+                x: star.x,
+                y: star.y,
+                peak: amp.min(1.0),
+                flux: 1.0,
+            });
+            let with = fit_stars_at(&data, w, h, &with_seeds, &opts, None);
+            let without = fit_stars_at(&data, w, h, &seeds_of(&stars), &opts, None);
+            let fit = with
+                .fits
+                .iter()
+                .find(|f| (f.x - star.x).hypot(f.y - star.y) < 1.0);
+            if clip {
+                // the one fit refuses a flat-topped core (its fitted amplitude is not positive: `Amp`), so it never
+                // reaches the screen
+                assert!(fit.is_none(), "the clipped star is refused: {:?}", with.refused);
+                assert_eq!(with.refused.total(), 1, "{:?}", with.refused);
+            } else {
+                // The premise: the star is fitted, and its amplitude tops the range (plane max < 0.5, sky 0.05).
+                let fit = fit.expect("the bright star is fitted");
+                assert!(fit.amplitude > 0.4 * ADU_SCALE as f64, "amplitude {}", fit.amplitude);
+            }
+            assert_eq!(without.aperture_stars, 30, "amp {amp}");
+            assert_eq!(with.aperture_stars, without.aperture_stars, "amp {amp}");
+            let (cw, co) = (
+                with.aperture_correction.unwrap(),
+                without.aperture_correction.unwrap(),
+            );
+            assert!((cw / co - 1.0).abs() < 1e-9, "amp {amp}: c {cw} vs {co}");
+        }
+    }
+
+    /// Ruling P3 (D2's full proposal): an `extended` seed stays a seed and is fitted, but leaves `c`'s qualifiers: a
+    /// Gaussian blob of FWHM 3F (F = 4.35 px, `grid30(5.0)` at β 4) and peak 0.05 (25σ) sits ≈ 50 px from its four
+    /// neighbours (outside `c`'s 6F isolation). The matched filter flags it; its accepted fit is not a 31st qualifier.
+    /// (The frame figures count an extended voter as one since the one yardstick: only `c` is asserted.)
+    #[test]
+    fn an_extended_seed_leaves_cs_qualifiers() {
+        use crate::test_support::{add_noise, gaussian_field};
+        let stars = grid30(5.0);
+        let plane = |blob: bool| {
+            let mut field = stars.clone();
+            field.push(range_star(&stars));
+            let mut data = moffat_field(480, 400, &field, 4.0, 0.05);
+            if blob {
+                let f = 2.0 * 5.0 * (2f64.powf(0.25) - 1.0).sqrt();
+                let g = gaussian_field(
+                    480,
+                    400,
+                    &[(95.3, 94.8, 0.05)],
+                    3.0 * f / 2.354_820_045,
+                    0.0,
+                );
+                for (d, b) in data.iter_mut().zip(g) {
+                    *d += b;
+                }
+            }
+            add_noise(&mut data, 0.002, 35);
+            measure_plane(&data, 480, 400, &mopts(), None)
+        };
+        let (base, m) = (plane(false), plane(true));
+        assert_eq!(
+            base.aperture_stars,
+            Some(30),
+            "premise: the 30 stars qualify without the blob"
+        );
+        assert_eq!(m.aperture_stars, Some(30), "the extended blob is not a qualifier");
+        let blob = m
+            .accepted()
+            .find(|s| (s.fit.x - 95.3).abs() < 2.0 && (s.fit.y - 94.8).abs() < 2.0)
+            .expect("the blob is seeded and fitted");
+        assert!(blob.fit.flags.contains(StarFlags::EXTENDED), "{:?}", blob.fit.flags);
+        assert_eq!(m.extended_seeds, 1);
+    }
+
+    /// Ruling Q4 (a pin): the plane's ONE background mesh changes no bit. Its background map is the same bytes with or
+    /// without the noise map, on the whole plane and on a masked one; `N*` read against it is the noise model's own; and
+    /// `measure_plane`'s seeds — the matched filter on the shared mesh — are exactly `seeds::detect`'s, which builds
+    /// its own.
+    #[test]
+    fn one_background_mesh_per_plane_changes_no_bit() {
+        use crate::analysis::background::estimate_background_mesh;
+        let (data, w, h) = fixture_field(7, 1.0, 0.002);
+        let scaled: Vec<f32> = data.iter().map(|v| v * ADU_SCALE).collect();
+        let mask: Vec<bool> = (0..w * h).map(|i| (i % w) % 7 != 3).collect();
+        let masked: Vec<f32> = scaled
+            .iter()
+            .zip(&mask)
+            .map(|(&v, &k)| if k { v } else { f32::NAN })
+            .collect();
+        for (input, m) in [(&scaled, None), (&masked, Some(mask.as_slice()))] {
+            let old =
+                estimate_background_mesh(input, w, h, domain::BACKGROUND_MODEL_CELL_PX, false)
+                    .background_map
+                    .unwrap();
+            let new = domain::background_mesh(&scaled, w, h, m, true);
+            let map = new.background.as_deref().unwrap();
+            assert!(old.iter().zip(map).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert_eq!(new.noise.as_ref().map(Vec::len), Some(w * h));
+        }
+        let mesh = domain::background_mesh(&scaled, w, h, None, true);
+        let (own, _) = domain::noise_model(&scaled, w, h, None);
+        let (shared, _) = domain::noise_model_with(&scaled, w, h, Some(&mesh), None);
+        assert_eq!(own, shared);
+        let (seeds, _, _) = seeds::detect(
+            &scaled,
+            w,
+            h,
+            &own,
+            DEFAULT_THRESHOLD,
+            usize::MAX,
+            None,
+            None,
+            PixelNoise::Unknown,
+        );
+        let m = measure_plane(&data, w, h, &mopts(), None);
+        assert_eq!(m.noise, own);
+        assert_eq!(m.stars.iter().map(|s| s.seed).collect::<Vec<_>>(), seeds);
+        assert!(seeds.len() >= 140, "{}", seeds.len());
+    }
+
+    /// Ruling Q4 / D-1 (recorded, not reverted): on a MASKED plane `N*` reads the masked mesh — an absent pixel (a
+    /// colour plane's other-colour CFA site, Plan C) is not sky, so the model `L` the residual `L − v` is taken
+    /// against must not average it in. This pins that defined value: `measure_plane`'s `N*` with a mask is
+    /// `noise_model_with` against the mesh built over the present pixels, bit for bit, and (`M*` and `N*` both
+    /// being read from the same sample) the unmasked mesh's value is a different number on this fixture.
+    #[test]
+    fn on_a_masked_plane_n_star_reads_the_masked_mesh() {
+        let (data, w, h) = fixture_field(7, 1.0, 0.002);
+        let mask: Vec<bool> = (0..w * h).map(|i| (i % w) % 7 != 3).collect();
+        let scaled: Vec<f32> = data.iter().map(|v| v * ADU_SCALE).collect();
+        let masked_mesh = domain::background_mesh(&scaled, w, h, Some(&mask), true);
+        let (want, _) = domain::noise_model_with(&scaled, w, h, Some(&masked_mesh), None);
+        let (unmasked, _) = domain::noise_model(&scaled, w, h, None);
+        let m = measure_plane(
+            &data,
+            w,
+            h,
+            &MeasureOptions {
+                mask: Some(mask),
+                ..mopts()
+            },
+            None,
+        );
+        assert_eq!(m.noise, want);
+        assert_ne!(
+            m.noise.n_star.to_bits(),
+            unmasked.n_star.to_bits(),
+            "the masked mesh moved N* on this fixture"
+        );
+    }
+
+    /// F-0 (ruling F13): every seed has exactly one outcome, and asking twice moves no number.
+    #[test]
+    fn every_seed_has_exactly_one_outcome_and_the_numbers_do_not_move() {
+        let (data, w, h) = fixture_field(7, 1.0, 0.002);
+        let seeds = test_seeds_of(&data, w, h); // the 150 star centres as seeds (peak/flux from the fixture's amplitudes)
+        let first = fit_stars_at(&data, w, h, &seeds, &FitStarsOptions::default(), None);
+        let m = fit_stars_at(&data, w, h, &seeds, &FitStarsOptions::default(), None);
+        assert_eq!(m.seeds, seeds.len());
+        assert_eq!(m.refused.accounted(m.fits.len()), seeds.len());
+        assert_eq!(
+            m.refused.not_selected + m.refused.trimmed,
+            0,
+            "a given list has no budget outcomes"
+        );
+        let mut of_seed = m.fit_seeds.clone();
+        of_seed.sort_unstable();
+        of_seed.dedup();
+        assert_eq!(of_seed.len(), m.fits.len(), "each fit is of its own seed");
+        assert!(m.fits.len() >= 140, "{} of {}: {:?}", m.fits.len(), seeds.len(), m.refused);
+        assert_eq!(format!("{:?}", m.fits), format!("{:?}", first.fits), "a second call moves no number");
+        // the measure path accounts for every seed it found as well: one outcome each
+        let pm = measure_plane(&data, w, h, &mopts(), None);
+        assert_eq!(pm.refused.accounted(pm.accepted().count()), pm.seeds);
+        assert_eq!(pm.stars.len(), pm.seeds);
+    }
+
+    #[test]
+    fn edge_seed_is_refused_outside_image_with_its_reason() {
+        let star = MoffatStar {
+            x: 2.0,
+            y: 30.0,
+            amp: 0.3,
+            alpha_x: 3.0,
+            alpha_y: 3.0,
+            theta: 0.0,
+        };
+        let mut data = moffat_field(64, 64, &[star], 4.0, 0.05);
+        crate::test_support::add_noise(&mut data, 0.002, 3);
+        let seed = Seed {
+            x: 2.0,
+            y: 30.0,
+            peak: 0.3,
+            flux: 5.0,
+        };
+        let m = fit_stars_at(&data, 64, 64, &[seed], &FitStarsOptions::default(), None);
+        assert_eq!(m.refused.total(), 1, "{:?}", m.refused);
+        assert_eq!(m.refused.by_reason.get(&RefusalReason::Border), Some(&1), "{:?}", m.refused);
+        assert!(m.fits.is_empty());
+    }
+
+    #[test]
+    fn starless_plane_has_no_outcomes_and_no_panic() {
+        let data = vec![0.05f32; 128 * 128];
+        let m = fit_stars_at(&data, 128, 128, &[], &FitStarsOptions::default(), None);
+        assert!(m.fits.is_empty() && m.fit_seeds.is_empty() && m.refused.total() == 0);
+        assert_eq!(m.seeds, 0);
+        let pm = measure_plane(&data, 128, 128, &mopts(), None);
+        assert!(pm.stars.is_empty() && pm.refused.total() == 0);
+        assert_eq!(pm.frame.fwhm_px, None);
+    }
+
+    /// No stars, nothing fitted: the frame figures are `None`, and the noise and sky are still measured.
+    #[test]
+    fn no_seeds_fit_nothing_and_still_measure_the_noise_and_the_sky() {
+        let mut data = vec![0.08f32; 256 * 256];
+        crate::test_support::add_noise(&mut data, 0.002, 3);
+        let m = measure_plane(&data, 256, 256, &mopts(), None);
+        assert!(m.stars.is_empty());
+        assert_eq!(m.seeds, 0);
+        assert_eq!((m.frame.fwhm_px, m.frame.eccentricity), (None, None));
+        assert_eq!((m.frame.voters, m.frame.flux_median), (0, None));
+        assert_eq!(m.noise.source, NoiseSource::Mrs);
+        assert!((m.noise.sigma / ADU_SCALE as f64 - 0.002).abs() < 0.1 * 0.002);
+        assert!(
+            (m.sky.median - 0.08).abs() < 0.001,
+            "median {}",
+            m.sky.median
+        );
+    }
+
+    #[test]
+    fn nan_border_seeds_nothing_on_the_border_and_fits_every_interior_star() {
+        use crate::test_support::nan_border_field;
+        let data = nan_border_field(240, 240, 6, true); // 40 Gaussian stars at FWHM 3.5, a 6-px NaN border
+        let scaled = working(&data);
+        let (noise, _) = domain::noise_model(&scaled, 240, 240, None);
+        let (seeds, _, _) = seeds::detect(
+            &scaled,
+            240,
+            240,
+            &noise,
+            DEFAULT_THRESHOLD,
+            24576,
+            None,
+            None,
+            PixelNoise::White,
+        );
+        assert_eq!(seeds.len(), 40);
+        assert!(
+            seeds.iter().all(|s| s.x >= 14.0 && s.y >= 14.0),
+            "no seed within 8 px of the border"
+        );
+        // a given list is fitted as asked: every one of the 40 interior stars is accepted
+        let out = fit_stars_at(&data, 240, 240, &seeds, &FitStarsOptions::default(), None);
+        assert_eq!(out.fits.len(), 40, "{:?}", out.refused);
+        // the measure path screens the faint seeds out (`Unfitted`) and accounts for every one
+        let m = measure_plane(&data, 240, 240, &mopts(), None);
+        assert_eq!(m.seeds, 40);
+        assert_eq!(m.refused.accounted(m.accepted().count()), 40, "{:?}", m.refused);
+        assert!(m.accepted().count() >= 30, "{:?}", m.refused);
+    }
+
+    #[test]
+    fn refused_noise_estimate_seeds_nothing_and_warns() {
+        let data = vec![0.05f32; 256 * 256]; // a constant plane: MRS at its floor, no residuals
+        let m = measure_plane(&data, 256, 256, &mopts(), None);
+        assert_eq!(m.noise.source, NoiseSource::None);
+        assert_eq!(m.seeds, 0);
+        assert!(m.stars.is_empty());
+    }
+
+    #[test]
+    fn given_seeds_get_a_field_width_from_the_halfmax_profile() {
+        use crate::test_support::{moffat_field, MoffatStar};
+        // PA-17: Moffat-4 at FWHM 5 (α = 5/(2√(2^{1/4} − 1)) = 5.748) reads +1.8 % noiseless; the bar is the estimator's own 10 %
+        let stars: Vec<MoffatStar> = (0..30)
+            .map(|i| MoffatStar {
+                x: 40.0 + (i % 6) as f64 * 60.0,
+                y: 40.0 + (i / 6) as f64 * 60.0,
+                amp: 0.3,
+                alpha_x: 5.748,
+                alpha_y: 5.748,
+                theta: 0.0,
+            })
+            .collect();
+        let mut data = moffat_field(400, 340, &stars, 4.0, 0.05);
+        crate::test_support::add_noise(&mut data, 0.006, 1); // peak SNR 50
+        let seeds: Vec<Seed> = stars
+            .iter()
+            .map(|s| Seed {
+                x: s.x,
+                y: s.y,
+                peak: s.amp,
+                flux: 1.0,
+            })
+            .collect();
+        let fw = seeds::field_width_of(&working(&data), 400, 340, &seeds, None);
+        assert_eq!(fw.from_stars, 30);
+        assert!((fw.fwhm_px / 5.0 - 1.0).abs() < 0.10, "{fw:?}");
+    }
+
+    /// A masked pixel is absent from the detection and from the fit: hot garbage (+10^4 ADU on about one masked pixel in
+    /// fifty: the plane's MRS noise reads masked pixels too, so the garbage is kept sparse enough that its estimate moves 2 %) moves no fit of the masked checkerboard plane beyond the noise
+    /// model's own wobble, where the same garbage without the mask ruins the fits; the checkerboard-masked plane still
+    /// finds and fits its stars. (The plane's noise model and sky read the plane as it is: ruling Q4.)
+    #[test]
+    fn pixel_mask_excludes_masked_pixels_from_detection_and_fit() {
+        let (data, w, h) = fixture_field(7, 1.0, 0.002);
+        let mask: Vec<bool> = (0..w * h).map(|i| (i % w + i / w) % 2 == 0).collect(); // a checkerboard
+        let scaled = working(&data);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (seeds, _, _) = seeds::detect(
+            &scaled,
+            w,
+            h,
+            &noise,
+            DEFAULT_THRESHOLD,
+            24576,
+            Some(&mask),
+            None,
+            PixelNoise::White,
+        );
+        assert!(seeds.len() >= 140, "{}", seeds.len());
+        let opts = FitStarsOptions {
+            mask: Some(mask.clone()),
+            ..raw_opts()
+        };
+        let clean = fit_stars_at(&scaled, w, h, &seeds, &opts, None);
+        assert!(clean.fits.len() >= 140, "{} of {}", clean.fits.len(), seeds.len());
+        let garbage: Vec<f32> = scaled
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if !mask[i] && i % 51 == 0 { v + 1.0e4 } else { v })
+            .collect();
+        let other = fit_stars_at(&garbage, w, h, &seeds, &opts, None);
+        assert_eq!(other.fits.len(), clean.fits.len());
+        for (a, b) in clean.fits.iter().zip(&other.fits) {
+            assert!(
+                (a.x - b.x).abs() < 1e-2 && (a.y - b.y).abs() < 1e-2,
+                "a masked pixel moved a centre: ({}, {}) vs ({}, {})",
+                a.x,
+                a.y,
+                b.x,
+                b.y
+            );
+            assert!(
+                (a.fwhm_x / b.fwhm_x - 1.0).abs() < 1e-2 && (a.amplitude / b.amplitude - 1.0).abs() < 1e-2,
+                "a masked pixel moved a width: {} vs {}",
+                a.fwhm_x,
+                b.fwhm_x
+            );
+        }
+        // the premise: the same garbage, unmasked, is read
+        let open = fit_stars_at(&garbage, w, h, &seeds, &raw_opts(), None);
+        let moved = clean
+            .fit_seeds
+            .iter()
+            .zip(&clean.fits)
+            .filter(|(i, a)| {
+                open.fit_seeds
+                    .iter()
+                    .position(|j| j == *i)
+                    .map_or(true, |k| (open.fits[k].fwhm_x / a.fwhm_x - 1.0).abs() > 0.01)
+            })
+            .count();
+        assert!(moved * 4 > clean.fits.len(), "{moved} of {} fits moved unmasked", clean.fits.len());
+    }
+
+    /// Rulings B2, B4: every accepted fit carries B_i (R6's ring) and σ_i. Flat sky 0.05, noise 0.002, β 4, FWHM 4.35:
+    /// the ring 43.5–52.2 px holds ≈ 2615 pixels; B_i within 4 SE of the sky, σ_i within 6 % (4 SE) of the noise.
+    #[test]
+    fn every_accepted_fit_carries_its_ring_sky_and_noise() {
+        use crate::test_support::add_noise;
+        let stars = grid30(5.0);
+        let mut data = moffat_field(480, 400, &stars, 4.0, 0.05);
+        add_noise(&mut data, 0.002, 31);
+        let m = fit_stars_at(&data, 480, 400, &seeds_of(&stars), &FitStarsOptions::default(), None);
+        assert_eq!(m.fits.len(), 30, "{:?}", m.refused);
+        let (sky, noise) = (0.05 * ADU_SCALE as f64, 0.002 * ADU_SCALE as f64);
+        let f = m.ring_fwhm.unwrap();
+        let full = std::f64::consts::PI * ((12.0 * f).powi(2) - (10.0 * f).powi(2));
+        for s in &m.fits {
+            let n = s.sky_ring_n as f64;
+            assert!(n > 0.97 * full && n < 1.03 * full, "{n} of {full}");
+            assert!(
+                (s.sky_ring - sky).abs() < 4.0 * noise / n.sqrt(),
+                "B_i {} vs {sky}",
+                s.sky_ring
+            );
+            assert!(
+                (s.sky_ring_sigma / noise - 1.0).abs() < 0.06,
+                "σ_i {} vs {noise}",
+                s.sky_ring_sigma
+            );
+            assert_eq!(s.sky_offset(), s.background - s.sky_ring);
+        }
+        assert_eq!(m.ring_sky_missing, 0);
+    }
+
+    /// Ruling B2: `c` reads each qualifier's stored B_i — recomputed here from the stored fields and the plane alone, it
+    /// is the plane's `c`. The replica's growth rule: every pixel whose CENTRE lies within 5F of the fit's centre, the
+    /// value in f32 working units (`v * ADU_SCALE`, the module's conversion) widened to f64, minus B_i, summed in
+    /// row-major order. The tolerance 1e-6 covers a different summation order; if the product's rule differs in the
+    /// disc or the units, the replica copies the product's rule — the tolerance is never widened.
+    #[test]
+    fn aperture_correction_is_the_growth_over_the_stored_ring_sky() {
+        use crate::test_support::add_noise;
+        let stars = grid30(5.0);
+        let data = grid_plane(&stars, 32);
+        let m = fit_stars_at(&data, 480, 400, &seeds_of(&stars), &FitStarsOptions::default(), None);
+        assert_eq!(m.aperture_stars, 30);
+        let (f, w) = (m.ring_fwhm.unwrap(), 480usize);
+        let r2 = (5.0 * f).powi(2);
+        let c = median(m.fits.iter().map(|s| {
+            let growth: f64 = (0..400 * w)
+                .filter(|&i| ((i % w) as f64 - s.x).powi(2) + ((i / w) as f64 - s.y).powi(2) <= r2)
+                .map(|i| (data[i] * ADU_SCALE) as f64 - s.sky_ring)
+                .sum();
+            growth / model_flux_in_fwtm(s)
+        }));
+        assert!(
+            (c / m.aperture_correction.unwrap() - 1.0).abs() < 1e-6,
+            "{c} vs {:?}",
+            m.aperture_correction
+        );
+    }
+
+    /// B_i is every accepted star's (its present ring pixels); `c`'s qualifier rule stays `c`'s: a star whose 12F disc
+    /// leaves the plane has a B_i over its partial ring and is not a qualifier.
+    #[test]
+    fn an_edge_star_has_a_ring_sky_but_does_not_qualify_for_c() {
+        use crate::test_support::add_noise;
+        let mut stars = grid30(5.0);
+        stars.push(MoffatStar {
+            x: 20.0,
+            y: 25.0,
+            ..stars[0]
+        });
+        let data = grid_plane(&stars, 33);
+        let m = fit_stars_at(&data, 480, 400, &seeds_of(&stars), &FitStarsOptions::default(), None);
+        assert_eq!(m.fits.len(), 31, "{:?}", m.refused);
+        let edge = m
+            .fits
+            .iter()
+            .find(|s| (s.x - 20.0).abs() < 1.0 && (s.y - 25.0).abs() < 1.0)
+            .unwrap();
+        let f = m.ring_fwhm.unwrap();
+        let full = std::f64::consts::PI * ((12.0 * f).powi(2) - (10.0 * f).powi(2));
+        let n = edge.sky_ring_n as f64;
+        assert!(n >= 8.0 && n < 0.75 * full, "{n} of {full}");
+        assert!(
+            (edge.sky_ring - 0.05 * ADU_SCALE as f64).abs()
+                < 4.0 * 0.002 * ADU_SCALE as f64 / n.sqrt()
+        );
+        assert_eq!(m.aperture_stars, 30, "the edge star is not a qualifier");
+    }
+
+    /// Ruling B3's arm: a given ring width sets every ring (and `c`'s growth radius); at F 4 the ring 40–48 px holds
+    /// ≈ 2212 pixels, while the plane's own F 2.61 gives ≈ 940.
+    #[test]
+    fn a_given_ring_width_sets_every_ring() {
+        use crate::test_support::add_noise;
+        let stars = grid30(3.0);
+        let unit = grid_plane(&stars, 34);
+        let data: Vec<f32> = unit.iter().map(|v| v * ADU_SCALE).collect();
+        let own = fit_stars_at(&data, 480, 400, &seeds_of(&stars), &raw_opts(), None);
+        let common = fit_stars_at(
+            &data,
+            480,
+            400,
+            &seeds_of(&stars),
+            &FitStarsOptions {
+                ring_fwhm: Some(4.0),
+                ..raw_opts()
+            },
+            None,
+        );
+        let ring = std::f64::consts::PI * (48.0f64.powi(2) - 40.0f64.powi(2));
+        assert!(common.fits.len() >= 25 && own.fits.len() >= 25);
+        assert!(common
+            .fits
+            .iter()
+            .all(|f| (f.sky_ring_n as f64 / ring - 1.0).abs() < 0.03));
+        assert!(own.fits.iter().all(|f| (f.sky_ring_n as f64) < 0.5 * ring));
+        assert!(own.aperture_correction.is_some() && common.aperture_correction.is_some());
+    }
+
+    /// Task 10b, ruling B3's arm without a second fit: [`correct_at_ring`] after a fit at the plane's own ring width is,
+    /// bit for bit, the fit call handed that ring width — every fit (its ring sky and its signal), `c`, its qualifiers
+    /// and the missing rings.
+    #[test]
+    fn correcting_at_a_ring_width_after_the_fit_is_the_fit_at_that_width() {
+        use crate::test_support::add_noise;
+        let stars = grid30(3.0);
+        let unit = grid_plane(&stars, 35);
+        let data: Vec<f32> = unit.iter().map(|v| v * ADU_SCALE).collect();
+        let seeds = seeds_of(&stars);
+        // The gain is given: `correct_at_ring` reads `opts.gain_e_per_working_adu` as it is, while the fit call falls back
+        // to the frame's own gain when none is given, so only a given gain makes the two the same call.
+        let opts = FitStarsOptions {
+            gain_e_per_working_adu: Some(1.0),
+            ..raw_opts()
+        };
+        let mut own = fit_stars_at(&data, 480, 400, &seeds, &opts, None);
+        let at = fit_stars_at(
+            &data,
+            480,
+            400,
+            &seeds,
+            &FitStarsOptions {
+                ring_fwhm: Some(4.0),
+                ..opts.clone()
+            },
+            None,
+        );
+        assert_ne!(own.aperture_correction, at.aperture_correction);
+        correct_at_ring(&data, 480, 400, &seeds, &mut own, 4.0, &opts, None);
+        assert_eq!(format!("{:?}", own.fits), format!("{:?}", at.fits));
+        assert_eq!(
+            (
+                own.aperture_correction,
+                own.aperture_stars,
+                own.ring_sky_missing
+            ),
+            (
+                at.aperture_correction,
+                at.aperture_stars,
+                at.ring_sky_missing
+            )
+        );
+    }
+
+    /// R12-5: a fit call handed a subset of the seeds. The ring sky still leaves out every seed's 3F disc, and `c`'s
+    /// isolation still reads every seed, exactly as when all of them are fitted. In working units at a given ring width.
+    #[test]
+    fn the_ring_sky_and_the_isolation_read_every_seed_not_only_the_fitted_ones() {
+        let f_ring = 2.6;
+        let star = |x: f64, y: f64, amp: f64| MoffatStar {
+            x,
+            y,
+            amp,
+            alpha_x: 3.0,
+            alpha_y: 3.0,
+            theta: 0.0,
+        };
+        // the fit of the first `fitted` seeds, its ring read once with the plane's other seeds as neighbours and once alone
+        let run = |stars: &[MoffatStar], fitted: usize, neighbours: bool| {
+            let mut data = moffat_field(200, 200, stars, 4.0, 0.05);
+            crate::test_support::add_noise(&mut data, 0.002, 7);
+            let data: Vec<f32> = data.iter().map(|v| v * ADU_SCALE).collect();
+            let seeds: Vec<Seed> = stars
+                .iter()
+                .map(|s| Seed {
+                    x: s.x,
+                    y: s.y,
+                    peak: s.amp * ADU_SCALE as f64,
+                    flux: s.amp,
+                })
+                .collect();
+            let of_fit: Vec<usize> = (0..fitted).collect();
+            let opts = FitStarsOptions {
+                ring_fwhm: Some(f_ring),
+                ..raw_opts()
+            };
+            let mut out = fit_stars_at(&data, 200, 200, &seeds[..fitted], &opts, None);
+            let n = neighbours.then(|| fit::Neighbours {
+                seeds: &seeds,
+                of_fit: &of_fit,
+            });
+            let correction = fit::Correction {
+                ring_fwhm: Some(f_ring),
+                neighbours: n,
+                ..Default::default()
+            };
+            fit::correct_at_ring(&data, None, 200, 200, &seeds[..fitted], &mut out, &correction, None);
+            out
+        };
+        // B 11·F from A: inside A's [10F, 12F] ring.
+        let ring = [
+            star(100.0, 100.0, 0.3),
+            star(100.0 + 11.0 * f_ring, 100.0, 0.3),
+        ];
+        let (both, alone, with_n) = (
+            run(&ring, 2, false),
+            run(&ring, 1, false),
+            run(&ring, 1, true),
+        );
+        let a = both
+            .fits
+            .iter()
+            .find(|f| (f.x - 100.0).abs() < 1.0)
+            .unwrap();
+        assert_eq!(
+            with_n.fits[0].sky_ring.to_bits(),
+            a.sky_ring.to_bits(),
+            "B's disc is left out of A's ring"
+        );
+        assert!(
+            alone.fits[0].sky_ring > a.sky_ring,
+            "without it, B lifts A's ring sky"
+        );
+        // C (brighter, so the clip screen keeps A) 12 px from A: within 6 · field width, so A is not isolated.
+        let iso = [star(100.0, 100.0, 0.3), star(100.0, 112.0, 0.6)];
+        assert_eq!(run(&iso, 1, false).aperture_stars, 1, "alone, A qualifies");
+        assert_eq!(
+            run(&iso, 1, true).aperture_stars,
+            0,
+            "with its neighbour, A is not isolated"
+        );
+    }
+
     /// F-10 (Plan A Task 10b, phase A4; rulings A6, Q1, Q5): the frame-level trailed verdict from the refusal
     /// structure. A trail longer than its fit region cannot be contained, so its seeds end `centreMoved` /
     /// `regionTooSmall` / `centreAtRim`; over [`fit::TRAIL_VERDICT_MIN_SEEDS`] judged seeds a share of those three above
@@ -789,7 +1522,7 @@ mod tests {
     /// Plan C C1: the module's seams for a masked, hand-skied plane (the CFA green-site path's inputs).
     mod plan_c_seams {
         use super::*;
-        use crate::test_support::{add_noise, donut_field};
+        use crate::test_support::add_noise;
 
         /// One 64 x 64 plane with a single star at its centre, in the module's working units.
         fn one_star_plane() -> (Vec<f32>, Vec<Seed>) {
@@ -806,6 +1539,204 @@ mod tests {
             (unit.iter().map(|v| v * ADU_SCALE).collect(), seeds_of(&stars))
         }
 
+        /// The shot term's gain the fits of this module's tests carry (e- per working ADU), so a test can rebuild the SNR.
+        const GAIN: f64 = 2.0;
+
+        fn opts_with(mask: Option<Vec<bool>>) -> FitStarsOptions<'static> {
+            FitStarsOptions {
+                mask,
+                gain_e_per_working_adu: Some(GAIN),
+                ..raw_opts()
+            }
+        }
+
+        /// 6a review minor 2: a mask whose length is not `w * h` made `m[i]` panic in the fit, the field width and
+        /// the half-maximum width; the entry points now measure nothing and say so once.
+        #[test]
+        fn a_mask_of_the_wrong_length_measures_nothing_and_warns() {
+            let (data, seeds) = one_star_plane();
+            let short = vec![true; 64 * 64 - 1];
+            let mut pm = None;
+            let logs = crate::test_support::captured_logs(|| {
+                pm = Some(measure_plane(
+                    &data,
+                    64,
+                    64,
+                    &MeasureOptions {
+                        domain: raw(),
+                        mask: Some(short.clone()),
+                        ..mopts()
+                    },
+                    None,
+                ));
+            });
+            let pm = pm.unwrap();
+            assert!(pm.stars.is_empty());
+            assert_eq!(pm.seeds, 0);
+            assert_eq!(logs.matches("the pixel mask does not match").count(), 1, "{logs}");
+            assert!(logs.contains("mask_len"), "{logs}");
+            let mut out = None;
+            let logs = crate::test_support::captured_logs(|| {
+                out = Some(fit_stars_at(
+                    &data,
+                    64,
+                    64,
+                    &seeds,
+                    &FitStarsOptions {
+                        mask: Some(short.clone()),
+                        ..raw_opts()
+                    },
+                    None,
+                ));
+            });
+            let out = out.unwrap();
+            assert!(out.fits.is_empty());
+            assert_eq!(out.seeds, 0);
+            assert_eq!(logs.matches("the pixel mask does not match").count(), 1, "{logs}");
+            assert!(logs.contains("mask_len"), "{logs}");
+            // the re-read at another ring width takes the same options: nothing is measured, one warning
+            let mut again = fit_stars_at(&data, 64, 64, &seeds, &raw_opts(), None);
+            let before = format!("{:?}", again.fits);
+            let logs = crate::test_support::captured_logs(|| {
+                correct_at_ring(
+                    &data,
+                    64,
+                    64,
+                    &seeds,
+                    &mut again,
+                    3.0,
+                    &FitStarsOptions {
+                        mask: Some(short.clone()),
+                        ..raw_opts()
+                    },
+                    None,
+                );
+            });
+            assert_eq!(logs.matches("the pixel mask does not match").count(), 1, "{logs}");
+            assert_eq!(format!("{:?}", again.fits), before, "no fit is touched");
+        }
+
+        /// 6a review minor 1: one pixel inside the star's aperture raised by 10^4 ADU. Masked, the star reads exactly as
+        /// the same mask on the clean plane (the pixel is absent from the fit's region and from the aperture the SNR
+        /// reads); unmasked, the pixel moves the star by more than 1 %. `signal` is the fitted model's flux, so the
+        /// aperture path itself is pinned through `snr`.
+        #[test]
+        fn a_masked_bright_pixel_inside_the_aperture_moves_signal_only_when_unmasked() {
+            let (clean, seeds) = one_star_plane();
+            let mut hot = clean.clone();
+            let pixel = 33 * 64 + 34;
+            hot[pixel] += 1.0e4;
+            let mut mask = vec![true; 64 * 64];
+            mask[pixel] = false;
+            let fit = |data: &[f32], mask: Option<&Vec<bool>>| {
+                let out = fit_stars_at(data, 64, 64, &seeds, &opts_with(mask.cloned()), None);
+                assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
+                (out.fits[0].snr, out.fits[0].ap_sum)
+            };
+            // (The fit's own model flux is robust to one hot pixel, its clipped-pixel rule drops it: the aperture reads,
+            // `snr` and `ap_sum`, are what the pixel moves.)
+            let (snr_clean, ap_clean) = fit(&clean, None);
+            let (snr_masked, ap_masked) = fit(&hot, Some(&mask));
+            let (snr_clean_masked, _) = fit(&clean, Some(&mask));
+            // not to the bit: the plane's noise estimate reads the plane as it is (ruling Q4), the hot pixel included
+            assert!(
+                ((snr_masked - snr_clean_masked) / snr_clean_masked).abs() < 1e-4,
+                "{snr_masked} vs {snr_clean_masked}"
+            );
+            assert!(ap_masked.is_nan(), "the 3 F disc is not whole: {ap_masked}");
+            let (snr_open, ap_open) = fit(&hot, None);
+            assert!(
+                ((snr_open - snr_clean) / snr_clean).abs() > 0.01,
+                "{snr_open} vs {snr_clean}"
+            );
+            assert!(
+                (ap_open - ap_clean - 1.0e4).abs() < 0.05e4,
+                "{ap_open} vs {ap_clean}: the pixel adds its 10^4"
+            );
+        }
+
+        /// Plan D D2c (PD-30): every accepted fit keeps the sum of `v - B_i` over the present pixels within `3 * ring_fwhm` of
+        /// its centre (the frame's ring width, one radius for the plane), read in the HFR scan: not the SNR call's sum at
+        /// `1.5 * fwhm` (D2b), which the SNR keeps for itself. NaN with no ring sky and where an absent pixel lies in the disc.
+        #[test]
+        fn a_fits_aperture_sum_is_its_3f_disc_sum_and_nan_where_the_disc_is_not_whole() {
+            let (data, seeds) = one_star_plane();
+            let snr_of = |data: &[f32], f: &StarFit, mask: Option<&[bool]>| {
+                star_snr(data, 64, 64, f, Some(GAIN), mask, &ApertureNoise::WHITE)
+            };
+            let fit_with = |mask: Option<Vec<bool>>| {
+                let out = fit_stars_at(&data, 64, 64, &seeds, &opts_with(mask.clone()), None);
+                assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
+                let ring = out.ring_fwhm;
+                (
+                    out.fits[0],
+                    ring,
+                    snr_of(&data, &out.fits[0], mask.as_deref()),
+                )
+            };
+            // The disc, brute force: lattice points within 3 ring FWHM, `v - B_i`, row-major.
+            let disc = |f: &StarFit, ring: f64, mask: Option<&[bool]>| -> f64 {
+                let r = 3.0 * ring;
+                let mut sum = 0.0f64;
+                for py in 0..64usize {
+                    for px in 0..64usize {
+                        let d2 = (px as f64 - f.x).powi(2) + (py as f64 - f.y).powi(2);
+                        let i = py * 64 + px;
+                        if d2 <= r * r {
+                            assert!(data[i].is_finite() && mask.map_or(true, |m| m[i]));
+                            sum += data[i] as f64 - f.sky_ring;
+                        }
+                    }
+                }
+                sum
+            };
+            let (f, ring, (snr, terms)) = fit_with(None);
+            let ring = ring.expect("a ring width");
+            assert!(snr.is_finite() && f.sky_ring.is_finite());
+            let want = disc(&f, ring, None);
+            assert!(want > 0.0 && f.ap_sum.is_finite(), "{want} {}", f.ap_sum);
+            assert!(
+                (f.ap_sum / want - 1.0).abs() < 1e-12,
+                "{} vs {want}",
+                f.ap_sum
+            );
+            // It is not the SNR call's 1.5 F sum, and the SNR is that call's.
+            assert!(
+                f.ap_sum > terms.s && terms.s > 0.0,
+                "3 F holds more than 1.5 F: {} vs {}",
+                f.ap_sum,
+                terms.s
+            );
+            assert_eq!(f.snr.to_bits(), snr.to_bits(), "snr stays at 1.5 F");
+            // An absent pixel inside the 3 F disc (4 px from the star, F is 2.6): the sum is NaN, the star is still fitted.
+            let mut inside = vec![true; 64 * 64];
+            inside[32 * 64 + 36] = false;
+            let (g, _, _) = fit_with(Some(inside));
+            assert!(g.ap_sum.is_nan(), "{}", g.ap_sum);
+            // ... one outside it (3 F is about 8 px; 14 px away) leaves it whole.
+            let mut outside = vec![true; 64 * 64];
+            outside[32 * 64 + 46] = false;
+            let (g, ring_g, _) = fit_with(Some(outside.clone()));
+            let ring_g = ring_g.expect("a ring width");
+            assert!(g.ap_sum.is_finite(), "{}", g.ap_sum);
+            assert!((g.ap_sum / disc(&g, ring_g, Some(&outside)) - 1.0).abs() < 1e-12);
+            // No ring: the pixels of the star's own ring (10 F to 12 F, a margin of half a pixel each side) are absent; the
+            // star itself is fitted and has no sky to read.
+            let mask: Vec<bool> = (0..64 * 64)
+                .map(|i| {
+                    let d = ((i % 64) as f64 - f.x).hypot((i / 64) as f64 - f.y);
+                    d < 10.0 * ring - 0.5 || d > 12.0 * ring + 0.5
+                })
+                .collect();
+            let (g, _, (snr, _)) = fit_with(Some(mask));
+            assert!(snr.is_nan(), "no ring pixel: no SNR, got {snr}");
+            assert!(
+                g.snr.is_nan() && g.ap_sum.is_nan(),
+                "snr {} ap_sum {}",
+                g.snr,
+                g.ap_sum
+            );
+        }
     }
 
     /// F-3 (Plan A Task 8): the saturation test on the module's own seed region (C-f; R2's fixtures, not R1's ± 6F

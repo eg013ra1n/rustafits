@@ -2332,6 +2332,42 @@ mod tests {
         );
     }
 
+    /// Fix round A3 (Task 9): a censored star's bounded fits leave their start. The star's top is censored (its plateau
+    /// level excludes 50 pixels) and the fit starts under it (B = 0, A = 1 — the clipped maximum, 50× under the truth —
+    /// round at F 2.5 px, β 3), where every early step overshoots the fitter's centroid guard. Before, five such steps
+    /// ended the fit on its start: the verdict read the start amplitude (the clipped maximum, not above the range, so the
+    /// saturated star went unflagged). Now the verdict flags the star. (The integrated β sample fit that shared this
+    /// test went with the frame β.)
+    #[test]
+    fn a_censored_star_is_flagged_by_a_verdict_that_left_its_start() {
+        let region = censored_star_region();
+        let bg = 0.04_f32 as f64;
+        let plane = SaturationPlane::new(bg, 0.002, 1.0, 1.0, false);
+        let params = FitParams::default();
+        let mut s = FitScratch::default();
+        let v = saturation_verdict(
+            &region,
+            0.0,
+            0.0,
+            bg,
+            2.5,
+            f64::INFINITY,
+            &plane,
+            &params,
+            &mut s,
+        )
+        .expect("a verdict");
+        assert!(v.plateau && v.excluded == 50, "{v:?}");
+        assert!(
+            v.fit && v.saturated && v.amplitude > 40.0,
+            "the verdict never left its start: {v:?}"
+        );
+        assert!(
+            v.by_amplitude,
+            "the amplitude clause carries this star: {v:?}"
+        );
+    }
+
     /// A pixel-integrated Moffat star (β 2.5, FWHM `fwhm`, amplitude `amp`, centre `(cx, cy)` in stamp coordinates) on
     /// a 41 x 41 stamp at sky 0.04, clipped at 1.0 (Task 10c's fixtures).
     fn clipped_star_region(amp: f64, fwhm: f64, cx: f64, cy: f64) -> Vec<PixelSample> {
@@ -2639,6 +2675,258 @@ mod tests {
         );
         let cell = MARGIN + 0.5 * PITCH;
         (grid30_spaced(alpha, PITCH, MARGIN), w, h, (cell, cell))
+    }
+
+    /// Plan test 1's measurement: `stars` and the range-setting star (1.5x the grid amplitude at `range_at`, rendered,
+    /// NOT seeded) on a `w × h` Moffat-2.5 plane, fitted on the stars' own seeds by the one path's fit.
+    fn moffat_2_5_field_measured(
+        stars: &[MoffatStar],
+        range_at: (f64, f64),
+        w: usize,
+        h: usize,
+    ) -> (Vec<f32>, crate::star_measure::FitOutcome) {
+        let mut field = stars.to_vec();
+        field.push(MoffatStar {
+            x: range_at.0,
+            y: range_at.1,
+            amp: 0.45,
+            ..stars[0]
+        });
+        let data = moffat_field(w, h, &field, 2.5, 0.05);
+        let out = crate::star_measure::fit_stars_at(
+            &data,
+            w,
+            h,
+            &seeds_of(stars),
+            &crate::star_measure::FitStarsOptions::default(),
+            None,
+        );
+        (data, out)
+    }
+
+    /// RED before F-5 (ruling F28): a Moffat-2.5 star's `signal` is 0.749 of its total at the FWTM (D4); after F-5 it is
+    /// the total. On the isolated-star field ([`isolated_grid30`], F-5 round 4).
+    #[test]
+    fn captured_flux_is_the_total_flux_on_a_moffat_2_5_field() {
+        let (stars, w, h, range_at) = isolated_grid30(5.0); // α 5 at β 2.5: total π·A·α²/(β−1) = π·0.3·25/1.5
+        let total = std::f64::consts::PI * 0.3 * 25.0 / 1.5;
+        // F-3's verdict flags a star whose fitted amplitude tops the plane range, so a field of equal brightest stars
+        // has no unsaturated star: one range-setting star (1.5x the grid amplitude, rendered, NOT seeded) sets it.
+        let (_, m) = moffat_2_5_field_measured(&stars, range_at, w, h);
+        assert_eq!(m.fits.len(), 30, "{:?}", m.refused);
+        let med = median(
+            m.fits
+                .iter()
+                .map(|f| f.signal / (total * ADU_SCALE as f64)),
+        );
+        assert!((med - 1.0).abs() < 0.01, "captured fraction {med}");
+        assert!(m.aperture_correction.is_some());
+    }
+
+    /// R6's neighbour-wing cost. On round 2's 70-px grid of a 480 × 400 plane (12 F at the measured frame FWHM) the
+    /// neighbours' β-2.5 wings beyond their `3F` discs fall in the far ring `[10F, 12F]` and lift its mean, so the
+    /// captured fraction of plan test 1 reads below one — on the isolated 140-px grid it is within 1 % of the total (test 1).
+    /// The truth is the scene's own pixels: an independent reference reads, about each fit's centre, the mean of the
+    /// ring pixels `[10F, 12F]` outside every seed's `3F` disc as the sky and sums the pixels within `5F` less it.
+    #[test]
+    fn r6_far_ring_takes_in_the_neighbours_wings_on_a_70_px_grid() {
+        let stars = grid30(5.0);
+        let total = std::f64::consts::PI * 0.3 * 25.0 / 1.5;
+        let (w, h) = (480usize, 400usize);
+        let (data, m) = moffat_2_5_field_measured(&stars, (25.0, 25.0), w, h);
+        assert_eq!(m.fits.len(), 30, "{:?}", m.refused);
+        let med = median(
+            m.fits
+                .iter()
+                .map(|f| f.signal / (total * ADU_SCALE as f64)),
+        );
+        let ring = m.ring_fwhm.expect("a ring width");
+        // the reference: one star at a time, from the scene's pixels (native units) alone, over the stars whose whole
+        // `12F` disc is on the plane (a star nearer an edge has no growth, so none of `c`'s)
+        let seeds = seeds_of(&stars);
+        let on_plane = |f: &StarFit| {
+            let r = 12.0 * ring;
+            f.x - r >= 0.0 && f.y - r >= 0.0 && f.x + r <= w as f64 - 1.0 && f.y + r <= h as f64 - 1.0
+        };
+        let growth_over_model: Vec<f64> = m
+            .fits
+            .iter()
+            .filter(|f| on_plane(f))
+            .map(|f| {
+                let (mut ring_sum, mut ring_n) = (0.0f64, 0usize);
+                let mut disc = 0.0f64;
+                let mut disc_n = 0usize;
+                for py in 0..h {
+                    for px in 0..w {
+                        let d = (px as f64 - f.x).hypot(py as f64 - f.y);
+                        let v = data[py * w + px] as f64 * ADU_SCALE as f64;
+                        if d <= 5.0 * ring {
+                            disc += v;
+                            disc_n += 1;
+                        }
+                        if (10.0 * ring..=12.0 * ring).contains(&d)
+                            && !seeds
+                                .iter()
+                                .any(|s| (px as f64 - s.x).hypot(py as f64 - s.y) <= 3.0 * ring)
+                        {
+                            ring_sum += v;
+                            ring_n += 1;
+                        }
+                    }
+                }
+                assert!(ring_n > 100, "the star's far ring is on the plane: {ring_n}");
+                (disc - disc_n as f64 * ring_sum / ring_n as f64) / model_flux_in_fwtm(f)
+            })
+            .collect();
+        let c_ref = median(growth_over_model.iter().cloned());
+        let c = m.aperture_correction.expect("c is measured");
+        assert!(
+            (c / c_ref - 1.0).abs() < 1e-5,
+            "c {c} against the scene's own ring-and-disc sums {c_ref}"
+        );
+        let want = c_ref * median(m.fits.iter().map(model_flux_in_fwtm)) / (total * ADU_SCALE as f64);
+        assert!(want < 0.995 && want > 0.9, "the neighbours' wings cost the fraction: {want}");
+        assert!(
+            (med / want - 1.0).abs() < 1e-5,
+            "captured fraction {med} against {want}"
+        );
+    }
+
+    #[test]
+    fn captured_flux_spread_across_profiles_is_within_two_percent() {
+        // the same field as Gaussian (σ 2.123 → FWHM 5), Moffat 2.5, 4, 10 at equal total flux; (max − min)/min of the four medians ≤ 2 %
+        // F-5 round 4: on the isolated-star field (`isolated_grid30`, 140 px apart).
+        // Plan B B4 (PB-13'): the stars must clear the SNR floor (20) or `c` floors at 1 and the medians measure the fit alone;
+        // the planes carry noise 0.002 (a noiseless compact profile has no ring sigma and reads SNR NaN), the total flux is 10 (peak about 0.3, as test 1's), and the medians are read as fractions of it.
+        let total = 10.0f64;
+        let (_, w, h, range_at) = isolated_grid30(1.0);
+        let fit = |data: &[f32], seeds: &[Seed]| {
+            crate::star_measure::fit_stars_at(
+                data,
+                w,
+                h,
+                seeds,
+                &crate::star_measure::FitStarsOptions::default(),
+                None,
+            )
+        };
+        let mut meds = Vec::new();
+        for (beta, alpha) in [
+            (2.5, 5.0 / (2.0 * (2f64.powf(0.4) - 1.0).sqrt())),
+            (4.0, 5.0 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt())),
+            (10.0, 5.0 / (2.0 * (2f64.powf(0.1) - 1.0).sqrt())),
+        ] {
+            let amp = total * (beta - 1.0) / (std::f64::consts::PI * alpha * alpha);
+            let stars: Vec<MoffatStar> = isolated_grid30(alpha)
+                .0
+                .into_iter()
+                .map(|s| MoffatStar { amp, ..s })
+                .collect();
+            // the range-setting star (see test 1): 1.5x amplitude at a cell centre, rendered, not seeded
+            let mut field = stars.clone();
+            field.push(MoffatStar {
+                x: range_at.0,
+                y: range_at.1,
+                amp: 1.5 * amp,
+                ..stars[0]
+            });
+            let mut data = moffat_field(w, h, &field, beta, 0.05);
+            add_noise(&mut data, 0.002, 17);
+            let m = fit(&data, &seeds_of(&stars));
+            assert_eq!(m.fits.len(), 30, "beta {beta}: {:?}", m.refused);
+            meds.push(median(
+                m.fits.iter().map(|f| f.signal / ADU_SCALE as f64 / total),
+            ));
+        }
+        let sigma = 5.0 / 2.354_820_045;
+        let gstars: Vec<(f64, f64, f64)> = isolated_grid30(1.0)
+            .0
+            .iter()
+            .map(|s| {
+                (
+                    s.x,
+                    s.y,
+                    total / (2.0 * std::f64::consts::PI * sigma * sigma),
+                )
+            })
+            .collect();
+        // the range-setting star (see test 1), rendered, not seeded
+        let mut gfield = gstars.clone();
+        gfield.push((range_at.0, range_at.1, 1.5 * gstars[0].2));
+        let mut g = gaussian_field(w, h, &gfield, sigma, 0.05);
+        add_noise(&mut g, 0.002, 17);
+        let gseeds: Vec<Seed> = gstars
+            .iter()
+            .map(|&(x, y, p)| Seed {
+                x,
+                y,
+                peak: p,
+                flux: 1.0,
+            })
+            .collect();
+        let m = fit(&g, &gseeds);
+        assert_eq!(m.fits.len(), 30, "gaussian: {:?}", m.refused);
+        meds.push(median(
+            m.fits.iter().map(|f| f.signal / ADU_SCALE as f64 / total),
+        ));
+        let (lo, hi) = (
+            meds.iter().cloned().fold(f64::INFINITY, f64::min),
+            meds.iter().cloned().fold(0.0, f64::max),
+        );
+        assert!((hi - lo) / lo < 0.02, "{meds:?}");
+        assert!(meds.iter().all(|m| (m - 1.0).abs() < 0.01), "{meds:?}");
+    }
+
+    #[test]
+    fn aperture_correction_without_an_unsaturated_isolated_star_is_one_and_flagged() {
+        let stars = vec![
+            MoffatStar {
+                x: 40.0,
+                y: 40.0,
+                amp: 0.3,
+                alpha_x: 3.0,
+                alpha_y: 3.0,
+                theta: 0.0,
+            },
+            MoffatStar {
+                x: 52.0,
+                y: 40.0,
+                amp: 0.3,
+                alpha_x: 3.0,
+                alpha_y: 3.0,
+                theta: 0.0,
+            },
+            MoffatStar {
+                x: 46.0,
+                y: 52.0,
+                amp: 0.3,
+                alpha_x: 3.0,
+                alpha_y: 3.0,
+                theta: 0.0,
+            },
+        ];
+        let data = moffat_field(100, 100, &stars, 4.0, 0.05);
+        let m = crate::star_measure::fit_stars_at(
+            &data,
+            100,
+            100,
+            &seeds_of(&stars),
+            &crate::star_measure::FitStarsOptions::default(),
+            None,
+        );
+        assert_eq!(m.fits.len(), 3, "{:?}", m.refused);
+        assert_eq!(m.aperture_correction, None);
+        let f = &m.fits[0];
+        let model = f.amplitude
+            * std::f64::consts::PI
+            * (f.fwhm_x / 2.0 / (2f64.powf(1.0 / f.beta) - 1.0).sqrt())
+            * (f.fwhm_y / 2.0 / (2f64.powf(1.0 / f.beta) - 1.0).sqrt())
+            / (f.beta - 1.0)
+            * (1.0 - 10f64.powf((1.0 - f.beta) / f.beta));
+        assert!(
+            (f.signal / model - 1.0).abs() < 1e-9,
+            "c = 1: signal is the bare model flux"
+        );
     }
 
     /// A pin (ruling F28: true before the growth-curve code reads it): the model flux is the analytic FWTM fraction
@@ -3252,7 +3540,7 @@ mod tests {
 mod snr_hfr_tests {
     use super::*;
     use crate::star_measure::tests::median;
-    use crate::star_measure::{FitStarsOptions, PixelNoise, SnrNoise, ADU_SCALE};
+    use crate::star_measure::{fit_stars_at, FitStarsOptions, ADU_SCALE};
     use crate::test_support::{add_noise, gaussian_field, moffat_field, MoffatStar};
 
     /// The FWHM of a β = 4 Moffat of alpha 2.99 (the ring width the tests hand the fit, so the ring's pixel count is
@@ -3449,6 +3737,612 @@ mod snr_hfr_tests {
         )
     }
 
+    /// The plane's native units are ADU: the working-unit plane the tests build goes in as it is.
+    fn raw() -> crate::star_measure::Domain {
+        crate::star_measure::Domain::RawAdu {
+            clip: 65535.0,
+            full_scale: 65535.0,
+            gain_e_per_adu: None,
+        }
+    }
+
+    #[test]
+    fn snr_matches_the_analytic_value_on_a_white_noise_star() {
+        // sky 0.05, g 50000 e- per calibrated unit, read noise 0.0005: sigma_px = sqrt(0.05 / g + 0.0005^2) = 0.001118.
+        // The analytic SNR on the star's own ring (R6: 10F..12F, 929 pixel centres at F = 2.6012, a count made by hand;
+        // PA-11's annulus would give 168.03) and aperture (r_ap = 1.5 F = 3.902, 48 pixel centres): 178.97.
+        let g = 50000.0;
+        let (s, seed) = star(0.2);
+        // the one fit's model is the pixel-integrated Moffat, so the scene is the light each pixel collects (a
+        // point-sampled star would be fitted narrower than its FWHM, and the aperture with it): FWHM 2.6012, beta 4
+        let clean = crate::test_support::integrated_field(
+            80,
+            80,
+            &[(s.x, s.y, s.amp)],
+            crate::test_support::IntegratedProfile::Moffat { fwhm: f_true(), beta: 4.0 },
+            5,
+            0.05,
+        );
+        let total = std::f64::consts::PI * 0.2 * 2.99 * 2.99 / 3.0;
+        let sigma_px = (0.05 / g + 0.0005f64.powi(2)).sqrt();
+        // the ring's pixel centres at 10F..12F about the exact centre, counted by hand
+        let n_ring = (0..80usize)
+            .flat_map(|y| (0..80usize).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let d = (x as f64 - s.x).hypot(y as f64 - s.y);
+                d >= 10.0 * f_true() && d <= 12.0 * f_true()
+            })
+            .count();
+        assert_eq!(n_ring, 929);
+        let (n_ap, n_ring) = (48.0, n_ring as f64);
+        let r_ap = 1.5 * f_true();
+        let s_ap = total * (1.0 - (1.0 + (r_ap / 2.99).powi(2)).powi(-3));
+        let analytic =
+            s_ap / (s_ap / g + n_ap * sigma_px * sigma_px * (1.0 + n_ap / n_ring)).sqrt();
+        assert!(
+            (analytic - 178.97).abs() < 0.05,
+            "the hand value {analytic}"
+        );
+        let opts = FitStarsOptions {
+            domain: raw(),
+            gain_e_per_working_adu: Some(g / ADU_SCALE as f64),
+            ring_fwhm: Some(f_true()),
+            ..Default::default()
+        };
+        let mut snrs = Vec::new();
+        for k in 0..20 {
+            let mut noisy = clean.clone();
+            add_noise(&mut noisy, sigma_px as f32, k);
+            let data = scaled(&noisy);
+            let out = fit_stars_at(&data, 80, 80, &[seed], &opts, None);
+            assert_eq!(out.fits.len(), 1, "draw {k}");
+            let f = out.fits[0];
+            assert!(
+                f.sky_ring_n.abs_diff(929) <= 4,
+                "the ring's pixel count (929 about the exact centre, hand count), draw {k}: {}",
+                f.sky_ring_n
+            );
+            let (snr, terms) = star_snr(
+                &data,
+                80,
+                80,
+                &f,
+                opts.gain_e_per_working_adu,
+                None,
+                &ApertureNoise::WHITE,
+            );
+            assert_eq!(snr, f.snr, "the fit carries the same value");
+            // 48 pixel centres at the exact centre and width; the fit's own width (recovered to 1 %, 2.559-2.626 over the draws)
+            // steps the count by a pixel or two
+            assert!(terms.n_ap.abs_diff(48) <= 2, "draw {k}: {}", terms.n_ap);
+            assert!(terms.shot_term && terms.kappa == 1.0 && terms.shot_spread == 1.0);
+            snrs.push(f.snr);
+        }
+        let med = median(snrs.iter().cloned());
+        assert!(
+            (med / analytic - 1.0).abs() < 0.02,
+            "snr {med} vs analytic {analytic}"
+        );
+    }
+
+    #[test]
+    fn snr_without_gain_omits_the_shot_term_and_says_so() {
+        let (s, seed) = star(0.2);
+        let mut clean = moffat_field(80, 80, &[s], 4.0, 0.05);
+        add_noise(&mut clean, 0.002, 5);
+        let data = scaled(&clean);
+        let with = fit_stars_at(
+            &data,
+            80,
+            80,
+            &[seed],
+            &FitStarsOptions {
+                domain: raw(),
+                gain_e_per_working_adu: Some(1.0),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(with.fits.len(), 1);
+        let f = with.fits[0];
+        assert!(f.snr.is_finite());
+        // the one path always has a gain (stated, the cells', the sky's or the fallback): the fit carries the shot term
+        let (carried, terms) = star_snr(&data, 80, 80, &f, Some(1.0), None, &ApertureNoise::WHITE);
+        assert!(terms.shot_term);
+        assert_eq!(carried, f.snr);
+        // the function itself, handed no gain, leaves the shot term out and says so: the SNR is higher
+        let (without, terms) = star_snr(&data, 80, 80, &f, None, None, &ApertureNoise::WHITE);
+        assert!(!terms.shot_term);
+        assert!(without.is_finite() && without > f.snr);
+        // a gain that is not a positive number is no gain
+        let (snr, terms) = star_snr(&data, 80, 80, &f, Some(f64::NAN), None, &ApertureNoise::WHITE);
+        assert!(!terms.shot_term && snr == without);
+    }
+
+    #[test]
+    fn edge_star_snr_reads_the_stars_own_ring() {
+        // a star 10 px from the border (a closer one is refused `outsideImage` by its fit region) with a NaN wedge beside
+        // it: its ring holds what the plane gives it - the border and the wedge cut it - and the SNR reads exactly those
+        // pixels' sigma and count
+        let s = MoffatStar {
+            x: 10.0,
+            y: 40.0,
+            amp: 0.3,
+            alpha_x: 2.99,
+            alpha_y: 2.99,
+            theta: 0.0,
+        };
+        let mut data = moffat_field(80, 80, &[s], 4.0, 0.05);
+        add_noise(&mut data, 0.002, 3);
+        for y in 50..80 {
+            for x in 0..20 {
+                data[y * 80 + x] = f32::NAN;
+            }
+        }
+        let data = scaled(&data);
+        let seed = Seed {
+            x: 10.0,
+            y: 40.0,
+            peak: 0.3 * ADU_SCALE as f64,
+            flux: 1.0,
+        };
+        let opts = FitStarsOptions {
+            domain: raw(),
+            ring_fwhm: Some(f_true()),
+            ..Default::default()
+        };
+        let out = fit_stars_at(&data, 80, 80, &[seed], &opts, None);
+        assert_eq!(out.fits.len(), 1, "the edge star fits: {:?}", out.refused);
+        let f = out.fits[0];
+        let (snr, terms) = star_snr(&data, 80, 80, &f, None, None, &ApertureNoise::WHITE);
+        assert!(snr.is_finite() && snr > 0.0, "{snr}");
+        assert_eq!(terms.sigma_sky, f.sky_ring_sigma);
+        assert_eq!(terms.n_sky, f.sky_ring_n);
+        assert!(
+            f64::from(terms.n_sky) < 0.6 * 929.0,
+            "the border and the wedge cut the ring: {}",
+            terms.n_sky
+        );
+        assert!(terms.n_sky >= ANNULUS_MIN_PIXELS as u32);
+    }
+
+    #[test]
+    fn snr_and_hfr_are_nan_and_counted_when_the_ring_is_missing() {
+        // only the star's own 10F..12F ring (0.5 px wider on each side) is absent: the star itself fits, and the SNR
+        // and the HFR alone have no sky to read. The open run reads both, so the test cannot pass on zero fits.
+        let (s, seed) = star(0.2);
+        // an unseeded brighter star sets the plane's range (the aperture correction's clip screen)
+        let range = MoffatStar {
+            x: 100.0,
+            y: 40.0,
+            amp: 0.45,
+            ..s
+        };
+        let mut data = moffat_field(120, 80, &[s, range], 4.0, 0.05);
+        add_noise(&mut data, 0.002, 9);
+        let data = scaled(&data);
+        let opts = |mask: Option<Vec<bool>>| FitStarsOptions {
+            domain: raw(),
+            mask,
+            ..Default::default()
+        };
+        let open = fit_stars_at(&data, 120, 80, &[seed], &opts(None), None);
+        assert_eq!(open.fits.len(), 1);
+        assert!(open.fits[0].snr.is_finite(), "snr {}", open.fits[0].snr);
+        assert!(open.fits[0].hfr.is_finite(), "hfr {}", open.fits[0].hfr);
+        assert_eq!(open.ring_sky_missing, 0);
+        let big_f = open.ring_fwhm.expect("the ring width");
+        let f = open.fits[0];
+        let (lo, hi) = (10.0 * big_f - 0.5, 12.0 * big_f + 0.5);
+        let mask: Vec<bool> = (0..120 * 80)
+            .map(|i| {
+                let d = ((i % 120) as f64 - f.x).hypot((i / 120) as f64 - f.y);
+                d < lo || d > hi
+            })
+            .collect();
+        let m = fit_stars_at(&data, 120, 80, &[seed], &opts(Some(mask)), None);
+        assert_eq!(m.fits.len(), 1, "the star itself is unmasked and fits");
+        assert!(m.fits[0].snr.is_nan() && m.fits[0].hfr.is_nan());
+        assert_eq!(m.ring_sky_missing, 1);
+    }
+
+    /// Six isolated Gaussian stars (sigma 2, phase (0.3, 0.7)) fitted by the one fit: `c` is measured on six stars and
+    /// `signal` is the total flux, so the HFR is the Gaussian's half-flux radius up to the pixel grid.
+    fn gaussian_stars() -> (Vec<f32>, crate::star_measure::FitOutcome) {
+        let sigma = 2.0;
+        let stars: Vec<(f64, f64, f64)> = (0..6)
+            .map(|i| {
+                (
+                    60.3 + (i % 3) as f64 * 60.0,
+                    59.7 + (i / 3) as f64 * 60.0,
+                    0.3,
+                )
+            })
+            .collect();
+        // an unseeded brighter star sets the plane's range (the clip screen), outside every seeded star's 12F disc
+        let mut rendered = stars.clone();
+        rendered.push((120.0, 290.0, 0.45));
+        let g = gaussian_field(240, 330, &rendered, sigma, 0.0);
+        let data = scaled(&g);
+        let seeds: Vec<Seed> = stars
+            .iter()
+            .map(|&(x, y, p)| Seed {
+                x,
+                y,
+                peak: p,
+                flux: 1.0,
+            })
+            .collect();
+        let out = fit_stars_at(
+            &data,
+            240,
+            330,
+            &seeds,
+            &FitStarsOptions {
+                domain: raw(),
+                ..Default::default()
+            },
+            None,
+        );
+        (data, out)
+    }
+
+    #[test]
+    fn hfr_of_a_gaussian_is_the_half_flux_radius() {
+        // six isolated stars, so the aperture correction is measured (>= 5 qualify, Task 10) and `signal` is the total
+        // flux; one star would leave c = 1 and signal = 0.898 * total, the HFR 9 % low (computed). The phase (0.3, 0.7)
+        // matters: this interpolated discrete HFR moves with the sub-pixel phase (sigma 2: up to +-8 % over a 0.1-px
+        // phase grid, computed); at this phase it reads +0.2 % with c measured.
+        let (_, out) = gaussian_stars();
+        assert!(
+            out.aperture_correction.is_some(),
+            "c is measured on six isolated stars"
+        );
+        let want = 1.177_41 * 2.0; // the Gaussian's half-flux radius sqrt(2 ln 2) sigma
+        assert_eq!(out.fits.len(), 6);
+        let ring = out.ring_fwhm.expect("a ring width");
+        for f in &out.fits {
+            assert!((f.hfr / want - 1.0).abs() < 0.03, "hfr {} vs {want}", f.hfr);
+            assert!(f.hfr <= 5.0 * ring, "HFR is at most 5F by construction");
+        }
+    }
+
+    /// Task 13b 1a: the lazily ordered `hfr` returns the full-sort value to the bit, across signals that reach half
+    /// within the first chunk, in later chunks and never, with a masked and a NaN-holed plane and edge stars.
+    #[test]
+    fn hfr_is_bit_equal_to_the_full_sort() {
+        let (data, out) = gaussian_stars();
+        let ring = out.ring_fwhm.expect("a ring width");
+        let (w, h) = (240usize, 330usize);
+        let mask: Vec<bool> = (0..w * h).map(|i| i % 7 != 3).collect();
+        let mut holed = data.clone();
+        for i in (0..w * h).step_by(11) {
+            holed[i] = f32::NAN;
+        }
+        let mut checked = 0;
+        for base in &out.fits {
+            for (dx, dy) in [(0.0, 0.0), (-base.x + 3.0, 0.0), (0.0, -base.y + 2.5)] {
+                let mut f = *base;
+                f.x += dx;
+                f.y += dy;
+                for scale in [0.002, 0.05, 0.3, 0.6, 1.0, 1.4, 2.2, 6.0] {
+                    f.signal = base.signal * scale;
+                    for r in [ring, 0.4 * ring, 1.7 * ring] {
+                        for (d, m) in [(&data, None), (&data, Some(&mask[..])), (&holed, None)] {
+                            let (a, b) = (hfr(d, w, h, &f, r, m), hfr_reference(d, w, h, &f, r, m));
+                            assert_eq!(a.to_bits(), b.to_bits(), "scale {scale} r {r}: {a} vs {b}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 500);
+    }
+
+    /// Plan D D2c: the first ordering round selects among the pixels within 4.5 px of the star when they hold a round's worth
+    /// (48), and among all otherwise; both are the full sort's value to the bit. A mask that removes every other pixel of that
+    /// disc (about 32 left) forces the second kind on whole discs of plenty pixels; a mask that removes only a sixth leaves the
+    /// first.
+    #[test]
+    fn hfr_is_bit_equal_to_the_full_sort_whichever_pixels_the_first_round_selects_among() {
+        let (data, out) = gaussian_stars();
+        let ring = out.ring_fwhm.expect("a ring width");
+        let (w, h) = (240usize, 330usize);
+        let near_sparse = |f: &StarFit| -> Vec<bool> {
+            (0..w * h)
+                .map(|i| {
+                    let (x, y) = ((i % w) as f64, (i / w) as f64);
+                    let d2 = (x - f.x).powi(2) + (y - f.y).powi(2);
+                    !(d2 <= 20.25 && (i % w + i / w) % 2 == 1)
+                })
+                .collect()
+        };
+        let near_thin = |f: &StarFit| -> Vec<bool> {
+            (0..w * h)
+                .map(|i| {
+                    let (x, y) = ((i % w) as f64, (i / w) as f64);
+                    let d2 = (x - f.x).powi(2) + (y - f.y).powi(2);
+                    !(d2 <= 20.25 && (i % w + i / w) % 6 == 1)
+                })
+                .collect()
+        };
+        let mut checked = 0;
+        for f in &out.fits {
+            for mask in [near_sparse(f), near_thin(f)] {
+                for scale in [0.002, 0.05, 0.3, 0.6, 1.0, 1.4, 2.2, 6.0] {
+                    let mut g = *f;
+                    g.signal = f.signal * scale;
+                    for r in [0.4 * ring, ring, 1.7 * ring] {
+                        let (a, b) = (
+                            hfr(&data, w, h, &g, r, Some(&mask)),
+                            hfr_reference(&data, w, h, &g, r, Some(&mask)),
+                        );
+                        assert_eq!(a.to_bits(), b.to_bits(), "scale {scale} r {r}: {a} vs {b}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 250);
+    }
+
+    #[test]
+    fn hfr_is_nan_when_the_5f_circle_holds_less_than_half_the_signal() {
+        let (data, out) = gaussian_stars();
+        let ring = out.ring_fwhm.expect("a ring width");
+        let mut f = out.fits[0];
+        assert!(hfr(&data, 240, 330, &f, ring, None).is_finite());
+        f.signal *= 2.5; // half of 2.5 x the flux is more than the circle holds
+        assert!(hfr(&data, 240, 330, &f, ring, None).is_nan());
+        f.signal = out.fits[0].signal;
+        f.sky_ring = f64::NAN; // no ring sky
+        assert!(hfr(&data, 240, 330, &f, ring, None).is_nan());
+        assert!(
+            hfr(&data, 240, 330, &out.fits[0], f64::NAN, None).is_nan(),
+            "no ring width"
+        );
+    }
+
+    /// Plan D D2c (PD-30): the scan's `ap_sum` is the 3 F disc sum of the star's ring sky, to the bit, and its `hfr` is
+    /// `hfr()`'s, across the conditions of `hfr_is_bit_equal_to_the_full_sort` (edge stars, a masked plane, a NaN-holed
+    /// plane, rings of 0.4 / 1 / 1.7 times the plane's): finite where the disc is whole and present, NaN where it leaves
+    /// the plane or holds an absent pixel. The sum reads neither `signal` (its scale) nor the ring width but through the radius.
+    #[test]
+    fn the_scan_returns_the_3f_disc_sum_to_the_bit() {
+        let (data, out) = gaussian_stars();
+        let ring = out.ring_fwhm.expect("a ring width");
+        let (w, h) = (240usize, 330usize);
+        let mask: Vec<bool> = (0..w * h).map(|i| i % 7 != 3).collect();
+        let mut holed = data.clone();
+        for i in (0..w * h).step_by(11) {
+            holed[i] = f32::NAN;
+        }
+        // One absent pixel 5 px from each star: inside 3 F (about 14 px), nowhere else.
+        let one: Vec<bool> = {
+            let mut m = vec![true; w * h];
+            for f in &out.fits {
+                m[(f.y.round() as usize) * w + f.x.round() as usize + 5] = false;
+            }
+            m
+        };
+        let (mut finite, mut nan) = (0usize, 0usize);
+        for base in &out.fits {
+            for (dx, dy) in [
+                (0.0, 0.0),
+                (-base.x + 3.0, 0.0),
+                (0.0, -base.y + 2.5),
+                (w as f64 - base.x - 4.0, 0.0),
+                (0.0, h as f64 - base.y - 1.2),
+            ] {
+                let mut f = *base;
+                f.x += dx;
+                f.y += dy;
+                for scale in [0.05, 1.0, 6.0] {
+                    f.signal = base.signal * scale;
+                    for r in [ring, 0.4 * ring, 1.7 * ring] {
+                        for (d, m) in [
+                            (&data, None),
+                            (&data, Some(&mask[..])),
+                            (&holed, None),
+                            (&data, Some(&one[..])),
+                        ] {
+                            let got = hfr_scan(d, w, h, &f, r, m);
+                            let want = ap_sum_reference(d, w, h, &f, r, m);
+                            assert_eq!(
+                                got.ap_sum.to_bits(),
+                                want.to_bits(),
+                                "dx {dx} dy {dy} scale {scale} r {r}: {} vs {want}",
+                                got.ap_sum
+                            );
+                            assert_eq!(got.hfr.to_bits(), hfr(d, w, h, &f, r, m).to_bits());
+                            if want.is_finite() {
+                                finite += 1;
+                            } else {
+                                nan += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(finite > 40 && nan > 100, "finite {finite}, nan {nan}");
+    }
+
+    /// Plan D D2c (PD-30): a noiseless Gaussian star (sigma 2, 7 sigma inside 3 F) carries its whole flux in the 3 F disc:
+    /// the sum is `signal` (c measured on six stars), and it does not move when `signal` does (the scan reads the pixels).
+    #[test]
+    fn the_3f_sum_of_a_synthetic_star_is_its_flux_and_does_not_read_signal() {
+        let (data, out) = gaussian_stars();
+        let ring = out.ring_fwhm.expect("a ring width");
+        assert_eq!(out.fits.len(), 6);
+        for f in &out.fits {
+            let s = hfr_scan(&data, 240, 330, f, ring, None);
+            assert!(s.ap_sum.is_finite(), "{s:?}");
+            assert!(
+                (s.ap_sum / f.signal - 1.0).abs() < 0.02,
+                "S {} vs signal {}",
+                s.ap_sum,
+                f.signal
+            );
+            let mut g = *f;
+            g.signal *= 3.0;
+            assert_eq!(
+                hfr_scan(&data, 240, 330, &g, ring, None).ap_sum.to_bits(),
+                s.ap_sum.to_bits()
+            );
+        }
+    }
+
+    /// Plan D D2c (PD-30): the sum is whole or it is NaN. A star within 3 F of the edge, a masked pixel and a NaN pixel inside
+    /// the 3 F disc each give NaN; an absent pixel between 3 F and 5 F, where the HFR scan still reads, does not; no ring
+    /// sky gives NaN; a non-positive signal leaves the HFR NaN and the sum alone.
+    #[test]
+    fn the_3f_sum_is_nan_unless_the_whole_disc_is_there() {
+        let (data, out) = gaussian_stars();
+        let ring = out.ring_fwhm.expect("a ring width");
+        let (w, h) = (240usize, 330usize);
+        let f = out.fits[0];
+        let whole = hfr_scan(&data, w, h, &f, ring, None).ap_sum;
+        assert!(whole.is_finite());
+        // The disc leaves the plane: 3 F is about 14 px, the star is moved to 9 px from the left edge, and to 9 from the top.
+        for (dx, dy) in [(9.0 - f.x, 0.0), (0.0, 9.0 - f.y)] {
+            let g = StarFit {
+                x: f.x + dx,
+                y: f.y + dy,
+                ..f
+            };
+            assert!(
+                hfr_scan(&data, w, h, &g, ring, None).ap_sum.is_nan(),
+                "{dx} {dy}"
+            );
+        }
+        // ... and 2 px beyond 3 F of the edge it does not.
+        let g = StarFit {
+            x: 3.0 * ring + 2.0,
+            ..f
+        };
+        assert!(hfr_scan(&data, w, h, &g, ring, None).ap_sum.is_finite());
+        // One masked pixel inside 3 F, one outside it (4 F): only the first takes the sum.
+        let at = |dx: i64| (f.y.round() as usize) * w + (f.x.round() as i64 + dx) as usize;
+        let mut mask = vec![true; w * h];
+        mask[at((3.8 * ring) as i64)] = false;
+        let outside = hfr_scan(&data, w, h, &f, ring, Some(&mask));
+        assert_eq!(
+            outside.ap_sum.to_bits(),
+            whole.to_bits(),
+            "an absent pixel past 3 F is not in the sum"
+        );
+        assert_eq!(
+            outside.hfr.to_bits(),
+            hfr(&data, w, h, &f, ring, None).to_bits()
+        );
+        mask[at(5)] = false;
+        assert!(hfr_scan(&data, w, h, &f, ring, Some(&mask)).ap_sum.is_nan());
+        let mut holed = data.clone();
+        holed[at(-4)] = f32::NAN;
+        assert!(hfr_scan(&holed, w, h, &f, ring, None).ap_sum.is_nan());
+        // No ring sky: NaN. A signal that is not positive: no HFR, the sum stands.
+        let g = StarFit {
+            sky_ring: f64::NAN,
+            ..f
+        };
+        let s = hfr_scan(&data, w, h, &g, ring, None);
+        assert!(s.ap_sum.is_nan() && s.hfr.is_nan());
+        let g = StarFit { signal: -1.0, ..f };
+        let s = hfr_scan(&data, w, h, &g, ring, None);
+        assert!(s.hfr.is_nan());
+        assert_eq!(s.ap_sum.to_bits(), whole.to_bits());
+        // No ring width: nothing.
+        assert!(hfr_scan(&data, w, h, &f, f64::NAN, None).ap_sum.is_nan());
+    }
+
+    #[test]
+    fn snr_on_a_mixed_plane_reads_the_aperture_correlation() {
+        let (native, seed) = smoothed_plane();
+        let data = scaled(&native); // the working-unit plane the fits and the aperture read
+        let n = 512usize;
+        // the caller reads the plane's noise correlation once (as the measure path does for a mixed plane) and hands it to
+        // the fit's aperture
+        let rho = crate::star_measure::seeds::read_noise_correlation(
+            &data,
+            n,
+            n,
+            None,
+            &crate::star_measure::domain::background_mesh(&data, n, n, None, true),
+        )
+        .expect("the read")
+        .rho();
+        let out = fit_stars_at(
+            &data,
+            n,
+            n,
+            &[seed],
+            &FitStarsOptions {
+                domain: raw(),
+                // a gain so large the shot term is nothing: the fit's SNR is the noise part alone, as on the plane
+                // the test was written for (no gain), so the identity below is sqrt(kappa) to the bit
+                gain_e_per_working_adu: Some(1e12),
+                aperture_noise: ApertureNoise {
+                    rho: Some(rho),
+                    shot_spread: 1.0,
+                },
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
+        let f = out.fits[0];
+        // the same plane through a white aperture: the ratio is sqrt(kappa) of the star's own aperture
+        let gain = Some(1e12);
+        let (white, wt) = star_snr(&data, n, n, &f, gain, None, &ApertureNoise::WHITE);
+        assert_eq!(wt.kappa, 1.0);
+        assert_eq!(wt.shot_spread, 1.0);
+        let mixed_noise = ApertureNoise {
+            rho: Some(rho),
+            shot_spread: 1.0,
+        };
+        let (mixed, mt) = (f.snr, star_snr(&data, n, n, &f, gain, None, &mixed_noise).1);
+        assert!(
+            (white / mixed - mt.kappa.sqrt()).abs() < 1e-9 * mt.kappa.sqrt(),
+            "{white} / {mixed} vs {}",
+            mt.kappa
+        );
+        // kappa analytic over the star's aperture pixels: rho(dx, dy) = r(dx) r(dy), r = 1, 2/3, 1/6
+        let r = |d: i64| match d.abs() {
+            0 => 1.0,
+            1 => 2.0 / 3.0,
+            2 => 1.0 / 6.0,
+            _ => 0.0,
+        };
+        let r_ap = (1.5 * f.fwhm()).max(3.0);
+        let mut pix = Vec::new();
+        for y in 0..n as i64 {
+            for x in 0..n as i64 {
+                if ((x as f64 - f.x).powi(2) + (y as f64 - f.y).powi(2)) <= r_ap * r_ap
+                    && (x - 256).abs() < 8
+                    && (y - 256).abs() < 8
+                {
+                    pix.push((x, y));
+                }
+            }
+        }
+        let mut analytic = 0.0;
+        for &(x, y) in &pix {
+            for &(x2, y2) in &pix {
+                analytic += r(x - x2) * r(y - y2);
+            }
+        }
+        analytic /= pix.len() as f64;
+        assert_eq!(pix.len(), mt.n_ap);
+        assert!(analytic > 4.5 && analytic < 7.2, "{analytic}");
+        assert!(
+            (mt.kappa / analytic - 1.0).abs() < 0.03,
+            "kappa read {} vs analytic {analytic}",
+            mt.kappa
+        );
+    }
+
 }
 
 /// Plan B B4 (PB-12', PB-13'): the point-source screen and the SNR-floored sample of the aperture correction `c`, on
@@ -3458,7 +4352,7 @@ mod snr_hfr_tests {
 mod b4_tests {
     use super::*;
     use crate::star_measure::tests::seeds_of;
-    
+    use crate::star_measure::{StarFlags, ADU_SCALE};
     use crate::test_support::{add_noise, moffat_field, MoffatStar};
 
     const PITCH: f64 = 100.0;
@@ -3494,16 +4388,6 @@ mod b4_tests {
     /// The first `n` nodes of a `cols`-wide lattice, row by row.
     fn lattice(cols: usize, n: usize) -> Vec<(f64, f64)> {
         (0..n).map(|k| node(k % cols, k / cols)).collect()
-    }
-
-    /// Hot pixels between horizontally adjacent nodes of a 8-wide lattice: 50 px from every star.
-    fn hot_pixels(n: usize) -> Vec<(f64, f64)> {
-        (0..n)
-            .map(|k| {
-                let (a, b) = (node(k % 7, k / 7), node(k % 7 + 1, k / 7));
-                (0.5 * (a.0 + b.0), a.1)
-            })
-            .collect()
     }
 
     /// `stars` plus one unseeded star 1.5x the brightest at `range_at` (it sets the plane's clip range: F-3's verdict
@@ -3543,13 +4427,6 @@ mod b4_tests {
         }
     }
 
-    /// A hot pixel the debayer spread over its neighbours: a Gaussian of sigma 0.65 px (FWHM 1.5 px).
-    fn add_hot_pixel(data: &mut [f32], w: usize, h: usize, at: (f64, f64), amp: f64) {
-        add_radial(data, w, h, at, 4.0, |r| {
-            amp * (-r * r / (2.0 * 0.65 * 0.65)).exp()
-        });
-    }
-
     /// Light the fit's stamp does not hold and the star's far ring does not see: a Gaussian annulus (radius 14 px,
     /// sigma 3 px) of peak `amp`, inside the growth aperture's 5F. It lifts `growth / model` of a faint star by an
     /// additive amount, as the faint end of a real plane is lifted.
@@ -3557,73 +4434,6 @@ mod b4_tests {
         add_radial(data, w, h, at, 26.0, |r| {
             amp * (-(r - 14.0) * (r - 14.0) / (2.0 * 9.0)).exp()
         });
-    }
-
-    fn hot_seeds(at: &[(f64, f64)], amp: f64) -> Vec<Seed> {
-        at.iter()
-            .map(|&(x, y)| Seed {
-                x,
-                y,
-                peak: amp,
-                flux: 1.0,
-            })
-            .collect()
-    }
-
-    /// 40 stars on every plane of an 8 x 5 lattice and 30 hot pixels on plane 0 alone, the planes `(clean, spiked)`.
-    fn three_planes(spiked: bool) -> (usize, usize, Vec<Vec<f32>>, Vec<Vec<Seed>>) {
-        let (w, h) = size(8, 5);
-        let nodes = lattice(8, 40);
-        let stars: Vec<MoffatStar> = nodes.iter().map(|&(x, y)| star(x, y, 0.3)).collect();
-        let hot = hot_pixels(30);
-        let range_at = (node(0, 0).0 + 50.0, node(0, 0).1 + 50.0);
-        let mut planes = Vec::new();
-        let mut seeds = Vec::new();
-        for p in 0..3u64 {
-            let mut data = render(w, h, &stars, range_at, 11 + p);
-            let mut s = seeds_of(&stars);
-            if spiked && p == 0 {
-                for &at in &hot {
-                    add_hot_pixel(&mut data, w, h, at, 0.2);
-                }
-                s.extend(hot_seeds(&hot, 0.2));
-            }
-            planes.push(data);
-            seeds.push(s);
-        }
-        (w, h, planes, seeds)
-    }
-
-    /// Three planes of 40 stars of Moffat alpha `alpha`; plane 0's stars (and seeds) sit `dx` px off the others'.
-    fn offset_planes(alpha: f64, dx: f64) -> (usize, usize, Vec<Vec<f32>>, Vec<Vec<Seed>>) {
-        let (w, h) = size(8, 5);
-        let nodes = lattice(8, 40);
-        let mk = |shift: f64| -> Vec<MoffatStar> {
-            nodes
-                .iter()
-                .map(|&(x, y)| MoffatStar {
-                    alpha_x: alpha,
-                    alpha_y: alpha,
-                    ..star(x + shift, y, 0.3)
-                })
-                .collect()
-        };
-        let range_at = (node(0, 0).0 + 50.0, node(0, 0).1 + 50.0);
-        let (mut planes, mut seeds) = (Vec::new(), Vec::new());
-        for p in 0..3u64 {
-            let stars = mk(if p == 0 { dx } else { 0.0 });
-            let mut field = stars.clone();
-            field.push(MoffatStar {
-                alpha_x: alpha,
-                alpha_y: alpha,
-                ..star(range_at.0, range_at.1, 0.45)
-            });
-            let mut data = moffat_field(w, h, &field, 4.0, 0.05);
-            add_noise(&mut data, SIGMA, 11 + p);
-            planes.push(data);
-            seeds.push(seeds_of(&stars));
-        }
-        (w, h, planes, seeds)
     }
 
     /// 70 stars of a 10 x 7 lattice, 30 bright (0.3) and 40 faint (0.01, SNR about 10), each faint one on an annulus of
@@ -3655,23 +4465,137 @@ mod b4_tests {
         (w, h, data, seeds_of(&stars))
     }
 
-    // ---- Plan D D2 (PD-9): `c`'s colour sample takes back the point-like stars the knot flag took ----
+    const KNOTS: [usize; 8] = [3, 8, 12, 17, 21, 26, 30, 35];
 
-    /// The 40-node colour image of the D2 tests (the PB-12' fixtures' lattice, every star Moffat alpha 5 and amplitude
-    /// 0.3 unless stated). Plane `p` neither renders nor seeds the nodes `absent[p]`; the nodes `faint` are faint (0.01,
-    /// SNR about 10) on every plane; plane 0's nodes `wide` are wide (alpha 8); `extended[p]` are the nodes plane `p`
-    /// flags extended (`given_extended`, in seed order); `stray` are seeds without a star, on plane 0 alone.
-    #[derive(Default)]
-    struct Case<'a> {
-        absent: [&'a [usize]; 3],
-        extended: [&'a [usize]; 3],
-        faint: &'a [usize],
-        wide: &'a [usize],
-        stray: &'a [Seed],
-        auto_beta: bool,
+    /// The given seeds fitted by the one path's fit on a calibrated plane, the ring width the plane's own.
+    fn fit_all(w: usize, h: usize, data: &[f32], seeds: &[Seed]) -> crate::star_measure::FitOutcome {
+        crate::star_measure::fit_stars_at(
+            data,
+            w,
+            h,
+            seeds,
+            &crate::star_measure::FitStarsOptions::default(),
+            None,
+        )
     }
 
-    const KNOTS: [usize; 8] = [3, 8, 12, 17, 21, 26, 30, 35];
+    #[test]
+    fn c_sample_skips_candidates_below_snr_twenty() {
+        let (w, h, data, seeds) = bright_and_faint(30, 40);
+        let m = fit_all(w, h, &data, &seeds);
+        // every accepted faint star is a candidate under the floor; the bright ones are the sample
+        assert!(m.fits.len() >= 60, "the fixture's stars are fitted: {} of 70", m.fits.len());
+        assert_eq!(
+            m.aperture_screens.below_snr,
+            m.fits.len() - 30,
+            "the accepted faint stars: {} fits, {:?}",
+            m.fits.len(),
+            m.refused
+        );
+        assert!(m.aperture_screens.below_snr >= 30, "{}", m.aperture_screens.below_snr);
+        assert_eq!(m.aperture_stars, 30, "the 30 bright stars are the sample");
+        assert!(
+            m.aperture_screens.ratios.iter().all(|r| r.ratio < 2.0),
+            "no faint star's lifted ratio in the sample: {:?}",
+            m.aperture_screens.ratios
+        );
+        // The bright-only field: the same 30 stars, the same noise, no faint star at all.
+        let (bw, bh, bdata, bseeds) = {
+            let (w, h) = size(10, 7);
+            let nodes = lattice(10, 70);
+            let bright: Vec<MoffatStar> = nodes
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| k % 7 < 3)
+                .map(|(_, &(x, y))| star(x, y, 0.3))
+                .collect();
+            let range_at = (node(0, 0).0 + 50.0, node(0, 0).1 + 50.0);
+            (w, h, render(w, h, &bright, range_at, 21), seeds_of(&bright))
+        };
+        let only = fit_all(bw, bh, &bdata, &bseeds);
+        assert_eq!(only.aperture_screens.below_snr, 0);
+        let (c, c_only) = (
+            m.aperture_correction.expect("c"),
+            only.aperture_correction.expect("the bright-only c"),
+        );
+        assert!(
+            (c / c_only - 1.0).abs() < 0.005,
+            "c {c} against the bright-only median {c_only}"
+        );
+    }
+
+    #[test]
+    fn c_sample_with_six_candidates_above_snr_twenty_takes_all_six_once() {
+        let (w, h, data, seeds) = bright_and_faint(6, 26);
+        let m = fit_all(w, h, &data, &seeds);
+        assert!(m.fits.len() >= 6 + 16, "{} fits: {:?}", m.fits.len(), m.refused);
+        assert_eq!(m.aperture_screens.below_snr, m.fits.len() - 6);
+        assert_eq!(m.aperture_stars, 6);
+        assert_eq!(m.aperture_screens.ratios.len(), 6);
+        assert!(
+            m.aperture_screens
+                .ratios
+                .windows(2)
+                .all(|p| p[0].model > p[1].model),
+            "brightest first, each once: {:?}",
+            m.aperture_screens.ratios
+        );
+        assert!(
+            m.aperture_stars >= CORRECTION_MIN_RATIOS && m.aperture_correction.is_some(),
+            "six is enough for a c"
+        );
+    }
+
+    /// A pin (ruling F28, true before and after B4): a field of exactly 64 equal-flux qualifiers, every one above SNR 20,
+    /// is the sample whole, and `c` is the median of its 64 ratios.
+    #[test]
+    fn c_on_a_bright_only_field_equals_the_top_sixty_four_median() {
+        let (w, h) = size(8, 8);
+        let stars: Vec<MoffatStar> = lattice(8, 64)
+            .iter()
+            .map(|&(x, y)| star(x, y, 0.3))
+            .collect();
+        let data = render(w, h, &stars, (node(0, 0).0 + 50.0, node(0, 0).1 + 50.0), 31);
+        let m = fit_all(w, h, &data, &seeds_of(&stars));
+        assert_eq!(m.aperture_stars, CORRECTION_STARS);
+        assert_eq!(m.aperture_screens.ratios.len(), CORRECTION_STARS);
+        assert_eq!(m.aperture_screens.below_snr, 0);
+        let mut ratios: Vec<f64> = m.aperture_screens.ratios.iter().map(|r| r.ratio).collect();
+        let median = crate::star_measure::robust::median_f64(&mut ratios);
+        assert_eq!(m.aperture_correction, Some(median));
+    }
+
+    /// A fit flagged extended (a knot) is never one of `c`'s stars: re-reading `c` on the same fits with eight of the
+    /// 40 flagged leaves the other 32 as the sample, and the knots keep their flag and every number.
+    #[test]
+    fn a_plane_keeps_extended_fits_out_of_c() {
+        let (w, h) = size(8, 5);
+        let nodes = lattice(8, 40);
+        let stars: Vec<MoffatStar> = nodes.iter().map(|&(x, y)| star(x, y, 0.3)).collect();
+        let range_at = (node(0, 0).0 + 50.0, node(0, 0).1 + 50.0);
+        let data = render(w, h, &stars, range_at, 11);
+        let seeds = seeds_of(&stars);
+        let opts = crate::star_measure::FitStarsOptions::default();
+        let mut m = fit_all(w, h, &data, &seeds);
+        assert_eq!(m.fits.len(), 40, "{:?}", m.refused);
+        assert_eq!(m.aperture_stars, 40, "premise: all 40 are the sample before the flags");
+        let before: Vec<StarFit> = m.fits.clone();
+        for (k, &seed) in m.fit_seeds.clone().iter().enumerate() {
+            if KNOTS.contains(&seed) {
+                m.fits[k].flags |= StarFlags::EXTENDED;
+            }
+        }
+        let ring = m.ring_fwhm.expect("a ring width");
+        // the re-read takes the working-unit plane the fits were made in (this plane is calibrated, native in [0, 1])
+        let working: Vec<f32> = data.iter().map(|v| v * ADU_SCALE).collect();
+        crate::star_measure::correct_at_ring(&working, w, h, &seeds, &mut m, ring, &opts, None);
+        assert_eq!(m.fits.iter().filter(|f| f.flags.extended()).count(), KNOTS.len());
+        assert_eq!(m.aperture_stars, 32, "the knots stay out");
+        assert_eq!(m.aperture_screens.ratios.len(), 32);
+        for (a, b) in m.fits.iter().zip(&before) {
+            assert_eq!((a.x.to_bits(), a.y.to_bits(), a.amplitude.to_bits()), (b.x.to_bits(), b.y.to_bits(), b.amplitude.to_bits()));
+        }
+    }
 
     // ---- Aperture sums (forced-list zero point, R-OSP-19) ----
 
