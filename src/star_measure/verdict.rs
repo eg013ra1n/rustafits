@@ -191,7 +191,9 @@ pub struct Evidence {
     pub signals: FrameSignals,
     /// Measured frames among the own-night peers (the frame's own included).
     pub group_frames: usize,
-    /// Fewer than [`MIN_GROUP`] measured own-night frames.
+    /// Fewer than [`MIN_GROUP`] MEASURED own-night frames. This is not the test the Trailed rule runs on: the lone-frame rules stand in for chi-z whenever
+    /// fewer than [`MIN_GROUP`] measured frames carry `chi` (`chi_median` is `None`), so a night of five measured frames of which four carry `chi` reads
+    /// `lone` false and still takes the lone rules; the reasons say which rule fired.
     pub lone: bool,
     pub chi_median: Option<f64>,
     /// max(MAD_SIGMA x MAD, MAD_FLOOR).
@@ -523,21 +525,19 @@ mod tests {
         let peers: Vec<FrameSignals> = (0..14).map(|_| FrameSignals { ecc: Some(0.5), ..plain(0) }).collect();
         let own: Vec<FrameSignals> = peers[..5].to_vec();
         let mut shape = peers.clone();
-        // an excess of exactly 0.10 (the next float above 0.60 minus 0.50 is at least 0.10) fires; 0.099 does not
-        let mut at = own.clone();
-        at[0].ecc = Some(0.600_000_000_000_000_1);
-        shape[0] = at[0];
-        let j = judge_night(&at, &shape);
-        assert_eq!(j[0].verdicts, vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]);
-        assert!(j[0].evidence.ecc_excess.unwrap() >= RELATIVE_ECC);
-        assert_eq!(j[0].evidence.ecc_peers_median, Some(0.5));
-        assert_eq!(j[0].evidence.shape_frames, 14);
         let mut under = own.clone();
         under[0].ecc = Some(0.599);
         shape[0] = under[0];
         let j = judge_night(&under, &shape);
         assert!(j[0].verdicts.is_empty());
+        assert_eq!(j[0].evidence.ecc_peers_median, Some(0.5));
+        assert_eq!(j[0].evidence.shape_frames, 14);
         assert!((j[0].evidence.ecc_excess.unwrap() - 0.099).abs() < 1e-12);
+        // 0.60 over 0.50 is 0.09999999999999998 in f64, under the bar: it does not fire (the reference script reads it the same)
+        assert!(0.60_f64 - 0.50 < RELATIVE_ECC);
+        under[0].ecc = Some(0.60);
+        shape[0] = under[0];
+        assert!(judge_night(&under, &shape)[0].verdicts.is_empty());
         // fewer than five shape peers carrying an eccentricity: the rule does not run
         let few: Vec<FrameSignals> = peers[..4].to_vec();
         let mut hot = few.clone();
@@ -550,6 +550,72 @@ mod tests {
         let mut r = round.clone();
         r[0].ecc = Some(0.30);
         assert_eq!(judged(&r)[0].verdicts, vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]);
+    }
+
+    /// The peers are the ALL-NIGHTS shape peers, not the own night: a whole night worse than the rest (five frames at 0.70 over nine other-night frames
+    /// at 0.50) fires on every frame, which the own night's median (0.70, an excess of 0) would never.
+    #[test]
+    fn a_whole_worse_night_is_judged_against_the_other_nights() {
+        let own: Vec<FrameSignals> = (0..5).map(|_| FrameSignals { ecc: Some(0.70), ..plain(0) }).collect();
+        let others: Vec<FrameSignals> = (0..9).map(|_| FrameSignals { ecc: Some(0.50), ..plain(0) }).collect();
+        let mut shape = own.clone();
+        shape.extend(others);
+        let j = judge_night(&own, &shape);
+        assert!(j.iter().all(|x| x.evidence.ecc_peers_median == Some(0.5) && x.evidence.shape_frames == 14));
+        assert!(j.iter().all(|x| x.verdicts == vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]), "{j:?}");
+        // judged alone, the night is its own peers: no verdict
+        assert!(judged(&own).iter().all(|x| x.verdicts.is_empty()));
+    }
+
+    /// The bars are "at least": an excess of exactly RELATIVE_ECC fires. 0.225 over 0.125 is exactly 0.1 in f64 (both operands are exact binary
+    /// fractions up to the rounding of 0.225), so a `>` in place of the `>=` would not fire.
+    #[test]
+    fn an_excess_of_exactly_the_bar_fires() {
+        let peers: Vec<FrameSignals> = (0..14).map(|_| FrameSignals { ecc: Some(0.125), ..plain(0) }).collect();
+        let mut own: Vec<FrameSignals> = peers[..5].to_vec();
+        own[0].ecc = Some(0.225);
+        let mut shape = peers.clone();
+        shape[0] = own[0];
+        let j = judge_night(&own, &shape);
+        assert_eq!(j[0].evidence.ecc_excess, Some(RELATIVE_ECC), "premise: the excess is the bar to the bit");
+        assert_eq!(j[0].verdicts, vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]);
+    }
+
+    /// Every bar with an "at least" or "at most" in the spec is inclusive: the frame sitting exactly on it fires. Inputs chosen so the f64 ratio or
+    /// z equals the bar to the bit: 0.256 over a floor night at 0.2 gives z 5.6; 5.36 over 4.0 gives 1.34 (a power-of-two scaling); 700 over 1000
+    /// gives 0.70; a top axis of 0.47 is read as it is. One step inside each bar is nothing.
+    #[test]
+    fn every_inclusive_bar_fires_exactly_on_it() {
+        // chi-z 5.6: every |<chi>| 0.2 (the MAD floor 0.01 scales), one at 0.256
+        let mut g = night(6);
+        for f in g.iter_mut() {
+            f.chi = Some(0.2);
+        }
+        g[0].chi = Some(0.256);
+        let j = judged(&g);
+        assert_eq!(j[0].evidence.chi_z, Some(TRAIL_CHI_Z), "premise: z is the bar to the bit");
+        assert_eq!(j[0].verdicts, vec![(Verdict::Trailed, vec![Reason::ChiZ])]);
+        g[0].chi = Some(0.255);
+        assert!(judged(&g)[0].verdicts.is_empty());
+        // FWHM 1.34 and stars 0.70 together (each alone is nothing): a night of equal frames at 4.0 / 1000 / 500
+        let flat = |i: usize| FrameSignals { fwhm: Some(4.0), stars: Some(1000.0), background: Some(500.0), ..plain(i) };
+        let with = |fwhm: f64, stars: f64| {
+            let mut n: Vec<FrameSignals> = (0..8).map(|_| flat(0)).collect();
+            n[0].fwhm = Some(fwhm);
+            n[0].stars = Some(stars);
+            judged(&n)
+        };
+        let j = with(5.36, 700.0);
+        assert_eq!((j[0].evidence.fwhm_ratio, j[0].evidence.stars_ratio), (Some(DEFOCUS_FWHM), Some(DEFOCUS_STARS)), "premise: both ratios are the bars");
+        assert_eq!(j[0].verdicts, vec![(Verdict::Defocused, vec![Reason::SofterThanNight])]);
+        assert!(with(5.35, 700.0)[0].verdicts.is_empty(), "FWHM just under 1.34");
+        assert!(with(5.36, 701.0)[0].verdicts.is_empty(), "stars just over 0.70");
+        // the lone frame's top axis 0.47 (a night of four: the lone rules)
+        let mut lone = night(4);
+        lone[0].top_axis = Some(LONE_TRAIL_AXIS);
+        assert_eq!(judged(&lone)[0].verdicts, vec![(Verdict::Trailed, vec![Reason::LoneAxis])]);
+        lone[0].top_axis = Some(0.471);
+        assert!(judged(&lone)[0].verdicts.is_empty());
     }
 
     #[test]
@@ -667,6 +733,9 @@ mod tests {
         g[2].target = Some(RaDec { ra_deg: lst, dec_deg: site.lat_deg });
         // a target 20 degrees up: the same right ascension, the declination 70 degrees south of the zenith's
         g[3].target = Some(RaDec { ra_deg: lst, dec_deg: site.lat_deg - 70.0 });
+        // frame 4 is a frame of the median sky, at frame 3's instant, site and low target: the altitude is known and low, and fires nothing
+        g[4].mid_exposure_jd = g[3].mid_exposure_jd;
+        g[4].target = g[3].target;
         for f in g.iter_mut().take(4) {
             f.background = Some(2000.0);
         }
@@ -677,12 +746,24 @@ mod tests {
         assert_eq!(j[2].verdicts, vec![(Verdict::BrightSky, vec![Reason::Unknown])]);
         assert!(j[3].evidence.target_alt_deg.unwrap() < LOW_ALT_DEG, "{:?}", j[3].evidence.target_alt_deg);
         assert_eq!(j[3].verdicts, vec![(Verdict::BrightSky, vec![Reason::LowInTheSky])]);
-        // twilight and moonlight outrank low in the sky: frame 0 with a low target still reads twilight
+        // twilight and moonlight outrank low in the sky: frames 0 and 1 with a target at declination -80 (never above the horizon
+        // from 34.9 N) still read twilight and moonlight
         let mut h = g.clone();
         h[0].target = Some(RaDec { ra_deg: 0.0, dec_deg: -80.0 });
-        assert_eq!(judged(&h)[0].verdicts, vec![(Verdict::BrightSky, vec![Reason::Twilight])]);
-        // low in the sky fires nothing: a frame at the median sky has no verdict whatever its altitude
-        assert!(j[4].verdicts.is_empty());
+        h[1].target = Some(RaDec { ra_deg: 0.0, dec_deg: -80.0 });
+        assert!(target_alt_of(&h[0]).unwrap() < LOW_ALT_DEG && target_alt_of(&h[1]).unwrap() < LOW_ALT_DEG, "premise: both targets are low");
+        let jh = judged(&h);
+        assert_eq!(jh[0].verdicts, vec![(Verdict::BrightSky, vec![Reason::Twilight])]);
+        assert_eq!(jh[1].verdicts, vec![(Verdict::BrightSky, vec![Reason::Moonlight])]);
+        // low in the sky fires nothing by itself: frame 4 has the time, the site and a low target, and the median sky
+        assert!(j[4].evidence.sky.is_some() && j[4].evidence.target_alt_deg.unwrap() < LOW_ALT_DEG, "premise: frame 4's altitude is known and low");
+        assert!(j[4].verdicts.is_empty(), "{:?}", j[4]);
+        // a site and a time, no target: nothing says why, so the reason is unknown
+        let mut k = g.clone();
+        k[3].target = None;
+        let jk = judged(&k);
+        assert!(jk[3].evidence.sky.is_some() && jk[3].evidence.target_alt_deg.is_none());
+        assert_eq!(jk[3].verdicts, vec![(Verdict::BrightSky, vec![Reason::Unknown])]);
     }
 
     #[test]

@@ -85,10 +85,12 @@ pub fn julian_date(year: i64, month: i64, day: i64, hour: i64, minute: i64, seco
 }
 
 /// The Julian Date (UTC) of an ISO 8601 date and time as FITS writes `DATE-OBS`: `YYYY-MM-DDThh:mm:ss[.fff]`, a space allowed for the `T`,
-/// optionally ending in `Z` or a `+hh:mm` / `-hh:mm` offset (applied). `None` for a date with no time (the instant is unknown) or text that is not one.
+/// optionally ending in `Z` or a `+hh:mm` / `-hh:mm` offset (applied). `None` for a date with no time (the instant is unknown) or text that is not one,
+/// and for any text with a non-ASCII character: a date is ASCII, and the parser slices the text at byte offsets, which would panic inside a multi-byte
+/// character (a catalog's or a header's text is UTF-8).
 pub fn julian_date_iso(text: &str) -> Option<f64> {
     let s = text.trim().trim_matches('\'').trim();
-    if s.len() < 19 {
+    if !s.is_ascii() || s.len() < 19 {
         return None;
     }
     let (date, rest) = s.split_at(10);
@@ -296,6 +298,17 @@ mod tests {
         assert!(julian_date_iso("yesterday at nine pm").is_none());
     }
 
+    /// A date is ASCII: text with a multi-byte character gives `None` and never a panic from the byte-offset slicing (an `é` at byte 9 to 10 sat across
+    /// the split of the date from the time; another at the seconds sat across the zone search).
+    #[test]
+    fn non_ascii_text_is_no_date_and_never_a_panic() {
+        assert!(julian_date_iso("2024-09-0\u{e9}T00:00:00").is_none());
+        assert!(julian_date_iso("2024-09-01T00:00:0\u{e9}").is_none());
+        assert!(julian_date_iso("2024-09-01T00:00:00\u{2212}03:00").is_none());
+        assert!(julian_date_iso("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_none());
+        assert!(julian_date_iso("2024-09-01T00:00:00").is_some());
+    }
+
     #[test]
     fn angles_read_as_numbers_or_sexagesimal() {
         assert_eq!(parse_angle("34.5"), Some(34.5));
@@ -337,9 +350,10 @@ mod tests {
     }
 
     /// Four of V1a's frames against astropy's builtin ephemeris (`detect-bench/v1/ephem.tsv`: sun and moon altitude to 0.01 degree, the fraction
-    /// to 0.001), at DATE-OBS, at the frame's site, 300 m.
+    /// to 0.001), at DATE-OBS, at the frame's site, 300 m. The bounds are 0.02 degree (Sun), 0.2 degree (Moon) and 0.002 (fraction): the rows are
+    /// rounded to 0.01 degree, so the tighter bounds the plan drew from the diag branch's own values (0.012, 0.156, 0.0014) would be fragile here.
     #[test]
-    fn four_frames_agree_with_astropy() {
+    fn the_ephemeris_matches_astropy_on_v1b_rows() {
         let rows = [
             ("2024-09-01T02:22:20.298", 34.933_333_333_333_3, 32.918_055_555_555_6, -12.49, 8.86, 0.035),
             ("2025-09-14T01:10:05.991", 34.933_649_333_333_3, 32.918_174_166_666_7, -28.39, 62.44, 0.541),
