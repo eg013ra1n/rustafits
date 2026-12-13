@@ -9,7 +9,7 @@
 //! [`FrameSummary`].
 //!
 //! What that promise covers: the function names and what [`FrameOptions`] and [`FrameSummary`] carry, which are
-//! `#[non_exhaustive]` so that fields can be added in 1.x. [`PlaneMeasurement`] (the return type of
+//! `#[non_exhaustive]` so that fields can be added in 1.x. [`ReleasedMeasurement`] (the return type of
 //! [`measure_raw_frame`]) and [`PsfModel`] (the type of `FrameOptions::psf_model`) appear in the signatures but keep
 //! the status of `star_measure`'s other public items, outside the stable entry.
 //!
@@ -18,7 +18,7 @@
 //! a second fit pass at positions the caller places from the first pass's fits, and plain aperture sums (no fit, no
 //! aperture correction) about positions the caller places. rustafits measures and the caller decides: two callbacks, one
 //! to build the request from the measurement and one to place the second pass and the sums from the first pass's fits.
-//! The list adds to the measurement and never moves it: every [`StarFit`], [`FrameSummary`] and [`PlaneMeasurement`]
+//! The list adds to the measurement and never moves it: every [`StarFit`], [`FrameSummary`] and [`ReleasedMeasurement`]
 //! field but the wall-clock `timings` / `sub_steps` is bit-identical with and without a list. [`ListRequest`],
 //! [`ListPlacement`], [`ListFit`], [`ListAperture`], [`ListTimings`] and [`ListMeasurement`] are `#[non_exhaustive]` like
 //! [`FrameOptions`].
@@ -38,12 +38,12 @@
 use std::sync::Arc;
 
 use crate::star_measure::frame::finite_median;
-use crate::star_measure::green::{measure_green_sites, measure_green_sites_and_seeds};
+use crate::star_measure::green::{measure_green_released, measure_green_sites_and_seeds};
 use crate::star_measure::list::{measure_list, ListPlane, Prebuilt};
 use crate::star_measure::raw::{RawFrame, RawPlanes};
 use crate::star_measure::trail::trail_r_squared;
 use crate::star_measure::{
-    self, BetaSource, MeasureOptions, Mode, PixelNoise, PlaneMeasurement, PsfModel, RefusalCounts,
+    self, BetaSource, ReleasedOptions, Mode, PixelNoise, ReleasedMeasurement, PsfModel, RefusalCounts,
     Seed, SeedSpec, StarFit, StarFlags, DEFAULT_THRESHOLD,
 };
 
@@ -71,13 +71,13 @@ impl Default for FrameOptions {
     }
 }
 
-/// Measure a raw frame (PC-4, PC-5): mono -> `measure_plane`; a Bayer mosaic -> [`measure_green_sites`]; a
-/// debayered file -> `measure_plane` on its G plane (`colour`, mixed pixel noise, green share 0.5).
+/// Measure a raw frame (PC-4, PC-5): mono -> `measure_plane_released`; a Bayer mosaic -> [`measure_green_released`]; a
+/// debayered file -> `measure_plane_released` on its G plane (`colour`, mixed pixel noise, green share 0.5).
 pub fn measure_raw_frame(
     frame: &RawFrame,
     opts: &FrameOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> PlaneMeasurement {
+) -> ReleasedMeasurement {
     measure_raw_frame_with(frame, opts, pool, false)
 }
 
@@ -88,28 +88,28 @@ pub fn measure_raw_frame_with(
     opts: &FrameOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
     diagnostics: bool,
-) -> PlaneMeasurement {
+) -> ReleasedMeasurement {
     let base = base_options(frame, opts, diagnostics);
     match &frame.planes {
         RawPlanes::Mono(plane) => {
-            let opts = MeasureOptions {
+            let opts = ReleasedOptions {
                 pixel_noise: PixelNoise::White,
                 ..base
             };
-            star_measure::measure_plane(plane, frame.w, frame.h, &opts, pool)
+            star_measure::measure_plane_released(plane, frame.w, frame.h, &opts, pool)
         }
         RawPlanes::Cfa { mosaic, pattern } => {
-            measure_green_sites(mosaic, frame.w, frame.h, *pattern, &base, pool)
+            measure_green_released(mosaic, frame.w, frame.h, *pattern, &base, pool)
         }
         RawPlanes::Rgb(planes) => {
             let opts = rgb_options(base);
-            star_measure::measure_plane(&planes[1], frame.w, frame.h, &opts, pool)
+            star_measure::measure_plane_released(&planes[1], frame.w, frame.h, &opts, pool)
         }
     }
 }
 
-fn base_options(frame: &RawFrame, opts: &FrameOptions, diagnostics: bool) -> MeasureOptions {
-    MeasureOptions {
+fn base_options(frame: &RawFrame, opts: &FrameOptions, diagnostics: bool) -> ReleasedOptions {
+    ReleasedOptions {
         domain: frame.domain,
         psf_model: opts.psf_model,
         seeds: SeedSpec::MatchedFilter {
@@ -123,8 +123,8 @@ fn base_options(frame: &RawFrame, opts: &FrameOptions, diagnostics: bool) -> Mea
     }
 }
 
-fn rgb_options(base: MeasureOptions) -> MeasureOptions {
-    MeasureOptions {
+fn rgb_options(base: ReleasedOptions) -> ReleasedOptions {
+    ReleasedOptions {
         colour: true,
         pixel_noise: PixelNoise::Mixed,
         cfa_site_share: Some(0.5),
@@ -137,7 +137,7 @@ fn rgb_options(base: MeasureOptions) -> MeasureOptions {
 #[non_exhaustive]
 pub struct ListRequest {
     /// Native pixel positions in FILE row order, pixel centres at integer coordinates (the positions
-    /// [`PlaneMeasurement::stars`] carries): the seeds of the first fit pass.
+    /// [`ReleasedMeasurement::stars`] carries): the seeds of the first fit pass.
     pub fit_positions: Vec<(f64, f64)>,
     /// A fit is kept when its fitted centre is within this many px of its seed. Must be positive.
     pub max_centre_offset_px: f64,
@@ -274,7 +274,7 @@ impl ListRefusal {
     }
 }
 
-/// Wall time of the list's three steps, ms (like [`PlaneMeasurement::timings`], not part of what a measurement is).
+/// Wall time of the list's three steps, ms (like [`ReleasedMeasurement::timings`], not part of what a measurement is).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct ListTimings {
@@ -360,27 +360,27 @@ pub fn measure_raw_frame_and_list<F, P>(
     pool: Option<&Arc<rayon::ThreadPool>>,
     list: F,
     place: P,
-) -> (PlaneMeasurement, Option<ListMeasurement>)
+) -> (ReleasedMeasurement, Option<ListMeasurement>)
 where
-    F: FnOnce(&PlaneMeasurement) -> Option<ListRequest>,
+    F: FnOnce(&ReleasedMeasurement) -> Option<ListRequest>,
     P: FnOnce(&[ListFit]) -> Option<ListPlacement>,
 {
     let base = base_options(frame, opts, false);
     // The measurement, as `measure_raw_frame_with(.., false)` makes it, plus what the list needs of it: the plane it ran
     // on, its mask and the seeds that stay in the ring sky.
     let (mut pm, plane, mask, detected_native): (
-        PlaneMeasurement,
+        ReleasedMeasurement,
         &[f32],
         Option<Vec<bool>>,
         Option<Vec<Seed>>,
     ) = match &frame.planes {
         RawPlanes::Mono(plane) => {
-            let o = MeasureOptions {
+            let o = ReleasedOptions {
                 pixel_noise: PixelNoise::White,
                 ..base
             };
             (
-                star_measure::measure_plane(plane, frame.w, frame.h, &o, pool),
+                star_measure::measure_plane_released(plane, frame.w, frame.h, &o, pool),
                 plane,
                 None,
                 None,
@@ -395,7 +395,7 @@ where
         RawPlanes::Rgb(planes) => {
             let o = rgb_options(base);
             (
-                star_measure::measure_plane(&planes[1], frame.w, frame.h, &o, pool),
+                star_measure::measure_plane_released(&planes[1], frame.w, frame.h, &o, pool),
                 planes[1].as_slice(),
                 None,
                 None,
@@ -531,14 +531,14 @@ fn finite_or_zero(x: f64) -> f64 {
 
 /// `stars_detected` (R-PC-5 / R-PC-8), one rule for every layout: the matched filter's seeds not flagged `extended`.
 /// `seeds` is the detection's seed count on the module's own sources and the handed count on the CFA path.
-fn point_like_seeds(pm: &PlaneMeasurement) -> usize {
+fn point_like_seeds(pm: &ReleasedMeasurement) -> usize {
     pm.seeds.saturating_sub(pm.extended_seeds)
 }
 
 impl FrameSummary {
     /// Reduce a measurement to the frame figures (spec 4.2 with PC-6..PC-9). `opts.psf_model` says whether `median_beta`
     /// is the fitted one (`Auto`) or `None`.
-    pub fn from_measurement(pm: &PlaneMeasurement, opts: &FrameOptions) -> FrameSummary {
+    pub fn from_measurement(pm: &ReleasedMeasurement, opts: &FrameOptions) -> FrameSummary {
         let stat: Vec<&StarFit> = pm.stars.iter().filter(|f| f.flags.in_statistic()).collect();
         let background = finite_or_zero(pm.sky.median);
         let noise = finite_or_zero(pm.noise.sigma);
@@ -1183,7 +1183,7 @@ mod tests {
 
     /// The measurement with its wall-clock fields reset, as text: `{:?}` prints a float as its shortest round-trip, so
     /// two equal strings are two equal measurements field by field.
-    fn measurement_text(pm: &PlaneMeasurement) -> String {
+    fn measurement_text(pm: &ReleasedMeasurement) -> String {
         let mut pm = pm.clone();
         pm.timings = Default::default();
         pm.sub_steps = Default::default();
@@ -1221,7 +1221,7 @@ mod tests {
         frame: &RawFrame,
         positions: &[(f64, f64)],
         fwhm: f64,
-    ) -> (PlaneMeasurement, ListMeasurement) {
+    ) -> (ReleasedMeasurement, ListMeasurement) {
         let (pm, list) = measure_raw_frame_and_list(
             frame,
             &FrameOptions::default(),
@@ -1778,7 +1778,7 @@ mod tests {
             mask: None,
         };
         let req = ListRequest::new(stars.iter().map(|s| (s.0, s.1)).collect(), 1.0);
-        let run = |pm: &PlaneMeasurement| {
+        let run = |pm: &ReleasedMeasurement| {
             measure_list(&input, pm, &pm.detected, &req, |_| None, None, None).expect("measured")
         };
         let plain = run(&pm);

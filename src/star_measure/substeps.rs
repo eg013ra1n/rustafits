@@ -42,7 +42,7 @@ pub enum Step {
     DetectPass2,
     /// The knot tests and the cap.
     DetectKnots,
-    /// `FrameAggregates::of`'s signal totals (the RCR inside included).
+    /// `ReleasedFrame::of`'s signal totals (the RCR inside included).
     SignalTotals,
     /// `robust::rcr` alone (a share of `SignalTotals`).
     Rcr,
@@ -62,7 +62,7 @@ const _: () = assert!(
 );
 
 thread_local! {
-    /// Set by `FrameAggregates` around the signal totals while a plane's timers are on, so `robust::rcr` reads the
+    /// Set by `ReleasedFrame` around the signal totals while a plane's timers are on, so `robust::rcr` reads the
     /// clocks only there (LN's and the tests' calls never do).
     static RCR_ON: Cell<bool> = const { Cell::new(false) };
     static TOKEN: u8 = const { 0 };

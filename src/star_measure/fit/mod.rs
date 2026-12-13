@@ -77,7 +77,7 @@ use crate::stats::{mad_about, median_in_place, MAD_TO_SIGMA};
 
 // Task 5 of the one-yardstick port: the fit's numerical core lands beside the released path (`fit_one` below keeps
 // the point model and `Sampling`), and Task 6a's window (`window`, with `super::gain`'s frame gain); nothing calls
-// them until `measure_plane` switches to the new driver (Tasks 6b and 7a), and Task 8 deletes the old path.
+// them until `measure_plane_released` switches to the new driver (Tasks 6b and 7a), and Task 8 deletes the old path.
 #[cfg_attr(not(test), allow(dead_code))]
 mod eff;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -85,7 +85,7 @@ mod lm;
 #[cfg_attr(not(test), allow(dead_code))]
 mod samples;
 #[cfg_attr(not(test), allow(dead_code))]
-mod one;
+pub(super) mod one;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) mod window;
 
@@ -486,7 +486,7 @@ pub struct FitOutcome {
     /// `f`, else [`field_width_of`] the seeds. Every star's width-start box has radius `⌈2·fwhm_px⌉` (Task 6b, PA-12).
     pub field_width: FieldWidth,
     /// One record per seed, in seed order, when the caller asked for them (`FitStarsOptions::diagnostics`,
-    /// `MeasureOptions::diagnostics`); empty otherwise (Task 6b, ruling F14).
+    /// `ReleasedOptions::diagnostics`); empty otherwise (Task 6b, ruling F14).
     pub diagnostics: Vec<FitDiagnostics>,
     /// The plane is defocused (owner ruling 2026-10-08, [`plane_is_defocused`]): `fits` is empty and every seed that
     /// would have been accepted is refused [`RefusalReason::Defocused`].
@@ -517,7 +517,7 @@ pub struct FitOutcome {
     pub aperture_screens: super::photometry::ApertureScreens,
     /// The aperture correction measured on a mosaic's green sites and reported, never applied (OSC zero point, spec
     /// §5.1); empty on every path that did not ask for it ([`Correction::report_aperture`]). Crate-private: the
-    /// public surface is [`super::PlaneMeasurement::reported_aperture_correction`].
+    /// public surface is [`super::ReleasedMeasurement::reported_aperture_correction`].
     pub(crate) reported_aperture: ReportedAperture,
     /// The accepted fits without a ring sky B_i (Task 10b, F-10: fewer than 8 present ring pixels, or no ring width on
     /// the plane); their `sky_ring` and `sky_ring_sigma` are NaN and `sky_ring_n` 0.
@@ -923,6 +923,8 @@ impl FitTrace {
             verdict,
             // A sample star's is set once the frame β's sample is fitted (`fit_after_passes`).
             sample_beta: None,
+            lm_iters: 0,
+            lm_evals: 0,
         }
     }
 }
@@ -1907,7 +1909,7 @@ pub const BLEND_SEED_GUARD: f64 = 0.5;
 /// detected seed, fitted or not, counts), else the call's own `seeds` (every seed the detector produced or the caller gave). The
 /// fit's own seed (`of_fit[i]`, else `i`) never counts. A refused fit leaves `accepted` (the order of the rest is
 /// kept, so a plane without a pair reaches the duplicate drop exactly as before) and its outcome is set. Runs only when
-/// the call's [`Correction::blend_refusal`] is set: every `measure_plane` path (the Analysis budget path since Plan C
+/// the call's [`Correction::blend_refusal`] is set: every `measure_plane_released` path (the Analysis budget path since Plan C
 /// R-PC-10b, the stacking Measure's since Plan D D3, PD-10); never LN's refits. Returns the fitted centre of every fit it
 /// refused, in `accepted` order (empty when it is off or refused none): a refused fit leaves the kept list, and the frame-common star
 /// set still needs to know where it was (Plan D D3, PD-36: [`mark_blend_neighbours`]).
@@ -2043,7 +2045,7 @@ fn dedupe(mut fits: Vec<(usize, StarFit)>) -> Vec<(usize, StarFit)> {
 /// Task 2) — without it, the fit lands on rayon's GLOBAL pool, sized by
 /// `available_parallelism` and invisible to `image_pool`/the admission
 /// budget. A caller that has already entered a `pool.install` (the module's
-/// `measure_plane` wraps the whole `fit_stars` call) passes `None` here — nesting an
+/// `measure_plane_released` wraps the whole `fit_stars` call) passes `None` here — nesting an
 /// `install` inside another is legal but pointless, since the outer one
 /// already runs every parallel iterator inside it on that same pool.
 ///
@@ -2155,14 +2157,14 @@ pub(super) struct Correction<'a> {
     /// The plane's sub-step timers (Plan A Task 13b, 13-P): the ring sky, `c` and the SNR / HFR pass report into it.
     /// Timers only; `None` for every caller but the measure path.
     pub(super) timers: Option<&'a super::SubSteps>,
-    /// Run the blend refusal ([`refuse_blends`], Plan C R-PC-10b, Plan D D3): `true` on every `measure_plane` path (the
+    /// Run the blend refusal ([`refuse_blends`], Plan C R-PC-10b, Plan D D3): `true` on every `measure_plane_released` path (the
     /// Analysis budget path, and the stacking Measure's `Mode::All` / `Brightest` / `Population`: the subs, the master and
     /// the SNR-gain crops); `false` for LN's refits and every [`super::fit_stars_at`] caller, which fit as at
     /// `MEASURE_VERSION` 5.
     pub(super) blend_refusal: bool,
     /// Measure `c` on the masked growth (a Bayer mosaic read on its green sites) and hand it back apart
     /// ([`FitOutcome::reported_aperture`]) without applying it: no fit's `signal`, no `aperture_correction`, no ratio
-    /// moves (OSC zero point, spec §5.1, O3). Set by [`super::green::measure_green_sites`] alone; `false` = as before.
+    /// moves (OSC zero point, spec §5.1, O3). Set by [`super::green::measure_green_released`] alone; `false` = as before.
     pub(super) report_aperture: bool,
 }
 
@@ -2542,7 +2544,7 @@ fn fit_at_width(
             traces.push(trace);
         }
     }
-    // Plan C R-PC-10 / R-PC-10b, Plan D D3: on a `measure_plane` path (`correction.blend_refusal`), a fit with another
+    // Plan C R-PC-10 / R-PC-10b, Plan D D3: on a `measure_plane_released` path (`correction.blend_refusal`), a fit with another
     // seed of the plane inside its half-maximum contour is two stars, refused `Blend` before the duplicate drop (a fit
     // the plane verdicts refused never reaches it). LN's refits do not run the rule; a mono frame's registration reads
     // Measure's kept fits, so it inherits it (an OSC frame re-detects).
@@ -3996,7 +3998,7 @@ mod tests {
 
     // --- Plan A Task 6b (F-1 with F-7): the per-star width start, the region, the rim background, the refusals ---
 
-    use crate::star_measure::{measure_plane, seeds, MeasureOptions, SeedSpec};
+    use crate::star_measure::{measure_plane_released, seeds, ReleasedOptions, SeedSpec};
     use crate::test_support::nan_border_field;
 
     fn one(x: f64, y: f64, amp: f64, alpha: f64) -> MoffatStar {
@@ -4161,16 +4163,16 @@ mod tests {
         assert_eq!(out.defocus_donuts, 0);
     }
 
-    /// The measure path (`measure_plane`) asks for the verdict and marks the same plane defocused, with no star.
+    /// The measure path (`measure_plane_released`) asks for the verdict and marks the same plane defocused, with no star.
     #[test]
     fn the_measure_path_marks_the_donut_field_plane_defocused() {
-        use crate::star_measure::{measure_plane, MeasureOptions, SeedSpec};
+        use crate::star_measure::{measure_plane_released, ReleasedOptions, SeedSpec};
         let (data, w, h, seeds) = donut_field();
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds),
                 field_width: Some(FieldWidth {
                     fwhm_px: 8.0,
@@ -4723,11 +4725,11 @@ mod tests {
     #[test]
     fn nan_border_region_growth_skips_non_finite_pixels() {
         let data = nan_border_field(240, 240, 6, true);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             240,
             240,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 seeds: SeedSpec::MatchedFilter {
                     threshold: seeds::DEFAULT_THRESHOLD,
@@ -5084,7 +5086,7 @@ mod tests {
             assert_eq!(on.trail_share, off.trail_share);
         }
 
-        /// R-PC-10b: the default `Correction` (LN's refits and every `fit_stars_at` caller; the `measure_plane` paths set
+        /// R-PC-10b: the default `Correction` (LN's refits and every `fit_stars_at` caller; the `measure_plane_released` paths set
         /// the flag themselves since Plan D D3) never runs the rule. The
         /// plane is the second arm of `a_faint_companion_inside_the_contour_refuses_the_bright_star_blend`'s kind: a
         /// faint companion (0.2 of the bright amplitude) 1.0 F out, whose seed lies inside the bright fit's contour.
@@ -5115,13 +5117,13 @@ mod tests {
             stars.push(star(115.0, 65.0, 0.3));
             stars.push(star(115.0 + 1.2 * F, 65.0, 0.3));
             let data = plane(340, 300, &stars, 9);
-            let opts = MeasureOptions {
+            let opts = ReleasedOptions {
                 mode: Mode::Budget { budget: 500 },
                 seeds: SeedSpec::Given(crate::star_measure::tests::seeds_of(&stars)),
                 diagnostics: true,
                 ..Default::default()
             };
-            let m = measure_plane(&data, 340, 300, &opts, None);
+            let m = measure_plane_released(&data, 340, 300, &opts, None);
             assert_eq!(blends(&m.refused), 2, "{:?}", m.refused);
             assert_eq!(m.refused.accounted(m.stars.len()), m.seeds);
             assert_eq!(

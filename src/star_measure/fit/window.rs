@@ -119,7 +119,7 @@ pub(crate) struct RingScratch {
     cnt: Vec<u32>,
     tmp: Vec<f64>,
     /// The brighter neighbours' buffer: `window_of` and the fit of record (`fit::one`) both reuse it.
-    pub(super) nb: Vec<(f64, f64, f64)>,
+    pub(crate) nb: Vec<(f64, f64, f64)>,
 }
 
 /// The median of `v` (the mean of the two middle values for an even count), reordering it.
@@ -328,7 +328,7 @@ pub(crate) fn brighter_nb(
 /// Whether the pixel at offset `(qx, qy)` from the seed is a neighbour's: `|q - u| < rho |q|` for one of `nb`, that is
 /// `(1 - rho²) |q|² - 2 q·u + |u|² < 0` (`rho = 1`: the bisector, `q·u > |u|² / 2`).
 #[inline]
-pub(super) fn nb_masked(nb: &[(f64, f64, f64)], qx: f64, qy: f64) -> bool {
+pub(crate) fn nb_masked(nb: &[(f64, f64, f64)], qx: f64, qy: f64) -> bool {
     nb.iter().any(|&(ux, uy, rho2)| (1.0 - rho2) * (qx * qx + qy * qy) - 2.0 * (qx * ux + qy * uy) + (ux * ux + uy * uy) < 0.0)
 }
 

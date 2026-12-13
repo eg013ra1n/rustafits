@@ -1068,17 +1068,17 @@ fn background<'m>(
 /// truncated to `max_stars`. A `NoiseModel` with `source ==
 /// NoiseSource::None` returns no seeds and one `warn!` (Review Focus 4). Public; a Bayer mosaic's four-site super-pixel
 /// plane is detected by `detect_osc`, which runs the native event mask first. Standalone it has no saturation plane,
-/// so no seed is exempt from the knot tests as near the clip; [`super::measure_plane`] hands its own.
+/// so no seed is exempt from the knot tests as near the clip; [`super::measure_plane_released`] hands its own.
 ///
 /// `pixel_noise` is the caller's statement of the noise's spatial correlation (ruling C-10): [`PixelNoise::White`]
 /// (sensor pixels: raw or calibrated mono, an undebayered CFA plane, Plan C's super-pixel plane) makes the
 /// propagated noise's gain 1 by derivation, nothing read from the plane; [`PixelNoise::Mixed`] (debayered,
 /// resampled, integrated) and [`PixelNoise::Unknown`] read the gain from the plane's own noise correlation. Every
-/// caller states its truth ([`super::MeasureOptions::pixel_noise`]).
+/// caller states its truth ([`super::ReleasedOptions::pixel_noise`]).
 ///
 /// This function never runs the event mask (rule M, spec §4.2): it is [`detect_with`] with the mask off. Of the
 /// planes the module detects, only a mono plane stated [`PixelNoise::White`] through `prepare_head` (so
-/// [`super::measure_plane`]) is masked; a Bayer mosaic is masked on its native pixels before its super-pixel plane is
+/// [`super::measure_plane_released`]) is masked; a Bayer mosaic is masked on its native pixels before its super-pixel plane is
 /// made (`osc_plane`), and a plane detected here is not.
 ///
 /// The plane is in the module's working units (ADU-scaled); `mask[i] == false` marks pixel `i` absent like a
@@ -1116,7 +1116,7 @@ pub fn detect(
     )
 }
 
-/// [`detect`] on the plane's one background mesh when the caller already computed it ([`super::measure_plane`],
+/// [`detect`] on the plane's one background mesh when the caller already computed it ([`super::measure_plane_released`],
 /// ruling Q4: [`domain::background_mesh`] over the same present pixels, with its noise map; moved in, so its
 /// background map is freed once the plane is background-subtracted) and with the plane's saturation inputs (the knot
 /// tests' near-clip exemption); `None` = the mesh computed here, no exemption.
@@ -2989,7 +2989,7 @@ mod tests {
     }
 
     /// `detect_on` as `detect_with` calls it for a mono plane (the mesh from the plane; the event mask on a plane stated
-    /// White, as `measure_plane` asks), on the calling thread.
+    /// White, as `measure_plane_released` asks), on the calling thread.
     fn detect_plane(
         scaled: &[f32],
         w: usize,
@@ -3732,7 +3732,7 @@ mod tests {
     }
 
     /// M5: the White digest with a few single-pixel events on the fixture, pinned at the fix head (route E, r1), with
-    /// the event mask off (`unmasked`), and the same plane with the event mask on, as `measure_plane` detects a White
+    /// the event mask off (`unmasked`), and the same plane with the event mask on, as `measure_plane_released` detects a White
     /// plane (rule M; `masked`): the events are in-painted before pass 2, the centroids and the knot tests read them.
     /// The unmasked row pins d_M's effect bit for bit, which the event-free `NEW_WHITE_DIGEST` cannot, and shows the
     /// mask off is the detector as it was. Rows are keyed `<arch>-<os>` (`std::env::consts`), the masked one pinned at
@@ -4829,15 +4829,15 @@ mod tests {
     fn the_default_pixel_noise_is_unknown_and_reads_the_gain() {
         assert_eq!(PixelNoise::default(), PixelNoise::Unknown);
         assert_eq!(
-            crate::star_measure::MeasureOptions::default().pixel_noise,
+            crate::star_measure::ReleasedOptions::default().pixel_noise,
             PixelNoise::Unknown
         );
         let (_, _, _, up, w, h) = upsampled_white_noise();
-        let m = crate::star_measure::measure_plane(
+        let m = crate::star_measure::measure_plane_released(
             &up.iter().map(|v| v / ADU_SCALE).collect::<Vec<_>>(),
             w,
             h,
-            &crate::star_measure::MeasureOptions {
+            &crate::star_measure::ReleasedOptions {
                 seeds: crate::star_measure::SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
@@ -4856,11 +4856,11 @@ mod tests {
         assert_eq!(PixelNoise::Unknown.with_colour(true), PixelNoise::Mixed);
         assert_eq!(PixelNoise::White.with_colour(false), PixelNoise::White);
         let (_, _, _, up, w, h) = upsampled_white_noise();
-        let m = crate::star_measure::measure_plane(
+        let m = crate::star_measure::measure_plane_released(
             &up.iter().map(|v| v / ADU_SCALE).collect::<Vec<_>>(),
             w,
             h,
-            &crate::star_measure::MeasureOptions {
+            &crate::star_measure::ReleasedOptions {
                 seeds: crate::star_measure::SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },

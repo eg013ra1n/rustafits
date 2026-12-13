@@ -8,7 +8,7 @@
 //! extended (knots, R-PC-8) are handed to the fit flagged: fitted, and kept out of the frame statistic as on the mono
 //! path; the fit runs on the native mosaic with the green-site mask; the plane's sky and noise are read from one
 //! green phase. `c` is not applied here (Analysis star fluxes on an OSC frame stay uncorrected, PC-4); since the OSC zero point it is
-//! measured on the green sites and reported apart (`PlaneMeasurement::reported_aperture_correction`).
+//! measured on the green sites and reported apart (`ReleasedMeasurement::reported_aperture_correction`).
 //!
 //! Positions are in FILE row order (the pattern addresses that order, see `raw::RawPlanes`): the caller flips them
 //! for display.
@@ -25,9 +25,11 @@ use crate::processing::cfa::{green_mask, green_phase};
 use crate::BayerPattern;
 use tracing::error;
 
+use crate::star_measure::gain::{frame_gain};
+use crate::star_measure::plane::{self, Inputs, MeasureOptions, PlaneMeasurement};
 use crate::star_measure::FieldWidth;
 use crate::star_measure::{
-    self, domain, seeds, MeasureOptions, NoiseSource, PixelNoise, PlaneMeasurement, Seed, SeedSpec,
+    self, domain, seeds, ReleasedOptions, NoiseSource, PixelNoise, ReleasedMeasurement, Seed, SeedSpec,
     DEFAULT_THRESHOLD,
 };
 
@@ -41,8 +43,29 @@ pub const SUPERPIXEL_CENTRE_OFFSET: f64 = 0.5;
 /// ([`SeedSpec::MatchedFilter`], else the default), detection cap, fit parameters and mode. `aperture_correction` of the
 /// result is `None` (`c` = 1: no fit's flux is corrected); the green-site `c` is reported, not applied, in
 /// `reported_aperture_correction` / `_stars` / `_se`. Every seed the matched filter found on the four-site sum is
-/// handed to the fit in native pixels with its `extended` flag (R-PC-8); `PlaneMeasurement::detected` stays empty
+/// handed to the fit in native pixels with its `extended` flag (R-PC-8); `ReleasedMeasurement::detected` stays empty
 /// (given seeds), `seeds` / `extended_seeds` count them.
+///
+/// # Panics
+/// When `mosaic.len() != w * h` (the reader guarantees it).
+pub fn measure_green_released(
+    mosaic: &[f32],
+    w: usize,
+    h: usize,
+    pattern: BayerPattern,
+    base: &ReleasedOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> ReleasedMeasurement {
+    measure_green(mosaic, w, h, pattern, base, true, false, pool).0
+}
+
+/// Measure a Bayer mosaic on its green sites by the one path (spec §4, §4.6): the same driver as
+/// [`star_measure::measure_plane`](super::measure_plane), run on the mosaic's native pixels with the green sites as the
+/// mask. The sky and the noise are the green phase's (one green site per 2 x 2 cell); the frame's gain is read on that
+/// phase plane too, with no mask and no saturation level (3aaab3a `oy.rs` 1269-1276), while the mosaic's own saturation
+/// level and the green mask go to the fits. The detection is the R + G1 + G2 + B super-pixel sum after the native event
+/// mask, its seeds in native pixels with their extended flag. `opts.mask`, `opts.noise`, `opts.sky`, `opts.colour` and
+/// `opts.pixel_noise` are not read (a mosaic's are its own).
 ///
 /// # Panics
 /// When `mosaic.len() != w * h` (the reader guarantees it).
@@ -51,13 +74,45 @@ pub fn measure_green_sites(
     w: usize,
     h: usize,
     pattern: BayerPattern,
-    base: &MeasureOptions,
+    opts: &MeasureOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> PlaneMeasurement {
-    measure_green(mosaic, w, h, pattern, base, true, false, pool).0
+    assert_eq!(mosaic.len(), w * h, "mosaic does not match its geometry");
+    let (phase, pw, ph) = green_phase(mosaic, w, h, pattern);
+    let sky = domain::sky_level(&phase, pw, ph, &opts.domain, opts.scale_estimator);
+    let phase_working = domain::to_working_units(&phase, &opts.domain);
+    let (noise, _) = domain::noise_model(&phase_working, pw, ph, pool);
+    if noise.source == NoiseSource::None {
+        error!(width = w, height = h, "cfa green sites: no noise estimate on the green phase");
+    }
+    let (gain, gain_source) =
+        frame_gain(&phase_working, pw, ph, None, f64::INFINITY, &opts.domain, &sky, &noise, pool);
+    drop(phase_working);
+    drop(phase);
+    let gmask = green_mask(w, h, pattern);
+    let working = domain::to_working_units(mosaic, &opts.domain);
+    let saturation =
+        super::saturation_plane(&working, Some(&gmask), &noise, &sky, &opts.domain, false);
+    let sat_level = if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY };
+    // the list is never cut: the detection is asked for every seed it finds
+    let (native, _width, report) =
+        seeds::detect_osc(&working, w, h, opts.detection_threshold, usize::MAX, pool);
+    let extended = report.extended.clone();
+    let inp = Inputs {
+        data: &working,
+        mask: Some(&gmask),
+        w,
+        h,
+        seeds: &native,
+        extended: &extended,
+        noise: &noise,
+        gain,
+        sat_level,
+    };
+    plane::assemble(&inp, gain_source, sky, Some(report), pool)
 }
 
-/// [`measure_green_sites`] that also hands back the native seeds it handed the fit (every detected seed, `extended`
+/// [`measure_green_released`] that also hands back the native seeds it handed the fit (every detected seed, `extended`
 /// included, in native pixels): what the list entry ([`super::analysis_mode`]) keeps out of
 /// a list star's ring sky. The measurement is the same bit for bit. Crate-private.
 pub(crate) fn measure_green_sites_and_seeds(
@@ -65,13 +120,13 @@ pub(crate) fn measure_green_sites_and_seeds(
     w: usize,
     h: usize,
     pattern: BayerPattern,
-    base: &MeasureOptions,
+    base: &ReleasedOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> (PlaneMeasurement, Vec<Seed>) {
+) -> (ReleasedMeasurement, Vec<Seed>) {
     measure_green(mosaic, w, h, pattern, base, true, true, pool)
 }
 
-/// [`measure_green_sites`]' body. `report_aperture` selects the green-site `c` (reported, never applied); `false` is the
+/// [`measure_green_released`]' body. `report_aperture` selects the green-site `c` (reported, never applied); `false` is the
 /// path as it was, which `reporting_moves_no_fit` measures the reporting path against. `keep_seeds` returns a copy of
 /// the native seeds beside the measurement (empty otherwise); nothing it does reaches a number.
 #[allow(clippy::too_many_arguments)]
@@ -80,11 +135,11 @@ fn measure_green(
     w: usize,
     h: usize,
     pattern: BayerPattern,
-    base: &MeasureOptions,
+    base: &ReleasedOptions,
     report_aperture: bool,
     keep_seeds: bool,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> (PlaneMeasurement, Vec<Seed>) {
+) -> (ReleasedMeasurement, Vec<Seed>) {
     assert_eq!(mosaic.len(), w * h, "mosaic does not match its geometry");
     let threshold = match base.seeds {
         SeedSpec::MatchedFilter { threshold } => threshold,
@@ -119,7 +174,7 @@ fn measure_green(
         from_stars: width.from_stars,
     };
 
-    let opts = MeasureOptions {
+    let opts = ReleasedOptions {
         domain: base.domain,
         psf_model: base.psf_model,
         max_stars: base.max_stars,
@@ -142,7 +197,7 @@ fn measure_green(
     let pm = if report_aperture {
         star_measure::measure_plane_reporting_aperture(mosaic, w, h, &opts, pool)
     } else {
-        star_measure::measure_plane(mosaic, w, h, &opts, pool)
+        star_measure::measure_plane_released(mosaic, w, h, &opts, pool)
     };
     (pm, kept_seeds)
 }
@@ -221,8 +276,8 @@ mod tests {
         stars
     }
 
-    fn base() -> MeasureOptions {
-        MeasureOptions {
+    fn base() -> ReleasedOptions {
+        ReleasedOptions {
             domain: Domain::RawAdu {
                 clip: 65535.0,
                 full_scale: 65535.0,
@@ -271,7 +326,7 @@ mod tests {
         for p in LAYOUTS {
             let stars = field_stars(truth, 256, 256, 11);
             let m = mosaic(p, 256, 256, &stars, 5);
-            let pm = measure_green_sites(&m, 256, 256, p, &base(), None);
+            let pm = measure_green_released(&m, 256, 256, p, &base(), None);
             let best = pm
                 .stars
                 .iter()
@@ -305,8 +360,8 @@ mod tests {
             }
         }
         let (ma, mb) = (
-            measure_green_sites(&a, 256, 256, p, &base(), None),
-            measure_green_sites(&b, 256, 256, p, &base(), None),
+            measure_green_released(&a, 256, 256, p, &base(), None),
+            measure_green_released(&b, 256, 256, p, &base(), None),
         );
         assert_eq!(ma.sky.median.to_bits(), mb.sky.median.to_bits());
         assert_eq!(ma.noise.sigma.to_bits(), mb.noise.sigma.to_bits());
@@ -342,7 +397,7 @@ mod tests {
         let (hx, hy) = (60, 40); // both even: an R site in RGGB
         assert_eq!(site(p, hx, hy), 'R');
         m[hy * 128 + hx] = 60000.0;
-        let pm = measure_green_sites(&m, 128, 128, p, &base(), None);
+        let pm = measure_green_released(&m, 128, 128, p, &base(), None);
         assert!(
             !pm.stars
                 .iter()
@@ -375,7 +430,7 @@ mod tests {
         let mut stars = field_stars((100.3, 80.7), w, h, 11);
         stars.push(star(truth.0, truth.1, 3000.0, 4.0));
         let m = mosaic(p, w, h, &stars, 5);
-        let pm = measure_green_sites(&m, w, h, p, &base(), None);
+        let pm = measure_green_released(&m, w, h, p, &base(), None);
         assert!(
             pm.stars
                 .iter()
@@ -385,7 +440,7 @@ mod tests {
         );
     }
 
-    /// R-PC-10b: the green-site Analysis path (`Mode::Budget`, through `measure_plane`) keeps the Blend refusal. A
+    /// R-PC-10b: the green-site Analysis path (`Mode::Budget`, through `measure_plane_released`) keeps the Blend refusal. A
     /// resolved pair (1.75 F apart, both seeded on the super-pixel sum) has a fit refused `Blend` on every layout, and
     /// neither star of it is an accepted fit. Plan D D3 (PD-10): the same mosaic under `Mode::All` (the stacking
     /// Measure's mode) is refused the same way; before D3 it refused none as `Blend`. (The pair's other fit is refused
@@ -404,28 +459,28 @@ mod tests {
                 stars.push(star(x, y, 700.0, 4.0));
             }
             let m = mosaic(p, 256, 256, &stars, 5);
-            let blends = |pm: &PlaneMeasurement| {
+            let blends = |pm: &ReleasedMeasurement| {
                 pm.refused
                     .by_reason
                     .get(&RefusalReason::Blend)
                     .copied()
                     .unwrap_or(0)
             };
-            let near_pair = |pm: &PlaneMeasurement| {
+            let near_pair = |pm: &ReleasedMeasurement| {
                 pm.stars
                     .iter()
                     .filter(|f| (f.x - 183.5).abs() < 8.0 && (f.y - 150.0).abs() < 4.0)
                     .count()
             };
-            let budget = measure_green_sites(&m, 256, 256, p, &base(), None);
+            let budget = measure_green_released(&m, 256, 256, p, &base(), None);
             assert!(blends(&budget) >= 1, "{p:?}: {:?}", budget.refused);
             assert_eq!(near_pair(&budget), 0, "{p:?}: {:?}", budget.stars);
-            let all = measure_green_sites(
+            let all = measure_green_released(
                 &m,
                 256,
                 256,
                 p,
-                &MeasureOptions {
+                &ReleasedOptions {
                     mode: Mode::All,
                     ..base()
                 },
@@ -436,7 +491,7 @@ mod tests {
         }
     }
 
-    /// The detection source of `measure_green_sites`: seeds on the R + G1 + G2 + B sum after the native event mask, in
+    /// The detection source of `measure_green_released`: seeds on the R + G1 + G2 + B sum after the native event mask, in
     /// native pixels, with the matched filter's `extended` flags.
     fn native_seeds(m: &[f32], w: usize, h: usize, _p: BayerPattern) -> (Vec<Seed>, Vec<bool>) {
         let b = base();
@@ -535,8 +590,8 @@ mod tests {
             .any(|(s, &e)| e && near(s.x, s.y));
         assert!(flagged, "premise: the blob is seeded and flagged extended");
         let (a, b) = (
-            measure_green_sites(&plain, w, h, p, &base(), None),
-            measure_green_sites(&knotted, w, h, p, &base(), None),
+            measure_green_released(&plain, w, h, p, &base(), None),
+            measure_green_released(&knotted, w, h, p, &base(), None),
         );
         assert!(!a.stars.is_empty());
         assert!(b.detected.is_empty(), "given seeds leave `detected` empty");
@@ -562,7 +617,7 @@ mod tests {
 
     /// A broad star of `factor` F (amplitude 20000, SNR in the hundreds) among F-width stars on an RGGB mosaic: the
     /// measurement without it, the measurement with it, and the broad star's position.
-    fn broad_star_runs(factor: f64) -> (PlaneMeasurement, PlaneMeasurement, (f64, f64)) {
+    fn broad_star_runs(factor: f64) -> (ReleasedMeasurement, ReleasedMeasurement, (f64, f64)) {
         let p = BayerPattern::Rggb;
         let (w, h) = (400, 300);
         let mut stars = Vec::new();
@@ -581,8 +636,8 @@ mod tests {
         stars.push(star(broad.0, broad.1, 20000.0, factor * 4.0));
         let with = mosaic(p, w, h, &stars, 5);
         (
-            measure_green_sites(&plain, w, h, p, &base(), None),
-            measure_green_sites(&with, w, h, p, &base(), None),
+            measure_green_released(&plain, w, h, p, &base(), None),
+            measure_green_released(&with, w, h, p, &base(), None),
             broad,
         )
     }
@@ -642,7 +697,7 @@ mod tests {
         let p = BayerPattern::Rggb;
         let stars = field_stars((100.3, 80.7), 256, 256, 11);
         let m = mosaic(p, 256, 256, &stars, 5);
-        let pm = measure_green_sites(&m, 256, 256, p, &base(), None);
+        let pm = measure_green_released(&m, 256, 256, p, &base(), None);
         assert!(!pm.stars.is_empty());
         // Applied: nothing (O3). Reported: the green-site `c`.
         assert_eq!(pm.aperture_correction, None);
@@ -816,7 +871,7 @@ mod tests {
             for fwhm in [1.25, 1.4, 1.6, 2.0, 3.0] {
                 let amp = 8000.0;
                 let (m, stars) = phase_grid_mosaic(fwhm, beta, amp, 17);
-                let pm = measure_green_sites(&m, 300, 300, p, &base(), None);
+                let pm = measure_green_released(&m, 300, 300, p, &base(), None);
                 let f_ring = pm.frame.fwhm_px.unwrap_or_else(|| {
                     panic!(
                         "β {beta} FWHM {fwhm}: no frame FWHM; seeds {}, fits {}, refused {:?}, frame {:?}",
@@ -906,7 +961,7 @@ mod tests {
             (3.0, (1.0, 0.98), 3.0),
         ] {
             let (m, stars) = integrated_mosaic(fwhm, gains, ped2, 31);
-            let pm = measure_green_sites(&m, 400, 400, p, &base(), None);
+            let pm = measure_green_released(&m, 400, 400, p, &base(), None);
             let c = pm.reported_aperture_correction.unwrap_or_else(|| {
                 panic!("FWHM {fwhm}: no c; stars {}", pm.reported_aperture_stars)
             });
@@ -955,11 +1010,11 @@ mod tests {
     }
 
     /// Every field the old path produced, as text (`Debug` prints a float's exact digits and NaN as NaN).
-    fn fits_text(pm: &PlaneMeasurement) -> Vec<String> {
+    fn fits_text(pm: &ReleasedMeasurement) -> Vec<String> {
         pm.stars.iter().map(|f| format!("{f:?}")).collect()
     }
 
-    fn assert_same_but_the_report(a: &PlaneMeasurement, b: &PlaneMeasurement, what: &str) {
+    fn assert_same_but_the_report(a: &ReleasedMeasurement, b: &ReleasedMeasurement, what: &str) {
         assert_eq!(fits_text(a), fits_text(b), "{what}: every StarFit");
         assert_eq!(format!("{:?}", a.frame), format!("{:?}", b.frame), "{what}: frame aggregates");
         assert_eq!(format!("{:?}", a.noise), format!("{:?}", b.noise), "{what}: noise");
@@ -988,7 +1043,7 @@ mod tests {
         use crate::star_measure::raw::{RawFrame, RawPlanes};
         let p = BayerPattern::Rggb;
         let (m, _) = integrated_mosaic(2.4, (1.0, 0.98), 3.0, 77);
-        let new = measure_green_sites(&m, 400, 400, p, &base(), None);
+        let new = measure_green_released(&m, 400, 400, p, &base(), None);
         let old = measure_green(&m, 400, 400, p, &base(), false, false, None).0;
         assert!(!new.stars.is_empty());
         assert!(new.stars.iter().chain(&old.stars).all(|f| f.ap_sum.is_nan()));
@@ -1006,7 +1061,7 @@ mod tests {
             "FrameSummary"
         );
 
-        // A mono plane and a debayered 3-plane file: not selected, nothing reported, the outputs are `measure_plane`'s.
+        // A mono plane and a debayered 3-plane file: not selected, nothing reported, the outputs are `measure_plane_released`'s.
         let stars = field_stars((100.3, 80.7), 256, 256, 11);
         let plane = {
             let mut d = moffat_field(256, 256, &stars, 4.0, 1000.0);
@@ -1038,5 +1093,25 @@ mod tests {
             );
             assert!(pm.aperture_correction.is_some(), "{what}: its own c is applied, as before");
         }
+    }
+
+    #[test]
+    fn the_one_path_measures_a_mosaic_on_its_green_sites() {
+        let stars = field_stars((100.3, 80.7), 256, 256, 11);
+        let m = mosaic(BayerPattern::Rggb, 256, 256, &stars, 21);
+        let o = MeasureOptions {
+            domain: base().domain,
+            ..MeasureOptions::with_limit(1000)
+        };
+        let pm = measure_green_sites(&m, 256, 256, BayerPattern::Rggb, &o, None);
+        assert!(pm.seeds >= 30, "seeds {}", pm.seeds);
+        assert_eq!(pm.stars.len(), pm.seeds, "the list is never cut");
+        assert_eq!((pm.found, pm.whole), (pm.seeds, true));
+        assert!(pm.gain.is_finite() && pm.gain > 0.0);
+        assert!(pm.frame.voters >= 10, "voters {}", pm.frame.voters);
+        let fw = pm.frame.fwhm_px.expect("a measured mosaic has a frame width");
+        assert!((fw - 4.0).abs() < 0.6, "frame width {fw}");
+        // a seed sits at its native pixels: every voter lies on a green site's neighbourhood of its seed
+        assert!(pm.voters().all(|v| (v.fit.x - v.seed.x).abs() < 3.0 && (v.fit.y - v.seed.y).abs() < 3.0));
     }
 }

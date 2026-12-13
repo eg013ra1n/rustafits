@@ -990,7 +990,7 @@ fn ring_sky_by(
 /// Every kept fit's B_i, σ_i and n_i (Task 10b, F-10, ruling B2: once per accepted fit, after the duplicate drop), at
 /// the ring width `F` returned: the caller's `given` (LN's pair-common arm, [`super::FitStarsOptions::ring_fwhm`];
 /// one that is not a positive number is refused with a `warn!`), else the plane's frame FWHM over the kept fits
-/// neither saturated nor extended ([`super::frame::frame_shape`], the `FrameAggregates::fwhm_px` statistic). The
+/// neither saturated nor extended ([`super::frame::frame_shape`], the `ReleasedFrame::fwhm_px` statistic). The
 /// seeds' `3F` discs are built once ([`SeedMask`]). `statistic` (Plan A Task 13b): per fit-call seed, whether the seed is in
 /// the frame-statistic population (a) - the plane's own `F` then reads those fits alone; `None` = every fit. A fit without a ring (fewer than 8 present pixels, or no `F`: no
 /// fit in the statistic) keeps NaN, NaN, 0 and is counted in the returned `missing`. `pool` as the fit's.
@@ -2290,7 +2290,7 @@ mod tests {
     use super::*;
     use crate::star_measure::tests::{grid30, grid30_spaced, median, seeds_of};
     use crate::star_measure::{
-        measure_plane, MeasureOptions, PlaneMeasurement, PsfModel, SeedSpec, ADU_SCALE,
+        measure_plane_released, ReleasedOptions, ReleasedMeasurement, PsfModel, SeedSpec, ADU_SCALE,
     };
     use crate::test_support::add_noise;
     use crate::test_support::{gaussian_field, moffat_field, MoffatStar};
@@ -2854,7 +2854,7 @@ mod tests {
         range_at: (f64, f64),
         w: usize,
         h: usize,
-    ) -> PlaneMeasurement {
+    ) -> ReleasedMeasurement {
         let mut field = stars.to_vec();
         field.push(MoffatStar {
             x: range_at.0,
@@ -2863,11 +2863,11 @@ mod tests {
             ..stars[0]
         });
         let data = moffat_field(w, h, &field, 2.5, 0.05);
-        measure_plane(
+        measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds_of(stars)),
                 psf_model: PsfModel::Fixed(2.5),
                 ..Default::default()
@@ -2943,11 +2943,11 @@ mod tests {
             });
             let mut data = moffat_field(w, h, &field, beta, 0.05);
             add_noise(&mut data, 0.002, 17);
-            let m = measure_plane(
+            let m = measure_plane_released(
                 &data,
                 w,
                 h,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(seeds_of(&stars)),
                     ..Default::default()
                 },
@@ -2974,11 +2974,11 @@ mod tests {
         gfield.push((range_at.0, range_at.1, 1.5 * gstars[0].2));
         let mut g = gaussian_field(w, h, &gfield, sigma, 0.05);
         add_noise(&mut g, 0.002, 17);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &g,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(
                     gstars
                         .iter()
@@ -3034,11 +3034,11 @@ mod tests {
             },
         ];
         let data = moffat_field(100, 100, &stars, 4.0, 0.05);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             100,
             100,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds_of(&stars)),
                 psf_model: PsfModel::Moffat4,
                 ..Default::default()
@@ -3671,7 +3671,7 @@ mod snr_hfr_tests {
     use super::*;
     use crate::star_measure::tests::median;
     use crate::star_measure::{
-        fit_stars_at, measure_plane, FitStarsOptions, MeasureOptions, PixelNoise, SeedSpec,
+        fit_stars_at, measure_plane_released, FitStarsOptions, ReleasedOptions, PixelNoise, SeedSpec,
         SnrNoise, ADU_SCALE,
     };
     use crate::test_support::{add_noise, gaussian_field, moffat_field, MoffatStar};
@@ -3896,13 +3896,13 @@ mod snr_hfr_tests {
         };
         let mut data = moffat_field(120, 80, &[s, range], 4.0, 0.05);
         add_noise(&mut data, 0.002, 9);
-        let opts = |mask: Option<Vec<bool>>| MeasureOptions {
+        let opts = |mask: Option<Vec<bool>>| ReleasedOptions {
             seeds: SeedSpec::Given(vec![seed]),
             mask,
             pixel_noise: PixelNoise::White,
             ..Default::default()
         };
-        let open = measure_plane(&data, 120, 80, &opts(None), None);
+        let open = measure_plane_released(&data, 120, 80, &opts(None), None);
         assert_eq!(open.stars.len(), 1);
         assert!(open.stars[0].snr.is_finite(), "snr {}", open.stars[0].snr);
         assert!(open.stars[0].hfr.is_finite(), "hfr {}", open.stars[0].hfr);
@@ -3917,7 +3917,7 @@ mod snr_hfr_tests {
                 d < lo || d > hi
             })
             .collect();
-        let m = measure_plane(&data, 120, 80, &opts(Some(mask)), None);
+        let m = measure_plane_released(&data, 120, 80, &opts(Some(mask)), None);
         assert_eq!(m.stars.len(), 1, "the star itself is unmasked and fits");
         assert!(m.stars[0].snr.is_nan() && m.stars[0].hfr.is_nan());
         assert_eq!(m.snr_missing, 1);
@@ -4387,7 +4387,7 @@ mod snr_hfr_tests {
             ..s
         };
         let sky = moffat_field(n, n, &[s, range], 4.0, 0.05);
-        // the native (unit-domain) plane: `measure_plane` scales it by `ADU_SCALE` itself
+        // the native (unit-domain) plane: `measure_plane_released` scales it by `ADU_SCALE` itself
         let data: Vec<f32> = sky.iter().zip(&sm).map(|(a, b)| a + b).collect();
         (
             data,
@@ -4405,11 +4405,11 @@ mod snr_hfr_tests {
         let (native, seed) = smoothed_plane();
         let data = scaled(&native); // the working-unit plane the fits and the aperture read
         let n = 512usize;
-        let pm = measure_plane(
+        let pm = measure_plane_released(
             &native,
             n,
             n,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(vec![seed]),
                 pixel_noise: PixelNoise::Mixed,
                 ..Default::default()
@@ -4500,8 +4500,8 @@ mod b4_tests {
     use super::*;
     use crate::star_measure::tests::seeds_of;
     use crate::star_measure::{
-        cross_plane_flags, finish_plane, measure_plane, point_like_sibling_seeds, prepare_plane,
-        sibling_seeds, BetaSource, MeasureOptions, PlaneMeasurement, PsfModel, SeedSpec,
+        cross_plane_flags, finish_plane, measure_plane_released, point_like_sibling_seeds, prepare_plane,
+        sibling_seeds, BetaSource, ReleasedOptions, ReleasedMeasurement, PsfModel, SeedSpec,
     };
     use crate::test_support::{add_noise, moffat_field, MoffatStar};
 
@@ -4603,8 +4603,8 @@ mod b4_tests {
         });
     }
 
-    fn opts(seeds: Vec<Seed>, colour: bool) -> MeasureOptions {
-        MeasureOptions {
+    fn opts(seeds: Vec<Seed>, colour: bool) -> ReleasedOptions {
+        ReleasedOptions {
             seeds: SeedSpec::Given(seeds),
             psf_model: PsfModel::Fixed(4.0),
             colour,
@@ -4623,8 +4623,8 @@ mod b4_tests {
             .collect()
     }
 
-    fn measure_one(w: usize, h: usize, data: &[f32], seeds: Vec<Seed>) -> PlaneMeasurement {
-        measure_plane(data, w, h, &opts(seeds, false), None)
+    fn measure_one(w: usize, h: usize, data: &[f32], seeds: Vec<Seed>) -> ReleasedMeasurement {
+        measure_plane_released(data, w, h, &opts(seeds, false), None)
     }
 
     /// One image of three planes through the stacking halves, as the adapter runs them: every plane prepared, the
@@ -4634,8 +4634,8 @@ mod b4_tests {
         h: usize,
         planes: &[Vec<f32>],
         seeds: &[Vec<Seed>],
-    ) -> Vec<PlaneMeasurement> {
-        let o: Vec<MeasureOptions> = seeds.iter().map(|s| opts(s.clone(), true)).collect();
+    ) -> Vec<ReleasedMeasurement> {
+        let o: Vec<ReleasedOptions> = seeds.iter().map(|s| opts(s.clone(), true)).collect();
         measure_three_opts(w, h, planes, &o)
     }
 
@@ -4645,8 +4645,8 @@ mod b4_tests {
         w: usize,
         h: usize,
         planes: &[Vec<f32>],
-        o: &[MeasureOptions],
-    ) -> Vec<PlaneMeasurement> {
+        o: &[ReleasedOptions],
+    ) -> Vec<ReleasedMeasurement> {
         let mut preps: Vec<_> = planes
             .iter()
             .zip(o)
@@ -4654,7 +4654,7 @@ mod b4_tests {
             .collect();
         cross_plane_flags(&mut preps);
         let siblings = sibling_seeds(&preps);
-        let refs: Vec<&MeasureOptions> = o.iter().collect();
+        let refs: Vec<&ReleasedOptions> = o.iter().collect();
         let point_like = point_like_sibling_seeds(&preps, &refs);
         planes
             .iter()
@@ -4775,7 +4775,7 @@ mod b4_tests {
     #[test]
     fn point_source_screen_leaves_a_two_plane_image_alone() {
         let (w, h, planes, seeds) = three_planes(true);
-        let o: Vec<MeasureOptions> = seeds[..2].iter().map(|s| opts(s.clone(), true)).collect();
+        let o: Vec<ReleasedOptions> = seeds[..2].iter().map(|s| opts(s.clone(), true)).collect();
         let mut preps: Vec<_> = planes[..2]
             .iter()
             .zip(&o)
@@ -4971,7 +4971,7 @@ mod b4_tests {
         auto_beta: bool,
     }
 
-    fn measure_case(case: &Case) -> Vec<PlaneMeasurement> {
+    fn measure_case(case: &Case) -> Vec<ReleasedMeasurement> {
         let (w, h) = size(8, 5);
         let nodes = lattice(8, 40);
         let range_at = (node(0, 0).0 + 50.0, node(0, 0).1 + 50.0);
@@ -5001,7 +5001,7 @@ mod b4_tests {
                 seeds.extend_from_slice(case.stray);
                 flags.extend(case.stray.iter().map(|_| false));
             }
-            o.push(MeasureOptions {
+            o.push(ReleasedOptions {
                 given_extended: flags,
                 psf_model: if case.auto_beta {
                     PsfModel::Auto
@@ -5015,7 +5015,7 @@ mod b4_tests {
     }
 
     /// `(aperture_stars, aperture_rescued, point_source_screened, aperture_below_snr)` of a plane.
-    fn counts(m: &PlaneMeasurement) -> (usize, usize, usize, usize) {
+    fn counts(m: &ReleasedMeasurement) -> (usize, usize, usize, usize) {
         (
             m.aperture_stars,
             m.aperture_rescued,
@@ -5153,11 +5153,11 @@ mod b4_tests {
         let range_at = (node(0, 0).0 + 50.0, node(0, 0).1 + 50.0);
         let data = render(w, h, &stars, range_at, 11);
         let flags: Vec<bool> = (0..40).map(|k| KNOTS.contains(&k)).collect();
-        let o = MeasureOptions {
+        let o = ReleasedOptions {
             given_extended: flags,
             ..opts(seeds_of(&stars), false)
         };
-        let m = measure_plane(&data, w, h, &o, None);
+        let m = measure_plane_released(&data, w, h, &o, None);
         assert_eq!(
             m.extended_seeds,
             KNOTS.len(),
@@ -5179,7 +5179,7 @@ mod b4_tests {
     /// The lattice nodes (of the 8-wide, 40-node image of `measure_case`) whose fitted star in `m` has a flag `pick` accepts:
     /// a star belongs to the node within 3 px of it.
     fn nodes_with(
-        m: &PlaneMeasurement,
+        m: &ReleasedMeasurement,
         pick: impl Fn(crate::star_measure::StarFlags) -> bool,
     ) -> Vec<usize> {
         let nodes = lattice(8, 40);
@@ -5304,11 +5304,11 @@ mod b4_tests {
         let flags: Vec<bool> = (0..40).map(|k| KNOTS.contains(&k)).collect();
         // One plane.
         let data = render(w, h, &stars, range_at, 11);
-        let o = MeasureOptions {
+        let o = ReleasedOptions {
             given_extended: flags.clone(),
             ..opts(seeds_of(&stars), false)
         };
-        let m = measure_plane(&data, w, h, &o, None);
+        let m = measure_plane_released(&data, w, h, &o, None);
         assert_eq!(m.extended_seeds, KNOTS.len(), "premise");
         assert!(m.stars.iter().all(|f| !f.flags.sibling_point()));
         assert_eq!(
@@ -5318,8 +5318,8 @@ mod b4_tests {
         // Two planes: the knots are extended on plane 0 alone, so plane 1 sees a point-like star at each of them and WOULD
         // rescue them if a two-plane image had point-like lists. It has none (they exist for exactly three planes), so
         // nothing is flagged: the gate in `point_like_sibling_seeds` is what this checks (review m2 of D2c).
-        let o: Vec<MeasureOptions> = (0..2)
-            .map(|p| MeasureOptions {
+        let o: Vec<ReleasedOptions> = (0..2)
+            .map(|p| ReleasedOptions {
                 given_extended: if p == 0 {
                     flags.clone()
                 } else {
@@ -5358,8 +5358,8 @@ mod b4_tests {
         let stars: Vec<MoffatStar> = nodes.iter().map(|&(x, y)| star(x, y, 0.3)).collect();
         let range_at = (node(0, 0).0 + 50.0, node(0, 0).1 + 50.0);
         let flags: Vec<bool> = (0..40).map(|k| KNOTS.contains(&k)).collect();
-        let o: Vec<MeasureOptions> = (0..2)
-            .map(|p| MeasureOptions {
+        let o: Vec<ReleasedOptions> = (0..2)
+            .map(|p| ReleasedOptions {
                 given_extended: if p == 0 {
                     flags.clone()
                 } else {
@@ -5394,13 +5394,13 @@ mod b4_tests {
     fn the_point_like_lists_hold_each_planes_unflagged_seeds_in_plane_order() {
         let (w, h) = size(8, 5);
         let nodes = lattice(8, 40);
-        let o: Vec<MeasureOptions> = (0..3)
+        let o: Vec<ReleasedOptions> = (0..3)
             .map(|p| {
                 let stars: Vec<MoffatStar> = nodes[p * 4..p * 4 + 4]
                     .iter()
                     .map(|&(x, y)| star(x, y, 0.3))
                     .collect();
-                MeasureOptions {
+                ReleasedOptions {
                     // Plane p flags its own seed p.
                     given_extended: (0..4).map(|k| k == p).collect(),
                     ..opts(seeds_of(&stars), true)
@@ -5422,7 +5422,7 @@ mod b4_tests {
             .zip(&o)
             .map(|(p, o)| prepare_plane(p, w, h, o, None))
             .collect();
-        let refs: Vec<&MeasureOptions> = o.iter().collect();
+        let refs: Vec<&ReleasedOptions> = o.iter().collect();
         let point_like = point_like_sibling_seeds(&preps, &refs);
         let all = sibling_seeds(&preps);
         let nodes = &nodes;
@@ -5480,7 +5480,7 @@ mod b4_tests {
             (f0 / f1 - 1.0).abs() < 0.015,
             "the frame FWHM of the 16 point-like stars ({f0}) is the all-point-like plane's ({f1})"
         );
-        let sample = |m: &PlaneMeasurement| match m.beta_source {
+        let sample = |m: &ReleasedMeasurement| match m.beta_source {
             BetaSource::Fitted { sample } => sample,
             other => panic!("beta source {other:?}"),
         };

@@ -2,7 +2,7 @@
 
 use crate::analysis::AnalysisResult;
 use crate::star_measure::analysis_mode::FrameSummary;
-use crate::star_measure::PlaneMeasurement;
+use crate::star_measure::ReleasedMeasurement;
 use crate::types::ProcessedImage;
 
 /// Color scheme for star annotations.
@@ -137,7 +137,7 @@ impl StarOverlay {
     pub fn from_measurement(
         frame_w: usize,
         frame_h: usize,
-        pm: &PlaneMeasurement,
+        pm: &ReleasedMeasurement,
         summary: &FrameSummary,
     ) -> StarOverlay {
         StarOverlay {

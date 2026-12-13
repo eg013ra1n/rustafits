@@ -5,7 +5,7 @@
 //! Both fit passes use the budget path's halves ([`super::measure_budget`]) on the same plane: the saturation plane from
 //! the measurement's own noise and sky, the verdict pass over the pass's seeds at the measurement's field width, then
 //! [`fit::fit_after_passes`] at the measurement's β with the plane's mask. The near-clip class reads the MEASURED plane's
-//! clip floor ([`PlaneMeasurement::clip_floor`]), never one re-derived from the list's seeds (a list holds few or no
+//! clip floor ([`ReleasedMeasurement::clip_floor`]), never one re-derived from the list's seeds (a list holds few or no
 //! clipped stars, so its own evidence would miss a floor the plane shows). [`super::fit_stars_at`] is not used: it runs
 //! no saturation verdict and masks no detected neighbour in the ring sky, and a list star needs both. No aperture
 //! correction is measured ([`super::FluxCorrection::Given`] of 1, so no growth curve runs; the ring sky and the SNR pass
@@ -25,7 +25,7 @@ use crate::star_measure::fit::{self, Correction, NeighbourSplit, Neighbours};
 use crate::star_measure::photometry::SaturationPlane;
 use crate::star_measure::{
     domain, install_in_span, mask_mismatch, photometry, prepare_passes, saturation_plane,
-    ApertureNoise, Domain, FitParams, FluxCorrection, Passes, PlaneMeasurement, PsfModel,
+    ApertureNoise, Domain, FitParams, FluxCorrection, Passes, ReleasedMeasurement, PsfModel,
     RefusalCounts, Seed, SnrNoise, StarFlags,
 };
 
@@ -113,7 +113,7 @@ impl<'a> Prebuilt<'a> {
     /// why when the list is measured).
     pub(crate) fn new(
         input: &'a ListPlane<'a>,
-        pm: &PlaneMeasurement,
+        pm: &ReleasedMeasurement,
         detected: &[Seed],
     ) -> Option<Self> {
         let (w, h) = (input.w, input.h);
@@ -155,7 +155,7 @@ impl<'a> Prebuilt<'a> {
 /// What both passes share: the validated request's tolerance, the working copy of the plane and its saturation plane.
 pub(crate) struct PassContext<'a> {
     input: &'a ListPlane<'a>,
-    pm: &'a PlaneMeasurement,
+    pm: &'a ReleasedMeasurement,
     detected: &'a [Seed],
     tol: f64,
     working: Cow<'a, [f32]>,
@@ -170,7 +170,7 @@ impl<'a> PassContext<'a> {
     /// thread's pool, when the caller did not).
     pub(crate) fn new(
         input: &'a ListPlane<'a>,
-        pm: &'a PlaneMeasurement,
+        pm: &'a ReleasedMeasurement,
         detected: &'a [Seed],
         tol: f64,
         pool: Option<&'a Arc<rayon::ThreadPool>>,
@@ -466,7 +466,7 @@ impl<'a> PassContext<'a> {
 /// geometry. A `place` that returns `None`, or an unusable placement (logged), ends the list with the first fits alone.
 pub(crate) fn measure_list<P>(
     input: &ListPlane<'_>,
-    pm: &PlaneMeasurement,
+    pm: &ReleasedMeasurement,
     detected: &[Seed],
     req: &ListRequest,
     place: P,

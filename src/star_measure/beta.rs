@@ -246,7 +246,7 @@ fn median_beta(betas: impl Iterator<Item = f64>) -> (f64, BetaSource) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::star_measure::{measure_plane, seeds, MeasureOptions, SeedSpec};
+    use crate::star_measure::{measure_plane_released, seeds, ReleasedOptions, SeedSpec};
     use crate::test_support::{integrated_field, IntegratedProfile};
 
     /// A noiseless field of 70 stars of one `profile` (10 × 7, off-grid centres, amplitudes 0.2–0.4 on a 0.05 sky, the
@@ -396,11 +396,11 @@ mod tests {
                 flux: amp,
             })
             .collect();
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds),
                 diagnostics: true,
                 ..Default::default()
@@ -434,11 +434,11 @@ mod tests {
             2,
         );
         crate::test_support::add_noise(&mut data, 0.0005, 11);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds.clone()),
                 diagnostics: true,
                 ..Default::default()
@@ -574,11 +574,11 @@ mod tests {
         );
         let (beta, _) = frame_beta(&g, 420, 320, &seeds, &FitStarsOptions::default(), None);
         assert!(beta >= 60.0, "{beta}");
-        let m = measure_plane(
+        let m = measure_plane_released(
             &g,
             420,
             320,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds.clone()),
                 ..Default::default()
             },
@@ -615,11 +615,11 @@ mod tests {
             .collect();
         let (beta, src) = frame_beta(&data, 240, 60, &seeds, &FitStarsOptions::default(), None);
         assert_eq!((beta, src), (4.0, BetaSource::Fallback));
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             240,
             60,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds),
                 ..Default::default()
             },
@@ -632,11 +632,11 @@ mod tests {
     #[test]
     fn every_star_is_fitted_at_the_frame_beta() {
         let (data, w, h) = crate::test_support::fixture_field(7, 1.0, 0.002);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: seeds::DEFAULT_THRESHOLD,
                 },

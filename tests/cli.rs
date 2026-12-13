@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary, Verdict};
 use astroimage::star_measure::raw::{read_raw_frame, RawFrame, RawPlanes};
-use astroimage::star_measure::{PlaneMeasurement, PsfModel, MEASURE_VERSION};
+use astroimage::star_measure::{ReleasedMeasurement, PsfModel, MEASURE_VERSION};
 use astroimage::{
     annotate_image_with, encode_png, AnnotationConfig, ImageConverter, PngCompression, StarOverlay,
 };
@@ -404,7 +404,7 @@ const CSV_COLUMNS: [&str; 25] = [
 
 /// What the library says about `path`: `read_raw_frame` + `measure_raw_frame` + `FrameSummary::from_measurement`.
 /// No result reads a thread count (G-6), so `None` for the pool equals the CLI's.
-fn lib_measure(path: &Path, opts: &FrameOptions) -> (RawFrame, PlaneMeasurement, FrameSummary) {
+fn lib_measure(path: &Path, opts: &FrameOptions) -> (RawFrame, ReleasedMeasurement, FrameSummary) {
     let frame = read_raw_frame(path).unwrap();
     let pm = measure_raw_frame(&frame, opts, None);
     let summary = FrameSummary::from_measurement(&pm, opts);

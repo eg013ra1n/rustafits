@@ -167,7 +167,7 @@ pub(crate) struct StarOutcome {
 }
 
 impl StarOutcome {
-    fn blank() -> StarOutcome {
+    pub(crate) fn blank() -> StarOutcome {
         let fit = StarFit {
             x: f64::NAN,
             y: f64::NAN,

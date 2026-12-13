@@ -12,19 +12,19 @@
 //! skipped with a line on stderr. `OUTDIR/<safe label>.tsv`, the label with every character that is not a letter, a
 //! digit, `-` or `_` replaced by `_`. `--cfa-only` writes the Bayer frames and skips the mono ones.
 //!
-//! A mono frame is measured by `measure_plane` as a mono plane is measured everywhere: a plane stated White, the matched
+//! A mono frame is measured by `measure_plane_released` as a mono plane is measured everywhere: a plane stated White, the matched
 //! filter at 6 sigma, every seed kept, and `Mode::Brightest { k: 1 }` so the fit stays out of the way of the list. A
-//! Bayer mosaic goes through `measure_green_sites` with the same options and the seeds are read from its per-seed
+//! Bayer mosaic goes through `measure_green_released` with the same options and the seeds are read from its per-seed
 //! diagnostics (the native seeds handed to the fit, in the list's order).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use astroimage::star_measure::green::measure_green_sites;
+use astroimage::star_measure::green::measure_green_released;
 use astroimage::star_measure::raw::{read_raw_frame, RawPlanes};
 use astroimage::star_measure::{
-    measure_plane, Domain, MeasureOptions, Mode, PixelNoise, SeedSpec, DEFAULT_THRESHOLD,
+    measure_plane_released, Domain, ReleasedOptions, Mode, PixelNoise, SeedSpec, DEFAULT_THRESHOLD,
 };
 use astroimage::{BayerPattern, ImageConverter, PixelData};
 
@@ -101,7 +101,7 @@ fn main() -> Result<()> {
         if cfa_only && matches!(frame, Frame::Mono(_)) {
             continue;
         }
-        let opts = MeasureOptions {
+        let opts = ReleasedOptions {
             domain,
             max_stars: 1_000_000,
             seeds: SeedSpec::MatchedFilter {
@@ -115,7 +115,7 @@ fn main() -> Result<()> {
         // (x, y, extended) per seed; an empty flag list is all false
         let seeds: Vec<(f64, f64, bool)> = match &frame {
             Frame::Mono(plane) => {
-                let pm = measure_plane(plane, w, h, &opts, None);
+                let pm = measure_plane_released(plane, w, h, &opts, None);
                 pm.detected
                     .iter()
                     .enumerate()
@@ -123,7 +123,7 @@ fn main() -> Result<()> {
                     .collect()
             }
             Frame::Cfa(mosaic, pattern) => {
-                let pm = measure_green_sites(mosaic, w, h, *pattern, &opts, None);
+                let pm = measure_green_released(mosaic, w, h, *pattern, &opts, None);
                 pm.diagnostics
                     .iter()
                     .enumerate()

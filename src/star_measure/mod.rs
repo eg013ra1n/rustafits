@@ -55,7 +55,9 @@ pub mod frame;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod gain;
 pub mod green;
+mod limit;
 mod list;
+pub mod plane;
 pub mod photometry;
 pub mod population;
 pub mod raw;
@@ -77,7 +79,9 @@ pub use domain::{
     NoiseSource, SkyLevel, ADU_SCALE,
 };
 pub use fit::{fwtm_from_alpha, FitOutcome, FitParams, PsfModel, Seed, StarFit, StarFlags};
-pub use frame::{frame_shape, signal_totals, FrameAggregates, SignalTotals, RCR_LIMIT};
+pub use frame::{frame_shape, signal_totals, FrameAggregates, ReleasedFrame, SignalTotals, MIN_VOTERS, RCR_LIMIT};
+pub use gain::GainSource;
+pub use plane::{measure_plane, MeasureOptions, PlaneMeasurement, SeedOutcome};
 pub use photometry::{
     hfr, model_flux_in_fwtm, star_snr, ApertureNoise, ApertureRatio, ApertureScreens,
     SaturationPlane, SaturationVerdict, SnrTerms,
@@ -226,7 +230,7 @@ impl SnrNoise {
 /// extended on its own plane lies within the point-source screen's radius, so
 /// `c` and every flux, weight and LN scale built on it moves on colour planes;
 /// mono and 2-plane images are untouched. Plan D D3 (PD-10): the `Blend`
-/// refusal runs on every [`measure_plane`] path (the stacking Measure's subs,
+/// refusal runs on every [`measure_plane_released`] path (the stacking Measure's subs,
 /// the master and both SNR-gain crops under `Mode::All` / `Brightest` /
 /// `Population`, as `Mode::Budget` has since 7); LN's refits and every
 /// [`fit_stars_at`] caller still fit without it. A kept fit within the common
@@ -241,7 +245,7 @@ impl SnrNoise {
 pub const MEASURE_VERSION: u32 = 8;
 
 /// The version of the aperture correction a Bayer mosaic reports from its green sites
-/// ([`PlaneMeasurement::reported_aperture_correction`], OSC zero point): bumped when only that number changes, so
+/// ([`ReleasedMeasurement::reported_aperture_correction`], OSC zero point): bumped when only that number changes, so
 /// [`MEASURE_VERSION`] and every stored star keep their meaning. 1 = the green-site growth at `5F` divided by
 /// the green lattice density 0.5, the median over up to 64 bright isolated stars. 2 = each star's growth is
 /// phase-matched to its own fitted model: the green-site sum is scaled by the model's all-sites over green-sites sum
@@ -254,7 +258,7 @@ pub const CFA_APERTURE_VERSION: u32 = 2;
 /// gain, `PsfModel::Auto`, 24 576 stars, no seeds, `FitParams::default()`, no precomputed noise, `Bwmv` (ruling F14:
 /// every test literal uses `..Default::default()` so a later field never breaks an earlier test).
 #[derive(Debug, Clone, PartialEq)]
-pub struct MeasureOptions {
+pub struct ReleasedOptions {
     pub domain: Domain,
     pub psf_model: PsfModel,
     /// The detection cap of the module's own seed source (Task 6a). [`SeedSpec::Given`] seeds are fitted as handed
@@ -267,7 +271,7 @@ pub struct MeasureOptions {
     pub noise: Option<NoiseModel>,
     /// The scale estimator the adapter keeps in lockstep with normalization (PA-21).
     pub scale_estimator: ScaleEstimator,
-    /// Keep one [`FitDiagnostics`] per seed in [`PlaneMeasurement::diagnostics`] (F-0). The lab's probe sets it; the
+    /// Keep one [`FitDiagnostics`] per seed in [`ReleasedMeasurement::diagnostics`] (F-0). The lab's probe sets it; the
     /// run never does — the per-seed vector costs memory on 24 576 seeds. The refusal counts are kept either way.
     pub diagnostics: bool,
     /// The plane's pixel mask (Task 6a): `mask[i] == false` makes pixel `i` absent, like a non-finite one, for the
@@ -280,12 +284,12 @@ pub struct MeasureOptions {
     /// matched-filter arm hands the detector's own [`FieldWidth`] with its seeds, so the fit starts from the width
     /// [`SeedSpec::MatchedFilter`] would have given it. `None` = the module's matched filter's own width, or
     /// [`seeds::field_width_of`] the given seeds. Given, it is the width the fit reads and
-    /// [`PlaneMeasurement::field_width`] reports; the matched filter's own second pass still runs at its own.
+    /// [`ReleasedMeasurement::field_width`] reports; the matched filter's own second pass still runs at its own.
     pub field_width: Option<FieldWidth>,
     /// The field width (FWHM, px) the caller already knows for the plane's stars, handed to [`SeedSpec::MatchedFilter`]
     /// as a RESCUE for the width its first pass reads (Plan D D1 r2, r3; [`seeds::detect_with`]'s `width_hint`): the
     /// pool's own width stands unless it is at the clamp floor, under 0.715 of the hint, or read nothing; only then do
-    /// the knot tests, the second pass and the reported [`PlaneMeasurement::field_width`] run at the hint. For an image
+    /// the knot tests, the second pass and the reported [`ReleasedMeasurement::field_width`] run at the hint. For an image
     /// whose pass-1 pool is mostly single-pixel defects (a resampled one has no detection median). `None` = the
     /// pool's own mode; read by the matched filter only.
     pub detect_width_hint: Option<f64>,
@@ -318,11 +322,11 @@ pub struct MeasureOptions {
 }
 
 /// The ONE `extended` slice of a plane (Plan C C3 r3): the matched filter's flags, else the given seeds' own
-/// ([`MeasureOptions::given_extended`]), else empty (= all false). A `given_extended` that does not match the seeds
+/// ([`ReleasedOptions::given_extended`]), else empty (= all false). A `given_extended` that does not match the seeds
 /// warns and reads every seed point-like.
 fn extended_flags<'a>(
     detection: Option<&'a DetectionReport>,
-    opts: &'a MeasureOptions,
+    opts: &'a ReleasedOptions,
     seeds: usize,
 ) -> &'a [bool] {
     extended_flags_warning(detection, opts, seeds, true)
@@ -333,7 +337,7 @@ fn extended_flags<'a>(
 /// nit, DF-b), so the second read is silent.
 fn extended_flags_warning<'a>(
     detection: Option<&'a DetectionReport>,
-    opts: &'a MeasureOptions,
+    opts: &'a ReleasedOptions,
     seeds: usize,
     warn: bool,
 ) -> &'a [bool] {
@@ -356,7 +360,7 @@ fn extended_flags_warning<'a>(
     opts.given_extended.as_slice()
 }
 
-/// What [`measure_plane`] fits (Plan A Task 12, spec D-3): `All` fits every seed (the stacking Measure's path,
+/// What [`measure_plane_released`] fits (Plan A Task 12, spec D-3): `All` fits every seed (the stacking Measure's path,
 /// byte-identical to before the budget existed); `Budget { budget }` fits the candidates [`budget::select_candidates`]
 /// chose and keeps at most `budget` of the accepted fits ([`budget::trim`]), spread over a 4 × 4 grid of the plane. A
 /// budget no smaller than the seed count measures exactly what `All` does. `Population { statistic, list }` (Plan A
@@ -394,9 +398,9 @@ pub enum Mode {
     },
 }
 
-impl Default for MeasureOptions {
+impl Default for ReleasedOptions {
     fn default() -> Self {
-        MeasureOptions {
+        ReleasedOptions {
             domain: Domain::Calibrated {
                 gain_e_per_unit: None,
             },
@@ -460,14 +464,14 @@ pub struct FitStarsOptions<'a> {
     /// the given seeds.
     pub field_width: Option<f64>,
     /// Keep one [`FitDiagnostics`] per seed in [`FitOutcome::diagnostics`] (Task 6b: the refit path reports them as
-    /// `measure_plane` does); empty otherwise.
+    /// `measure_plane_released` does); empty otherwise.
     pub diagnostics: bool,
     /// Apply the plane-level defocused verdict (owner ruling 2026-10-08): `true` only on the measure path
-    /// ([`measure_plane`]); every other caller (LN's refits) keeps the per-star `Donut` refusal alone.
+    /// ([`measure_plane_released`]); every other caller (LN's refits) keeps the per-star `Donut` refusal alone.
     pub defocus_verdict: bool,
     /// Apply the plane-level trailed verdict (Task 10b, F-10; rulings A6, Q1, Q5: [`fit::TRAIL_REFUSAL_SHARE`] of the
     /// judged seeds refused `CentreMoved` / `RegionTooSmall` / `CentreAtRim`), as [`Self::defocus_verdict`]: `true` only on the measure
-    /// path ([`measure_plane`], which always applies it); every other caller (LN's refits) keeps the per-seed refusals
+    /// path ([`measure_plane_released`], which always applies it); every other caller (LN's refits) keeps the per-seed refusals
     /// alone. `FitOutcome::trail_share` is reported either way.
     pub trail_verdict: bool,
     /// Where the fits' aperture correction comes from (F-5, Task 10): measured on the plane being fitted (the
@@ -514,7 +518,7 @@ impl FitStarsOptions<'_> {
             point_siblings: None,
             timers: None,
             // R-PC-10b / Plan D D3: LN's refits and every other `fit_stars_at` caller fit without the Blend refusal (as at
-            // `MEASURE_VERSION` 5); the `measure_plane` paths set it themselves ([`finish_working`], [`measure_budget`]).
+            // `MEASURE_VERSION` 5); the `measure_plane_released` paths set it themselves ([`finish_working`], [`measure_budget`]).
             blend_refusal: false,
             report_aperture: false,
         }
@@ -534,10 +538,10 @@ pub enum FluxCorrection {
     Given(f64),
 }
 
-/// One plane's measurement (PA-1: the stacking adapter keeps its own `stacking::measure::PlaneMeasurement`). Energies
+/// One plane's measurement (PA-1: the stacking adapter keeps its own `stacking::measure::ReleasedMeasurement`). Energies
 /// (`stars`, `frame`, `noise`) are in the module's working units; `sky` is in the plane's native units.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PlaneMeasurement {
+pub struct ReleasedMeasurement {
     /// The accepted fits, after the ±1 px duplicate drop.
     pub stars: Vec<StarFit>,
     /// The β every star was fitted at.
@@ -545,16 +549,16 @@ pub struct PlaneMeasurement {
     /// Where `beta` came from (F-4, Task 9): `Fitted { sample }` (the median of the unflagged bright seeds' bounded
     /// free-β verdict fits), `Fallback` (fewer than 8, β 4.0) or `Fixed` (`Moffat4`, `Fixed(b)`).
     pub beta_source: BetaSource,
-    pub frame: FrameAggregates,
+    pub frame: ReleasedFrame,
     pub noise: NoiseModel,
     pub sky: SkyLevel,
     /// Seeds handed to the fitter.
     pub seeds: usize,
-    /// How many of the plane's seeds carry the `extended` flag (the matched filter's, or [`MeasureOptions::given_extended`]):
+    /// How many of the plane's seeds carry the `extended` flag (the matched filter's, or [`ReleasedOptions::given_extended`]):
     /// the knots, fitted and kept out of the statistic. Over all the plane's seeds, not just the fitted ones.
     pub extended_seeds: usize,
     /// The `extended` flag of each of the plane's seeds, in seed order (the matched filter's, or
-    /// [`MeasureOptions::given_extended`]). On the detection path the vector is as long as the seeds (all false when no
+    /// [`ReleasedOptions::given_extended`]). On the detection path the vector is as long as the seeds (all false when no
     /// seed is flagged); on a mosaic it follows the given native seeds, not `detected`; empty for given seeds without
     /// flags (or with a mismatched list, which is warned). Read by the lab's seed dump, which holds the detector's flags
     /// to the record's.
@@ -563,12 +567,12 @@ pub struct PlaneMeasurement {
     /// the caller already holds (Task 7: the stacking adapter returns them to the lab's probe).
     pub detected: Vec<Seed>,
     /// The field width the fit started from (Task 6a; the width-start boxes read it from Task 6b): the caller's
-    /// [`MeasureOptions::field_width`] when given, else the matched filter's own ([`SeedSpec::MatchedFilter`]), or
+    /// [`ReleasedOptions::field_width`] when given, else the matched filter's own ([`SeedSpec::MatchedFilter`]), or
     /// [`seeds::field_width_of`] the given seeds (`from_stars = 0` with the first pass's 3 px when no star read).
     pub field_width: FieldWidth,
     /// The seeds not accepted, by reason (F-0): `refused.accounted(stars.len()) == seeds` (ruling F13).
     pub refused: RefusalCounts,
-    /// One record per seed, in seed order, when `MeasureOptions::diagnostics` is set; empty otherwise.
+    /// One record per seed, in seed order, when `ReleasedOptions::diagnostics` is set; empty otherwise.
     pub diagnostics: Vec<FitDiagnostics>,
     /// The plane is defocused (owner ruling 2026-10-08): `stars` is empty, the accepted fits were refused `Defocused`.
     pub defocused: bool,
@@ -655,7 +659,7 @@ pub struct PlaneMeasurement {
 }
 
 /// Whether `mask` is a mask of some other plane (its length is not `w·h`), with one `warn!` when it is: the module's
-/// entry points ([`measure_plane`], [`prepare_plane`], [`finish_plane`], [`plane_beta`], [`fit_stars_at`],
+/// entry points ([`measure_plane_released`], [`prepare_plane`], [`finish_plane`], [`plane_beta`], [`fit_stars_at`],
 /// [`fit_stars_with_model`], [`correct_at_ring`]) measure nothing then, instead of indexing past the mask's end (Plan A
 /// 6a review minor 2; `prepare_plane` through the shared `prepare_working`). `None` never mismatches.
 fn mask_mismatch(mask: Option<&[bool]>, w: usize, h: usize) -> bool {
@@ -679,42 +683,42 @@ fn mask_mismatch(mask: Option<&[bool]>, w: usize, h: usize) -> bool {
 /// inputs from [`saturation_plane`]) — and the frame aggregates over the accepted fits. The fit runs on `pool` when
 /// given one, as do the background model, MRS and the matched filter. [`prepare_plane`] then [`finish_plane`] on one
 /// working copy; an image of more than one plane goes through both halves with [`cross_plane_flags`] between them.
-pub fn measure_plane(
+pub fn measure_plane_released(
     plane: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> PlaneMeasurement {
+) -> ReleasedMeasurement {
     measure_plane_in(plane, w, h, opts, false, pool)
 }
 
-/// [`measure_plane`] that also measures the aperture correction on the masked growth and reports it apart
-/// ([`PlaneMeasurement::reported_aperture_correction`], OSC zero point, spec §5.1): nothing else moves, no fit's
-/// `signal`, no `aperture_*` field. Crate-private — [`MeasureOptions`] gains no field — and called by
-/// [`green::measure_green_sites`] alone.
+/// [`measure_plane_released`] that also measures the aperture correction on the masked growth and reports it apart
+/// ([`ReleasedMeasurement::reported_aperture_correction`], OSC zero point, spec §5.1): nothing else moves, no fit's
+/// `signal`, no `aperture_*` field. Crate-private — [`ReleasedOptions`] gains no field — and called by
+/// [`green::measure_green_released`] alone.
 pub(crate) fn measure_plane_reporting_aperture(
     plane: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> PlaneMeasurement {
+) -> ReleasedMeasurement {
     measure_plane_in(plane, w, h, opts, true, pool)
 }
 
-/// [`measure_plane`]'s body; `report_aperture` is [`fit::Correction::report_aperture`].
+/// [`measure_plane_released`]'s body; `report_aperture` is [`fit::Correction::report_aperture`].
 fn measure_plane_in(
     plane: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     report_aperture: bool,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> PlaneMeasurement {
+) -> ReleasedMeasurement {
     if mask_mismatch(opts.mask.as_deref(), w, h) {
         // Nothing is measured: no seed source, no mask, the plane's noise and sky only (never a panic on `m[i]`).
-        let bare = MeasureOptions {
+        let bare = ReleasedOptions {
             seeds: SeedSpec::None,
             mask: None,
             mode: Mode::All,
@@ -766,11 +770,11 @@ pub struct PlanePrep {
     sky: SkyLevel,
     /// The seeds handed to the fitter: the given ones, or the module's matched filter's.
     seeds: Vec<Seed>,
-    /// `seeds` came from the module's matched filter (they are [`PlaneMeasurement::detected`]).
+    /// `seeds` came from the module's matched filter (they are [`ReleasedMeasurement::detected`]).
     detected: bool,
-    /// The width reported as [`PlaneMeasurement::field_width`].
+    /// The width reported as [`ReleasedMeasurement::field_width`].
     field_width: FieldWidth,
-    /// The matched filter's report ([`PlaneMeasurement::detection`]); its `extended` flags ride with `seeds`.
+    /// The matched filter's report ([`ReleasedMeasurement::detection`]); its `extended` flags ride with `seeds`.
     detection: Option<DetectionReport>,
     /// The fit's own width ([`fit::verdict_pass`]), the one the fits at β start from.
     fit_field: FieldWidth,
@@ -1019,21 +1023,21 @@ impl PlanePrep {
     }
 }
 
-/// [`measure_plane`]'s first half (Task 8 fix wave): everything up to and including the verdict pass, on its own
+/// [`measure_plane_released`]'s first half (Task 8 fix wave): everything up to and including the verdict pass, on its own
 /// working-unit copy (dropped on return). `opts` must be the options [`finish_plane`] is then given.
 pub fn prepare_plane(
     plane: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> PlanePrep {
     if matches!(opts.mode, Mode::Budget { .. }) {
-        // The budget lives in `measure_plane` alone (R12-2): the stacking halves keep every seed.
+        // The budget lives in `measure_plane_released` alone (R12-2): the stacking halves keep every seed.
         tracing::warn!(
             width = w,
             height = h,
-            "measure: the budget applies to measure_plane only; every seed is measured"
+            "measure: the budget applies to measure_plane_released only; every seed is measured"
         );
     }
     let sub = SubSteps::default();
@@ -1044,7 +1048,7 @@ pub fn prepare_plane(
     prepare_working(plane, &working, w, h, opts, pool, sub)
 }
 
-/// [`measure_plane`]'s second half: β and the fits at β from `prep`'s records (cross-plane flags included), the frame
+/// [`measure_plane_released`]'s second half: β and the fits at β from `prep`'s records (cross-plane flags included), the frame
 /// aggregates, on a fresh working-unit copy of the same `plane` (the same bytes the first half read). `siblings` (Plan B
 /// B4, PB-12'): on an image of more than one plane the plane's entry of [`sibling_seeds`] (every OTHER plane's seeds,
 /// gathered after [`cross_plane_flags`]), which the aperture correction's point-source screen reads; `None` = no screen
@@ -1056,16 +1060,16 @@ pub fn finish_plane(
     plane: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     prep: PlanePrep,
     siblings: Option<&[Seed]>,
     point_siblings: Option<&[Seed]>,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> PlaneMeasurement {
+) -> ReleasedMeasurement {
     let unmasked;
     let opts = if mask_mismatch(opts.mask.as_deref(), w, h) {
         // `prep` of such options holds no seeds (see `prepare_working`); the mask is dropped, never indexed.
-        unmasked = MeasureOptions {
+        unmasked = ReleasedOptions {
             mask: None,
             ..opts.clone()
         };
@@ -1103,13 +1107,13 @@ pub fn plane_beta(
     plane: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     prep: &PlanePrep,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> (f64, BetaSource) {
     let unmasked;
     let opts = if mask_mismatch(opts.mask.as_deref(), w, h) {
-        unmasked = MeasureOptions {
+        unmasked = ReleasedOptions {
             mask: None,
             ..opts.clone()
         };
@@ -1248,7 +1252,7 @@ pub fn sibling_seeds(planes: &[PlanePrep]) -> Vec<Option<Vec<Seed>>> {
 
 /// [`sibling_seeds`]' twin for the colour sample of `c` (Plan D D2, PD-9): entry `q` is the seeds of every plane but `q`
 /// that their own plane does NOT flag extended, in plane order. The flags are the ONE slice that plane's fits use
-/// ([`extended_flags`]: the matched filter's, else [`MeasureOptions::given_extended`]) and `opts[p]` must be the options
+/// ([`extended_flags`]: the matched filter's, else [`ReleasedOptions::given_extended`]) and `opts[p]` must be the options
 /// `planes[p]` is then finished with, so a given-seed run agrees with its own fits (a `given_extended` that does not
 /// match the seeds reads every seed point-like here as at the fit, and warns at the fit only: once per plane). `None` for every plane unless
 /// the image has exactly three; gather the lists where [`sibling_seeds`] is gathered. A seed whose flag the slice does
@@ -1259,7 +1263,7 @@ pub fn sibling_seeds(planes: &[PlanePrep]) -> Vec<Option<Vec<Seed>>> {
 /// caller (the lab's probes) a taken-back candidate is still not in `c`'s sample.
 pub fn point_like_sibling_seeds(
     planes: &[PlanePrep],
-    opts: &[&MeasureOptions],
+    opts: &[&ReleasedOptions],
 ) -> Vec<Option<Vec<Seed>>> {
     if planes.len() != 3 {
         return planes.iter().map(|_| None).collect();
@@ -1322,13 +1326,13 @@ fn prepare_working(
     working: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
     sub: SubSteps,
 ) -> PlanePrep {
     if mask_mismatch(opts.mask.as_deref(), w, h) {
-        // As `measure_plane`: no seed source, no mask, the plane's noise and sky only.
-        let bare = MeasureOptions {
+        // As `measure_plane_released`: no seed source, no mask, the plane's noise and sky only.
+        let bare = ReleasedOptions {
             seeds: SeedSpec::None,
             mask: None,
             mode: Mode::All,
@@ -1393,7 +1397,7 @@ fn select_population(
     working: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     head: &Head,
     statistic: usize,
     list: usize,
@@ -1454,7 +1458,7 @@ fn prepare_head(
     working: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
     sub: SubSteps,
 ) -> Head {
@@ -1695,13 +1699,13 @@ fn finish_working(
     working: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     prep: PlanePrep,
     siblings: Option<&[Seed]>,
     point_siblings: Option<&[Seed]>,
     report_aperture: bool,
     pool: Option<&Arc<rayon::ThreadPool>>,
-) -> PlaneMeasurement {
+) -> ReleasedMeasurement {
     let PlanePrep {
         noise,
         sky,
@@ -1782,7 +1786,7 @@ fn finish_working(
                 siblings,
                 point_siblings,
                 timers: Some(&sub),
-                // Plan D D3 (PD-10), reversing R-PC-10b: the Blend refusal runs on every `measure_plane` path, the
+                // Plan D D3 (PD-10), reversing R-PC-10b: the Blend refusal runs on every `measure_plane_released` path, the
                 // stacking Measure's subs, the master and the SNR-gain crops among them. `FitStarsOptions::correction()`
                 // (LN's refits, every `fit_stars_at` caller) still leaves it off.
                 blend_refusal: true,
@@ -1827,10 +1831,10 @@ fn finish_working(
     // The fits' signals already carry the plane's aperture correction (F-5: measured after the duplicate drop, inside
     // the fit call), so the totals read the corrected flux. The frame statistic reads population (a) alone.
     let frame = match &population {
-        None => FrameAggregates::of_timed(&outcome.fits, Some(&sub)),
+        None => ReleasedFrame::of_timed(&outcome.fits, Some(&sub)),
         Some(_) => {
             let in_a: Vec<bool> = outcome.fit_seeds.iter().map(|&k| in_statistic[k]).collect();
-            FrameAggregates::of_population(&outcome.fits, &in_a, Some(&sub))
+            ReleasedFrame::of_population(&outcome.fits, &in_a, Some(&sub))
         }
     };
     // Plan D D3 (PD-36): a refused fit is not in the kept list, and the frame-common star set isolates against the kept list
@@ -1877,7 +1881,7 @@ fn finish_working(
             "snr: stars without a ring sky have no SNR"
         );
     }
-    PlaneMeasurement {
+    ReleasedMeasurement {
         stars: outcome.fits,
         beta: outcome.beta,
         beta_source: outcome.beta_source,
@@ -1929,7 +1933,7 @@ fn finish_working(
 const MERGED_PAIR_FWHM_PER_FIELD: f64 = 1.3;
 const MERGED_PAIR_ECCENTRICITY: f64 = 0.8;
 
-/// [`measure_plane`] under [`Mode::Budget`] (Task 12, R12-2…R12-6): the head over every seed, the budget's candidates,
+/// [`measure_plane_released`] under [`Mode::Budget`] (Task 12, R12-2…R12-6): the head over every seed, the budget's candidates,
 /// the verdict pass and the fits on the candidates alone, then the trim. The ring sky and `c` still read every detected
 /// seed (R12-5). `Moffat4` and `Fixed(b)` run no β sample; `Auto` samples the candidates' verdicts (R12-1).
 fn measure_budget(
@@ -1937,12 +1941,12 @@ fn measure_budget(
     working: &[f32],
     w: usize,
     h: usize,
-    opts: &MeasureOptions,
+    opts: &ReleasedOptions,
     budget: usize,
     report_aperture: bool,
     pool: Option<&Arc<rayon::ThreadPool>>,
     steps: SubSteps,
-) -> PlaneMeasurement {
+) -> ReleasedMeasurement {
     let head = prepare_head(plane, working, w, h, opts, pool, steps);
     let Head {
         noise,
@@ -2114,7 +2118,7 @@ fn measure_budget(
     } else {
         Vec::new()
     };
-    let frame = FrameAggregates::of_timed(&stars, Some(&steps));
+    let frame = ReleasedFrame::of_timed(&stars, Some(&steps));
     let snr_missing = stars.iter().filter(|f| f.snr.is_nan()).count();
     let ring_sky_missing = stars.iter().filter(|f| f.sky_ring_n == 0).count();
     if snr_missing > 0 {
@@ -2134,7 +2138,7 @@ fn measure_budget(
         cells_covered = report.cells_covered,
         "budget applied"
     );
-    PlaneMeasurement {
+    ReleasedMeasurement {
         stars,
         beta: outcome.beta,
         beta_source: outcome.beta_source,
@@ -2197,6 +2201,8 @@ fn not_selected_record(seed: usize, at: &Seed) -> FitDiagnostics {
         converged: false,
         verdict: None,
         sample_beta: None,
+        lm_iters: 0,
+        lm_evals: 0,
     }
 }
 
@@ -2596,7 +2602,7 @@ mod tests {
     /// small real plane; the cross-plane rule reads neither).
     fn prep_with(seeds: &[(f64, f64, fit::SeedVerdict)]) -> PlanePrep {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
-        let mut prep = prepare_plane(&data, w, h, &MeasureOptions::default(), None);
+        let mut prep = prepare_plane(&data, w, h, &ReleasedOptions::default(), None);
         prep.seeds = seeds
             .iter()
             .map(|&(x, y, _)| Seed {
@@ -2733,11 +2739,11 @@ mod tests {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
         let seeds = test_seeds_of(&data, w, h);
         let n = seeds.len();
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds),
                 ..Default::default()
             },
@@ -2809,11 +2815,11 @@ mod tests {
                 flux: 1.0,
             }))
             .collect();
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds),
                 diagnostics: true,
                 ..Default::default()
@@ -2864,14 +2870,14 @@ mod tests {
                 }
             }
             add_noise(&mut data, 0.002, 35);
-            let opts = MeasureOptions {
+            let opts = ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
                 psf_model: PsfModel::Fixed(4.0),
                 ..Default::default()
             };
-            measure_plane(&data, 480, 400, &opts, None)
+            measure_plane_released(&data, 480, 400, &opts, None)
         };
         let (base, m) = (plane(false), plane(true));
         assert_eq!(
@@ -2937,11 +2943,11 @@ mod tests {
             *d += b;
         }
         add_noise(&mut data, 0.002, 35);
-        let own = measure_plane(
+        let own = measure_plane_released(
             &data,
             480,
             400,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
@@ -2953,11 +2959,11 @@ mod tests {
         let flags = own.detection.as_ref().unwrap().extended.clone();
         assert!(flags.iter().any(|&e| e), "premise: the filter flags the blob");
         let given = |extended: Vec<bool>| {
-            measure_plane(
+            measure_plane_released(
                 &data,
                 480,
                 400,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(own.detected.clone()),
                     given_extended: extended,
                     psf_model: PsfModel::Fixed(4.0),
@@ -2998,7 +3004,7 @@ mod tests {
         let mut data = moffat_field(480, 400, &stars, 4.0, 0.05);
         add_noise(&mut data, 0.002, 35);
         let seeds = seeds_of(&stars);
-        let o = MeasureOptions {
+        let o = ReleasedOptions {
             seeds: SeedSpec::Given(seeds.clone()),
             given_extended: vec![true; 3],
             psf_model: PsfModel::Fixed(4.0),
@@ -3039,7 +3045,7 @@ mod tests {
 
     /// Ruling Q4 (Task 10b step 1b, a pin): the plane's ONE background mesh changes no bit. Its background map is the
     /// same bytes with or without the noise map, on the whole plane and on a masked one (the mesh the matched filter
-    /// built before); `N*` read against it is the noise model's own; and `measure_plane`'s seeds — the matched filter
+    /// built before); `N*` read against it is the noise model's own; and `measure_plane_released`'s seeds — the matched filter
     /// on the shared mesh — are exactly `seeds::detect`'s, which builds its own.
     #[test]
     fn one_background_mesh_per_plane_changes_no_bit() {
@@ -3077,11 +3083,11 @@ mod tests {
             None,
             PixelNoise::White,
         );
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
@@ -3096,7 +3102,7 @@ mod tests {
 
     /// Ruling Q4 / D-1 (recorded, not reverted): on a MASKED plane `N*` reads the masked mesh — an absent pixel (a
     /// colour plane's other-colour CFA site, Plan C) is not sky, so the model `L` the residual `L − v` is taken
-    /// against must not average it in. This pins that defined value: `measure_plane`'s `N*` with a mask is
+    /// against must not average it in. This pins that defined value: `measure_plane_released`'s `N*` with a mask is
     /// `noise_model_with` against the mesh built over the present pixels, bit for bit, and (`M*` and `N*` both
     /// being read from the same sample) the unmasked mesh's value is a different number on this fixture. The
     /// no-mask case stays the bytes of the pre-Q4 code (the test above).
@@ -3108,11 +3114,11 @@ mod tests {
         let masked_mesh = domain::background_mesh(&scaled, w, h, Some(&mask), true);
         let (want, _) = domain::noise_model_with(&scaled, w, h, Some(&masked_mesh), None);
         let (unmasked, _) = domain::noise_model(&scaled, w, h, None);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
@@ -3138,11 +3144,11 @@ mod tests {
             m_star: 1.0,
             n_star: 2.0,
         };
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 noise: Some(given),
                 ..Default::default()
             },
@@ -3150,7 +3156,7 @@ mod tests {
         );
         assert_eq!(m.noise, given);
         assert_eq!(m.timings.noise_ms, 0);
-        let fresh = measure_plane(&data, w, h, &MeasureOptions::default(), None);
+        let fresh = measure_plane_released(&data, w, h, &ReleasedOptions::default(), None);
         assert_ne!(fresh.noise.sigma, 123.0);
     }
 
@@ -3336,21 +3342,21 @@ mod tests {
     fn every_seed_has_exactly_one_outcome_and_the_numbers_do_not_move() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
         let seeds = test_seeds_of(&data, w, h); // the 150 star centres as seeds (peak/flux from the fixture's amplitudes)
-        let before = measure_plane(
+        let before = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds.clone()),
                 ..Default::default()
             },
             None,
         );
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 seeds: SeedSpec::Given(seeds.clone()),
                 ..Default::default()
@@ -3376,7 +3382,7 @@ mod tests {
     #[test]
     fn edge_seed_is_refused_outside_image_with_its_reason() {
         let data = vec![0.05f32; 64 * 64];
-        let opts = MeasureOptions {
+        let opts = ReleasedOptions {
             diagnostics: true,
             seeds: SeedSpec::Given(vec![Seed {
                 x: 2.0,
@@ -3386,7 +3392,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let m = measure_plane(&data, 64, 64, &opts, None);
+        let m = measure_plane_released(&data, 64, 64, &opts, None);
         assert_eq!(
             m.diagnostics[0].outcome,
             Outcome::Refused(RefusalReason::OutsideImage)
@@ -3399,11 +3405,11 @@ mod tests {
     #[test]
     fn starless_plane_has_no_outcomes_and_no_panic() {
         let data = vec![0.05f32; 128 * 128];
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             128,
             128,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 seeds: SeedSpec::Given(vec![]),
                 ..Default::default()
@@ -3441,11 +3447,11 @@ mod tests {
                 flux: 2.9,
             },
         ];
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             80,
             80,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 seeds: SeedSpec::Given(seeds),
                 psf_model: PsfModel::Moffat4,
@@ -3513,11 +3519,11 @@ mod tests {
                 flux: 1.0,
             })
             .collect();
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             200,
             200,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 seeds: SeedSpec::Given(seeds),
                 psf_model: PsfModel::Moffat4,
@@ -3548,7 +3554,7 @@ mod tests {
     #[test]
     fn no_seeds_fit_nothing_and_still_measure_the_noise_and_the_sky() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
-        let m = measure_plane(&data, w, h, &MeasureOptions::default(), None);
+        let m = measure_plane_released(&data, w, h, &ReleasedOptions::default(), None);
         assert!(m.stars.is_empty());
         assert_eq!(m.seeds, 0);
         assert_eq!(m.beta, 4.0);
@@ -3591,11 +3597,11 @@ mod tests {
             seeds.iter().all(|s| s.x >= 14.0 && s.y >= 14.0),
             "no seed within 8 px of the border"
         );
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             240,
             240,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
@@ -3609,11 +3615,11 @@ mod tests {
     #[test]
     fn refused_noise_estimate_seeds_nothing_and_warns() {
         let data = vec![0.05f32; 256 * 256]; // a constant plane: MRS at its floor, no residuals
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             256,
             256,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
@@ -3687,11 +3693,11 @@ mod tests {
             PixelNoise::White,
         );
         assert!(seeds.len() >= 140, "{}", seeds.len());
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 mask: Some(mask.clone()),
                 seeds: SeedSpec::Given(seeds.clone()),
@@ -3726,13 +3732,13 @@ mod tests {
         for beta in [1.5, 2.0, 2.5] {
             let (mut data, stars, sigma) = width_spread_field_beta(beta);
             add_noise(&mut data, sigma as f32, 102);
-            let opts = MeasureOptions {
+            let opts = ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
                 ..Default::default()
             };
-            let m = measure_plane(&data, w, h, &opts, None);
+            let m = measure_plane_released(&data, w, h, &opts, None);
             let det = m.detection.as_ref().expect("the matched filter ran");
             let is_star = |s: &Seed| stars.iter().any(|t| (t.x - s.x).hypot(t.y - s.y) < 2.0);
             let found = m.detected.iter().filter(|s| is_star(s)).count();
@@ -3777,14 +3783,14 @@ mod tests {
                 seed,
             );
             add_noise(&mut data, sigma as f32, seed + 1);
-            let opts = MeasureOptions {
+            let opts = ReleasedOptions {
                 seeds: SeedSpec::MatchedFilter {
                     threshold: DEFAULT_THRESHOLD,
                 },
                 diagnostics: true,
                 ..Default::default()
             };
-            let m = measure_plane(&data, w, h, &opts, None);
+            let m = measure_plane_released(&data, w, h, &opts, None);
             let sample: Vec<f64> = m.diagnostics.iter().filter_map(|d| d.sample_beta).collect();
             let at_clamp = sample
                 .iter()
@@ -3818,11 +3824,11 @@ mod tests {
         let stars = grid30(5.0);
         let mut data = moffat_field(480, 400, &stars, 4.0, 0.05);
         add_noise(&mut data, 0.002, 31);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             480,
             400,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds_of(&stars)),
                 psf_model: PsfModel::Fixed(4.0),
                 ..Default::default()
@@ -3862,11 +3868,11 @@ mod tests {
         let stars = grid30(5.0);
         let mut data = moffat_field(480, 400, &stars, 4.0, 0.05);
         add_noise(&mut data, 0.002, 32);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             480,
             400,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds_of(&stars)),
                 psf_model: PsfModel::Fixed(4.0),
                 ..Default::default()
@@ -3903,11 +3909,11 @@ mod tests {
         });
         let mut data = moffat_field(480, 400, &stars, 4.0, 0.05);
         add_noise(&mut data, 0.002, 33);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             480,
             400,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(seeds_of(&stars)),
                 psf_model: PsfModel::Fixed(4.0),
                 ..Default::default()
@@ -4025,11 +4031,11 @@ mod tests {
         #[test]
         fn a_plane_of_trails_is_trailed_by_its_refusal_share_and_keeps_no_star() {
             let (data, seeds) = trail_plane_fixture(540, 420, 5, 120, 42);
-            let m = measure_plane(
+            let m = measure_plane_released(
                 &data,
                 540,
                 420,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(seeds),
                     ..Default::default()
                 },
@@ -4058,11 +4064,11 @@ mod tests {
         #[test]
         fn fewer_than_the_minimum_judged_seeds_is_never_trailed() {
             let (data, seeds) = trail_plane_fixture(420, 310, 5, 15, 41);
-            let m = measure_plane(
+            let m = measure_plane_released(
                 &data,
                 420,
                 310,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(seeds),
                     ..Default::default()
                 },
@@ -4091,11 +4097,11 @@ mod tests {
                 .collect();
             let mut data = moffat_field(500, 420, &stars, 4.0, 0.05);
             add_noise(&mut data, 0.002, 43);
-            let m = measure_plane(
+            let m = measure_plane_released(
                 &data,
                 500,
                 420,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(seeds_of(&stars)),
                     ..Default::default()
                 },
@@ -4178,11 +4184,11 @@ mod tests {
             ] {
                 let mut pm = None;
                 let logs = crate::test_support::captured_logs(|| {
-                    pm = Some(measure_plane(
+                    pm = Some(measure_plane_released(
                         &data,
                         64,
                         64,
-                        &MeasureOptions {
+                        &ReleasedOptions {
                             seeds: spec.clone(),
                             mask: Some(short.clone()),
                             ..Default::default()
@@ -4236,8 +4242,8 @@ mod tests {
             assert!(out.fits.is_empty());
             assert_eq!(out.seeds, 0);
             assert_eq!(logs.matches("the pixel mask does not match").count(), 1, "{logs}");
-            // The halves of `measure_plane` take the same options: nothing is measured, one warning per entry.
-            let mo = MeasureOptions {
+            // The halves of `measure_plane_released` take the same options: nothing is measured, one warning per entry.
+            let mo = ReleasedOptions {
                 seeds: SeedSpec::Given(seeds.clone()),
                 mask: Some(short.clone()),
                 ..Default::default()
@@ -4262,11 +4268,11 @@ mod tests {
         #[test]
         fn a_trailed_field_reads_trailed() {
             let data = crate::test_support::trailed_field(540, 420, 42);
-            let pm = measure_plane(
+            let pm = measure_plane_released(
                 &data,
                 540,
                 420,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::MatchedFilter {
                         threshold: seeds::DEFAULT_THRESHOLD,
                     },
@@ -4418,16 +4424,16 @@ mod tests {
         #[test]
         fn a_handed_in_sky_is_used_as_is() {
             let (data, seeds) = one_star_plane();
-            let own = measure_plane(&data, 64, 64, &MeasureOptions::default(), None).sky;
+            let own = measure_plane_released(&data, 64, 64, &ReleasedOptions::default(), None).sky;
             let given = SkyLevel {
                 median: 1234.5,
                 ..own
             };
-            let pm = measure_plane(
+            let pm = measure_plane_released(
                 &data,
                 64,
                 64,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(seeds),
                     sky: Some(given),
                     ..Default::default()
@@ -4443,11 +4449,11 @@ mod tests {
         #[test]
         fn a_donut_field_reads_defocused() {
             let data = donut_field(330, 100, 5);
-            let pm = measure_plane(
+            let pm = measure_plane_released(
                 &data,
                 330,
                 100,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::MatchedFilter { threshold: 6.0 },
                     ..Default::default()
                 },
@@ -4459,7 +4465,7 @@ mod tests {
     }
 
     /// F-3 (Plan A Task 8): the saturation test on the module's own seed region (C-f; R2's fixtures, not R1's ± 6F
-    /// box), through `measure_plane`.
+    /// box), through `measure_plane_released`.
     mod saturation {
         use super::*;
         use crate::star_measure::photometry::SaturationVerdict;
@@ -4473,12 +4479,12 @@ mod tests {
             }
         }
         /// `data` measured at the given seeds through the module's own regions, diagnostics on, Moffat-4 (no β sample).
-        fn measured(data: &[f32], w: usize, h: usize, seeds: Vec<Seed>) -> PlaneMeasurement {
-            measure_plane(
+        fn measured(data: &[f32], w: usize, h: usize, seeds: Vec<Seed>) -> ReleasedMeasurement {
+            measure_plane_released(
                 data,
                 w,
                 h,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(seeds),
                     psf_model: PsfModel::Moffat4,
                     diagnostics: true,
@@ -4487,7 +4493,7 @@ mod tests {
                 None,
             )
         }
-        fn verdict(m: &PlaneMeasurement, seed: usize) -> SaturationVerdict {
+        fn verdict(m: &ReleasedMeasurement, seed: usize) -> SaturationVerdict {
             m.diagnostics
                 .iter()
                 .find(|d| d.seed == seed)
@@ -4696,11 +4702,11 @@ mod tests {
         #[test]
         fn all_saturated_sample_leaves_the_frame_statistic_empty_not_wrong() {
             let (data, seeds) = twelve_clipped();
-            let m = measure_plane(
+            let m = measure_plane_released(
                 &data,
                 220,
                 170,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(seeds),
                     psf_model: PsfModel::Moffat4,
                     ..Default::default()
@@ -4740,11 +4746,11 @@ mod tests {
                     flux: s.amp,
                 })
                 .collect();
-            let m = measure_plane(
+            let m = measure_plane_released(
                 &data,
                 420,
                 320,
-                &MeasureOptions {
+                &ReleasedOptions {
                     seeds: SeedSpec::Given(seeds),
                     ..Default::default()
                 },
@@ -4896,7 +4902,7 @@ mod tests {
         (stars, data)
     }
 
-    fn blends(m: &PlaneMeasurement) -> usize {
+    fn blends(m: &ReleasedMeasurement) -> usize {
         m.refused
             .by_reason
             .get(&RefusalReason::Blend)
@@ -4905,17 +4911,17 @@ mod tests {
     }
 
     /// `Mode::All` / `Mode::Budget` on `data` with the field's own seeds given.
-    fn measure_pair_field(stars: &[MoffatStar], data: &[f32], mode: Mode) -> PlaneMeasurement {
-        let opts = MeasureOptions {
+    fn measure_pair_field(stars: &[MoffatStar], data: &[f32], mode: Mode) -> ReleasedMeasurement {
+        let opts = ReleasedOptions {
             mode,
             seeds: SeedSpec::Given(seeds_of(stars)),
             ..Default::default()
         };
-        measure_plane(data, 340, 300, &opts, None)
+        measure_plane_released(data, 340, 300, &opts, None)
     }
 
     /// The fits of `m` within `half_x` px of `cx` and 4 px of the pair's row (y = 65).
-    fn fits_in_window(m: &PlaneMeasurement, cx: f64, half_x: f64) -> Vec<&StarFit> {
+    fn fits_in_window(m: &ReleasedMeasurement, cx: f64, half_x: f64) -> Vec<&StarFit> {
         m.stars
             .iter()
             .filter(|f| (f.x - cx).abs() < half_x && (f.y - 65.0).abs() < 4.0)
@@ -4925,7 +4931,7 @@ mod tests {
     /// The pair keeps exactly one fit, and it sits ON one of the pair's two stars (within `tol` px of `x` in `stars`, 1 px of
     /// the row), not between them: a merged fit would pass a bare count. Returns the kept fit's x.
     fn assert_one_of_the_pair_is_kept(
-        m: &PlaneMeasurement,
+        m: &ReleasedMeasurement,
         window: (f64, f64),
         stars: &[f64],
         tol: f64,
@@ -5080,19 +5086,19 @@ mod tests {
         let grid = grid30(alpha);
         let mut data = moffat_field(480, 400, &grid, 4.0, 0.05);
         crate::test_support::add_noise(&mut data, 0.002, 8);
-        let opts = MeasureOptions {
+        let opts = ReleasedOptions {
             mode: Mode::All,
             seeds: SeedSpec::Given(seeds_of(&grid)),
             ..Default::default()
         };
-        let m = measure_plane(&data, 480, 400, &opts, None);
+        let m = measure_plane_released(&data, 480, 400, &opts, None);
         assert_eq!(blends(&m), 0, "{:?}", m.refused);
         assert!(m.stars.len() >= 25, "premise: {} stars", m.stars.len());
         assert!(m.stars.iter().all(|f| f.flags.bits() & StarFlags::BLEND_NEIGHBOUR.bits() == 0));
     }
 
-    fn budget_opts(budget: usize) -> MeasureOptions {
-        MeasureOptions {
+    fn budget_opts(budget: usize) -> ReleasedOptions {
+        ReleasedOptions {
             mode: Mode::Budget { budget },
             seeds: SeedSpec::MatchedFilter {
                 threshold: seeds::DEFAULT_THRESHOLD,
@@ -5107,11 +5113,11 @@ mod tests {
     fn budget_records_carry_the_position_of_their_seed() {
         let stars = uniform(800, 1024, 1024, 11);
         let data = noisy_field(&stars, 11);
-        let opts = MeasureOptions {
+        let opts = ReleasedOptions {
             diagnostics: true,
             ..budget_opts(500)
         };
-        let m = measure_plane(&data, 1024, 1024, &opts, None);
+        let m = measure_plane_released(&data, 1024, 1024, &opts, None);
         assert_eq!(m.diagnostics.len(), m.detected.len());
         assert!(
             m.diagnostics.iter().any(|d| d.outcome == Outcome::NotSelected),
@@ -5127,7 +5133,7 @@ mod tests {
     fn budget_covers_every_cell_that_holds_a_star() {
         let stars = uniform(800, 1024, 1024, 11);
         let data = noisy_field(&stars, 11);
-        let m = measure_plane(&data, 1024, 1024, &budget_opts(500), None);
+        let m = measure_plane_released(&data, 1024, 1024, &budget_opts(500), None);
         let b = m.budget.unwrap();
         assert!(
             m.stars.len() <= 500 && m.stars.len() >= 480,
@@ -5154,7 +5160,7 @@ mod tests {
             theta: 0.0,
         }));
         let data = noisy_field(&stars, 3);
-        let m = measure_plane(&data, 1024, 1024, &budget_opts(200), None);
+        let m = measure_plane_released(&data, 1024, 1024, &budget_opts(200), None);
         let b = m.budget.unwrap();
         assert_eq!(
             b.cells_covered, b.cells_with_stars,
@@ -5173,11 +5179,11 @@ mod tests {
     fn budget_mode_accounts_for_every_seed() {
         let stars = uniform(900, 1024, 1024, 5);
         let data = noisy_field(&stars, 5);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             1024,
             1024,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 ..budget_opts(500)
             },
@@ -5220,11 +5226,11 @@ mod tests {
     fn a_renumbered_accepted_star_is_the_fit_of_its_own_seed() {
         let stars = uniform(900, 1024, 1024, 5);
         let data = noisy_field(&stars, 5);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             1024,
             1024,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 ..budget_opts(200)
             },
@@ -5281,18 +5287,18 @@ mod tests {
             ),
         ] {
             for psf_model in [PsfModel::Auto, PsfModel::Moffat4] {
-                let all = MeasureOptions {
+                let all = ReleasedOptions {
                     seeds: spec.clone(),
                     psf_model,
                     diagnostics: true,
                     ..Default::default()
                 };
-                let a = measure_plane(plane, w, h, &all, None);
-                let mut b = measure_plane(
+                let a = measure_plane_released(plane, w, h, &all, None);
+                let mut b = measure_plane_released(
                     plane,
                     w,
                     h,
-                    &MeasureOptions {
+                    &ReleasedOptions {
                         mode: Mode::Budget { budget: a.seeds },
                         ..all.clone()
                     },
@@ -5318,12 +5324,12 @@ mod tests {
     #[test]
     fn the_budget_measurement_is_deterministic() {
         let data = noisy_field(&uniform(900, 1024, 1024, 5), 5);
-        let opts = MeasureOptions {
+        let opts = ReleasedOptions {
             diagnostics: true,
             ..budget_opts(500)
         };
-        let a = measure_plane(&data, 1024, 1024, &opts, None);
-        let mut b = measure_plane(&data, 1024, 1024, &opts, None);
+        let a = measure_plane_released(&data, 1024, 1024, &opts, None);
+        let mut b = measure_plane_released(&data, 1024, 1024, &opts, None);
         b.timings = a.timings;
         assert_eq!(format!("{b:?}"), format!("{a:?}"));
     }
@@ -5333,12 +5339,12 @@ mod tests {
     #[test]
     fn the_budget_identity_holds_without_diagnostics_and_they_move_no_number() {
         let data = noisy_field(&uniform(900, 1024, 1024, 5), 5);
-        let off = measure_plane(&data, 1024, 1024, &budget_opts(500), None);
-        let on = measure_plane(
+        let off = measure_plane_released(&data, 1024, 1024, &budget_opts(500), None);
+        let on = measure_plane_released(
             &data,
             1024,
             1024,
-            &MeasureOptions {
+            &ReleasedOptions {
                 diagnostics: true,
                 ..budget_opts(500)
             },
@@ -5367,13 +5373,13 @@ mod tests {
     #[test]
     fn budget_with_moffat4_fits_at_four_and_runs_no_beta_sample() {
         let data = noisy_field(&uniform(900, 1024, 1024, 5), 5);
-        let opts = |psf_model| MeasureOptions {
+        let opts = |psf_model| ReleasedOptions {
             psf_model,
             diagnostics: true,
             ..budget_opts(500)
         };
         assert_eq!(budget::ANALYSIS_PSF_MODEL, PsfModel::Moffat4);
-        let m = measure_plane(&data, 1024, 1024, &opts(budget::ANALYSIS_PSF_MODEL), None);
+        let m = measure_plane_released(&data, 1024, 1024, &opts(budget::ANALYSIS_PSF_MODEL), None);
         assert_eq!((m.beta, m.beta_source), (4.0, BetaSource::Fixed));
         assert!(
             m.diagnostics.iter().all(|d| d.sample_beta.is_none()),
@@ -5383,7 +5389,7 @@ mod tests {
             .stars
             .iter()
             .all(|f| f.beta == 4.0 && !f.flags.beta_at_cap()));
-        let a = measure_plane(&data, 1024, 1024, &opts(PsfModel::Auto), None);
+        let a = measure_plane_released(&data, 1024, 1024, &opts(PsfModel::Auto), None);
         assert!(
             matches!(a.beta_source, BetaSource::Fitted { .. }),
             "{:?}",
@@ -5490,13 +5496,13 @@ mod tests {
     /// A pin (ruling F28): the default is the stacking path, so every existing literal stays on it.
     #[test]
     fn the_default_mode_is_all() {
-        assert_eq!(MeasureOptions::default().mode, Mode::All);
+        assert_eq!(ReleasedOptions::default().mode, Mode::All);
         let (data, w, h) = crate::test_support::fixture_field(7, 1.0, 0.002);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(test_seeds_of(&data, w, h)),
                 ..Default::default()
             },
@@ -5508,8 +5514,8 @@ mod tests {
 
     // ---- Plan A Task 13b: the two star populations ----
 
-    fn population_opts(statistic: usize, list: usize) -> MeasureOptions {
-        MeasureOptions {
+    fn population_opts(statistic: usize, list: usize) -> ReleasedOptions {
+        ReleasedOptions {
             mode: Mode::Population { statistic, list },
             seeds: SeedSpec::MatchedFilter {
                 threshold: seeds::DEFAULT_THRESHOLD,
@@ -5523,11 +5529,11 @@ mod tests {
     #[test]
     fn a_population_fits_a_and_b_and_leaves_the_rest_not_selected() {
         let data = noisy_field(&uniform(900, 1024, 1024, 5), 5);
-        let opts = MeasureOptions {
+        let opts = ReleasedOptions {
             diagnostics: true,
             ..population_opts(200, 150)
         };
-        let m = measure_plane(&data, 1024, 1024, &opts, None);
+        let m = measure_plane_released(&data, 1024, 1024, &opts, None);
         let r = m.population.clone().expect("a population report");
         assert!(r.statistic > 100 && r.statistic <= 200, "{r:?}");
         assert_eq!(r.list, 150);
@@ -5565,7 +5571,7 @@ mod tests {
         );
         assert_eq!(r.aperture_se.is_some(), m.aperture_correction.is_some());
         // Deterministic.
-        let again = measure_plane(&data, 1024, 1024, &opts, None);
+        let again = measure_plane_released(&data, 1024, 1024, &opts, None);
         assert_eq!(format!("{:?}", again.stars), format!("{:?}", m.stars));
     }
 
@@ -5574,7 +5580,7 @@ mod tests {
     #[test]
     fn the_frame_statistic_reads_population_a_alone() {
         let data = noisy_field(&uniform(900, 1024, 1024, 5), 5);
-        let list_only = measure_plane(&data, 1024, 1024, &population_opts(0, 120), None);
+        let list_only = measure_plane_released(&data, 1024, 1024, &population_opts(0, 120), None);
         let r = list_only.population.clone().unwrap();
         assert_eq!((r.statistic, r.fitted), (0, 120));
         assert_eq!(list_only.frame.fwhm_px, None, "no (a), no frame FWHM");
@@ -5588,7 +5594,7 @@ mod tests {
     #[test]
     fn the_own_beta_and_the_fits_of_list_b_are_mode_alls() {
         let data = noisy_field(&uniform(900, 1024, 1024, 5), 5);
-        let all = MeasureOptions {
+        let all = ReleasedOptions {
             mode: Mode::All,
             ..population_opts(0, 0)
         };
@@ -5630,11 +5636,11 @@ mod tests {
     fn a_population_over_given_seeds_fits_every_seed() {
         let (data, w, h) = crate::test_support::fixture_field(7, 1.0, 0.002);
         let given = test_seeds_of(&data, w, h);
-        let m = measure_plane(
+        let m = measure_plane_released(
             &data,
             w,
             h,
-            &MeasureOptions {
+            &ReleasedOptions {
                 seeds: SeedSpec::Given(given),
                 mode: Mode::Population {
                     statistic: 1000,
@@ -5658,7 +5664,7 @@ mod tests {
         let planes: Vec<Vec<f32>> = (0..2)
             .map(|k| noisy_field(&uniform(500, 1024, 1024, 21), 31 + k))
             .collect();
-        let opts = MeasureOptions {
+        let opts = ReleasedOptions {
             colour: true,
             ..population_opts(150, 200)
         };
@@ -5687,8 +5693,8 @@ mod tests {
 
     // ---- Fast measurement (fitStars): Mode::Brightest ----
 
-    fn brightest_opts(k: Option<usize>) -> MeasureOptions {
-        MeasureOptions {
+    fn brightest_opts(k: Option<usize>) -> ReleasedOptions {
+        ReleasedOptions {
             mode: k.map_or(Mode::All, |k| Mode::Brightest { k }),
             seeds: SeedSpec::MatchedFilter {
                 threshold: seeds::DEFAULT_THRESHOLD,
@@ -5698,18 +5704,18 @@ mod tests {
         }
     }
 
-    /// A `k` at or above the seed count fits exactly what `Mode::All` fits, through `measure_plane` and through the
+    /// A `k` at or above the seed count fits exactly what `Mode::All` fits, through `measure_plane_released` and through the
     /// stacking halves (Debug text, so NaN fields compare; the wall-clock timings set equal).
     #[test]
     fn brightest_k_at_seed_count_is_bit_identical_to_all() {
         let data = noisy_field(&uniform(400, 1024, 1024, 9), 9);
-        let a = measure_plane(&data, 1024, 1024, &brightest_opts(None), None);
+        let a = measure_plane_released(&data, 1024, 1024, &brightest_opts(None), None);
         assert!(a.seeds > 50, "{}", a.seeds);
         for k in [a.seeds, a.seeds + 1_000] {
             let opts = brightest_opts(Some(k));
-            let mut b = measure_plane(&data, 1024, 1024, &opts, None);
+            let mut b = measure_plane_released(&data, 1024, 1024, &opts, None);
             b.timings = a.timings;
-            assert_eq!(format!("{b:?}"), format!("{a:?}"), "measure_plane, k {k}");
+            assert_eq!(format!("{b:?}"), format!("{a:?}"), "measure_plane_released, k {k}");
             let prep = prepare_plane(&data, 1024, 1024, &opts, None);
             assert_eq!(prep.passes.len(), prep.seeds.len(), "k {k}: a full prefix");
             let mut c = finish_plane(&data, 1024, 1024, &opts, prep, None, None, None);
@@ -5723,10 +5729,10 @@ mod tests {
     #[test]
     fn brightest_k_fits_exactly_the_first_k() {
         let data = noisy_field(&uniform(600, 1024, 1024, 5), 5);
-        let all = measure_plane(&data, 1024, 1024, &brightest_opts(None), None);
+        let all = measure_plane_released(&data, 1024, 1024, &brightest_opts(None), None);
         let k = 150;
         assert!(all.seeds > k + 50);
-        let m = measure_plane(&data, 1024, 1024, &brightest_opts(Some(k)), None);
+        let m = measure_plane_released(&data, 1024, 1024, &brightest_opts(Some(k)), None);
         assert_eq!(m.seeds, all.seeds, "stars_detected is unchanged");
         assert_eq!(m.refused.not_selected, m.seeds - k);
         assert_eq!(m.refused.accounted(m.stars.len()), m.seeds);
@@ -5755,9 +5761,9 @@ mod tests {
     #[allow(clippy::almost_swapped)]
     fn brightest_k_keeps_every_detection_record() {
         let data = noisy_field(&uniform(600, 1024, 1024, 5), 5);
-        let all = measure_plane(&data, 1024, 1024, &brightest_opts(None), None);
+        let all = measure_plane_released(&data, 1024, 1024, &brightest_opts(None), None);
         let opts = brightest_opts(Some(120));
-        let m = measure_plane(&data, 1024, 1024, &opts, None);
+        let m = measure_plane_released(&data, 1024, 1024, &opts, None);
         assert_eq!(m.detected.len(), all.detected.len());
         for (a, b) in m.detected.iter().zip(&all.detected) {
             assert_eq!(

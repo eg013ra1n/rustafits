@@ -9,7 +9,7 @@ use anyhow::Result;
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
 use astroimage::star_measure::raw::read_raw_frame;
 use astroimage::star_measure::seeds::{MAX_THRESHOLD, MIN_THRESHOLD};
-use astroimage::star_measure::PlaneMeasurement;
+use astroimage::star_measure::ReleasedMeasurement;
 use astroimage::ThreadPool;
 
 /// The star budget's range, as Athenaeum's `AnalysisConfig::validate` has it.
@@ -31,7 +31,7 @@ pub(crate) struct Measured {
     pub channels: usize,
     /// The file is bottom-up; star positions are in file row order, so a render flips them.
     pub flip_vertical: bool,
-    pub pm: PlaneMeasurement,
+    pub pm: ReleasedMeasurement,
     pub summary: FrameSummary,
 }
 

@@ -1,7 +1,7 @@
 //! Every seed's outcome (spec 2026-10-07 §3 F-0, ruling F13): a seed is either accepted as a star or refused for a
 //! counted reason, never silently dropped. [`RefusalCounts`] is the always-on summary every plane carries
 //! (`stars_refused` and its per-reason counts in the stacking adapter's `ChannelMeasurement`); [`FitDiagnostics`] is
-//! the per-seed record a caller asks for through `MeasureOptions::diagnostics` (the lab's `star_probe
+//! the per-seed record a caller asks for through `ReleasedOptions::diagnostics` (the lab's `star_probe
 //! --diagnostics`) — the run never does, the vector costs memory on 24 576 seeds.
 
 use std::collections::BTreeMap;
@@ -56,7 +56,7 @@ pub enum RefusalReason {
     /// Another seed of the plane's detection (any seed the detector produced or the caller gave, fitted or not, other
     /// than the fit's own) lies inside the fit's half-maximum ellipse and at least [`super::fit::BLEND_SEED_GUARD`]
     /// `· F_field` from the fit's own seed: the fit is two stars (Plan C R-PC-10). Both fits of a merged pair are
-    /// refused. Not a containment refusal, so not in the trailed share. Every `measure_plane` path produces it (the Analysis
+    /// refused. Not a containment refusal, so not in the trailed share. Every `measure_plane_released` path produces it (the Analysis
     /// path's `Mode::Budget` since Plan C R-PC-10b, the stacking Measure's `Mode::All` / `Brightest` / `Population` since
     /// Plan D D3, PD-10); LN's refits never do, and a mono frame's registration reads Measure's kept fits (an OSC frame
     /// re-detects). Declared last so every earlier reason keeps its `Ord` position.
@@ -162,7 +162,7 @@ impl RefusalReason {
 /// in `Mode::All`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Outcome {
-    /// Accepted: `star` indexes the plane's accepted fits (`PlaneMeasurement::stars`, after the duplicate drop).
+    /// Accepted: `star` indexes the plane's accepted fits (`ReleasedMeasurement::stars`, after the duplicate drop).
     Accepted {
         star: usize,
     },
@@ -171,7 +171,7 @@ pub enum Outcome {
     Trimmed,
 }
 
-/// One seed's record (`MeasureOptions::diagnostics`). The fields a refusal leaves unmeasured read their "not
+/// One seed's record (`ReleasedOptions::diagnostics`). The fields a refusal leaves unmeasured read their "not
 /// reached" value: `region_radius` the width-start box's radius when the seed was refused before its region grew
 /// (`OutsideImage`), `width_start` and `background_start` NaN before they were measured, `growth_steps` 0,
 /// `converged` false when the fitter never returned a fit.
@@ -213,6 +213,10 @@ pub struct FitDiagnostics {
     /// E5, 2026-10-09; [`super::beta`]), whose median is the frame β. `None` for every other seed, for a sample star
     /// whose integrated fit failed, and wherever β was the caller's (`Moffat4`, `Fixed`, `fit_stars_at`).
     pub sample_beta: Option<f64>,
+    /// The solver's iterations and model evaluations over the seed's whole fit (the fit of record, `fit::one`; 0 on the
+    /// released path, which keeps its own count in `iterations`).
+    pub lm_iters: usize,
+    pub lm_evals: usize,
 }
 
 /// The refused seeds of one fit call, by reason, and the two Budget-mode outcomes (Task 12; 0 in `Mode::All`).

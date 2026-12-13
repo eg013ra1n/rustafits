@@ -1,6 +1,6 @@
 //! The Analysis mode's budget (Plan A Task 12, spec D-3 / §2.1 `budget`, PA-10, ruling F40; design read R12-3…R12-6):
 //! N good, unsaturated stars spread over a 4 × 4 grid of the plane, chosen BEFORE the fits so the quick analysis fits
-//! about N stars and not every seed. Pure functions over seeds and fits; [`super::measure_plane`]'s `Mode::Budget` arm
+//! about N stars and not every seed. Pure functions over seeds and fits; [`super::measure_plane_released`]'s `Mode::Budget` arm
 //! is their only caller.
 //!
 //! - [`select_candidates`] (R12-3): the seeds to fit — a quota of `⌈1.25·N/16⌉` per cell by rank, a short cell's unused
