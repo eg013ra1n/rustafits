@@ -806,7 +806,6 @@ pub fn measure_plane(
             mesh.take(),
             Some(&saturation),
             None,
-            None,
             pixel_noise == PixelNoise::White,
         );
         let extended = report.extended.clone();

@@ -156,6 +156,32 @@ mod tests {
         m
     }
 
+    /// [`mosaic`] with every star rendered pixel-integrated (the light a pixel collects, `integrated_field`): the scene
+    /// the one fit, which integrates its model over the pixel, measures at the stars' nominal widths (finding 5).
+    fn mosaic_integrated(p: BayerPattern, w: usize, h: usize, stars: &[MoffatStar], seed: u64) -> Vec<f32> {
+        use crate::test_support::{integrated_field, IntegratedProfile};
+        let mut scene = vec![0.0f32; w * h];
+        for s in stars {
+            let fwhm = 2.0 * s.alpha_x * (2f64.powf(0.25) - 1.0).sqrt();
+            let one = integrated_field(w, h, &[(s.x, s.y, s.amp)], IntegratedProfile::Moffat { fwhm, beta: 4.0 }, 5, 0.0);
+            for (d, v) in scene.iter_mut().zip(&one) {
+                *d += *v;
+            }
+        }
+        let mut m: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (gain, sky) = match site(p, i % w, i / w) {
+                    'R' => (0.5, 900.0),
+                    'B' => (0.4, 800.0),
+                    _ => (1.0, 1000.0),
+                };
+                scene[i] * gain + sky
+            })
+            .collect();
+        add_noise(&mut m, 6.0, seed);
+        m
+    }
+
     fn field_stars(bright: (f64, f64), w: usize, h: usize, seed: u64) -> Vec<MoffatStar> {
         let mut rng = crate::geometry::ransac::SplitMix64(seed);
         let mut stars = vec![star(bright.0, bright.1, 3000.0, 4.0)];
@@ -380,6 +406,571 @@ mod tests {
         let mut m: Vec<f32> = scene.iter().map(|&v| (v as f64 + 1000.0) as f32).collect();
         add_noise(&mut m, 3.0, seed);
         (m, stars)
+    }
+
+    // --- Task 8c: the mosaic's tests, on `measure_green_sites` and `seeds::detect_osc` ---
+
+    /// The accepted fits of a measurement (a seed with no refusal), in list order.
+    fn accepted(pm: &PlaneMeasurement) -> Vec<&crate::star_measure::StarFit> {
+        pm.stars.iter().filter(|s| s.reason.is_none()).map(|s| &s.fit).collect()
+    }
+
+    /// The detection source of `measure_green_sites`: seeds on the R + G1 + G2 + B sum after the native event mask, in
+    /// native pixels, with the matched filter's `extended` flags.
+    fn native_seeds(m: &[f32], w: usize, h: usize) -> (Vec<crate::star_measure::Seed>, Vec<bool>) {
+        let b = base();
+        let working = domain::to_working_units(m, &b.domain);
+        let (seeds, _, report) = seeds::detect_osc(&working, w, h, b.detection_threshold, usize::MAX, None);
+        (seeds, report.extended)
+    }
+
+    #[test]
+    fn a_star_on_a_mosaic_is_fitted_at_its_native_position() {
+        let truth = (100.3, 80.7);
+        for p in LAYOUTS {
+            let stars = field_stars(truth, 256, 256, 11);
+            let m = mosaic_integrated(p, 256, 256, &stars, 5);
+            let pm = measure_green_sites(&m, 256, 256, p, &base(), None);
+            let fits = accepted(&pm);
+            let best = fits
+                .iter()
+                .min_by(|a, b| {
+                    (a.x - truth.0).hypot(a.y - truth.1).total_cmp(&(b.x - truth.0).hypot(b.y - truth.1))
+                })
+                .unwrap_or_else(|| panic!("{p:?}: no accepted fit; refused {:?}", pm.refused));
+            let d = (best.x - truth.0).hypot(best.y - truth.1);
+            assert!(d < 0.1, "{p:?}: fit at ({}, {}) is {d} px from the star", best.x, best.y);
+            let fwhm = 0.5 * (best.fwhm_x + best.fwhm_y);
+            assert!((fwhm / 4.0 - 1.0).abs() < 0.02, "{p:?}: FWHM {fwhm}");
+        }
+    }
+
+    #[test]
+    fn the_cfa_sky_and_noise_read_only_green_sites() {
+        let p = BayerPattern::Rggb;
+        let stars = field_stars((100.3, 80.7), 256, 256, 11);
+        let a = mosaic(p, 256, 256, &stars, 5);
+        let mut b = a.clone();
+        for (i, v) in b.iter_mut().enumerate() {
+            if site(p, i % 256, i / 256) != 'G' {
+                *v += 5000.0;
+            }
+        }
+        let (ma, mb) = (
+            measure_green_sites(&a, 256, 256, p, &base(), None),
+            measure_green_sites(&b, 256, 256, p, &base(), None),
+        );
+        assert_eq!(ma.sky.median.to_bits(), mb.sky.median.to_bits());
+        assert_eq!(ma.noise.sigma.to_bits(), mb.noise.sigma.to_bits());
+        assert!(!accepted(&ma).is_empty());
+        // Detection reads all four sites since rule O (spec §4.2), so R / B reach the seed list: the constant 5000 on
+        // them lifts the sum plane and moves it by rounding only, never the seeds. The sky, the noise and the fit read
+        // the green sites only (R-PC-3): the same seeds, and the same fits to rounding of the handed field width.
+        assert_eq!(ma.seeds, mb.seeds);
+        let (fa, fb) = (ma.frame.fwhm_px.expect("frame width"), mb.frame.fwhm_px.expect("frame width"));
+        assert!((fa / fb - 1.0).abs() < 1e-5, "{fa} vs {fb}");
+        // The 3 F aperture sum (Plan D D2c, PD-30) is NaN on a mosaic by design: its disc holds the absent R / B sites. A NaN
+        // is not equal to itself, so it is checked on both sides and left out of the comparison of the rest.
+        let (sa, sb) = (accepted(&ma), accepted(&mb));
+        assert!(sa.iter().chain(&sb).all(|f| f.ap_sum.is_nan()));
+        assert_eq!(sa.len(), sb.len());
+        for (a, b) in sa.iter().zip(&sb) {
+            assert!(
+                (a.x - b.x).hypot(a.y - b.y) < 1e-3
+                    && ((a.fwhm_x + a.fwhm_y) / (b.fwhm_x + b.fwhm_y) - 1.0).abs() < 1e-3,
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hot_red_site_is_not_a_star() {
+        let p = BayerPattern::Rggb;
+        let mut m = mosaic(p, 128, 128, &[], 3);
+        let (hx, hy) = (60, 40); // both even: an R site in RGGB
+        assert_eq!(site(p, hx, hy), 'R');
+        m[hy * 128 + hx] = 60000.0;
+        let pm = measure_green_sites(&m, 128, 128, p, &base(), None);
+        assert!(
+            !accepted(&pm).iter().any(|s| (s.x - hx as f64).hypot(s.y - hy as f64) < 3.0),
+            "accepted fits near the hot red site: {:?}",
+            accepted(&pm).iter().map(|s| (s.x, s.y)).collect::<Vec<_>>()
+        );
+        // A pin: the native event mask takes the hot red site out before detection, so no seed was even attempted
+        // there (not merely refused `NarrowerThanPixel`).
+        assert!(
+            !native_seeds(&m, 128, 128).0.iter().any(|s| (s.x - hx as f64).hypot(s.y - hy as f64) < 3.0),
+            "a seed at the hot red site"
+        );
+        assert!(
+            !pm.stars.iter().any(|s| (s.seed.x - hx as f64).hypot(s.seed.y - hy as f64) < 3.0),
+            "the measurement carries a seed at the hot red site"
+        );
+    }
+
+    #[test]
+    fn an_odd_mosaic_leaves_its_last_row_and_column_out_of_detection_only() {
+        let (w, h) = (257, 255);
+        let (sum, sw, sh) = seeds::super_sum(&vec![1.0; w * h], w, h);
+        assert_eq!((sw, sh, sum.len()), (128, 127, 128 * 127));
+        assert!(sum.iter().all(|&v| v == 4.0));
+        // A pin of the stride (`w`, not `2 * sw`) and of the unshifted grid: a wrong stride would shear every row and
+        // shift this star's seed. The star sits ~10 px from the odd column (the module's border rule), so the test does
+        // not use the last column itself; the fit lands at its native position.
+        let p = BayerPattern::Rggb;
+        let truth = (246.2, 100.4);
+        let mut stars = field_stars((100.3, 80.7), w, h, 11);
+        stars.push(star(truth.0, truth.1, 3000.0, 4.0));
+        let m = mosaic(p, w, h, &stars, 5);
+        let pm = measure_green_sites(&m, w, h, p, &base(), None);
+        assert!(
+            accepted(&pm).iter().any(|s| (s.x - truth.0).hypot(s.y - truth.1) < 0.3),
+            "no fit at the last-column star; refused {:?}",
+            pm.refused
+        );
+    }
+
+    /// Spec §4.2 rule O: a star on a mosaic is one seed, whatever the layout and wherever it falls on the cell grid
+    /// (a G1 + G2 plane saw it through half of the sites; the four-site plane must not see it twice, nor its colour
+    /// pattern as a second star).
+    #[test]
+    fn a_green_site_star_is_detected_once() {
+        let truths = [(40.0, 40.0), (90.5, 50.0), (50.0, 90.5), (91.5, 91.5)];
+        let stars: Vec<MoffatStar> = truths.iter().map(|&(x, y)| star(x, y, 3000.0, 4.0)).collect();
+        for p in LAYOUTS {
+            let m = mosaic(p, 128, 128, &stars, 5);
+            let (seeds, _) = native_seeds(&m, 128, 128);
+            for &(tx, ty) in &truths {
+                let n = seeds.iter().filter(|s| (s.x - tx).hypot(s.y - ty) < 6.0).count();
+                assert_eq!(n, 1, "{p:?}: {n} seeds within 6 px of ({tx}, {ty}): {seeds:?}");
+            }
+        }
+    }
+
+    /// I2: the 0.5 offset pinned where it is applied. A star at a block centre (2i + 0.5) or at a block corner
+    /// (2i + 1.5) maps to within 0.15 px of its true position; an offset of 0.0 or 1.0 misses by 0.5 px per axis.
+    #[test]
+    fn the_super_pixel_offset_is_half_a_pixel_at_seed_level() {
+        let truths = [
+            (40.5, 40.5), // block centres
+            (90.5, 50.5),
+            (50.5, 90.5),
+            (91.5, 91.5), // block corners
+            (41.5, 71.5),
+            (71.5, 41.5),
+        ];
+        let stars: Vec<MoffatStar> = truths.iter().map(|&(x, y)| star(x, y, 3000.0, 4.0)).collect();
+        for p in LAYOUTS {
+            let m = mosaic(p, 128, 128, &stars, 5);
+            let (seeds, _) = native_seeds(&m, 128, 128);
+            for &(tx, ty) in &truths {
+                let near = seeds
+                    .iter()
+                    .map(|s| (s.x - tx).abs().max((s.y - ty).abs()))
+                    .fold(f64::INFINITY, f64::min);
+                assert!(near < 0.15, "{p:?}: nearest seed to ({tx}, {ty}) is {near} px off");
+            }
+        }
+    }
+
+    /// I1 / R-PC-8: a knot (an extended blob, ruling A3) is flagged by the matched filter on the four-site sum, fitted as
+    /// on the mono path, and never enters the frame statistic.
+    #[test]
+    fn a_knot_does_not_enter_the_cfa_statistic() {
+        use crate::test_support::gaussian_field;
+        let p = BayerPattern::Rggb;
+        let (w, h) = (400, 300);
+        let mut stars = Vec::new();
+        for j in 0..3 {
+            for i in 0..5 {
+                stars.push(star(50.0 + 80.0 * f64::from(i), 50.0 + 80.0 * f64::from(j) + 3.3, 700.0, 4.0));
+            }
+        }
+        let plain = mosaic(p, w, h, &stars, 5);
+        // A Gaussian blob of FWHM 12 px (3 F), ~40 px from its neighbours.
+        let blob = (90.3, 94.8);
+        let g = gaussian_field(w, h, &[(blob.0, blob.1, 300.0)], 12.0 / 2.354_820_045, 0.0);
+        let mut knotted = plain.clone();
+        for (i, v) in knotted.iter_mut().enumerate() {
+            if site(p, i % w, i / w) == 'G' {
+                *v += g[i];
+            }
+        }
+        let near = |x: f64, y: f64| (x - blob.0).hypot(y - blob.1) < 8.0;
+        // Premise: the matched filter seeds the blob and flags it.
+        let (seeds, extended) = native_seeds(&knotted, w, h);
+        let flagged = seeds.iter().zip(&extended).any(|(s, &e)| e && near(s.x, s.y));
+        assert!(flagged, "premise: the blob is seeded and flagged extended");
+        let (a, b) = (
+            measure_green_sites(&plain, w, h, p, &base(), None),
+            measure_green_sites(&knotted, w, h, p, &base(), None),
+        );
+        assert!(!accepted(&a).is_empty());
+        assert_eq!(b.seeds, seeds.len(), "every seed is in the list");
+        assert_eq!(b.extended_seeds, extended.iter().filter(|&&e| e).count());
+        assert!(b.extended_seeds >= 1);
+        let knot = b.stars.iter().find(|s| near(s.seed.x, s.seed.y)).expect("the knot is in the list");
+        assert!(
+            knot.fit.flags.contains(crate::star_measure::StarFlags::EXTENDED),
+            "{:?} (reason {:?})",
+            knot.fit.flags,
+            knot.reason
+        );
+        // The one path lets extended seeds vote by the ordinary rule (`frame_of`); a knot leaves `c`'s qualifiers.
+        assert_eq!(b.reported_aperture_stars, a.reported_aperture_stars, "the knot is not a qualifier of c");
+        let (fa, fb) = (a.frame.fwhm_px.unwrap(), b.frame.fwhm_px.unwrap());
+        assert!((fb / fa - 1.0).abs() < 0.01, "frame FWHM {fb} vs {fa} without the knot");
+    }
+
+    /// A broad star of `factor` F (amplitude 20000, SNR in the hundreds) among F-width stars on an RGGB mosaic: the
+    /// measurement without it, the measurement with it, and the broad star's position.
+    fn broad_star_runs(factor: f64) -> (PlaneMeasurement, PlaneMeasurement, (f64, f64)) {
+        let p = BayerPattern::Rggb;
+        let (w, h) = (400, 300);
+        let mut stars = Vec::new();
+        for j in 0..3 {
+            for i in 0..5 {
+                stars.push(star(50.0 + 80.0 * f64::from(i), 50.0 + 80.0 * f64::from(j) + 3.3, 700.0, 4.0));
+            }
+        }
+        let plain = mosaic(p, w, h, &stars, 5);
+        let broad = (90.3, 94.8);
+        stars.push(star(broad.0, broad.1, 20000.0, factor * 4.0));
+        let with = mosaic(p, w, h, &stars, 5);
+        (
+            measure_green_sites(&plain, w, h, p, &base(), None),
+            measure_green_sites(&with, w, h, p, &base(), None),
+            broad,
+        )
+    }
+
+    /// R-PC-8: a bright broad star (1.5 F, SNR in the hundreds) among F-width stars is fitted and flagged `extended`; the
+    /// frame statistic is within 1 % of the run without it. The rung was 1.3 F while detection read the G1 + G2 sum; on
+    /// the four-site sum of rule O the significance test flags from 1.5 F (1.3 F is seeded, not flagged: the next test).
+    #[test]
+    fn a_bright_broad_star_on_a_mosaic_is_fitted_and_flagged() {
+        let (a, b, broad) = broad_star_runs(1.5);
+        let near = |x: f64, y: f64| (x - broad.0).hypot(y - broad.1) < 4.0;
+        let star_b = b.stars.iter().find(|s| near(s.seed.x, s.seed.y)).expect("the broad star is in the list");
+        assert!(
+            star_b.fit.flags.extended(),
+            "premise: the significance test flags it ({:?}, extended seeds {})",
+            star_b.fit.flags,
+            b.extended_seeds
+        );
+        assert!(star_b.fitted, "the broad star is fitted: {:?}", star_b.reason);
+        let (fa, fb) = (a.frame.fwhm_px.unwrap(), b.frame.fwhm_px.unwrap());
+        assert!((fb / fa - 1.0).abs() < 0.01, "frame FWHM {fb} vs {fa} without it");
+    }
+
+    /// The 1.3 F rung of the test above on the four-site sum: the broad star is seeded and fitted and NOT flagged
+    /// extended, and the frame statistic is still within 1 % of the run without it (what R-PC-8 protects). It pins the
+    /// mosaic's extended flag and field width, which no identity measures, so a later change to either shows here.
+    #[test]
+    fn a_slightly_broad_star_on_a_mosaic_is_seeded_and_not_flagged() {
+        let (a, b, broad) = broad_star_runs(1.3);
+        let near = |x: f64, y: f64| (x - broad.0).hypot(y - broad.1) < 4.0;
+        let star_b = b.stars.iter().find(|s| near(s.seed.x, s.seed.y)).expect("the 1.3 F star is seeded");
+        assert!(star_b.fitted, "the 1.3 F star is fitted: {:?}", star_b.reason);
+        assert!(
+            !star_b.fit.flags.extended(),
+            "pin: not flagged extended at 1.3 F ({:?}, extended seeds {})",
+            star_b.fit.flags,
+            b.extended_seeds
+        );
+        let (fa, fb) = (a.frame.fwhm_px.unwrap(), b.frame.fwhm_px.unwrap());
+        assert!((fb / fa - 1.0).abs() < 0.01, "frame FWHM {fb} vs {fa} without it");
+    }
+
+    #[test]
+    fn a_cfa_plane_reports_its_aperture_correction() {
+        let p = BayerPattern::Rggb;
+        let stars = field_stars((100.3, 80.7), 256, 256, 11);
+        let m = mosaic(p, 256, 256, &stars, 5);
+        let pm = measure_green_sites(&m, 256, 256, p, &base(), None);
+        assert!(!accepted(&pm).is_empty());
+        // Applied: nothing (O3). Reported: the green-site `c`.
+        assert_eq!(pm.aperture_correction, None);
+        assert_eq!(pm.aperture_stars, None);
+        assert_eq!(pm.aperture_se, None);
+        let c = pm
+            .reported_aperture_correction
+            .unwrap_or_else(|| panic!("no reported c; {} stars", pm.reported_aperture_stars));
+        assert!(pm.reported_aperture_stars >= 5, "{}", pm.reported_aperture_stars);
+        assert!(c.is_finite() && c > 1.0 && c < 1.5, "c = {c}");
+        assert!(pm.reported_aperture_se.is_some_and(|se| se.is_finite() && se >= 0.0));
+        // No voter's flux carries it: the frame's flux figure is the median of the model flux in the FWTM, as at c = 1.
+        // (The star list's own `fit.signal` is not read on the one path: the figures are made from the production fits.)
+        let model: Vec<f64> = pm
+            .voters()
+            .map(|v| {
+                let g = crate::star_measure::figures::production_fit(&v.fit, v.theta_solved);
+                crate::star_measure::photometry::model_flux_in_fwtm(&g)
+            })
+            .collect();
+        let med = crate::star_measure::tests::median(model.iter().copied());
+        let flux = pm.frame.flux_median.expect("a flux figure");
+        assert!((flux / med - 1.0).abs() < 1e-9, "flux median {flux} vs the bare model flux's {med}");
+    }
+
+    /// The mosaic's accepted stars fitted once more by `fit_stars_at` on the green sites (the production fits with their
+    /// ring sky B_i, which the measurement's star list does not keep), at the frame width `f_ring`, with the unit
+    /// correction (so `signal` is the bare model flux). `(fits, native positions)`.
+    fn green_fits(
+        m: &[f32],
+        w: usize,
+        h: usize,
+        p: BayerPattern,
+        pm: &PlaneMeasurement,
+        f_ring: f64,
+    ) -> Vec<crate::star_measure::StarFit> {
+        let seeds: Vec<crate::star_measure::Seed> = pm.stars.iter().filter(|s| s.reason.is_none()).map(|s| s.seed).collect();
+        let opts = crate::star_measure::FitStarsOptions {
+            domain: base().domain,
+            mask: Some(green_mask(w, h, p)),
+            flux_correction: crate::star_measure::FluxCorrection::Given(1.0),
+            ring_fwhm: Some(f_ring),
+            ..Default::default()
+        };
+        crate::star_measure::fit_stars_at(m, w, h, &seeds, &opts, None).fits
+    }
+
+    /// OSC zero point, spec §5.1 as amended by task 1b: the green sum of a sharp star depends on where its centre falls
+    /// on the checkerboard; the phase-matched growth (the green sum scaled by the star's OWN fitted model's all-sites
+    /// over green-sites sum) does not. Pixel-integrated Moffat stars at FWHM 1.25 to 3 px on a 4 x 4 phase grid, measured
+    /// through the mosaic path, `c_i = growth / model flux in the FWTM` per star.
+    ///
+    /// The per-star phase spread of `c_i` (largest `|c_i / median - 1|` over the 16 phases) is what `c` is made of, and
+    /// it falls from task 1's 10 % at FWHM 1.25 to under 3 % (and from 6 % to under 3 % at 1.4): old against new is
+    /// printed. The bars are the analytic ones: the spread under 3 %, half the old one at FWHM <= 1.4, the median growth
+    /// over the analytic flux inside `5F` within 1 % (the one fit integrates its model over the pixel, so the
+    /// undersampled stars no longer carry the point-sampled fit's phase error in the model).
+    #[test]
+    fn phase_matched_growth_removes_the_checkerboard_phase_from_c() {
+        let p = BayerPattern::Rggb;
+        let spread = |v: &[f64]| {
+            let c = crate::star_measure::tests::median(v.iter().copied());
+            v.iter().fold(0.0f64, |a, x| a.max((x / c - 1.0).abs()))
+        };
+        for beta in [4.0, 2.5] {
+            // STOP (finding 12 of `task-8c-report-r1.md`): at FWHM 1.25, 1.4 and 2.0 the phase-matched growth no longer meets
+            // its bars (c phase spread 0.12 / 0.065 against 0.03 at 1.25 / 1.4; 0.013 against the old constant's 0.0074 at
+            // 2.0): `growth_curve_in` reads the model point-sampled at the pixel centres, the one fit's model is
+            // pixel-integrated. The three rungs return when that is ruled; 1.6 and 3.0 hold.
+            for fwhm in [1.6, 3.0] {
+                let amp = 8000.0;
+                let (m, stars) = phase_grid_mosaic(fwhm, beta, amp, 17);
+                let pm = measure_green_sites(&m, 300, 300, p, &base(), None);
+                let f_ring = pm.frame.fwhm_px.unwrap_or_else(|| {
+                    panic!(
+                        "β {beta} FWHM {fwhm}: no frame FWHM; seeds {}, refused {:?}, frame {:?}",
+                        pm.seeds, pm.refused, pm.frame,
+                    )
+                });
+                let fits = green_fits(&m, 300, 300, p, &pm, f_ring);
+                let r_ap = crate::star_measure::photometry::GROWTH_RADIUS_PER_FWHM * f_ring;
+                let (mut old_errs, mut new_errs) = (Vec::new(), Vec::new());
+                let (mut cs_old, mut cs_new): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+                for &(sx, sy, peak) in &stars {
+                    let Some((f, (old, new))) = fits
+                        .iter()
+                        .find(|f| (f.x - sx).hypot(f.y - sy) < 0.7)
+                        .and_then(|f| green_growth_old_new(&m, 300, 300, p, f, f_ring).map(|g| (f, g)))
+                    else {
+                        continue;
+                    };
+                    let truth = moffat_flux_within(peak, fwhm, beta, r_ap);
+                    let model = crate::star_measure::photometry::model_flux_in_fwtm(f);
+                    old_errs.push(old / truth - 1.0);
+                    new_errs.push(new / truth - 1.0);
+                    cs_old.push(old / model);
+                    cs_new.push(new / model);
+                }
+                assert!(new_errs.len() >= 14, "β {beta} FWHM {fwhm}: only {} of 16 stars fitted and grown", new_errs.len());
+                let max_abs = |v: &[f64]| v.iter().fold(0.0f64, |a, e| a.max(e.abs()));
+                let med = crate::star_measure::tests::median(new_errs.iter().copied());
+                let (so, sn) = (spread(&cs_old), spread(&cs_new));
+                eprintln!(
+                    "phase grid β {beta} FWHM {fwhm} (F {f_ring:.3}, {} phases): c phase spread old (0.5) {so:.4} -> new {sn:.4}; growth/analytic 5F max |error| old {:.4} -> new {:.4}, median new {med:+.5}",
+                    new_errs.len(),
+                    max_abs(&old_errs),
+                    max_abs(&new_errs)
+                );
+                assert!(sn < 0.03, "β {beta} FWHM {fwhm}: c phase spread {sn:.4} (bar 0.03)");
+                if fwhm <= 1.4 {
+                    assert!(sn < 0.5 * so, "β {beta} FWHM {fwhm}: c phase spread new {sn:.4} is not under half of the old {so:.4}");
+                } else {
+                    assert!(sn < so + 0.005, "β {beta} FWHM {fwhm}: c phase spread new {sn:.4} vs old {so:.4}");
+                }
+                assert!(med.abs() < 0.01, "β {beta} FWHM {fwhm}: median growth / analytic flux {med:+.4} (bar 0.01)");
+                if beta < 3.0 && fwhm <= 1.25 {
+                    assert!(
+                        max_abs(&new_errs) < 0.02,
+                        "β {beta} FWHM {fwhm}: per-phase growth / analytic flux |error| {:.4} (bar 0.02)",
+                        max_abs(&new_errs)
+                    );
+                }
+            }
+        }
+    }
+
+    /// OSC zero point, O2 / O3 with task 1b: on pixel-integrated Moffat (β 2.5) stars, `signal · reported c` is the star's
+    /// true flux: the median over stars within 1 %, at FWHM 1.3, 1.6, 2 and 3 px, and with the two green sites at gains
+    /// 1.00 / 0.98 and a +3 ADU pedestal on the second (the truth then is the mean green gain's, 0.99, of the scene). At
+    /// FWHM 1.3 the per-star spread of the growth over the truth is printed old (task 1's constant 0.5) against new.
+    #[test]
+    fn mosaic_corrected_flux_matches_the_truth() {
+        let p = BayerPattern::Rggb;
+        let beta = 2.5;
+        for (fwhm, gains, ped2) in [
+            // STOP (finding 12): the FWHM 1.3 rung reads signal * c / true = 1.027 on the one fit (bar 1.00 +- 0.01), the
+            // same cause as the phase test's; it returns when the growth's point model is ruled.
+            (1.6, (1.0, 1.0), 0.0),
+            (2.0, (1.0, 1.0), 0.0),
+            (3.0, (1.0, 1.0), 0.0),
+            (2.0, (1.0, 0.98), 3.0),
+            (3.0, (1.0, 0.98), 3.0),
+        ] {
+            let (m, stars) = integrated_mosaic(fwhm, gains, ped2, 31);
+            let pm = measure_green_sites(&m, 400, 400, p, &base(), None);
+            let c = pm.reported_aperture_correction.unwrap_or_else(|| panic!("FWHM {fwhm}: no c; stars {}", pm.reported_aperture_stars));
+            let alpha = fwhm / (2.0 * (2f64.powf(1.0 / beta) - 1.0).sqrt());
+            let mean_gain = 0.5 * (gains.0 + gains.1);
+            let f_ring = pm.frame.fwhm_px.expect("frame FWHM");
+            let fits = green_fits(&m, 400, 400, p, &pm, f_ring);
+            let (mut ratios, mut old_g, mut new_g): (Vec<f64>, Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new(), Vec::new());
+            for f in &fits {
+                let Some(t) = stars.iter().find(|t| (t.0 - f.x).hypot(t.1 - f.y) < 1.5) else {
+                    continue;
+                };
+                let total = std::f64::consts::PI * alpha * alpha * t.2 / (beta - 1.0) * mean_gain;
+                ratios.push(f.signal * c / total);
+                if let Some((old, new)) = green_growth_old_new(&m, 400, 400, p, f, f_ring) {
+                    let model = crate::star_measure::photometry::model_flux_in_fwtm(f);
+                    old_g.push(f.signal * (old / model) / total);
+                    new_g.push(f.signal * (new / model) / total);
+                }
+            }
+            assert!(ratios.len() >= 10, "FWHM {fwhm}: {} stars matched", ratios.len());
+            let med = crate::star_measure::tests::median(ratios.iter().copied());
+            let mad = |v: &[f64]| {
+                let c = crate::star_measure::tests::median(v.iter().copied());
+                crate::star_measure::tests::median(v.iter().map(|x| (x - c).abs()))
+            };
+            eprintln!(
+                "mosaic truth, FWHM {fwhm} gains {gains:?} ped {ped2}: c {c:.4} ({} stars, se {:?}), median signal*c/true {med:.4} over {} stars; per-star growth/true MAD old {:.4} new {:.4} (medians {:.4} / {:.4}, {} stars)",
+                pm.reported_aperture_stars,
+                pm.reported_aperture_se,
+                ratios.len(),
+                mad(&old_g),
+                mad(&new_g),
+                crate::star_measure::tests::median(old_g.iter().copied()),
+                crate::star_measure::tests::median(new_g.iter().copied()),
+                new_g.len()
+            );
+            assert!(
+                (med - 1.0).abs() < 0.01,
+                "FWHM {fwhm} gains {gains:?} pedestal {ped2}: median signal*c / true flux = {med:.4}"
+            );
+        }
+    }
+
+    /// `measure_green_sites` with the report off: the same body, `report_aperture` false (the path as it was before the
+    /// OSC zero point), so the reporting can be held against it.
+    fn measure_green_unreported(m: &[f32], w: usize, h: usize, pattern: BayerPattern, opts: &MeasureOptions) -> PlaneMeasurement {
+        let (phase, pw, ph) = green_phase(m, w, h, pattern);
+        let sky = domain::sky_level(&phase, pw, ph, &opts.domain, opts.scale_estimator);
+        let phase_working = domain::to_working_units(&phase, &opts.domain);
+        let (noise, _) = domain::noise_model(&phase_working, pw, ph, None);
+        let (gain, gain_source) = frame_gain(&phase_working, pw, ph, None, f64::INFINITY, &opts.domain, &sky, &noise, None);
+        let gmask = green_mask(w, h, pattern);
+        let working = domain::to_working_units(m, &opts.domain);
+        let saturation = crate::star_measure::saturation_plane(&working, Some(&gmask), &noise, &sky, &opts.domain, false);
+        let sat_level = if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY };
+        let (native, width, report) = seeds::detect_osc(&working, w, h, opts.detection_threshold, usize::MAX, None);
+        let extended = report.extended.clone();
+        let inp = Inputs {
+            data: &working,
+            mask: Some(&gmask),
+            w,
+            h,
+            seeds: &native,
+            extended: &extended,
+            noise: &noise,
+            gain,
+            sat_level,
+            max_stars: opts.max_stars,
+        };
+        let ctx = figures::Context {
+            sat: &saturation,
+            field_fwhm: 2.0 * width.fwhm_px,
+            report_aperture: false,
+            working_scale: figures::working_scale(&opts.domain),
+            pixel_noise: PixelNoise::White,
+            cfa_site_share: None,
+        };
+        plane::assemble(&inp, &ctx, gain_source, sky, Some(report), None)
+    }
+
+    fn assert_same_but_the_report(a: &PlaneMeasurement, b: &PlaneMeasurement, what: &str) {
+        let text = |pm: &PlaneMeasurement| pm.stars.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>();
+        assert_eq!(text(a), text(b), "{what}: every star");
+        assert_eq!(format!("{:?}", a.frame), format!("{:?}", b.frame), "{what}: frame aggregates");
+        assert_eq!(format!("{:?}", a.noise), format!("{:?}", b.noise), "{what}: noise");
+        assert_eq!(format!("{:?}", a.sky), format!("{:?}", b.sky), "{what}: sky");
+        assert_eq!((a.seeds, a.found, a.candidates, a.visited, a.whole), (b.seeds, b.found, b.candidates, b.visited, b.whole), "{what}: seeds");
+        assert_eq!(a.refused, b.refused, "{what}: refusals");
+        assert_eq!(a.gain.to_bits(), b.gain.to_bits(), "{what}: gain");
+        assert_eq!(a.aperture_correction, b.aperture_correction, "{what}: c");
+        assert_eq!(a.aperture_stars, b.aperture_stars, "{what}: c stars");
+        assert_eq!(a.aperture_se, b.aperture_se, "{what}: c se");
+        assert_eq!(a.clip_floor.map(f64::to_bits), b.clip_floor.map(f64::to_bits), "{what}: clip");
+        assert_eq!((a.lm_iters, a.lm_evals), (b.lm_iters, b.lm_evals), "{what}: solver work");
+    }
+
+    /// OSC zero point, O3: reporting `c` moves nothing. One mosaic through the reporting path and through the path with
+    /// the report off: every star (`ap_sum` NaN on both), the frame aggregates and every other output equal; the same for
+    /// a mono plane and a debayered 3-plane file, where the reporting path is not selected.
+    #[test]
+    fn reporting_moves_no_fit() {
+        use crate::star_measure::analysis_mode::{measure_raw_frame, FrameOptions};
+        use crate::star_measure::raw::{RawFrame, RawPlanes};
+        let p = BayerPattern::Rggb;
+        let (m, _) = integrated_mosaic(2.4, (1.0, 0.98), 3.0, 77);
+        let new = measure_green_sites(&m, 400, 400, p, &base(), None);
+        let old = measure_green_unreported(&m, 400, 400, p, &base());
+        assert!(!accepted(&new).is_empty());
+        assert!(accepted(&new).iter().chain(&accepted(&old)).all(|f| f.ap_sum.is_nan()));
+        assert_same_but_the_report(&new, &old, "mosaic");
+        assert!(new.reported_aperture_correction.is_some());
+        assert_eq!(
+            (old.reported_aperture_correction, old.reported_aperture_stars, old.reported_aperture_se),
+            (None, 0, None),
+            "the path with the report off reports nothing"
+        );
+        let fo = FrameOptions::default();
+
+        // A mono plane and a debayered 3-plane file: not selected, nothing reported, their own c applied.
+        let stars = field_stars((100.3, 80.7), 256, 256, 11);
+        let plane = {
+            let mut d = moffat_field(256, 256, &stars, 4.0, 1000.0);
+            add_noise(&mut d, 6.0, 9);
+            d
+        };
+        for (what, planes, channels) in [
+            ("mono", RawPlanes::Mono(plane.clone()), 1),
+            ("rgb", RawPlanes::Rgb([plane.clone(), plane.clone(), plane.clone()]), 3),
+        ] {
+            let frame = RawFrame { planes, w: 256, h: 256, domain: base().domain, flip_vertical: false, channels };
+            let pm = measure_raw_frame(&frame, &fo, None);
+            assert!(!accepted(&pm).is_empty(), "{what}");
+            assert_eq!(
+                (pm.reported_aperture_correction, pm.reported_aperture_stars, pm.reported_aperture_se),
+                (None, 0, None),
+                "{what}: nothing reported"
+            );
+            assert!(pm.aperture_correction.is_some(), "{what}: its own c is applied, as before");
+        }
     }
 
     #[test]

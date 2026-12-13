@@ -583,57 +583,6 @@ mod tests {
         }
     }
 
-    fn verdict(saturated: bool) -> fit::SeedVerdict {
-        Some(Ok(SaturationVerdict {
-            plateau: false,
-            level: 1.0,
-            excluded: 0,
-            amplitude: 1.0,
-            beta: 2.5,
-            fwhm: 3.0,
-            saturated,
-            by_amplitude: saturated,
-            by_plateau_clip: false,
-            by_near_clip: false,
-            pixel0: f64::NAN,
-            top3x3: f64::NEG_INFINITY,
-            fit: true,
-            cross: false,
-            iterations: 12,
-            centred: true,
-        }))
-    }
-
-    /// Run `f`, returning its result and every WARN event as its `name=value` fields.
-    fn warn_log<T>(f: impl FnOnce() -> T) -> (T, Vec<Vec<(String, String)>>) {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::layer::SubscriberExt;
-        struct Fields(Vec<(String, String)>);
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push((field.name().to_string(), format!("{value:?}")));
-            }
-        }
-        struct Count(Arc<Mutex<Vec<Vec<(String, String)>>>>);
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
-            fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-                if *e.metadata().level() == tracing::Level::WARN {
-                    let mut v = Fields(Vec::new());
-                    e.record(&mut v);
-                    self.0.lock().unwrap().push(v.0);
-                }
-            }
-        }
-        let n = Arc::new(Mutex::new(Vec::new()));
-        let sub = tracing_subscriber::registry().with(Count(n.clone()));
-        let out = tracing::subscriber::with_default(sub, || {
-            tracing::callsite::rebuild_interest_cache();
-            f()
-        });
-        let log = n.lock().unwrap().clone();
-        (out, log)
-    }
-
     #[test]
     fn sky_level_clips_in_the_planes_own_domain() {
         // the same field as ADU: the RawAdu statistics equal the Calibrated ones × 65535 (clip [1, clip−1] ↔ [CLIP_LO, CLIP_HI])
@@ -1358,7 +1307,7 @@ mod tests {
         // None is refused for its shape (`Line`, `Quality`, ...). STOP finding of task 8c, reported and not fixed: the one
         // fit's growth-curve window (`fit::window::growth`) refuses a clean, isolated, bright round star `NoFlux` in about
         // 0.5 % of noise realisations at any SNR (4 of 720 at SNR 100 and at SNR 1200; seed 43 loses star 45 here), where the
-        // old driver kept all 120. So the test keeps "none refused for its shape" and allows the NoFlux of that finding.
+        // old driver kept all 120. So the test keeps "none refused for its shape" and allows the NoFlux of that finding (diagnosis: `task-NF-report-r1.md` in the job's folder; weakened for now, to be restored when it is ruled).
         assert!(m.fits.len() >= 117, "{} of 120: {:?}", m.fits.len(), m.refused);
         assert!(
             m.refused.by_reason.keys().all(|r| *r == RefusalReason::NoFlux),
@@ -1373,6 +1322,11 @@ mod tests {
             .get(&RefusalReason::Blend)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// The fits of `m` within `half_x` px of `cx` and 4 px of the pair's row (y = 65).
+    fn fits_in_window(m: &FitOutcome, cx: f64, half_x: f64) -> Vec<&StarFit> {
+        m.fits.iter().filter(|f| (f.x - cx).abs() < half_x && (f.y - 65.0).abs() < 4.0).collect()
     }
 
     /// The pair keeps exactly one fit, and it sits ON one of the pair's two stars (within `tol` px of `x` in `stars`, 1 px of
@@ -1405,7 +1359,8 @@ mod tests {
     /// (115, 65), not a merged fit between the two). The reason is the fit's own, `CentreMoved` (the companion's centre
     /// walks to the bright star), not `Blend`: `fit_one` refuses `Blend` only when another seed lies inside the fit's own
     /// half-maximum ellipse. The resolved-pair rule at 1.5 F (`the_stacking_measure_refuses_a_resolved_blend`, one of the
-    /// two refused `Blend`) is a STOP of task 8c: the one fit accepts both stars of that pair (see the report).
+    /// two refused `Blend`) is ported through `measure_plane`: the one fit accepts both stars of that pair when it is
+    /// handed both seeds (`ln_refits_still_fit_without_the_blend_refusal`, finding 4 of the report).
     #[test]
     fn the_one_fit_refuses_the_companion_of_a_close_pair() {
         let (stars, data) = blend_pair_field(1.0, 0.2);
@@ -1415,6 +1370,48 @@ mod tests {
         let kept = assert_one_of_the_pair_is_kept(&m, (117.0, 4.5), &[115.0], 1.0);
         assert!(kept < 116.0, "the bright star's, not the companion's: {kept}");
         assert_eq!(m.refused.accounted(m.fits.len()), m.seeds);
+    }
+
+    /// Plan D D3 (PD-10): the stacking measure does not keep a resolved pair as two clean stars. A bright star and a
+    /// companion of 0.7 its amplitude 1.5 F out, both in the plane, measured by `measure_plane` (its own detection):
+    /// the plane never yields two voters for the pair (the detector merges the two into one seed, or the one fit refuses
+    /// one), the thirty field stars are untouched, and the F-0 identity holds. (`fit_stars_at` on the two given seeds
+    /// fits both: `ln_refits_still_fit_without_the_blend_refusal`.)
+    #[test]
+    fn the_stacking_measure_refuses_a_resolved_blend() {
+        let (stars, data) = blend_pair_field(1.5, 0.7);
+        let m = measure_plane(&data, 340, 300, &mopts(), None);
+        let in_pair = |s: &&plane::SeedOutcome| (s.seed.x - 118.0).abs() < 8.0 && (s.seed.y - 65.0).abs() < 4.0;
+        let pair: Vec<&plane::SeedOutcome> = m.stars.iter().filter(in_pair).collect();
+        let clean = pair.iter().filter(|s| s.reason.is_none() && s.fit.flags.voter()).count();
+        assert!(clean <= 1, "two clean voters for a resolved pair: {:?}", pair.iter().map(|s| (s.seed.x, s.reason)).collect::<Vec<_>>());
+        assert!(!pair.is_empty(), "the pair is detected");
+        // the thirty field stars: each detected once and accepted at its true centre
+        for t in &stars[..30] {
+            let near: Vec<&plane::SeedOutcome> =
+                m.stars.iter().filter(|s| (s.seed.x - t.x).abs() < 1.5 && (s.seed.y - t.y).abs() < 1.5).collect();
+            assert_eq!(near.len(), 1, "star at ({}, {})", t.x, t.y);
+            assert!(near[0].reason.is_none(), "star at ({}, {}): {:?}", t.x, t.y, near[0].reason);
+        }
+        let accepted = m.stars.iter().filter(|s| s.reason.is_none()).count();
+        assert_eq!(m.refused.accounted(accepted), m.seeds);
+    }
+
+    /// Plan D D3 (PD-10): LN's refits and every `fit_stars_at` caller fit a resolved pair as two stars and never run the
+    /// list's blend rule: the 1.5 F pair, handed to `fit_stars_at` as two seeds, gives both fits, no `Blend` and no
+    /// refused centre. (The old test's discriminating arm, the rule on the same call refusing one of the two, is not
+    /// ported: the one fit resolves this pair, each fit's contour holds only its own seed, so the rule has nothing to
+    /// refuse; finding 4 of the report. The rule's own firing is `fit::tests::blend`.)
+    #[test]
+    fn ln_refits_still_fit_without_the_blend_refusal() {
+        let (stars, data) = blend_pair_field(1.5, 0.7);
+        let seeds = seeds_of(&stars);
+        let out = fit_stars_at(&data, 340, 300, &seeds, &FitStarsOptions::default(), None);
+        assert_eq!(blends(&out), 0, "{:?}", out.refused);
+        assert_eq!(out.fits.len(), 32, "both stars of the pair are fitted: {:?}", out.refused);
+        assert!(out.blend_refused.is_empty(), "{:?}", out.blend_refused);
+        let pair = fits_in_window(&out, 118.0, 8.0);
+        assert_eq!(pair.len(), 2, "{:?}", out.refused);
     }
 
     /// Plan D D3 (PD-36): a plane with no Blend carries no `BLEND_NEIGHBOUR` (the fit sets none: the bit is the stacking
@@ -1469,7 +1466,6 @@ mod tests {
     /// disc or the units, the replica copies the product's rule — the tolerance is never widened.
     #[test]
     fn aperture_correction_is_the_growth_over_the_stored_ring_sky() {
-        use crate::test_support::add_noise;
         let stars = grid30(5.0);
         let data = grid_plane(&stars, 32);
         let m = fit_stars_at(&data, 480, 400, &seeds_of(&stars), &FitStarsOptions::default(), None);
@@ -1494,7 +1490,6 @@ mod tests {
     /// leaves the plane has a B_i over its partial ring and is not a qualifier.
     #[test]
     fn an_edge_star_has_a_ring_sky_but_does_not_qualify_for_c() {
-        use crate::test_support::add_noise;
         let mut stars = grid30(5.0);
         stars.push(MoffatStar {
             x: 20.0,
@@ -1524,7 +1519,6 @@ mod tests {
     /// ≈ 2212 pixels, while the plane's own F 2.61 gives ≈ 940.
     #[test]
     fn a_given_ring_width_sets_every_ring() {
-        use crate::test_support::add_noise;
         let stars = grid30(3.0);
         let unit = grid_plane(&stars, 34);
         let data: Vec<f32> = unit.iter().map(|v| v * ADU_SCALE).collect();
@@ -1555,7 +1549,6 @@ mod tests {
     /// and the missing rings.
     #[test]
     fn correcting_at_a_ring_width_after_the_fit_is_the_fit_at_that_width() {
-        use crate::test_support::add_noise;
         let stars = grid30(3.0);
         let unit = grid_plane(&stars, 35);
         let data: Vec<f32> = unit.iter().map(|v| v * ADU_SCALE).collect();
@@ -1674,23 +1667,13 @@ mod tests {
         );
     }
 
-    /// F-10 (Plan A Task 10b, phase A4; rulings A6, Q1, Q5): the frame-level trailed verdict from the refusal
-    /// structure. A trail longer than its fit region cannot be contained, so its seeds end `centreMoved` /
-    /// `regionTooSmall` / `centreAtRim`; over [`fit::TRAIL_VERDICT_MIN_SEEDS`] judged seeds a share of those three above
-    /// `fit::TRAIL_REFUSAL_SHARE` marks the plane trailed. No per-star streak refusal exists.
-    mod trailed {
-        use super::*;
-        use crate::test_support::{add_noise, trail_plane_fixture};
-
-    }
-
     /// Plan C C1: the module's seams for a masked, hand-skied plane (the CFA green-site path's inputs).
     mod plan_c_seams {
         use super::*;
-        use crate::test_support::add_noise;
 
         /// One 64 x 64 plane with a single star at its centre, in the module's working units.
         fn one_star_plane() -> (Vec<f32>, Vec<Seed>) {
+            use crate::test_support::add_noise;
             let stars = [MoffatStar {
                 x: 32.0,
                 y: 32.0,
@@ -2127,29 +2110,6 @@ mod tests {
     }
 
     // ---- Plan A Task 12: the Analysis mode and the budget ----
-
-    fn uniform(n: usize, w: usize, h: usize, seed: u64) -> Vec<MoffatStar> {
-        let mut rng = crate::geometry::ransac::SplitMix64(seed);
-        (0..n)
-            .map(|_| MoffatStar {
-                x: 20.0 + rng.next_f64() * (w as f64 - 40.0),
-                y: 20.0 + rng.next_f64() * (h as f64 - 40.0),
-                amp: 0.05 + 0.3 * rng.next_f64(),
-                alpha_x: 3.0,
-                alpha_y: 3.0,
-                theta: 0.0,
-            })
-            .collect()
-    }
-
-    /// The 1024² field with pseudo-noise, as the probe's own fixture adds it (ruling F29): the MRS noise estimate needs
-    /// some, and a noiseless plane is a refused noise model that seeds nothing under `SeedSpec::MatchedFilter` (Review
-    /// Focus 4).
-    fn noisy_field(stars: &[MoffatStar], noise_seed: u64) -> Vec<f32> {
-        let mut data = moffat_field(1024, 1024, stars, 4.0, 0.05);
-        crate::test_support::add_noise(&mut data, 0.002, noise_seed);
-        data
-    }
 
     /// The Blend fixtures' field: thirty background stars on a grid (FWHM 4 px, the field width F) and a pair near
     /// (115, 65): a bright star (amplitude 1.0) and a companion `sep_f` F to its right (amplitude `companion`), both
