@@ -6,7 +6,8 @@
 //!
 //! The preparation runs on the record's fast implementation (one-yardstick port, Task 1): [`mesh`] (the background
 //! mesh and its interpolation, with an optional mask) and [`mrs`] (banded B3 smoothing, the significance judged where
-//! read, exact histogram order statistics, the residual). Their numbers are the released bits of
+//! read, exact histogram order statistics, the residual) and `sky` (the stratified-sample sky statistic, its sample and
+//! filters gathered in parallel). Their numbers are the released bits of
 //! `crate::analysis::background` (which `ImageAnalyzer` and the plate solver keep), pinned by this module's tests.
 
 mod mesh;

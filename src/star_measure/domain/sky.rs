@@ -13,6 +13,15 @@
 //! - every sum stays the released serial sum over its values in their order (`stats::avg_dev_about`,
 //!   `stats::bwmv_scale_about`, `stats::stddev_about_mean`): the sums that do not depend on each other run side by
 //!   side, each on its own thread, so no rounding moves.
+//!
+//! # References
+//!
+//! - Rousseeuw, P. J. & Croux, C. (1993). "Alternatives to the Median Absolute Deviation." Journal of the American
+//!   Statistical Association 88(424), 1273-1283 (the MAD and its 1.4826 factor).
+//! - Wilcox, R. R. (2012). Introduction to Robust Estimation and Hypothesis Testing, 3rd ed. Academic Press, §3.12.1
+//!   (the biweight midvariance).
+//! - Hoare, C. A. R. (1961). "Algorithm 65: Find." Communications of the ACM 4(7), 321 (selection of an order
+//!   statistic).
 
 use rayon::prelude::*;
 
