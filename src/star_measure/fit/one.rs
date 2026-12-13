@@ -418,6 +418,8 @@ fn fit_in(
             }
         }
         if n_ring < MIN_RING {
+            // a window grown after solves keeps the evaluations those solves spent (the record's count)
+            out.evals = evals;
             return out.refuse(RefusalReason::TooFewPixels);
         }
         let n = d.len();
@@ -431,6 +433,7 @@ fn fit_in(
             }
         }
         if n < MIN_PIXELS {
+            out.evals = evals;
             return out.refuse(RefusalReason::TooFewPixels);
         }
         // the Gaussian-limit refit reads every pixel integrated, so both χ² of its test do
@@ -457,6 +460,7 @@ fn fit_in(
             }
             let mut a0 = if a_n > 0 { a_sum / a_n as f64 - b0 } else { 0.0 };
             if !(a0 > 0.0) {
+                out.evals = evals;
                 return out.refuse(RefusalReason::Amp);
             }
             let kap = 4.0 * ((LN2 / 3.0).exp() - 1.0);
@@ -1354,6 +1358,28 @@ mod tests {
         // the controls: the same scene with the ring whole, and with 24 pixels
         assert_eq!(build(true, 40).run().reason, None);
         assert_ne!(build(false, 15).run().reason, Some(RefusalReason::TooFewPixels));
+    }
+
+    #[test]
+    fn an_early_refusal_in_a_grown_window_keeps_the_evaluations_of_its_earlier_solves() {
+        // a wide star whose width runs to the bound of the window handed in (half 12), so the window grows (to 18); the
+        // mask keeps only the first window's pixels, so the grown window's ring is empty: refused TooFewPixels after
+        // one full pass of solves, and the evaluations those solves spent are the record's count
+        let n = 128;
+        let d = integrated_field(n, n, &[(64.0, 64.0, 500.0)], IntegratedProfile::Gaussian { fwhm: 20.0 }, 3, BG);
+        let mask: Vec<bool> = (0..n * n)
+            .map(|k| {
+                let (dx, dy) = ((k % n) as f64 - 64.0, (k / n) as f64 - 64.0);
+                dx * dx + dy * dy <= 12.5 * 12.5
+            })
+            .collect();
+        let mut sc = scene(d, n, vec![seed(64.0, 64.0, 500.0)]);
+        sc.win = Some(window(12));
+        sc.mask = Some(mask);
+        let o = sc.run();
+        assert_eq!(o.reason, Some(RefusalReason::TooFewPixels), "{o:?}");
+        assert_eq!(o.half, 12, "the refusal came in the grown window, which never counted its pixels: {o:?}");
+        assert!(o.evals > 0, "the first window's solves were run and must stay counted: {o:?}");
     }
 
     #[test]
