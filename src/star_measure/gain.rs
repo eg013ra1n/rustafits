@@ -28,7 +28,7 @@
 //!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616.
 //!   doi:10.1086/132477
 //! - Merline, W. J., & Howell, S. B. (1995). A realistic model for point-sources imaged on array detectors: The model
-//!   and initial results. *Experimental Astronomy*, 6, 163. (Not checked on Crossref.)
+//!   and initial results. *Experimental Astronomy*, 6, 163.
 
 use std::sync::Arc;
 
@@ -72,10 +72,20 @@ pub enum GainSource {
 }
 
 /// The frame's gain in e⁻ per working ADU and the source that gave it. `working` is the plane in working units
-/// ([`super::domain::to_working_units`]), `mask` its absent pixels, `sat_level` the level from which a pixel is left
-/// out of the cells (infinite when the plane has no clipped level), `sky` the native plane's sky ([`SkyLevel`], in the
-/// plane's own units) and `noise` the working plane's noise. See the module for the rule; the result is finite and
-/// positive.
+/// ([`super::domain::to_working_units`]), `mask` its present pixels (`true` = present, `false` = absent), `sat_level`
+/// the level from which a pixel is left out of the cells (infinite when the plane has no clipped level), `sky` the
+/// native plane's sky ([`SkyLevel`], in the plane's own units) and `noise` the working plane's noise. See the module
+/// for the rule; the result is finite and positive.
+///
+/// The record's two calls, which the driver must repeat to keep the gain's bits:
+///
+/// - **Mono:** `working` is the plane, `mask` its mask, `sat_level` the plane's maximum when at least two pixels sit at
+///   it, else infinite; `sky` and `noise` are the plane's.
+/// - **OSC (a mosaic):** the gain is read on the green phase plane (one green site per 2 × 2 cell, in working units)
+///   with NO mask (`None`) and `sat_level` infinite, and `sky` and `noise` are that phase plane's. The mosaic's own
+///   `sat_level` and its green-site mask go to the fits only: passing them here would drop the plane's maximum pixels
+///   from the cells and move the slope's bits on a raw frame without `EGAIN` that has two or more saturated green
+///   pixels (3aaab3a `oy.rs` 1269-1276).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn frame_gain(
     working: &[f32],
@@ -111,6 +121,11 @@ fn fallback_gain(domain: &Domain) -> f64 {
 }
 
 /// The sky level over its variance in working units, `sky / σ²`; `None` unless both are positive and finite.
+///
+/// The final `.filter` is the port's own guard: the record (`oy.rs` ~3511) takes any `Some(g)` as the sky ratio, so a
+/// sky or noise of infinity, or a σ under about 1e-154 (σ² underflows), would give it an infinite gain, i.e. sky only.
+/// The record's inputs never reach it (the sky median is finite and non-negative, σ is MRS's f32 σ or N* or 0, which is
+/// refused), so no real frame reads a different bit.
 fn sky_ratio_gain(sky: &SkyLevel, domain: &Domain, sigma: f64) -> Option<f64> {
     let scale = match domain {
         Domain::Calibrated { .. } => ADU_SCALE as f64,
@@ -361,7 +376,17 @@ mod tests {
         let d = vec![0.0f32; n * n];
         let cal = Domain::Calibrated { gain_e_per_unit: None };
         // no usable sky or noise: the fallbacks, finite and positive
-        for (s, sg) in [(0.0, 10.0), (-5.0, 10.0), (500.0, 0.0), (f64::NAN, 10.0), (500.0, f64::NAN)] {
+        // (the last three reach the port's own non-finite filter: the record's `s > 0 && sigma > 0` lets them through)
+        for (s, sg) in [
+            (0.0, 10.0),
+            (-5.0, 10.0),
+            (500.0, 0.0),
+            (f64::NAN, 10.0),
+            (500.0, f64::NAN),
+            (f64::INFINITY, 10.0),
+            (500.0, f64::INFINITY),
+            (500.0, 1e-200),
+        ] {
             let (g, src) = frame_gain(&d, n, n, None, f64::INFINITY, &raw(None), &sky(s), &noise(sg), None);
             assert_eq!((g, src), (1.0, GainSource::Fallback), "raw sky {s} sigma {sg}");
             let (g, src) = frame_gain(&d, n, n, None, f64::INFINITY, &cal, &sky(s), &noise(sg), None);

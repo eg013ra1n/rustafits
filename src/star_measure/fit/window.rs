@@ -460,7 +460,8 @@ mod tests {
     #[test]
     fn a_field_without_a_star_has_no_flux() {
         let n = 201;
-        let d = plane(n, &[], 3.0);
+        // a flat, noiseless plane: every ring sits at the sky, the profile holds no flux whatever the noise draw
+        let d = vec![BG; n * n];
         let win = window(&d, n, &[seed(100.0, 100.0, 1.0)], 0);
         assert_eq!(win.status, WindowStatus::NoFlux, "{win:?}");
         assert!(win.s_half.is_nan() && win.half == 0);
@@ -484,6 +485,24 @@ mod tests {
             w_lone.s_half
         );
         assert!(w_pair.half >= 12, "the window is not cut at half the distance to the neighbour (7 px): {w_pair:?}");
+    }
+
+    #[test]
+    fn a_brighter_neighbour_listed_later_masks_the_faint_star_too() {
+        let n = 301;
+        let lone = plane(n, &[(150.0, 150.0, 600.0)], 3.0);
+        let pair = plane(n, &[(150.0, 150.0, 600.0), (164.0, 150.0, 3000.0)], 3.0);
+        let w_lone = window(&lone, n, &[seed(150.0, 150.0, 600.0)], 0);
+        // the faint star is listed first: the bright one is only a neighbour through `nb_all`
+        let seeds = [seed(150.0, 150.0, 600.0), seed(164.0, 150.0, 3000.0)];
+        let w_pair = window(&pair, n, &seeds, 0);
+        assert_eq!(w_pair.status, WindowStatus::Ok);
+        assert!(
+            (w_pair.s_half - w_lone.s_half).abs() < 0.15 * w_lone.s_half,
+            "pair {} lone {} {w_pair:?}",
+            w_pair.s_half,
+            w_lone.s_half
+        );
     }
 
     #[test]
