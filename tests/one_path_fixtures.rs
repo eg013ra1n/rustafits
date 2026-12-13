@@ -1,0 +1,334 @@
+//! The one star path against the record, on two small committed fixtures (plan one-yardstick Task 7c; spec section 8.2).
+//!
+//! `tests/fixtures/one_path/` holds a 512 x 512 mono and a 512 x 512 OSC crop of lab frames, and the outputs of the pinned
+//! lab probe (`oy_probe-3aaab3a`, run at the flags of record) on them at N 1 000 000 and N 20: `expected-N<n>.tsv` is the
+//! probe's summary table (both frames), `expected_dumps/<set>-N<n>/` its per-star dumps. The expected files are the
+//! PROBE's, never the port's own output (ruling 7a-IDENTITY): the record is the truth.
+//!
+//! - `the_one_path_reproduces_the_record_on_the_fixtures`: `star_dump`'s own measurement and formatting of both fixtures
+//!   at both N equals the probe's files, the dumps by the port's contract (ruling 7a-IDENTITY: on every row `seed_x`,
+//!   `seed_y`, `reason` and `cand`; on an accepted row the fit's columns, the exact columns, the voter, block, Gaussian and
+//!   saturated status; on an accepted voter row `sig_cov`) and every summary column the port writes, as text. The probe's
+//!   libm gave these digits: aarch64-macos only, skipped elsewhere with a printed line (spec 8.2, platforms).
+//! - `the_fixture_bits_are_pinned_per_platform`: an FNV-1a 64 digest of every `to_bits` of every `StarFit` field, every
+//!   outcome field and every aggregate (weights and flags included), per fixture and N, in rows keyed `<arch>-<os>`
+//!   (as `starloom/tests/stage_goldens.rs` keeps its rows). A platform with no row checks that two runs agree and prints
+//!   the row it would record; the Linux and Windows rows come from CI logs (Task 9).
+
+#[path = "../examples/star_dump.rs"]
+#[allow(dead_code, unused)]
+mod star_dump;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use astroimage::star_measure::{FrameAggregates, PlaneMeasurement, Seed, SeedOutcome, StarFit};
+
+const LIMITS: [usize; 2] = [1_000_000, 20];
+const SETS: [&str; 2] = ["mono_lab_512", "osc_lab_512"];
+
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path")
+}
+
+fn measure(set: &str, n: usize) -> star_dump::FrameRun {
+    let fits = dir().join(format!("{set}.fits"));
+    match star_dump::measure_file(set, fits.to_str().unwrap(), "cli", n, false, None).expect("the table has a column for every refusal") {
+        star_dump::Measured::Run(r) => *r,
+        _ => panic!("{set}: the fixture was skipped"),
+    }
+}
+
+/// A tab separated table: its header and its rows.
+fn parse_tsv(text: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut lines = text.lines().filter(|l| !l.is_empty());
+    let head: Vec<String> = lines.next().expect("a header").split('\t').map(String::from).collect();
+    (head, lines.map(|l| l.split('\t').map(String::from).collect()).collect())
+}
+
+fn col(head: &[String], name: &str) -> usize {
+    head.iter().position(|c| c == name).unwrap_or_else(|| panic!("column {name} missing"))
+}
+
+/// The probe's columns the port does not write (the timings and the production path's, trail R^2 and the finite-HFR count).
+fn not_written(c: &str) -> bool {
+    c.starts_with("prod_") || c.starts_with("ms_") || matches!(c, "oy_ms" | "ratio" | "oy_trail_r2" | "oy_trail_r2w" | "oy_s6_hfr_n")
+}
+
+const F_SAT: u32 = 1;
+const F_VOTE: u32 = 16;
+const F_GLIM: u32 = 512;
+const ROW_COLS: [&str; 4] = ["seed_x", "seed_y", "reason", "cand"];
+const ACCEPTED_COLS: [&str; 12] = ["x", "y", "fwhm_maj", "fwhm_min", "theta", "beta", "amp", "bg", "snr", "feff", "pre_snr", "weight"];
+const EXACT_COLS: [&str; 4] = ["fmaj_x", "fmin_x", "beta_x", "feff_x"];
+
+/// Which rows of the reference's dump the star limit's block visited: the candidates (`cand` 1) in list order up to and
+/// including the ceil(N / 2)-th voter (every candidate when the voters never reach it).
+fn ref_blocks(head: &[String], rows: &[Vec<String>], n: usize) -> Vec<bool> {
+    let (cand, reason, flags) = (col(head, "cand"), col(head, "reason"), col(head, "flags"));
+    let need = n.div_ceil(2);
+    let (mut votes, mut done) = (0, false);
+    rows.iter()
+        .map(|r| {
+            let inb = !done && r[cand] == "1";
+            if inb && r[reason] == "ok" && r[flags].parse::<u32>().unwrap() & F_VOTE != 0 {
+                votes += 1;
+                if votes >= need {
+                    done = true;
+                }
+            }
+            inb
+        })
+        .collect()
+}
+
+/// The per-star contract of ruling 7a-IDENTITY between the probe's dump and the port's: the differing cells, named.
+fn contract_diffs(reference: &str, ours: &str, n: usize) -> Vec<String> {
+    let ((ha, ra), (hb, rb)) = (parse_tsv(reference), parse_tsv(ours));
+    let mut out = Vec::new();
+    for c in ROW_COLS.iter().chain(&ACCEPTED_COLS).chain(&EXACT_COLS).chain(&["flags", "sig_cov"]) {
+        for (side, h) in [("reference", &ha), ("port", &hb)] {
+            if !h.iter().any(|x| x == c) {
+                out.push(format!("column {c} missing on the {side}"));
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    if ra.len() != rb.len() {
+        return vec![format!("rows {} -> {}", ra.len(), rb.len())];
+    }
+    let blocks = ref_blocks(&ha, &ra, n);
+    let block_b = hb.iter().position(|c| c == "block");
+    let (fa, fb, rsa) = (col(&ha, "flags"), col(&hb, "flags"), col(&ha, "reason"));
+    for (i, (x, y)) in ra.iter().zip(&rb).enumerate() {
+        let mut diff: Vec<String> = Vec::new();
+        let same = |diff: &mut Vec<String>, c: &str| {
+            let (a, b) = (&x[col(&ha, c)], &y[col(&hb, c)]);
+            if a != b {
+                diff.push(format!("{c}: {a} -> {b}"));
+            }
+        };
+        ROW_COLS.iter().for_each(|c| same(&mut diff, c));
+        if x[rsa] == "ok" {
+            ACCEPTED_COLS.iter().chain(&EXACT_COLS).for_each(|c| same(&mut diff, c));
+            let (flags_a, flags_b) = (x[fa].parse::<u32>().unwrap(), y[fb].parse::<u32>().unwrap());
+            let status_a = (flags_a & F_VOTE != 0, blocks[i], flags_a & F_GLIM != 0, flags_a & F_SAT != 0);
+            let status_b = (flags_b & F_VOTE != 0, block_b.is_some_and(|b| y[b] == "1"), flags_b & F_GLIM != 0, flags_b & F_SAT != 0);
+            if status_a != status_b {
+                diff.push(format!("voter/block/gaussian/saturated: {status_a:?} -> {status_b:?}"));
+            }
+            if status_a.0 {
+                same(&mut diff, "sig_cov");
+            }
+        }
+        if !diff.is_empty() {
+            out.push(format!("row {i} (seed {},{}): {}", x[col(&ha, "seed_x")], x[col(&ha, "seed_y")], diff.join("; ")));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_one_path_reproduces_the_record_on_the_fixtures() {
+    if !(std::env::consts::ARCH == "aarch64" && std::env::consts::OS == "macos") {
+        println!(
+            "skipped: the record's digits are aarch64-macos's libm; this is {}-{} (the Linux and Windows rows are pinned in the bits test)",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
+        return;
+    }
+    let mut failures = Vec::new();
+    for n in LIMITS {
+        let expected = std::fs::read_to_string(dir().join(format!("expected-N{n}.tsv"))).unwrap();
+        let (ehead, erows) = parse_tsv(&expected);
+        let ours_head = star_dump::table_header(false);
+        let ours_head: Vec<String> = ours_head.trim_end().split('\t').map(String::from).collect();
+        for c in &ours_head {
+            assert!(ehead.contains(c), "N {n}: the port writes column {c}, the probe's table has none");
+        }
+        for c in ehead.iter().filter(|c| !not_written(c)) {
+            assert!(ours_head.contains(c), "N {n}: the probe's column {c} is not written and not in the list of left-out ones");
+        }
+        for set in SETS {
+            let run = measure(set, n);
+            let cells: Vec<&str> = run.row.split('\t').collect();
+            assert_eq!(cells.len(), ours_head.len(), "{set} N {n}: one cell per column");
+            let want = erows.iter().find(|r| r[col(&ehead, "label")] == set).unwrap_or_else(|| panic!("{set}: no row in expected-N{n}.tsv"));
+            for (ci, c) in ours_head.iter().enumerate() {
+                let w = &want[col(&ehead, c)];
+                if cells[ci] != w {
+                    failures.push(format!("{set} N {n} column {c}: {w} -> {}", cells[ci]));
+                }
+            }
+            let file = star_dump::dump_file_name("cli", set, run.plane);
+            let reference = std::fs::read_to_string(dir().join("expected_dumps").join(format!("{set}-N{n}")).join(&file)).unwrap();
+            for d in contract_diffs(&reference, &run.dump, n) {
+                failures.push(format!("{set} N {n} dump {file}: {d}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} differing cells:\n{}", failures.len(), failures.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The bits, per platform
+
+fn bits(v: f64) -> String {
+    format!("{:016x}", v.to_bits())
+}
+
+fn opt_bits(v: Option<f64>) -> String {
+    v.map_or_else(|| "none".to_string(), bits)
+}
+
+/// Every field of a fit, each float as its bits (a NaN's payload and sign count), the flags byte as it is. The destructuring
+/// names every field: a field added to `StarFit` stops this compiling until it is listed.
+fn fit_bits(f: &StarFit) -> Vec<String> {
+    let StarFit {
+        x,
+        y,
+        background,
+        amplitude,
+        fwhm_x,
+        fwhm_y,
+        fwtm_x,
+        fwtm_y,
+        theta,
+        beta,
+        residual,
+        signal,
+        area,
+        peak5,
+        sky_ring,
+        sky_ring_sigma,
+        sky_ring_n,
+        snr,
+        ap_sum,
+        hfr,
+        flags,
+        fwhm_eff,
+        pre_snr,
+        sigma_d,
+        weight,
+    } = *f;
+    let mut out: Vec<String> = [
+        x, y, background, amplitude, fwhm_x, fwhm_y, fwtm_x, fwtm_y, theta, beta, residual, signal, area, peak5, sky_ring, sky_ring_sigma, snr,
+        ap_sum, hfr, weight,
+    ]
+    .into_iter()
+    .map(bits)
+    .collect();
+    out.push(sky_ring_n.to_string());
+    out.push(flags.0.to_string());
+    out.extend([fwhm_eff, pre_snr, sigma_d].into_iter().map(opt_bits));
+    out
+}
+
+fn outcome_bits(o: &SeedOutcome) -> Vec<String> {
+    let SeedOutcome {
+        seed,
+        reason,
+        fit,
+        candidate,
+        visited,
+        fitted,
+        s_half,
+        half,
+        n_pix,
+        n_clipped,
+        theta_solved,
+        lm_iters,
+        lm_evals,
+        chi2,
+        chi2_pearson,
+        dchi2,
+    } = o;
+    let Seed { x, y, peak, flux } = *seed;
+    let mut out: Vec<String> = [x, y, peak, flux, *s_half, *theta_solved, *chi2, *chi2_pearson, *dchi2].into_iter().map(bits).collect();
+    out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals}"));
+    out.extend(fit_bits(fit));
+    out
+}
+
+fn frame_bits(f: &FrameAggregates) -> Vec<String> {
+    let FrameAggregates {
+        voters,
+        fwhm_px,
+        fwhm_prepixel_px,
+        beta,
+        eccentricity,
+        shape_n,
+        shape_cov,
+        hfr_median,
+        snr_median,
+        flux_median,
+        peak_median,
+        snr_weight,
+        psf_signal,
+        extended_seeds,
+        extended_share,
+        chi,
+        chi_n,
+        top_axis,
+        top_n,
+    } = f;
+    let mut out: Vec<String> =
+        [fwhm_px, fwhm_prepixel_px, beta, eccentricity, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
+            .into_iter()
+            .map(|v| opt_bits(*v))
+            .collect();
+    out.push(bits(*extended_share));
+    out.push(format!("{voters} {shape_n} {shape_cov} {extended_seeds} {chi_n} {top_n}"));
+    out
+}
+
+/// Every outcome, the frame's figures, the limit's counts, the gain and the aperture correction of a measurement, as bits.
+fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
+    let mut out: Vec<String> = pm.stars.iter().flat_map(outcome_bits).collect();
+    out.extend(frame_bits(&pm.frame));
+    out.push(format!("{} {} {} {} {} {} {}", pm.seeds, pm.found, pm.candidates, pm.visited, pm.whole, pm.lm_iters, pm.lm_evals));
+    out.push(format!("{} {:?}", bits(pm.gain), pm.gain_source));
+    out.extend([pm.aperture_correction, pm.aperture_se, pm.reported_aperture_correction, pm.reported_aperture_se].map(opt_bits));
+    out.push(format!("{:?} {}", pm.aperture_stars, pm.reported_aperture_stars));
+    out
+}
+
+/// FNV-1a 64 (Fowler, Noll and Vo) over the strings, each followed by a newline.
+fn fnv1a(parts: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for b in p.bytes().chain(std::iter::once(b'\n')) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// The digests of both fixtures at both N, in the order `mono N 1000000`, `osc N 1000000`, `mono N 20`, `osc N 20`.
+fn digests() -> Vec<u64> {
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of(&measure(s, n).pm)))).collect()
+}
+
+/// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9).
+fn pinned() -> HashMap<&'static str, [u64; 4]> {
+    HashMap::from([("aarch64-macos", [0x0213ac8ba0eebc06, 0x8abd5b058926c69a, 0x3eb21e442c4456f7, 0x1774c54c34449e3b])])
+}
+
+#[test]
+fn the_fixture_bits_are_pinned_per_platform() {
+    let key = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let got = digests();
+    let row: Vec<String> = got.iter().map(|d| format!("0x{d:016x}")).collect();
+    println!("row for {key}: [{}]", row.join(", "));
+    match pinned().get(key.as_str()) {
+        Some(want) => assert_eq!(&got[..], &want[..], "the fixture bits moved on {key}; the row it would record: [{}]", row.join(", ")),
+        None => {
+            assert_eq!(got, digests(), "two runs on {key} disagree");
+            println!("no pinned row for {key}: determinism checked only; record the row above");
+        }
+    }
+}

@@ -3,7 +3,7 @@
 //! files with `--dump-exact` (`oy_probe-3aaab3a`; `port/seed-dump-format-3aaab3a.txt`). The port's identity proof reads
 //! them against the probe's (`port/tools/cmp_port.py --contract`, plan one-yardstick Task 7a, ruling 7a-IDENTITY).
 //!
-//!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE]
+//!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]
 //!
 //! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path); a file's domain is decided by
 //! the library (`astroimage::star_measure::raw::read_measurement_frame`, DOMAIN RULING r2) on the file's sample format: an
@@ -18,24 +18,39 @@
 //! voter rows. The extra last column `block` is the port's BLOCK flag (the probe has no such bit; the contract compares it
 //! with the reference's visited-at-weight-1 rows).
 //!
-//! `--figures FILE` also writes the frame table, one row per frame in the probe's summary TSV's key columns
-//! (`config label plane`, the label as the list gives it) and the shape figures `oy_beta oy_ecc oy_shape_n oy_shape_cov`
-//! (Task 7s; `3` decimals and `none` for an absent figure, as the probe prints them), the voter figures `oy_hfr oy_snr
-//! oy_snr_weight oy_psf_signal`, the verdict signals `v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share` and the
-//! header's time and site `v1_dateobs v1_exptime v1_lat v1_lon v1_elev` (Task 7v; the probe's `{:e}` spelling, `none` for an
-//! absent value), the table `cmp_port.py --cols` reads against the reference's.
+//! `--figures FILE` also writes the frame table, one row per frame, in the probe's summary TSV's columns, in its order and its
+//! spelling (`cmp_port.py --cols` reads it against the reference's): the key `config label plane` (the label as the list gives
+//! it), `w h`, the frame figures `oy_frame` (the pre-pixel FWHM, `5` decimals, `none` when absent) and `oy_frame_eff` (the
+//! effective one), the voting / accepted / fitted / seeds / found counts, `oy_beta oy_ecc` (`3` decimals, `none` for an
+//! absent figure), `lm_iters lm_evals`, `gain gain_src` (`header`, `cells`, `sky-ratio` or `fallback`), every refusal count
+//! `r_<Reason>` in the probe's order, `oy_shape_n oy_shape_cov`, the voter figures `oy_hfr oy_snr oy_snr_weight
+//! oy_psf_signal`, `oy_stars_detected oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c`, and every `v1_*` column
+//! (`v1_measured v1_voters`, the verdict signals `v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share
+//! v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc`, `v1_domain v1_gain` and the header's time and site `v1_dateobs v1_exptime
+//! v1_lat v1_lon v1_elev`; the probe's `{:e}` spelling, `none` for an absent value). No timing column and no `prod_*` column is
+//! written unless `--runs N` is given: the measurement is then run N times (N >= 1; the table and dumps are the last run's)
+//! and the column `oy_ms` carries the median wall time of one run in ms. The probe's `oy_trail_r2`, `oy_trail_r2w` and `oy_s6_hfr_n` are
+//! not written: the port has no trail R^2 (|<chi>| over the shape voters replaces it, spec section 5.1) and keeps no count of the voters with a finite HFR, and the probe's
+//! per-stage times and its production-path columns (`prod_*`) have no counterpart on the one path. `v1_ext_withdrawn` is `0`
+//! on every frame: the port withdraws no extended seed's vote (the record's `--v1-ext-vote 1`).
 //!
 //! The `flags` column carries the probe's bits for what the port knows: 1 saturated start window, 16 voter, 512 Gaussian limit; the probe's
 //! diagnostic bits (grown, β fixed, the two sky tests, the Gaussian-limit refusals) are not reproduced, and neither
 //! is the probe's `s_half` / `half` on a refused row's later windows (they are not part of the contract).
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use astroimage::star_measure::green::measure_green_sites;
 use astroimage::star_measure::raw::{read_measurement_frame, RawPlanes};
-use astroimage::star_measure::{measure_plane, MeasureOptions, PixelNoise, PlaneMeasurement};
+use astroimage::star_measure::gain::GainSource;
+use astroimage::star_measure::{measure_plane, Domain, MeasureOptions, PixelNoise, PlaneMeasurement};
+
+/// The refusal reasons the probe's table counts, in its column order (`r_<name>`).
+const REASONS: [&str; 18] = [
+    "Border", "NoFlux", "TooFewPixels", "NoConverge", "Amp", "NarrowerThanPixel", "Line", "CentreAtRim", "CentreMoved", "RegionTooSmall",
+    "Quality", "Clipped", "SkyNotFlat", "Blend", "BetaBound", "Runaway", "WideFaint", "Unfitted",
+];
 
 /// The probe's reason name: `ok` for an accepted fit, else the reason's name with its first letter in capitals.
 fn reason_name(r: Option<astroimage::star_measure::RefusalReason>) -> String {
@@ -140,12 +155,188 @@ impl Facts {
     }
 }
 
+/// The probe's summary-table header (`timed`: with the `oy_ms` column of `--runs N`).
+pub fn table_header(timed: bool) -> String {
+    let mut head: Vec<String> = ["config", "label", "plane", "w", "h"].map(String::from).to_vec();
+    if timed {
+        head.push("oy_ms".to_string());
+    }
+    head.extend(
+        "oy_frame oy_voting oy_accepted oy_fitted oy_seeds oy_found oy_beta oy_ecc lm_iters lm_evals gain gain_src oy_frame_eff"
+            .split(' ')
+            .map(String::from),
+    );
+    head.extend(REASONS.iter().map(|r| format!("r_{r}")));
+    head.extend(
+        ("oy_shape_n oy_shape_cov oy_hfr oy_snr oy_snr_weight oy_psf_signal oy_stars_detected oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c \
+          v1_measured v1_voters v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc v1_domain v1_gain \
+          v1_dateobs v1_exptime v1_lat v1_lon v1_elev")
+            .split(' ')
+            .filter(|c| !c.is_empty())
+            .map(String::from),
+    );
+    head.join("\t") + "\n"
+}
+
+/// One frame's measurement, as the example writes it.
+pub struct FrameRun {
+    /// `mono` or `cfa-green`.
+    pub plane: &'static str,
+    /// The per-star dump, in the probe's format.
+    pub dump: String,
+    /// The summary-table row (tab separated, no newline).
+    pub row: String,
+    pub pm: PlaneMeasurement,
+}
+
+/// What `measure_file` made of a frame.
+pub enum Measured {
+    Run(Box<FrameRun>),
+    /// Left out on purpose (`--cfa-only` on a mono frame).
+    Left,
+    /// Skipped, with a line on stderr: a file that cannot be read, or a debayered one.
+    Skipped,
+}
+
+/// Read and measure the file at `path` as the example does. `runs` is `--runs N`; `Err` is a table with no column for a
+/// refusal, never a file that cannot be read.
+pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa_only: bool, runs: Option<usize>) -> Result<Measured> {
+    let frame = match read_measurement_frame(Path::new(path)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("skip\t{label}\t{e:#}");
+            return Ok(Measured::Skipped);
+        }
+    };
+    let (w, h) = (frame.w, frame.h);
+    if cfa_only && matches!(frame.planes, RawPlanes::Mono(_)) {
+        return Ok(Measured::Left);
+    }
+    let opts = MeasureOptions { domain: frame.domain, pixel_noise: PixelNoise::White, ..MeasureOptions::with_limit(max_stars) };
+    let plane = match &frame.planes {
+        RawPlanes::Mono(_) => "mono",
+        RawPlanes::Cfa { .. } => "cfa-green",
+        RawPlanes::Rgb(_) => {
+            eprintln!("skip\t{label}\ta debayered file");
+            return Ok(Measured::Skipped);
+        }
+    };
+    let measure = || match &frame.planes {
+        RawPlanes::Mono(p) => measure_plane(p, w, h, &opts, None),
+        RawPlanes::Cfa { mosaic, pattern } => measure_green_sites(mosaic, w, h, *pattern, &opts, None),
+        RawPlanes::Rgb(_) => unreachable!("a debayered file was skipped above"),
+    };
+    let mut times = Vec::new();
+    let mut pm = None;
+    for _ in 0..runs.unwrap_or(1) {
+        let t = std::time::Instant::now();
+        pm = Some(measure());
+        times.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let pm = pm.context("--runs 0")?;
+    let facts = Facts::read(Path::new(path));
+    let full = |v: Option<f64>| v.map_or("none".to_string(), |x| format!("{x:e}"));
+    let three = |v: Option<f64>| v.map_or("none".to_string(), |x| format!("{x:.3}"));
+    let five = |v: Option<f64>| v.map_or("none".to_string(), |x| format!("{x:.5}"));
+    let fr = &pm.frame;
+    let reason_count = |name: &str| pm.stars.iter().filter(|q| q.reason.is_some() && reason_name(q.reason) == name).count();
+    let known: usize = REASONS.iter().map(|r| reason_count(r)).sum();
+    let refused = pm.stars.iter().filter(|q| q.reason.is_some()).count();
+    if known != refused {
+        bail!("{label}: {} seeds refused for a reason the probe's table has no column for", refused - known);
+    }
+    // the probe's count: every seed a fit was attempted on (not Border, NoFlux or Unfitted)
+    let fitted = pm.stars.iter().filter(|q| !matches!(reason_name(q.reason).as_str(), "Border" | "NoFlux" | "Unfitted")).count();
+    // the probe's figures of a frame that is not measured are absent, and its voter counts with them (0)
+    let (voters, ext_voters) = if fr.measured() {
+        pm.stars.iter().enumerate().filter(|(_, q)| q.voter()).fold((0usize, 0usize), |(v, e), (i, _)| {
+            (v + 1, e + usize::from(pm.seed_extended.get(i).copied().unwrap_or(false)))
+        })
+    } else {
+        (0, 0)
+    };
+    let gain_src = match pm.gain_source {
+        GainSource::Stated => "header",
+        GainSource::Cells => "cells",
+        GainSource::SkyRatio => "sky-ratio",
+        GainSource::Fallback => "fallback",
+    };
+    let point_like = pm.seeds.saturating_sub(pm.extended_seeds).to_string();
+    let mut cells: Vec<String> = vec![config.to_string(), label.to_string(), plane.to_string(), w.to_string(), h.to_string()];
+    if runs.is_some() {
+        times.sort_by(f64::total_cmp);
+        cells.push(format!("{:.0}", times[times.len() / 2]));
+    }
+    cells.extend([
+        five(fr.fwhm_prepixel_px),
+        fr.voters.to_string(),
+        pm.accepted().count().to_string(),
+        fitted.to_string(),
+        pm.seeds.to_string(),
+        pm.found.to_string(),
+        three(fr.beta),
+        three(fr.eccentricity),
+        pm.lm_iters.to_string(),
+        pm.lm_evals.to_string(),
+        format!("{:.4}", pm.gain),
+        gain_src.to_string(),
+        five(fr.fwhm_px),
+    ]);
+    cells.extend(REASONS.iter().map(|r| reason_count(r).to_string()));
+    cells.extend([
+        fr.shape_n.to_string(),
+        fr.shape_cov.to_string(),
+        full(fr.hfr_median),
+        full(fr.snr_median),
+        full(fr.snr_weight),
+        full(fr.psf_signal),
+        point_like.clone(),
+        u8::from(pm.whole).to_string(),
+        voters.to_string(),
+        ext_voters.to_string(),
+        full(pm.aperture_correction),
+        u8::from(fr.measured()).to_string(),
+        fr.voters.to_string(),
+        full(fr.chi),
+        fr.chi_n.to_string(),
+        full(fr.top_axis),
+        fr.top_n.to_string(),
+        fr.extended_seeds.to_string(),
+        format!("{:e}", fr.extended_share),
+        "0".to_string(),
+        point_like,
+        format!("{:e}", pm.sky.median),
+        full(fr.fwhm_prepixel_px),
+        full(fr.eccentricity),
+        match frame.domain {
+            Domain::Calibrated { .. } => "cal",
+            Domain::RawAdu { .. } => "raw",
+        }
+        .to_string(),
+        full(frame.domain.gain_e_per_working_adu()),
+        facts.dateobs.as_deref().unwrap_or("none").to_string(),
+        full(facts.exptime),
+        full(facts.lat),
+        full(facts.lon),
+        full(facts.elev),
+    ]);
+    Ok(Measured::Run(Box::new(FrameRun { plane, dump: dump(&pm), row: cells.join("\t"), pm })))
+}
+
+/// The file name of a frame's dump: `<config>__<safe label>__<plane>.tsv`, the label with every character that is not a
+/// letter, a digit, `-` or `_` replaced by `_`.
+pub fn dump_file_name(config: &str, label: &str, plane: &str) -> String {
+    let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    format!("{config}__{safe}__{plane}.tsv")
+}
+
+#[allow(dead_code)]
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(list), Some(out)) = (args.next(), args.next()) else {
-        bail!("usage: star_dump LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE]");
+        bail!("usage: star_dump LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]");
     };
-    let (mut max_stars, mut config, mut cfa_only, mut figures) = (None, "cli".to_string(), false, None::<PathBuf>);
+    let (mut max_stars, mut config, mut cfa_only, mut figures, mut runs) = (None, "cli".to_string(), false, None::<PathBuf>, None::<usize>);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--max-stars" => {
@@ -155,6 +346,10 @@ fn main() -> Result<()> {
             "--config" => config = args.next().context("--config needs a name")?,
             "--cfa-only" => cfa_only = true,
             "--figures" => figures = Some(PathBuf::from(args.next().context("--figures needs a file")?)),
+            "--runs" => {
+                let v = args.next().context("--runs needs a number")?;
+                runs = Some(v.parse::<usize>().ok().filter(|n| *n >= 1).with_context(|| format!("--runs {v}: a whole number of at least 1"))?);
+            }
             other => bail!("unknown argument {other}"),
         }
     }
@@ -165,67 +360,22 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&out).with_context(|| out.display().to_string())?;
     let text = std::fs::read_to_string(&list).with_context(|| list.clone())?;
     let (mut written, mut skipped) = (0usize, 0usize);
-    let mut table = String::from(
-        "config\tlabel\tplane\toy_beta\toy_ecc\toy_shape_n\toy_shape_cov\toy_hfr\toy_snr\toy_snr_weight\toy_psf_signal\tv1_chi\tv1_chi_n\tv1_top_axis\tv1_top_n\tv1_ext_seeds\tv1_ext_share\tv1_dateobs\tv1_exptime\tv1_lat\tv1_lon\tv1_elev\n",
-    );
-    let full = |v: Option<f64>| v.map_or("none".to_string(), |x| format!("{x:e}"));
-    let three = |v: Option<f64>| v.map_or("none".to_string(), |x| format!("{x:.3}"));
+    let mut table = table_header(runs.is_some());
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (label, path) = line.split_once('\t').unwrap_or((line, line));
-        let frame = match read_measurement_frame(Path::new(path)) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("skip\t{label}\t{e:#}");
+        let run = match measure_file(label, path, &config, max_stars, cfa_only, runs)? {
+            Measured::Run(r) => r,
+            Measured::Left => continue,
+            Measured::Skipped => {
                 skipped += 1;
                 continue;
             }
         };
-        let (w, h) = (frame.w, frame.h);
-        if cfa_only && matches!(frame.planes, RawPlanes::Mono(_)) {
-            continue;
-        }
-        let opts = MeasureOptions { domain: frame.domain, pixel_noise: PixelNoise::White, ..MeasureOptions::with_limit(max_stars) };
-        let (pm, plane) = match &frame.planes {
-            RawPlanes::Mono(p) => (measure_plane(p, w, h, &opts, None), "mono"),
-            RawPlanes::Cfa { mosaic, pattern } => (measure_green_sites(mosaic, w, h, *pattern, &opts, None), "cfa-green"),
-            RawPlanes::Rgb(_) => {
-                eprintln!("skip\t{label}\ta debayered file");
-                skipped += 1;
-                continue;
-            }
-        };
-        let safe: String = label
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-            .collect();
-        let file = out.join(format!("{config}__{safe}__{plane}.tsv"));
-        std::fs::File::create(&file)
-            .and_then(|mut f| f.write_all(dump(&pm).as_bytes()))
-            .with_context(|| file.display().to_string())?;
-        let facts = Facts::read(Path::new(path));
-        let fr = &pm.frame;
-        table.push_str(&format!(
-            "{config}\t{label}\t{plane}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{}\t{}\t{}\t{}\t{}\n",
-            three(fr.beta),
-            three(fr.eccentricity),
-            fr.shape_n,
-            fr.shape_cov,
-            full(fr.hfr_median),
-            full(fr.snr_median),
-            full(fr.snr_weight),
-            full(fr.psf_signal),
-            full(fr.chi),
-            fr.chi_n,
-            full(fr.top_axis),
-            fr.top_n,
-            fr.extended_seeds,
-            fr.extended_share,
-            facts.dateobs.as_deref().unwrap_or("none"),
-            full(facts.exptime),
-            full(facts.lat),
-            full(facts.lon),
-            full(facts.elev),
-        ));
+        let file = out.join(dump_file_name(&config, label, run.plane));
+        std::fs::write(&file, run.dump.as_bytes()).with_context(|| file.display().to_string())?;
+        table.push_str(&run.row);
+        table.push('\n');
+        let pm = &run.pm;
         eprintln!(
             "ok\t{label}\t{}\tvoters {}\tvisited {}\twhole {}\tfwhm_px {}",
             pm.seeds,
