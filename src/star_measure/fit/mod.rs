@@ -2025,6 +2025,129 @@ mod tests {
         (stars, seeds)
     }
 
+    /// Task 8c: the canonical axes, on the one fit. A fit of record reports the major axis on `fwhm_x` and a θ in
+    /// `[-π/2, π/2)`.
+    #[test]
+    fn accepted_fits_have_canonical_axes() {
+        // αx 3 / αy 6 at θ = 20°: the generator's u axis (θ) is the MINOR one; the canonical fit must report the major
+        // axis on fwhm_x and θ_canonical = 20° + 90° (mod 180°)
+        let (stars, seeds) = grid(40, 3.0, 6.0, 20f64.to_radians());
+        // (The old plane was noiseless; on the one fit a noiseless plane makes the growth window refuse 28 of the 40 stars
+        // `NoFlux`, the window reading its sigma floor: reported in task 8c, so the plane carries the other tests' noise.)
+        let mut data = moffat_field(360, 240, &stars, 4.0, 0.05);
+        add_noise(&mut data, 0.002, 21);
+        let out = crate::star_measure::fit_stars_at(&data, 360, 240, &seeds, &FitStarsOptions::default(), None);
+        assert!(out.fits.len() >= 36, "{} {:?}", out.fits.len(), out.refused);
+        let want = (20f64 + 90.0).to_radians();
+        for f in &out.fits {
+            assert!(f.fwhm_x >= f.fwhm_y, "{f:?}");
+            let d = ((f.theta - want + std::f64::consts::FRAC_PI_2).rem_euclid(std::f64::consts::PI)
+                - std::f64::consts::FRAC_PI_2)
+                .abs();
+            assert!(d < 2f64.to_radians(), "theta {} vs {want}", f.theta);
+            assert!((f.fwtm_x / f.fwhm_x - f.fwtm_y / f.fwhm_y).abs() < 1e-9);
+            assert!(f.theta >= -std::f64::consts::FRAC_PI_2 && f.theta < std::f64::consts::FRAC_PI_2);
+        }
+    }
+
+    /// A pin, not RED (ruling F28; review M4): `canonical_theta`, the one fit's fold of θ, at its boundaries. Every θ it
+    /// returns lies in `[-π/2, π/2)`. (The old test's second half drove the deleted `accept`; the axis swap through the
+    /// fit is `accepted_fits_have_canonical_axes`.)
+    #[test]
+    fn canonical_theta_holds_at_its_boundaries() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let in_range = |t: f64| (-FRAC_PI_2..FRAC_PI_2).contains(&t);
+        // The two ends: -π/2 stays, π/2 is the same axis and folds to -π/2.
+        assert_eq!(canonical_theta(-FRAC_PI_2), -FRAC_PI_2);
+        assert_eq!(canonical_theta(FRAC_PI_2), -FRAC_PI_2);
+        // Just inside each end: returned exactly as given.
+        let (lo, hi) = (-FRAC_PI_2 + 1e-12, FRAC_PI_2 - 1e-12);
+        assert_eq!(canonical_theta(lo).to_bits(), lo.to_bits());
+        assert_eq!(canonical_theta(hi).to_bits(), hi.to_bits());
+        // Just outside each end: folded by π to just inside the other.
+        let below = canonical_theta(-FRAC_PI_2 - 1e-9);
+        assert!(in_range(below) && (below - (FRAC_PI_2 - 1e-9)).abs() < 1e-12, "{below}");
+        let above = canonical_theta(FRAC_PI_2 + 1e-9);
+        assert!(in_range(above) && (above - (-FRAC_PI_2 + 1e-9)).abs() < 1e-12, "{above}");
+        // Whole turns either way: in range and the same axis (a multiple of π away).
+        for k in -4..=4 {
+            for t in [-FRAC_PI_2, -1.0, 0.0, 0.3, FRAC_PI_2 - 1e-15, FRAC_PI_2] {
+                let c = canonical_theta(t + k as f64 * PI);
+                let turns = (c - t) / PI;
+                assert!(in_range(c) && (turns - turns.round()).abs() < 1e-9, "{t} + {k}π -> {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn aperture_follows_the_fitted_ellipse_orientation() {
+        let s = MoffatStar {
+            x: 100.4,
+            y: 90.6,
+            amp: 0.4,
+            alpha_x: 6.0,
+            alpha_y: 3.0,
+            theta: 30f64.to_radians(),
+        };
+        let data = moffat_field(200, 200, &[s], 4.0, 0.05);
+        let total = std::f64::consts::PI * s.amp * 18.0 / 3.0;
+        let seeds = [Seed {
+            x: s.x,
+            y: s.y,
+            peak: s.amp,
+            flux: total,
+        }];
+        let out = crate::star_measure::fit_stars_at(&data, 200, 200, &seeds, &FitStarsOptions::default(), None);
+        assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
+        let f = &out.fits[0];
+        // The fit's working unit is ADU_SCALE x the plane's: the bare model flux in the FWTM (no `c` from one star)
+        let expected = total * crate::star_measure::ADU_SCALE as f64 * (1.0 - 10f64.powf(0.25 - 1.0));
+        assert!(
+            (f.signal - expected).abs() < 0.06 * expected,
+            "signal {} vs {expected} (the bare model flux, c = None under F-5): the aperture rotation must follow the fitter's θ convention",
+            f.signal
+        );
+        assert!((f.fwhm().powi(2) - f.fwhm_x * f.fwhm_y).abs() < 1e-9);
+        assert!(f.eccentricity() > 0.8 && f.eccentricity() < 0.9, "{}", f.eccentricity());
+    }
+
+    #[test]
+    fn fit_is_translation_and_scale_invariant() {
+        let star = |x, y, amp| MoffatStar {
+            x,
+            y,
+            amp,
+            alpha_x: 3.0,
+            alpha_y: 4.5,
+            theta: 0.5,
+        };
+        // The bright copy is ×1024, not ×1000: the planes are noiseless f32, so their only noise is f32 rounding, and a
+        // factor that is not a power of two rounds the bright copy differently from the faint one. A power of two scales
+        // every f32 value exactly. The sub-pixel phases are binary-exact (.25, .75): the far copy is an exact translate.
+        const K: f64 = 1024.0;
+        let near = moffat_field(80, 80, &[star(30.25, 20.75, 0.3)], 4.0, 0.05);
+        let far = moffat_field(3100, 2100, &[star(3000.25, 2000.75, 0.3)], 4.0, 0.05);
+        let bright = moffat_field(80, 80, &[star(30.25, 20.75, 0.3 * K)], 4.0, 0.05 * K as f32);
+        let f = |d: &[f32], w, h, x, y, p, flux| {
+            crate::star_measure::fit_stars_at(d, w, h, &[Seed { x, y, peak: p, flux }], &FitStarsOptions::default(), None).fits[0]
+        };
+        let a = f(&near, 80, 80, 30.25, 20.75, 0.3, 1.0);
+        let b = f(&far, 3100, 2100, 3000.25, 2000.75, 0.3, 1.0);
+        let c = f(&bright, 80, 80, 30.25, 20.75, 0.3 * K, K);
+        let rel = |p: f64, q: f64| ((p - q) / q).abs();
+        assert!(rel(b.x - 2970.0, a.x) < 1e-9 && rel(b.y - 1980.0, a.y) < 1e-9, "translation: {a:?} {b:?}");
+        for (p, q) in [(a.fwhm_x, b.fwhm_x), (a.fwhm_y, b.fwhm_y), (a.theta, b.theta)] {
+            assert!(rel(p, q) < 1e-9, "{p} vs {q}");
+        }
+        assert!(
+            rel(c.amplitude, K * a.amplitude) < 1e-9 && rel(c.background, K * a.background) < 1e-9,
+            "scale: amplitude {:e}, background {:e}",
+            rel(c.amplitude, K * a.amplitude),
+            rel(c.background, K * a.background)
+        );
+        assert!(rel(c.fwhm_x, a.fwhm_x) < 1e-9, "scale: fwhm_x {:e}", rel(c.fwhm_x, a.fwhm_x));
+    }
+
     /// A pin, not RED (ruling F28): `fwhm()` and `eccentricity()` are symmetric in x/y by construction.
     #[test]
     fn eccentricity_and_fwhm_are_unchanged_by_the_swap() {
