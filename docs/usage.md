@@ -42,16 +42,17 @@ println!("Frame SNR:      {:.1}", s.frame_snr);
 `read_measurement_frame(path)` reads a FITS or XISF light as a `RawFrame` and states its domain by the file's sample
 format: an integer file (FITS BITPIX 8, 16, 32; XISF UInt8, UInt16, UInt32) is the camera's own ADU
 (`Domain::RawAdu`, the clip from `DATAMAX` and the gain from `EGAIN`), a float file (BITPIX -32, -64; XISF Float32,
-Float64) is calibrated in the unit range (`Domain::Calibrated`, with the gain `EGAIN` states). A file with more than one
-channel is an error: a debayered colour file is not measured on this path. (`read_raw_frame` is the lower reader the integer case is
+Float64) is calibrated in the unit range (`Domain::Calibrated`, with the gain `EGAIN` states). A file of three
+planes (an RGB master, an externally debayered file) takes the same rule and comes back as `RawPlanes::Rgb`, measured on
+its G plane; any other channel count is an error. (`read_raw_frame` is the lower reader the integer case is
 built on; a host that measures calls `read_measurement_frame`.)
 
-- `planes`: one plane for a mono file, or the mosaic plus its Bayer pattern for a one-shot-color file. Values have no
+- `planes`: one plane for a mono file, the mosaic plus its Bayer pattern for a one-shot-color file, or three planes for a colour file. Values have no
   stretch and no debayer.
 - `w`, `h`: the size of the stored image. A mosaic keeps its full size.
 - `flip_vertical`: the file is bottom-up. The rows are still in file order.
 - `domain`: as above.
-- `channels`: 1.
+- `channels`: 1, or 3 for a colour file.
 
 The header facts are read by Athenaeum's own rules, so a malformed value gives the
 same number here as in the Analysis tab. A file that cannot be read is an error that

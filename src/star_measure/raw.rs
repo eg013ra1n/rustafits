@@ -284,14 +284,15 @@ fn raw_frame_from(
 /// BITPIX 32 and every XISF as `Calibrated`: an integer-sample file is the camera's own counts, and the sky ratio on
 /// them counts the bias pedestal as signal (a N.I.N.A. `UInt16` raw light came out at 2.1 e-/ADU instead of about 0.25).
 ///
-/// A file that says more than one channel is an error (a colour file is not measured on this path), as is a Bayer pattern
-/// on a debayered file; a Bayer mosaic of either kind comes back as [`RawPlanes::Cfa`].
+/// A file of three planes (an RGB master, an externally debayered file) takes the same rule by its sample format and
+/// comes back as [`RawPlanes::Rgb`]; whatever measures it measures the G plane (spec 4.7). Any other channel count is an
+/// error, as is a Bayer pattern on a debayered file; a Bayer mosaic of either kind comes back as [`RawPlanes::Cfa`].
 ///
 /// A host that calibrated the plane itself (a stack's calibrated light) states `Calibrated` with its own gain and does
 /// not call this; a host that did not calibrate it calls this, whatever the file's name.
 ///
 /// # Errors
-/// The file cannot be read or decoded, or it has other than one channel.
+/// The file cannot be read or decoded, or it has other than one or three channels.
 pub fn read_measurement_frame(path: &Path) -> Result<RawFrame> {
     read_measurement_inner(path).map_err(|e| {
         tracing::error!(path = %path.display(), error = %format!("{e:#}"), "measurement frame read failed");
@@ -304,12 +305,20 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
         .map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
     let xisf = header.format == FileFormat::Xisf;
     let (meta, pixels) = read_measurement_pixels(path, xisf)?;
-    if meta.channels != 1 {
-        bail!("{}: {} channels, a measurement frame has one", path.display(), meta.channels);
-    }
     let (w, h) = (meta.width, meta.height);
+    if meta.channels != 1 && meta.channels != 3 {
+        bail!("{}: {} channels, expected 1 or 3", path.display(), meta.channels);
+    }
     match pixels {
         PixelData::Float32(v) if matches!(header.sample_type, "f32" | "f64") => {
+            if v.len() != w * h * meta.channels {
+                bail!(
+                    "{}: {} samples for a {w}x{h}x{} image",
+                    path.display(),
+                    v.len(),
+                    meta.channels
+                );
+            }
             // an XISF float arrives in the u16-like ADU range: back to the unit range the calibrated domain states
             let v: Vec<f32> = if xisf { v.iter().map(|x| x / UNIT_SCALE).collect() } else { v };
             let gain_e_per_unit = read_header_key_map(path)
@@ -324,9 +333,17 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
                 .and_then(|m| m.number("EGAIN"))
                 .filter(|g| g.is_finite() && *g > 0.0)
                 .map(|g| g * f64::from(UNIT_SCALE));
-            let planes = match meta.bayer_pattern {
-                BayerPattern::None => RawPlanes::Mono(v),
-                pattern => RawPlanes::Cfa { mosaic: v, pattern },
+            let planes = if meta.channels == 3 {
+                // a debayered file: planar R, G, B, measured on G (spec 4.7)
+                let mut v = v;
+                let b = v.split_off(2 * w * h);
+                let g = v.split_off(w * h);
+                RawPlanes::Rgb([v, g, b])
+            } else {
+                match meta.bayer_pattern {
+                    BayerPattern::None => RawPlanes::Mono(v),
+                    pattern => RawPlanes::Cfa { mosaic: v, pattern },
+                }
             };
             Ok(RawFrame {
                 planes,
@@ -334,7 +351,7 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
                 h,
                 domain: Domain::Calibrated { gain_e_per_unit },
                 flip_vertical: meta.flip_vertical,
-                channels: 1,
+                channels: meta.channels,
             })
         }
         pixels => {
@@ -1263,14 +1280,49 @@ mod tests {
         assert!(matches!(f.planes, RawPlanes::Cfa { pattern: BayerPattern::Rggb, .. }));
     }
 
-    /// A colour file is not measured on this path.
+    /// A colour file takes the same domain rule as a single-plane one (spec 4.3) and is measured on its G plane (4.7):
+    /// an integer file is raw ADU with the header's gain, a float file calibrated with the stated gain; four planes is
+    /// still an error (the header reader refuses it).
     #[test]
-    fn a_colour_file_is_an_error_not_a_frame() {
+    fn a_colour_file_takes_its_domain_by_its_sample_format() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("c.fits");
-        write_fits(&p, -32, &[2, 2, 3], &[], &bef32(&[0.5; 12]));
-        let e = read_measurement_frame(&p).unwrap_err();
-        assert!(format!("{e:#}").contains("3 channels"), "{e:#}");
+        let g_of = |f: &RawFrame| match &f.planes {
+            RawPlanes::Rgb([_, g, _]) => g.clone(),
+            other => panic!("expected Rgb, got {other:?}"),
+        };
+        // integer FITS: raw, the header's gain as it is, the clip and full scale read_raw_frame's
+        let pi = dir.path().join("i.fits");
+        write_fits(&pi, 16, &[2, 1, 3], &[("EGAIN", "0.8".into())], &be16(&[1, 2, 10, 20, 100, 200]));
+        let f = read_measurement_frame(&pi).unwrap();
+        assert_eq!((f.channels, f.w, f.h), (3, 2, 1));
+        assert_eq!(domain_of(&f), (true, Some(0.8)));
+        assert_eq!(g_of(&f), vec![10.0, 20.0]);
+        assert_eq!(f.domain, read_raw_frame(&pi).unwrap().domain);
+        // float FITS: calibrated, the stated gain in e- per unit
+        let pf = dir.path().join("f.fits");
+        write_fits(&pf, -32, &[2, 1, 3], &[("EGAIN", "0.8".into())], &bef32(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]));
+        let mut f = read_measurement_frame(&pf).unwrap();
+        assert_eq!((f.channels, f.w, f.h), (3, 2, 1));
+        assert_eq!(domain_of(&f), (false, Some(0.8 * 65535.0)));
+        assert_eq!(g_of(&f), vec![0.3, 0.4]);
+        // the G plane is what the measurement reads; the other two can be dropped
+        f.drop_unmeasured_planes();
+        assert_eq!(g_of(&f), vec![0.3, 0.4]);
+        // an integer and a float XISF of three planes follow the same rule
+        let px = dir.path().join("c.xisf");
+        write_xisf(&px, "2:1:3", "UInt16", &keyword("EGAIN", "0.8"), &le16(&[1, 2, 10, 20, 100, 200]));
+        let f = read_measurement_frame(&px).unwrap();
+        assert_eq!(domain_of(&f), (true, Some(0.8)));
+        assert_eq!(g_of(&f), vec![10.0, 20.0]);
+        write_xisf(&px, "2:1:3", "Float32", &keyword("EGAIN", "0.8"), &lef32(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]));
+        let f = read_measurement_frame(&px).unwrap();
+        assert_eq!(domain_of(&f), (false, Some(0.8 * 65535.0)));
+        assert_eq!(g_of(&f).len(), 2);
+        // four planes is not a frame
+        let p4 = dir.path().join("four.fits");
+        write_fits(&p4, -32, &[2, 1, 4], &[], &bef32(&[0.5; 8]));
+        let e = read_measurement_frame(&p4).unwrap_err();
+        assert!(format!("{e:#}").contains("NAXIS3=4"), "{e:#}");
     }
 
     /// The corpus's N.I.N.A. raw light (`UInt16` XISF, ATR2600C, GAIN 101, OFFSET 200, no EGAIN) is a raw frame: the sky
