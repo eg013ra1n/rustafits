@@ -416,6 +416,16 @@ fn pinned() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([(
         "aarch64-macos",
         [0xa24ca5e44282ea03, 0x47c7e26ae720ba73, 0x2d975569a92053ba, 0xf7b5dbcadc2fc3da, 0x3556bf4df0b336ea, 0x587da3d80c8f5fdf],
+    ),
+    // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand.
+    (
+        "x86_64-linux",
+        [0xb0e7444f243e7cf4, 0x1eaa291fc65bdc34, 0xd09d49ba9bc78373, 0x2e3a33ea6fb26415, 0x018abacefc2bc39e, 0xcdc23843529ae0d9],
+    ),
+    // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2387; rustafits rows re-printed from its binaries, pipeline 549).
+    (
+        "x86_64-windows",
+        [0x940255d94e2c19e2, 0x67ebe7e7af1f6486, 0x8e81c588dc6dc8fe, 0x590fd75594440fdb, 0xca81cd62afa3efaf, 0x980901377c609569],
     )])
 }
 
@@ -426,6 +436,16 @@ fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([(
         "aarch64-macos",
         [0xe5550d502770fc45, 0xa7586116612b63fd, 0x0779e461fa63d473, 0x2605bf75cec652b9, 0xbd7bc02050ed733d, 0xbb5ef046347e9eb5],
+    ),
+    // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand.
+    (
+        "x86_64-linux",
+        [0x5f2d8ea7d03c7432, 0x4747883e92ead8b6, 0xd37ac4bd59f49fdf, 0x642a818e675a44a9, 0x9783bea9faa217cb, 0x74f0cd44dfde9127],
+    ),
+    // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2387; rustafits rows re-printed from its binaries, pipeline 549).
+    (
+        "x86_64-windows",
+        [0xe497a52f1daf4ec6, 0x7d72f7fd2e3f498d, 0xbc5b40cbb679840e, 0xb5780ecf860bac24, 0xcb2fa6ed6c812a89, 0xf2eb4317167e36b5],
     )])
 }
 
@@ -436,6 +456,16 @@ fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([(
         "aarch64-macos",
         [0xbab397fa7fa9e4f9, 0xcbfbdf88f2386ef5, 0xd0044b5b27b44b05, 0x9d18dcfb88b80236, 0xbaf4b62ddce471c6, 0x25838f9ceda36b90],
+    ),
+    // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand.
+    (
+        "x86_64-linux",
+        [0x4e469ffd3acd22d6, 0xcf4ddc4209e1d826, 0xa263c1be5962a1bc, 0x3ddf5013e447f9cd, 0x415f783dfa885806, 0x634150422d0c50ea],
+    ),
+    // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2387; rustafits rows re-printed from its binaries, pipeline 549).
+    (
+        "x86_64-windows",
+        [0x4c866e49341853bc, 0xbf9a37ef9ba81040, 0xeb936d787cfab335, 0x50118df9389af2cb, 0x5b432c014cf2e1df, 0x5c49aaf5e720a18a],
     )])
 }
 
