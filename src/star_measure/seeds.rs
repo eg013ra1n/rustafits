@@ -1489,9 +1489,10 @@ fn detect_on(
         })
         .collect();
     // The own-scale rescue (rule R): each seed the knot tests called structure is re-read at its own scale; the seeds'
-    // order and every other seed stay, only verdicts flip and a rescued seed takes its own centre, peak and flux.
+    // order and every other seed stay in the rescue itself, only verdicts flip and a rescued seed takes its own centre, peak
+    // and flux; the flux order is restored below.
     let mut seeds = seeds;
-    {
+    let rescued = {
         let sigma_at = |s: &Seed, fwhm: f64| -> f64 {
             let at = match pass_noise(fwhm, 1) {
                 PassNoise::Propagated { map, gain, .. } => KnotSigma::Propagated { map, gain },
@@ -1508,21 +1509,29 @@ fn detect_on(
             threshold,
             sigma_at: &sigma_at,
         };
-        rescue::rescue(&ctx, &mut seeds, &mut verdicts);
-    }
-    let mut kept = Vec::with_capacity(seeds.len());
-    let mut extended = Vec::with_capacity(seeds.len());
-    let mut filter_snr = Vec::with_capacity(seeds.len());
+        rescue::rescue(&ctx, &mut seeds, &mut verdicts)
+    };
+    let mut survivors: Vec<(Seed, f64, bool)> = Vec::with_capacity(seeds.len());
     let mut structure_dropped = 0usize;
     for ((s, snr), v) in seeds.into_iter().zip(verdicts) {
         match v {
             KnotVerdict::Structure => structure_dropped += 1,
-            v => {
-                kept.push(s);
-                extended.push(v == KnotVerdict::Extended);
-                filter_snr.push(snr);
-            }
+            v => survivors.push((s, snr, v == KnotVerdict::Extended)),
         }
+    }
+    // A rescued seed took its own scale's flux, which can stand above seeds that sorted before it: the list is put back
+    // in flux order (stable; the order a list without a rescue already has), the one order rule D's block, the star
+    // limit and every reader of the list rely on.
+    if rescued.rescued > 0 {
+        survivors.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
+    }
+    let mut kept = Vec::with_capacity(survivors.len());
+    let mut extended = Vec::with_capacity(survivors.len());
+    let mut filter_snr = Vec::with_capacity(survivors.len());
+    for (s, snr, e) in survivors {
+        kept.push(s);
+        extended.push(e);
+        filter_snr.push(snr);
     }
     let found = kept.len();
     kept.truncate(max_stars);
@@ -3579,6 +3588,35 @@ mod tests {
         for s in &out.0 {
             assert!(at.iter().any(|&(x, y, _)| (s.x - x).hypot(s.y - y) < 1.0), "a seed off its star's centre: {s:?}");
         }
+    }
+
+    /// The list leaves detection in flux order, rescued seeds included: a rescued wide star takes its own scale's flux,
+    /// far above the fragment's it replaced, and two compact stars between the two fluxes sit ahead of it in the list
+    /// unless the list is put back in order (the OSC mosaic's planes reach rule D's block through this list).
+    #[test]
+    fn a_rescued_wide_star_stands_in_flux_order() {
+        let (w, h) = (256usize, 192usize);
+        let at = [
+            (60.3, 60.6, 0.01),   // wide
+            (130.3, 110.6, 0.01), // wide
+            (200.3, 70.6, 0.01),  // wide
+            (30.4, 160.2, 0.1),   // compact, bright
+            (225.6, 150.3, 0.1),  // compact, bright
+        ];
+        let mut data = gaussian_field(w, h, &at[..3], 20.0 / GAUSSIAN_FWHM_PER_SIGMA, 0.08);
+        let compact = gaussian_field(w, h, &at[3..], 4.2 / GAUSSIAN_FWHM_PER_SIGMA, 0.0);
+        for (a, b) in data.iter_mut().zip(&compact) {
+            *a += *b;
+        }
+        add_noise(&mut data, 0.002, 11);
+        let out = detect_plane(&working(&data), w, h, None, PixelNoise::White);
+        assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX, "the small pool leaves the field at 3 px: {:?}", out.1);
+        assert!(out.2.structure_dropped > 0, "the wide stars were split and called structure: {:?}", out.2.structure_dropped);
+        assert_eq!(out.0.len(), at.len(), "one seed per star: {:?}", out.0);
+        let flux: Vec<f64> = out.0.iter().map(|s| s.flux).collect();
+        assert!(out.0.windows(2).all(|p| p[0].flux >= p[1].flux), "not in flux order: {flux:?}");
+        assert_eq!(out.0.len(), out.2.extended.len());
+        assert_eq!(out.0.len(), out.2.filter_snr.len());
     }
 
     /// Eight bright stars (FWHM 4.2 px) and one faint star (peak 12 sigma) at (200.3, 150.6) on a 320 x 240 plane
