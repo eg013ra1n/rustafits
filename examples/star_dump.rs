@@ -7,9 +7,11 @@
 //!     cargo run -p rustafits --example star_dump --release -- --judge IN.tsv > OUT.tsv
 //!
 //! `--judge IN.tsv` measures nothing: it judges a table of per-frame signals (`star_measure::verdict`, plan Task 8v) and prints
-//! 3aaab3a's judge columns plus `verdicts` and `ecc_peers_median`. The table's columns are read by name: `label`, `group` (the own night's
+//! 3aaab3a's judge columns plus `verdicts`, `ecc_peers_median` and the relative rule's smear figures `smear`, `smear_peers_median`,
+//! `major_peers_median` and `smear_excess` (issue #28; sensor pixels). The table's columns are read by name: `label`, `group` (the own night's
 //! peers), `measured`, `chi`, `ecc`, `top_axis`, `fwhm`, `stars`, `bg` (or `v1_bg`), `dateobs`, `exptime`, `lat`, `lon`, and optional `elev`,
-//! `shape_group` (the all-nights shape peers; default = `group`), `ra` and `dec` (the target, J2000 degrees; absent = the target is unknown)
+//! `shape_group` (the all-nights shape peers; default = `group`), `ra` and `dec` (the target, J2000 degrees; absent = the target is unknown),
+//! `binning` (the frame's binning factor, which scales `fwhm` to sensor pixels for the relative rule; absent or empty = 1)
 //! and `exptime_hdr` (read in place of `exptime` where it is not empty). `none`, `nan`, `-` or an empty cell is a missing value. Mid-exposure is
 //! DATE-OBS plus half the exposure (UTC). The `verdict` column is the first verdict (`-` for none) and `reason` its reasons joined by `+`;
 //! `verdicts` lists all of them as `verdict[reason+reason];verdict[reason]`.
@@ -362,6 +364,7 @@ fn judge_mode(input: &Path) -> Result<()> {
     let (c_chi, c_ecc, c_axis, c_fwhm, c_stars) = (need("chi")?, need("ecc")?, need("top_axis")?, need("fwhm")?, need("stars")?);
     let (c_date, c_exp, c_lat, c_lon) = (need("dateobs")?, need("exptime")?, need("lat")?, need("lon")?);
     let (c_elev, c_shape, c_ra, c_dec, c_exp_hdr) = (col("elev"), col("shape_group"), col("ra"), col("dec"), col("exptime_hdr"));
+    let c_bin = col("binning");
     let num = |s: Option<&&str>| -> Option<f64> {
         let s = s?.trim();
         if s.is_empty() || s == "none" || s == "-" {
@@ -405,6 +408,7 @@ fn judge_mode(input: &Path) -> Result<()> {
                 ecc: num(c.get(c_ecc)),
                 top_axis: num(c.get(c_axis)),
                 fwhm: num(c.get(c_fwhm)),
+                binning: c_bin.and_then(|k| num(c.get(k))),
                 stars: num(c.get(c_stars)),
                 background: num(c.get(c_bg)),
                 mid_exposure_jd: mid,
@@ -433,7 +437,7 @@ fn judge_mode(input: &Path) -> Result<()> {
         }
     }
     let o = |x: Option<f64>| x.map_or("none".to_string(), |v| format!("{v:e}"));
-    let mut s = String::from("label\tgroup\tgroup_frames\tlone\tverdict\treason\tchi\tchi_median\tchi_scale\tchi_z\tecc\ttop_axis\tfwhm\tfwhm_median\tfwhm_ratio\tstars\tstars_median\tstars_ratio\tbg\tbg_median\tbg_ratio\tjd_mid\tsun_alt\tmoon_alt\tmoon_illum\tsky_reason\tverdicts\tecc_peers_median\n");
+    let mut s = String::from("label\tgroup\tgroup_frames\tlone\tverdict\treason\tchi\tchi_median\tchi_scale\tchi_z\tecc\ttop_axis\tfwhm\tfwhm_median\tfwhm_ratio\tstars\tstars_median\tstars_ratio\tbg\tbg_median\tbg_ratio\tjd_mid\tsun_alt\tmoon_alt\tmoon_illum\tsky_reason\tverdicts\tecc_peers_median\tsmear\tsmear_peers_median\tmajor_peers_median\tsmear_excess\n");
     let mut count: std::collections::BTreeMap<&str, usize> = Default::default();
     for (r, j) in rows.iter().zip(&judged) {
         let j = j.as_ref().expect("every frame is in a group");
@@ -454,7 +458,7 @@ fn judge_mode(input: &Path) -> Result<()> {
         };
         let sky = e.sky;
         s.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{first}\t{first_reasons}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{all}\t{}\n",
+            "{}\t{}\t{}\t{}\t{first}\t{first_reasons}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{all}\t{}\t{}\t{}\t{}\t{}\n",
             r.label,
             r.group,
             e.group_frames,
@@ -480,6 +484,10 @@ fn judge_mode(input: &Path) -> Result<()> {
             o(sky.map(|k| k.moon_illuminated)),
             verdict::sky_reason(sky.as_ref(), e.target_alt_deg).as_str(),
             o(e.ecc_peers_median),
+            o(e.smear),
+            o(e.smear_peers_median),
+            o(e.major_peers_median),
+            o(e.smear_excess),
         ));
     }
     print!("{s}");
