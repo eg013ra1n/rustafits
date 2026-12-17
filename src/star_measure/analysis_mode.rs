@@ -427,6 +427,9 @@ pub struct FrameSummary {
     /// The frame figure ([`super::FrameAggregates::fwhm_px`]): the median over the voters of each one's effective FWHM,
     /// the weighted median when the star limit binds.
     pub median_fwhm: Option<f64>,
+    /// The voters' median fitted geometric FWHM before the pixel's box ([`super::FrameAggregates::fwhm_prepixel_px`], weighted like `median_fwhm`):
+    /// the FWHM of the axes `median_eccentricity` is read on. `Some` only for a measured frame, finite, like `median_fwhm`.
+    pub median_fwhm_prepixel: Option<f64>,
     /// The shape voters' median debiased eccentricity.
     pub median_eccentricity: Option<f64>,
     /// The voters' median aperture SNR and half-flux radius.
@@ -504,6 +507,7 @@ impl FrameSummary {
         FrameSummary {
             stars_detected: point_like_seeds(pm),
             median_fwhm: if measured { finite(f.fwhm_px) } else { None },
+            median_fwhm_prepixel: if measured { finite(f.fwhm_prepixel_px) } else { None },
             median_eccentricity: if measured { finite(f.eccentricity) } else { None },
             median_snr: if measured { finite(f.snr_median) } else { None },
             median_hfr: if measured { finite(f.hfr_median) } else { None },
@@ -613,6 +617,7 @@ mod tests {
     fn all_finite(a: &FrameSummary) {
         for (name, v) in [
             ("median_fwhm", a.median_fwhm),
+            ("median_fwhm_prepixel", a.median_fwhm_prepixel),
             ("median_eccentricity", a.median_eccentricity),
             ("median_snr", a.median_snr),
             ("median_hfr", a.median_hfr),
@@ -680,6 +685,9 @@ mod tests {
         let a = FrameSummary::from_measurement(&pm, &o);
         assert_eq!(a.median_fwhm, pm.frame.fwhm_px);
         assert!(pm.frame.fwhm_px.unwrap() > pm.frame.fwhm_prepixel_px.unwrap());
+        // the fitted figure beside it, the axes the eccentricity is read on
+        assert_eq!(a.median_fwhm_prepixel, pm.frame.fwhm_prepixel_px);
+        assert!(a.median_fwhm_prepixel.unwrap().is_finite() && a.median_fwhm_prepixel.unwrap() < a.median_fwhm.unwrap());
     }
 
     /// Fewer than ten voters: not measured, and every figure read from the voters is absent, never 0.
@@ -694,6 +702,7 @@ mod tests {
         assert_eq!(
             (
                 a.median_fwhm,
+                a.median_fwhm_prepixel,
                 a.median_eccentricity,
                 a.median_snr,
                 a.median_hfr,
@@ -702,7 +711,7 @@ mod tests {
                 a.trail_r_squared,
                 a.median_beta
             ),
-            (None, None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None, None)
         );
         all_finite(&a);
         // the verdict signals and the plane's own numbers are read whether or not the frame is measured
@@ -806,8 +815,8 @@ mod tests {
         all_finite(&a);
         assert!(!a.measured && a.voters == 0);
         assert_eq!(
-            (a.median_fwhm, a.median_eccentricity, a.median_snr, a.median_hfr, a.trail_r_squared),
-            (None, None, None, None, None)
+            (a.median_fwhm, a.median_fwhm_prepixel, a.median_eccentricity, a.median_snr, a.median_hfr, a.trail_r_squared),
+            (None, None, None, None, None, None)
         );
     }
 

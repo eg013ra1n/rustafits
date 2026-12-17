@@ -11,8 +11,9 @@
 //! `major_peers_median` and `smear_excess` (issue #28; sensor pixels). The table's columns are read by name: `label`, `group` (the own night's
 //! peers), `measured`, `chi`, `ecc`, `top_axis`, `fwhm`, `stars`, `bg` (or `v1_bg`), `dateobs`, `exptime`, `lat`, `lon`, and optional `elev`,
 //! `shape_group` (the all-nights shape peers; default = `group`), `ra` and `dec` (the target, J2000 degrees; absent = the target is unknown),
-//! `binning` (the frame's binning factor, which scales `fwhm` to sensor pixels for the relative rule; absent or empty = 1)
-//! and `exptime_hdr` (read in place of `exptime` where it is not empty). `none`, `nan`, `-` or an empty cell is a missing value. Mid-exposure is
+//! `binning` (the frame's binning factor, which scales `fwhm_prepixel` to sensor pixels for the relative rule; absent or empty = 1),
+//! `fwhm_prepixel` (the fitted geometric FWHM before the pixel's box, the axes `ecc` is read on, which the relative rule's smear reads; absent
+//! or empty = no smear, the rule does not fire) and `exptime_hdr` (read in place of `exptime` where it is not empty). `none`, `nan`, `-` or an empty cell is a missing value. Mid-exposure is
 //! DATE-OBS plus half the exposure (UTC). The `verdict` column is the first verdict (`-` for none) and `reason` its reasons joined by `+`;
 //! `verdicts` lists all of them as `verdict[reason+reason];verdict[reason]`.
 //!
@@ -365,6 +366,7 @@ fn judge_mode(input: &Path) -> Result<()> {
     let (c_date, c_exp, c_lat, c_lon) = (need("dateobs")?, need("exptime")?, need("lat")?, need("lon")?);
     let (c_elev, c_shape, c_ra, c_dec, c_exp_hdr) = (col("elev"), col("shape_group"), col("ra"), col("dec"), col("exptime_hdr"));
     let c_bin = col("binning");
+    let c_pre = col("fwhm_prepixel");
     let num = |s: Option<&&str>| -> Option<f64> {
         let s = s?.trim();
         if s.is_empty() || s == "none" || s == "-" {
@@ -408,6 +410,7 @@ fn judge_mode(input: &Path) -> Result<()> {
                 ecc: num(c.get(c_ecc)),
                 top_axis: num(c.get(c_axis)),
                 fwhm: num(c.get(c_fwhm)),
+                fwhm_prepixel: c_pre.and_then(|k| num(c.get(k))),
                 binning: c_bin.and_then(|k| num(c.get(k))),
                 stars: num(c.get(c_stars)),
                 background: num(c.get(c_bg)),

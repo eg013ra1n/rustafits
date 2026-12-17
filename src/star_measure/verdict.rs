@@ -16,10 +16,11 @@
 //!      eccentricity at least [`TRAIL_ECC`] ([`Reason::LoneEccentricity`], which then replaces `Eccentricity`) or an axis ratio of the
 //!      200 brightest seeds at most [`LONE_TRAIL_AXIS`] ([`Reason::LoneAxis`]);
 //!    - with [`MIN_GROUP`] shape peers carrying an eccentricity, the frame's eccentricity less their median is at least [`RELATIVE_ECC`] and,
-//!      with [`MIN_GROUP`] shape peers carrying a FWHM as well, its smear (in sensor pixels) less the peers' median smear, over the peers' median
+//!      with [`MIN_GROUP`] shape peers carrying a pre-pixel FWHM as well (the fitted FWHM, the axes the eccentricity is read on, not the effective
+//!      one the pixel's box widens), its smear (in sensor pixels) less the peers' median smear, over the peers' median
 //!      major-axis FWHM, is at least [`RELATIVE_ECC`] too ([`Reason::MoreOvalThanPeers`]; no absolute floor). Eccentricity is scale-free
 //!      (e = s / a, s the smear, a the major axis), so the same smear reads a higher e on a smaller star and the sharpest round frames of a night
-//!      would read "more oval" only for their size; the second condition asks for more smear. A frame with no FWHM, or a group without the
+//!      would read "more oval" only for their size; the second condition asks for more smear. A frame with no pre-pixel FWHM, or a group without the
 //!      medians, does not fire this rule.
 //! 3. **Defocused**, on a normal sky only (the background ratio is known and under [`BRIGHT_SKY`]): with [`MIN_GROUP`] own-night frames carrying a
 //!    FWHM and as many a star count, the FWHM is at least [`DEFOCUS_FWHM`] times and the star count at most [`DEFOCUS_STARS`] times their medians
@@ -105,11 +106,15 @@ pub struct FrameSignals {
     pub ecc: Option<f64>,
     /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits.
     pub top_axis: Option<f64>,
-    /// The frame FWHM (the geometric mean of the axes; any unit, the same across the group). The Defocused rule reads it as it is; the relative
-    /// Trailed rule reads it in sensor pixels, as `fwhm` x `binning`.
+    /// The frame FWHM (the effective one, the geometric mean of the axes after the pixel's box; any unit, the same across the group). The
+    /// Defocused rule reads it as it is.
     pub fwhm: Option<f64>,
-    /// The frame's binning factor (`None`, non-finite or not positive reads as 1): scales `fwhm` to sensor pixels for the relative Trailed rule,
-    /// so frames of one setup at different binnings compare their smear in one unit.
+    /// The frame's fitted geometric FWHM before the pixel's box, the axes the eccentricity is read on; the relative Trailed rule's smear reads it in
+    /// sensor pixels, as `fwhm_prepixel` x `binning`. Never filled from `fwhm`: the box widens a sharp star by more than a soft one, so a group must
+    /// not mix the two figures.
+    pub fwhm_prepixel: Option<f64>,
+    /// The frame's binning factor (`None`, non-finite or not positive reads as 1): scales `fwhm_prepixel` to sensor pixels for the relative Trailed
+    /// rule, so frames of one setup at different binnings compare their smear in one unit.
     pub binning: Option<f64>,
     /// The star count (the detection's point-like seeds).
     pub stars: Option<f64>,
@@ -226,8 +231,8 @@ pub struct Evidence {
     pub ecc_peers_median: Option<f64>,
     /// The frame's eccentricity less `ecc_peers_median`.
     pub ecc_excess: Option<f64>,
-    /// The frame's smear, sqrt(a^2 - b^2) = a e, in sensor pixels, from its eccentricity, FWHM and binning (see [`smear_figures`]); `None` without a
-    /// finite eccentricity in [0, 1) and a finite positive FWHM.
+    /// The frame's smear, sqrt(a^2 - b^2) = a e, in sensor pixels, from its eccentricity, pre-pixel FWHM and binning (see [`smear_figures`]); `None`
+    /// without a finite eccentricity in [0, 1) and a finite positive pre-pixel FWHM.
     pub smear: Option<f64>,
     /// The median smear of the shape peers carrying one; `None` below [`MIN_GROUP`] measured peers.
     pub smear_peers_median: Option<f64>,
@@ -299,13 +304,14 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
-/// A frame's major-axis FWHM `a` and smear `s`, both in sensor pixels, from its eccentricity `e`, FWHM `F` and binning `b`: the FWHM is the
+/// A frame's major-axis FWHM `a` and smear `s`, both in sensor pixels, from its eccentricity `e`, pre-pixel FWHM `F` ([`FrameSignals::fwhm_prepixel`],
+/// the fitted figure the eccentricity is of, never the effective `fwhm`) and binning `b`: the FWHM is the
 /// geometric mean of the axes, so with the axis ratio q = sqrt(1 - e^2) the major axis is a = F b / sqrt(q) = F b / (1 - e^2)^(1/4), and the
-/// smear is s = sqrt(a^2 - (a q)^2) = a e. `None` without a finite `e` in [0, 1) and a finite positive `F`; a binning that is `None`, not finite
+/// smear is s = sqrt(a^2 - (a q)^2) = a e. `None` without a finite `e` in [0, 1) and a finite positive pre-pixel `F`; a binning that is `None`, not finite
 /// or not positive reads as 1.
 pub fn smear_figures(f: &FrameSignals) -> Option<(f64, f64)> {
     let e = finite(f.ecc).filter(|e| (0.0..1.0).contains(e))?;
-    let fwhm = finite(f.fwhm).filter(|x| *x > 0.0)?;
+    let fwhm = finite(f.fwhm_prepixel).filter(|x| *x > 0.0)?;
     let b = finite(f.binning).filter(|b| *b > 0.0).unwrap_or(1.0);
     // two square roots, not powf(0.25): correctly rounded on every platform, so the bar's bit-exact inputs hold everywhere
     let a = fwhm * b / (1.0 - e * e).sqrt().sqrt();
@@ -470,6 +476,7 @@ mod tests {
             ecc: Some(0.45 + d),
             top_axis: Some(0.85),
             fwhm: Some(4.0 + d),
+            fwhm_prepixel: Some(4.0 + d),
             stars: Some(1000.0 + i as f64),
             background: Some(500.0 + i as f64),
             ..Default::default()
@@ -602,11 +609,11 @@ mod tests {
         assert_eq!(judged(&r)[0].verdicts, vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]);
     }
 
-    /// A frame from its figures in sensor pixels: major-axis FWHM `a`, smear `s` and binning `b` (own-pixel FWHM = a sqrt(q) / b, q = sqrt(1 - e^2)).
+    /// A frame from its figures in sensor pixels: major-axis FWHM `a`, smear `s` and binning `b` (own-pixel pre-pixel FWHM = a sqrt(q) / b, q = sqrt(1 - e^2)).
     fn from_axes(a: f64, s: f64, b: f64) -> FrameSignals {
         let e = s / a;
         let q = (1.0 - e * e).sqrt();
-        FrameSignals { ecc: Some(e), fwhm: Some(a * q.sqrt() / b), binning: Some(b), ..plain(0) }
+        FrameSignals { ecc: Some(e), fwhm_prepixel: Some(a * q.sqrt() / b), binning: Some(b), ..plain(0) }
     }
 
     /// Judge `frame` among `peers` (its own night is the frame and the first four peers; every peer is a shape peer).
@@ -692,11 +699,11 @@ mod tests {
     fn a_frame_with_no_smear_figure_does_not_fire_the_relative_rule() {
         let peers = mixed_peers();
         // premise of each: the eccentricity alone is far over the peers' median
-        let no_fwhm = judge_among(FrameSignals { fwhm: None, ..from_axes(1.6, 1.1, 1.0) }, &peers);
+        let no_fwhm = judge_among(FrameSignals { fwhm_prepixel: None, ..from_axes(1.6, 1.1, 1.0) }, &peers);
         assert!(no_fwhm.evidence.ecc_excess.unwrap() >= RELATIVE_ECC);
         assert!(no_fwhm.evidence.smear.is_none() && no_fwhm.evidence.smear_excess.is_none());
         assert!(no_fwhm.evidence.smear_peers_median.is_some() && !more_oval(&no_fwhm));
-        let zero = judge_among(FrameSignals { fwhm: Some(0.0), ..from_axes(1.6, 1.1, 1.0) }, &peers);
+        let zero = judge_among(FrameSignals { fwhm_prepixel: Some(0.0), ..from_axes(1.6, 1.1, 1.0) }, &peers);
         assert!(zero.evidence.smear.is_none() && !more_oval(&zero));
         // an eccentricity of 1 or more has no axis ratio (it does fire the absolute bar, not this rule)
         let one = judge_among(FrameSignals { ecc: Some(1.0), ..from_axes(1.6, 1.1, 1.0) }, &peers);
@@ -705,7 +712,7 @@ mod tests {
         // a peer without a figure is not in the medians
         let mut fewer = peers.clone();
         for p in fewer.iter_mut().skip(3) {
-            p.fwhm = None;
+            p.fwhm_prepixel = None;
         }
         let j = judge_among(from_axes(1.6, 1.1, 1.0), &fewer);
         assert!(j.evidence.ecc_excess.unwrap() >= RELATIVE_ECC && j.evidence.ecc_peers_median.is_some());
@@ -713,9 +720,37 @@ mod tests {
         assert!(j.evidence.smear_peers_median.is_none() && j.evidence.major_peers_median.is_none() && j.evidence.smear_excess.is_none());
         assert!(!more_oval(&j) && j.verdicts.is_empty(), "{j:?}");
         // with exactly MIN_GROUP of them the medians are back
-        fewer[3].fwhm = peers[3].fwhm;
+        fewer[3].fwhm_prepixel = peers[3].fwhm_prepixel;
         let j = judge_among(from_axes(1.6, 1.1, 1.0), &fewer);
         assert!(j.evidence.smear_peers_median.is_some() && j.evidence.smear_excess.is_some());
+    }
+
+    /// The smear reads the fitted FWHM the eccentricity is of: a frame with the effective `fwhm` but no pre-pixel one has no smear (the two figures are
+    /// never mixed), and two frames equal but for the effective `fwhm` read the same smear.
+    #[test]
+    fn the_smear_reads_the_prepixel_fwhm_and_never_the_effective_one() {
+        let peers = mixed_peers();
+        let fired = from_axes(1.6, 1.1, 1.0);
+        assert!(judge_among(fired, &peers).verdicts.contains(&(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])), "premise: it fires");
+        let only_effective = FrameSignals { fwhm_prepixel: None, fwhm: Some(1.4), ..fired };
+        let j = judge_among(only_effective, &peers);
+        assert!(j.evidence.ecc_excess.unwrap() >= RELATIVE_ECC, "premise: the eccentricity alone would fire");
+        assert!(smear_figures(&only_effective).is_none());
+        assert!(j.evidence.smear.is_none() && j.evidence.smear_excess.is_none() && !more_oval(&j) && j.verdicts.is_empty(), "{j:?}");
+        // equal but for the effective FWHM: the same smear, the same excess, the same verdict
+        let base = judge_among(fired, &peers);
+        for fwhm in [None, Some(0.5), Some(1.4), Some(9.0)] {
+            let j = judge_among(FrameSignals { fwhm, ..fired }, &peers);
+            assert_eq!(smear_figures(&FrameSignals { fwhm, ..fired }), smear_figures(&fired), "{fwhm:?}");
+            assert_eq!((j.evidence.smear, j.evidence.smear_excess), (base.evidence.smear, base.evidence.smear_excess), "{fwhm:?}");
+            assert_eq!(more_oval(&j), more_oval(&base), "{fwhm:?}");
+        }
+        // a peer with the effective figure only is not in the medians
+        let mut fewer = peers.clone();
+        for p in fewer.iter_mut().skip(3) {
+            p.fwhm_prepixel = None;
+        }
+        assert!(judge_among(fired, &fewer).evidence.smear_peers_median.is_none());
     }
 
     /// The smear bar is inclusive. Peers round (e 0) at FWHM 4 make the median smear 0 and the median major axis exactly 4, so the excess is the frame's
@@ -723,14 +758,14 @@ mod tests {
     /// square roots, correctly rounded everywhere, not a powf), and the FWHM one step lower gives 0.09999999999999999.
     #[test]
     fn a_smear_excess_of_exactly_the_bar_fires() {
-        let peers: Vec<FrameSignals> = (0..14).map(|_| FrameSignals { ecc: Some(0.0), fwhm: Some(4.0), ..plain(0) }).collect();
-        let on = FrameSignals { ecc: Some(0.3), fwhm: Some(1.3022641489460294), ..plain(0) };
+        let peers: Vec<FrameSignals> = (0..14).map(|_| FrameSignals { ecc: Some(0.0), fwhm_prepixel: Some(4.0), ..plain(0) }).collect();
+        let on = FrameSignals { ecc: Some(0.3), fwhm_prepixel: Some(1.3022641489460294), ..plain(0) };
         let j = judge_among(on, &peers);
         assert_eq!(j.evidence.smear_peers_median, Some(0.0));
         assert_eq!(j.evidence.major_peers_median, Some(4.0));
         assert_eq!(j.evidence.smear_excess, Some(RELATIVE_ECC), "premise: the excess is the bar to the bit");
         assert_eq!(j.verdicts, vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]);
-        let under = FrameSignals { fwhm: Some(1.3022641489460292), ..on };
+        let under = FrameSignals { fwhm_prepixel: Some(1.3022641489460292), ..on };
         let j = judge_among(under, &peers);
         assert!(j.evidence.smear_excess.unwrap() < RELATIVE_ECC && j.verdicts.is_empty(), "{:?}", j.evidence.smear_excess);
     }
