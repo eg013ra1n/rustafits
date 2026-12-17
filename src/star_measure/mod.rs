@@ -236,11 +236,15 @@ impl SnrNoise {
 /// The released path (the frame β and its sample, the plane-level defocus and trail verdicts, the budget and
 /// population modes, the cross-plane rule) is gone, so every number a fit, a frame or a list star carries is
 /// recomputed: every stage hash that reads one, every Analysis row.
+/// 10 = the growth curve's sky (issue #24): a star whose neighbours' masks and the frame's edge leave no pixel in the
+/// outer 30 % of its curve's rings reads its curve back at half the rings (`fit::window::growth`) instead of being
+/// refused `NoFlux`. A fit that was refused `NoFlux` for it is now measured (the window, its fit and every figure
+/// built on them); a curve that was finite is not moved.
 ///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),
 /// Plan D = 8. `AnalysisConfig::config_hash` is Plan D's.
-pub const MEASURE_VERSION: u32 = 9;
+pub const MEASURE_VERSION: u32 = 10;
 
 /// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate); a phase
 /// that was not run reads 0.
@@ -456,8 +460,8 @@ mod tests {
     /// unmasked pixels, whichever blocks the parallel scan cuts the plane into (the maximum sits in the last block, in
     /// the first, in several, in none; a masked or non-finite pixel is above it).
     #[test]
-    fn measure_version_is_9() {
-        assert_eq!(MEASURE_VERSION, 9);
+    fn measure_version_is_10() {
+        assert_eq!(MEASURE_VERSION, 10);
     }
 
     #[test]
@@ -1281,16 +1285,9 @@ mod tests {
         let mut data = moffat_field(500, 420, &stars, 4.0, 0.05);
         add_noise(&mut data, 0.002, 43);
         let m = fit_stars_at(&data, 500, 420, &seeds_of(&stars), &FitStarsOptions::default(), None);
-        // None is refused for its shape (`Line`, `Quality`, ...). STOP finding of task 8c, reported and not fixed: the one
-        // fit's growth-curve window (`fit::window::growth`) refuses a clean, isolated, bright round star `NoFlux` in about
-        // 0.5 % of noise realisations at any SNR (4 of 720 at SNR 100 and at SNR 1200; seed 43 loses star 45 here), where the
-        // old driver kept all 120. So the test keeps "none refused for its shape" and allows the NoFlux of that finding (the window's growth curve returns a non-finite half-flux radius when the sky rings (the outer 30 % of the window) hold no pixel, `fit/window.rs`; a later change with its own `MEASURE_VERSION`, in Athenaeum's open items; weakened for now, to be restored when that change lands).
-        assert!(m.fits.len() >= 117, "{} of 120: {:?}", m.fits.len(), m.refused);
-        assert!(
-            m.refused.by_reason.keys().all(|r| *r == RefusalReason::NoFlux),
-            "{:?}",
-            m.refused
-        );
+        // None is refused, for its shape or for its window: all 120 kept.
+        assert_eq!(m.fits.len(), 120, "{} of 120: {:?}", m.fits.len(), m.refused);
+        assert!(m.refused.by_reason.is_empty(), "{:?}", m.refused);
     }
 
     fn blends(m: &FitOutcome) -> usize {

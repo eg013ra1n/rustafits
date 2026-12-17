@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — the one yardstick (a breaking release: the major bump is made at release time)
 
-`MEASURE_VERSION` 9. Star measurement is ONE path: a matched filter lists the stars, rule D's star limit picks the voters,
+`MEASURE_VERSION` 10. Star measurement is ONE path: a matched filter lists the stars, rule D's star limit picks the voters,
 the fit of record runs on every seed, the frame figures are read off the voters. The released path (the frame beta and
 its sample, the plane-level defocus and trail verdicts, the budget and population modes, the cross-plane rule) is gone.
 Every number a fit, a frame or a list star carries is recomputed (the stage hashes and Analysis rows that read one with it).
@@ -58,6 +58,14 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 - Moffat-profile helpers the released path alone used are removed from `photometry` (`integrated_beta`, the sibling
   and population arguments of `aperture_correction` and `ring_skies`, `NearIndex`, the point-source screen); the
   sub-step timers keep only the detection and noise steps.
+
+### Fixed
+
+- **A crowded star is no longer refused `NoFlux` for a sky its neighbours own** (`MEASURE_VERSION` 10, issue #24). The
+  fit window's growth curve returned a non-finite half-flux radius when the outer 30 % of its rings held no pixel because
+  neighbour masks or the frame's edge cut the star's area short; the curve now goes back to half its rings and ends there
+  (the glow rule, else the last sky-free ring), the apertures the star owns (Stetson 1990). A curve at 16 rings with no
+  pixel in its sky rings is still `NoFlux`. No growth curve that was finite moves.
 
 ### Added
 

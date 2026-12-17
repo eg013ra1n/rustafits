@@ -2024,10 +2024,7 @@ mod tests {
         // αx 3 / αy 6 at θ = 20°: the generator's u axis (θ) is the MINOR one; the canonical fit must report the major
         // axis on fwhm_x and θ_canonical = 20° + 90° (mod 180°)
         let (stars, seeds) = grid(40, 3.0, 6.0, 20f64.to_radians());
-        // (The old plane was noiseless; on the one fit a noiseless plane makes the growth window refuse 28 of the 40 stars
-        // `NoFlux`, the window reading its sigma floor: a known finding of the one fit (the window's growth curve returns a non-finite half-flux radius when the sky rings (the outer 30 % of the window) hold no pixel, `fit/window.rs`; a later change with its own `MEASURE_VERSION`, in Athenaeum's open items), so the plane carries the other tests' noise for now.)
-        let mut data = moffat_field(360, 240, &stars, 4.0, 0.05);
-        add_noise(&mut data, 0.002, 21);
+        let data = moffat_field(360, 240, &stars, 4.0, 0.05);
         let out = crate::star_measure::fit_stars_at(&data, 360, 240, &seeds, &FitStarsOptions::default(), None);
         assert!(out.fits.len() >= 36, "{} {:?}", out.fits.len(), out.refused);
         let want = (20f64 + 90.0).to_radians();

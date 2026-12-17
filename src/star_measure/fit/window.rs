@@ -8,6 +8,10 @@
 //! [`brighter_nb`]), so a close pair no longer shrinks the fainter star's window. A window that crosses the frame's
 //! edge is refused [`WindowStatus::Border`].
 //!
+//! A crowded star's curve reads only the apertures the star owns (Stetson 1990): where the neighbours' masks and the
+//! frame's edge leave no pixel in the outer 30 % of its rings, the curve goes back to half its rings and ends there
+//! (`growth`), so a star with room for 16 rings or more is not refused `NoFlux` for the rings it never owned.
+//!
 //! The sky edge is read in two ways and the glow rule picks between them (E4c, `edge_flat` 1 and `edge_glow` 2): the
 //! first ring from which the profile stops falling by more than the rings' own noise ([`flat_edge`]), and the first
 //! ring at which the profile is within the noise of the sky (the median of the outer 30 % of the rings). The profile's
@@ -186,6 +190,11 @@ fn annulus_sky(sc: &mut RingScratch, k: usize, nr: usize) -> Option<f64> {
 /// neighbours whose pixels are left out of the rings ([`brighter_nb`], offsets from the seed). Returns
 /// `(half-flux radius, sky)`; the radius is `NaN` when the curve holds no flux above its sky, both when no ring holds
 /// a pixel.
+///
+/// A crowded star owns only the apertures that hold its pixels: when the outer 30 % of a curve's rings hold none (the
+/// neighbours' masks and the frame's edge take them all), the curve goes back to half its rings and ends there, as at
+/// [`RINGS_MAX`] (the glow rule, else the last sky-free ring), instead of giving up. A curve already at [`RINGS_START`]
+/// rings with no pixel in its sky rings is `NaN` (the cell is too small to read a sky).
 pub(crate) fn growth(
     data: &[f32],
     mask: Option<&[bool]>,
@@ -197,6 +206,8 @@ pub(crate) fn growth(
     nb: &[(f64, f64, f64)],
 ) -> (f64, f64) {
     let mut big_r = RINGS_START;
+    // the most rings this star's curve may use: `RINGS_MAX`, until a sky ring holds no pixel and the curve is sent back
+    let mut cap = RINGS_MAX;
     let mut near: Vec<(f64, f64, f64)> = Vec::new();
     loop {
         let nr = big_r;
@@ -234,6 +245,13 @@ pub(crate) fn growth(
             }
         }
         if sc.tmp.is_empty() {
+            // the neighbours' masks and the frame's edge cut the star's area short of the outer rings: the star owns
+            // only the apertures that hold pixels, so the curve goes back to half its rings and ends there
+            if nr > RINGS_START {
+                cap = nr / 2;
+                big_r = cap;
+                continue;
+            }
             return (f64::NAN, f64::NAN);
         }
         let mut b = median(&mut sc.tmp);
@@ -251,7 +269,7 @@ pub(crate) fn growth(
                 break;
             }
         }
-        if edge.is_none() && nr < RINGS_MAX {
+        if edge.is_none() && nr < cap {
             big_r = (nr * 2).min(RINGS_MAX);
             continue;
         }
@@ -504,6 +522,55 @@ mod tests {
             w_pair.s_half,
             w_lone.s_half
         );
+    }
+
+    /// The eight brighter seeds of a square grid of `step` px about the target at `(cx, cy)`; the target is listed last,
+    /// so each of them masks it at the bisector. Their light is not in the plane: only the masks matter here.
+    fn grid_around(cx: f64, cy: f64, step: f64, target_peak: f64) -> Vec<Seed> {
+        let mut seeds = Vec::new();
+        for dy in [-1.0, 0.0, 1.0] {
+            for dx in [-1.0, 0.0, 1.0] {
+                if dx != 0.0 || dy != 0.0 {
+                    seeds.push(seed(cx + dx * step, cy + dy * step, 10.0 * target_peak));
+                }
+            }
+        }
+        seeds.push(seed(cx, cy, target_peak));
+        seeds
+    }
+
+    /// Issue #24: a star whose neighbours' masks leave no pixel in the outer 30 % of its 64 rings was refused `NoFlux`
+    /// (its sky was `NaN`); its curve goes back to 32 rings and ends there. The same star alone is the reference.
+    #[test]
+    fn a_crowded_stars_curve_goes_back_when_its_sky_rings_hold_no_pixel() {
+        let n = 301;
+        // a broad, bright star: no sky edge within 32 rings, so the curve doubles to 64
+        let d = plane(n, &[(150.0, 150.0, 20000.0)], 5.0);
+        let lone = window(&d, n, &[seed(150.0, 150.0, 20000.0)], 0);
+        assert_eq!(lone.status, WindowStatus::Ok, "{lone:?}");
+        // eight brighter seeds 48 px about it: its cell is a square of half-width 24, whose corners reach 34 px
+        let seeds = grid_around(150.0, 150.0, 48.0, 20000.0);
+        let crowded = window(&d, n, &seeds, seeds.len() - 1);
+        assert_eq!(crowded.status, WindowStatus::Ok, "{crowded:?}");
+        assert!(crowded.s_half.is_finite());
+        assert!(
+            (crowded.s_half - lone.s_half).abs() < 0.15 * lone.s_half,
+            "crowded {} lone {} {crowded:?}",
+            crowded.s_half,
+            lone.s_half
+        );
+    }
+
+    /// A cell too small for even 16 rings' sky (rings 11 to 15) has no sky to read: still `NoFlux`.
+    #[test]
+    fn a_cell_without_a_sky_at_16_rings_still_has_no_flux() {
+        let n = 301;
+        let d = plane(n, &[(150.0, 150.0, 20000.0)], 5.0);
+        // neighbours 14 px about it: its cell is a square of half-width 7, whose corners reach 9.9 px
+        let seeds = grid_around(150.0, 150.0, 14.0, 20000.0);
+        let win = window(&d, n, &seeds, seeds.len() - 1);
+        assert_eq!(win.status, WindowStatus::NoFlux, "{win:?}");
+        assert!(win.s_half.is_nan());
     }
 
     #[test]
