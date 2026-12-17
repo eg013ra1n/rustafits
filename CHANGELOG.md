@@ -66,6 +66,12 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   neighbour masks or the frame's edge cut the star's area short; the curve now goes back to half its rings and ends there
   (the glow rule, else the last sky-free ring), the apertures the star owns (Stetson 1990). A curve at 16 rings with no
   pixel in its sky rings is still `NoFlux`. No growth curve that was finite moves.
+- **A Gaussian-limit fit whose window grew after the switch can vote** (`MEASURE_VERSION` 10, issue #25). A free Moffat
+  that ended at β's upper bound is refit as a Gaussian; when the Gaussian's width then needed a bigger window, the
+  window grew and the Moffat at the bound was never fitted there, so Δχ² stayed NaN and the star was refused its vote
+  (`GaussianWeak`). The Moffat at β's bound is now refit in the grown window, from where the free fit ended, on the
+  pixels and the noise the Gaussian was solved with, and a refit that does not settle still leaves no vote. A fit whose
+  window did not move is not touched.
 
 ### Added
 

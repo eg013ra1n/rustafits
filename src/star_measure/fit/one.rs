@@ -7,6 +7,8 @@
 //! SNR is 5 or more. A fit at β = 10 that could vote is refit as a Gaussian, the Moffat's β → ∞ limit (Trujillo et al.
 //! 2001), and votes only if its reduced Pearson χ² is within 3σ, its Δχ² against the Moffat at the bound is at least
 //! 2.706 (the 50:50 mixture of a boundary test, Chernoff 1954; Self & Liang 1987) and its aperture SNR is at least 37.
+//! When the Gaussian's width grows the window after the switch, the Moffat at the bound is refit in the grown window,
+//! so its Δχ² is measured on the pixels and the noise the Gaussian was solved with.
 //!
 //! A fit is refused for exactly one reason, in the record's order (spec §4.5): NoConverge, Amp, NarrowerThanPixel,
 //! Line, CentreAtRim, CentreMoved, Runaway, Quality, Clipped, SkyNotFlat, Blend. Two come earlier, from the window
@@ -159,8 +161,8 @@ pub(crate) struct StarOutcome {
     pub(crate) chi2: f64,
     /// The reduced Pearson χ² against the noise alone; set for the Gaussian limit.
     pub(crate) chi2_pearson: f64,
-    /// χ² of the Moffat at the bound minus χ² of the Gaussian, on the same pixels; set for the Gaussian limit (NaN when
-    /// the window moved after the switch).
+    /// χ² of the Moffat at the bound minus χ² of the Gaussian, on the same pixels; set for the Gaussian limit (NaN only
+    /// when the Moffat refit in a window grown after the switch did not settle).
     pub(crate) dchi2: f64,
     /// The aperture sums of the vote's SNR: the model's flux above the sky, the pixels in the aperture, the ring's.
     pub(crate) ap_flux: f64,
@@ -747,18 +749,34 @@ fn fit_in(
             glim_bad = true;
         }
         // the likelihood ratio of the Gaussian against the Moffat at β's bound, on the same pixels and noise; a window
-        // that moved after the switch leaves the Moffat unfitted there: no ratio, no vote
+        // that grew after the switch has the Moffat refit there from where the free fit ended, and a refit that does
+        // not settle leaves no ratio and no vote
         let mut dchi = f64::NAN;
         if let Some((pm, hm)) = glim_from {
+            let var: Vec<f64> = (0..n)
+                .map(|j| if clip[j] { f64::NAN } else { sig2 + (model[j] - par[0]).max(0.0) / gain })
+                .collect();
+            let sum = |m: &[f64]| -> f64 {
+                (0..n).filter(|&j| var[j].is_finite()).map(|j| (s.d[j] - m[j]).powi(2) / var[j]).sum()
+            };
             if hm == half {
-                let var: Vec<f64> = (0..n)
-                    .map(|j| if clip[j] { f64::NAN } else { sig2 + (model[j] - par[0]).max(0.0) / gain })
-                    .collect();
-                let sum = |m: &[f64]| -> f64 {
-                    (0..n).filter(|&j| var[j].is_finite()).map(|j| (s.d[j] - m[j]).powi(2) / var[j]).sum()
-                };
                 let moffat = s.model(Kind::MoffatFree, &pm);
                 dchi = sum(&moffat) - sum(&model);
+            } else {
+                // the bounds of the window the loop ended in, as it built them
+                let lo = [-f64::INFINITY, 1e-12, -(hw - 1.0), -(hw - 1.0), WIDTH_LO, WIDTH_LO, -10.0, lo_ln];
+                let hi = [f64::INFINITY, f64::INFINITY, hw - 1.0, hw - 1.0, FIT_BOUND * hw, FIT_BOUND * hw, 10.0, hi_ln];
+                let mut pb = pm;
+                for q in 0..8 {
+                    pb[q] = pb[q].clamp(lo[q], hi[q]);
+                }
+                let o = lm_with(&mut pb, &lo, &hi, &s, Kind::MoffatFixed(BETA_HI), Conv::Tight);
+                out.iters += o.iters;
+                out.evals += o.evals;
+                if o.converged && o.exit.is_none() && pb.iter().all(|v| v.is_finite()) {
+                    let moffat = s.model(Kind::MoffatFixed(BETA_HI), &pb);
+                    dchi = sum(&moffat) - sum(&model);
+                }
             }
         }
         out.dchi2 = dchi;
@@ -1155,6 +1173,42 @@ mod tests {
         assert!(o.fit.flags.gaussian(), "{:?}", o.fit.flags);
         assert!(o.dchi2.is_finite());
         assert!(o.dchi2 < 2.706, "dchi2 {}", o.dchi2);
+        assert_eq!(o.no_vote, Some(NoVote::GaussianWeak));
+        assert!(!o.fit.flags.voter());
+    }
+
+    /// One star of `profile` handed `window(9)`: its free Moffat ends at β's bound there, and the Gaussian it is refit as
+    /// needs a wider window, so the window grows after the switch.
+    fn grown_after_switch(amp: f64, profile: IntegratedProfile, rng: u64) -> StarOutcome {
+        let (x, y) = (48.3, 47.6);
+        let d = plane(96, &[(x, y, amp)], profile, rng);
+        let mut sc = scene(d, 96, vec![seed(x, y, amp)]);
+        sc.win = Some(window(9));
+        sc.run()
+    }
+
+    #[test]
+    fn a_gaussian_limit_whose_window_grows_after_the_switch_votes() {
+        let o = grown_after_switch(250.0, IntegratedProfile::Gaussian { fwhm: 4.5 }, 5);
+        assert_eq!(o.reason, None, "{o:?}");
+        assert_eq!(o.kind, Kind::Gauss);
+        assert!(o.fit.flags.gaussian(), "{:?}", o.fit.flags);
+        assert!(o.half > 9, "the window did not grow: half {}", o.half);
+        // the Moffat at β's bound is refit in the grown window, so the ratio is measured and the star votes
+        assert!(o.dchi2.is_finite() && o.dchi2 >= 2.706, "dchi2 {}", o.dchi2);
+        assert_eq!(o.no_vote, None);
+        assert!(o.fit.flags.voter(), "{:?}", o.fit.flags);
+    }
+
+    #[test]
+    fn a_weak_gaussian_limit_in_a_grown_window_still_does_not_vote() {
+        // a Moffat of beta 10 is the Moffat at its bound: the Gaussian explains it no better, grown window or not
+        let o = grown_after_switch(160.0, moffat(4.45, 10.0), 3);
+        assert_eq!(o.reason, None, "{o:?}");
+        assert_eq!(o.kind, Kind::Gauss);
+        assert!(o.fit.flags.gaussian(), "{:?}", o.fit.flags);
+        assert!(o.half > 9, "the window did not grow: half {}", o.half);
+        assert!(o.dchi2.is_finite() && o.dchi2 < 2.706, "dchi2 {}", o.dchi2);
         assert_eq!(o.no_vote, Some(NoVote::GaussianWeak));
         assert!(!o.fit.flags.voter());
     }
