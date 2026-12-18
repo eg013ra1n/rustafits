@@ -906,7 +906,7 @@ fn ring_radius(
 /// offset of even 1e-12 px puts one of them at d > 1, inside the ring, so a knife edge remains on that one side — the
 /// verdict is unharmed, every core/ring ratio sits well clear of 0.8). Only present pixels
 /// inside the image count; `None` when the core or the ring holds none.
-pub(super) fn core_and_ring(
+fn core_and_ring(
     data: &[f32],
     mask: Option<&[bool]>,
     w: usize,
@@ -1196,67 +1196,6 @@ pub(super) fn seed_passes(
             .par_iter()
             .map_init(FitScratch::default, |scratch, s| {
                 seed_pass(data, mask, w, h, s, field_width, plane, p, scratch)
-            })
-            .collect()
-    };
-    super::install_in_span(pool, body)
-}
-
-/// The ring census of a plane (owner ruling 2026-12-18, Athenaeum #34: a frame is Defocused when its stars are rings): over
-/// `seeds` (the caller's list: the Analysis measurement passes the seeds its limit visited), at the plane's own field width, [`fit_one`]'s steps 1-4 ([`region_steps`]: no saturation verdict and no fit) once
-/// per seed, counting the seeds whose width start is readable (peak at least 10 sigma above the box rim, the pre-port
-/// `n_read`) and, of those, the ones refused `Donut` (`n_donut`). The counts of the pre-port `plane_is_defocused` rule, which
-/// read them off the fits' outcomes; here they are a pure function of (data, mask, seeds, field width, params) that no figure of
-/// the measurement reads. Runs on `pool` when given one, one [`FitScratch`] per worker as [`seed_passes`] does; integer sums, so
-/// the counts do not depend on the pool.
-pub(super) fn ring_census(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    mask: Option<&[bool]>,
-    field_width: f64,
-    p: &FitParams,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> (u32, u32) {
-    let body = || {
-        seeds
-            .par_iter()
-            .map_init(FitScratch::default, |scratch, s| {
-                let mut trace = FitTrace::before_region(field_width);
-                let refused = region_steps(data, mask, w, h, s, field_width, p, scratch, &mut trace);
-                let ring = trace.readable && matches!(refused, Err(RefusalReason::Donut));
-                (u32::from(trace.readable), u32::from(ring))
-            })
-            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-    };
-    super::install_in_span(pool, body)
-}
-
-/// The ring census's per-seed flags `(readable, ring)`, in seed order, at `field_width`: [`ring_census`] without its sum. For the lab's
-/// census probe only ([`super::plane::ring_probe`]); no production path calls it.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn ring_census_flags(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    seeds: &[Seed],
-    mask: Option<&[bool]>,
-    field_width: f64,
-    p: &FitParams,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-) -> Vec<(bool, bool, &'static str)> {
-    let body = || {
-        seeds
-            .par_iter()
-            .map_init(FitScratch::default, |scratch, s| {
-                let mut trace = FitTrace::before_region(field_width);
-                let refused = region_steps(data, mask, w, h, s, field_width, p, scratch, &mut trace);
-                (
-                    trace.readable,
-                    trace.readable && matches!(refused, Err(RefusalReason::Donut)),
-                    refused.err().map_or("ok", |r| r.name()),
-                )
             })
             .collect()
     };
@@ -2601,60 +2540,6 @@ mod tests {
         }
         let out = fit_default(&data, w, h, &star_seeds);
         assert!(out.fits.len() >= 95, "{:?}", out.refused);
-    }
-
-    /// The ring census of the donut field: its eight donuts are readable and refused `Donut`, its two sharp stars readable and kept,
-    /// and the rule of the Defocused verdict (5 rings and a quarter of the readable seeds) reads it defocused.
-    #[test]
-    fn the_ring_census_counts_the_eight_donuts_of_the_donut_field() {
-        use crate::star_measure::verdict::{judge, FrameSignals, Verdict};
-        let (data, w, h, seeds) = donut_field();
-        let p = FitParams::default();
-        // the field width of a defocused frame is the donuts' (their box must clear the ring: radius 2 x 8 = 16 > 6)
-        let (readable, ring) = ring_census(&data, w, h, &seeds, None, 8.0, &p, None);
-        assert_eq!((readable, ring), (10, 8));
-        let f = FrameSignals { measured: true, readable_seeds: Some(readable), ring_seeds: Some(ring), ..Default::default() };
-        assert!(judge(&f).verdicts.iter().any(|(v, _)| *v == Verdict::Defocused));
-        // the pre-port driver counted the same two numbers off the per-seed outcomes
-        let passes = seed_passes(&data, w, h, &seeds, None, 8.0, &SaturationPlane::UNTESTED, &p, None);
-        assert_eq!(passes.iter().filter(|p| p.trace.readable).count() as u32, readable);
-        assert_eq!(passes.iter().filter(|p| p.trace.readable && p.region.err() == Some(RefusalReason::Donut)).count() as u32, ring);
-        // a pool moves no count
-        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap());
-        assert_eq!(ring_census(&data, w, h, &seeds, None, 8.0, &p, Some(&pool)), (readable, ring));
-        // no seed, nothing counted
-        assert_eq!(ring_census(&data, w, h, &[], None, 8.0, &p, None), (0, 0));
-    }
-
-    /// The sharp plane of `a_sharp_plane_with_three_donut_ghosts_is_not_defocused`: three ghosts among 100 stars are counted, and the
-    /// rule does not fire on them.
-    #[test]
-    fn the_ring_census_of_a_sharp_plane_with_three_donut_ghosts_does_not_read_defocused() {
-        use crate::star_measure::verdict::{judge, FrameSignals};
-        let (w, h) = (330usize, 330usize);
-        let alpha = 2.6 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
-        let stars: Vec<MoffatStar> = (0..100)
-            .map(|i| one(30.0 + (i % 10) as f64 * 30.3, 30.0 + (i / 10) as f64 * 30.3, 0.3, alpha))
-            .collect();
-        let mut data = moffat_field(w, h, &stars, 4.0, 0.05);
-        let ghosts = [(45usize, 45usize), (166, 166), (257, 105)];
-        for &(x, y) in &ghosts {
-            add_donut(&mut data, w, x, y);
-        }
-        add_noise(&mut data, 0.002, 9);
-        let mut seeds: Vec<Seed> = stars.iter().map(seed).collect();
-        seeds.extend(ghosts.iter().map(|&(x, y)| Seed { x: x as f64, y: y as f64, peak: 0.1, flux: 1.0 }));
-        // at the sharp plane's own width a ghost's box reaches its ring and it is not readable; at a wide one it is, and the neighbours the
-        // box then holds can move its donut test: either way at most three rings are counted and the rule does not fire
-        let p = FitParams::default();
-        let sharp = ring_census(&data, w, h, &seeds, None, 2.6, &p, None);
-        let wide = ring_census(&data, w, h, &seeds, None, 8.0, &p, None);
-        assert_eq!(sharp, (100, 0));
-        assert!(wide.1 <= 3, "{wide:?}");
-        for (readable, ring) in [sharp, wide] {
-            let f = FrameSignals { measured: true, readable_seeds: Some(readable), ring_seeds: Some(ring), ..Default::default() };
-            assert!(judge(&f).verdicts.is_empty(), "{readable} {ring}");
-        }
     }
 
     /// An LN-style call (`fit_stars_at`) on the plane whose donuts are most of its readable stars keeps its non-donut

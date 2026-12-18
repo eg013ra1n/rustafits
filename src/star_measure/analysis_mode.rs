@@ -465,11 +465,11 @@ pub struct FrameSummary {
     pub top_axis: Option<f64>,
     pub top_n: usize,
     pub extended_share: f64,
-    /// The ring census, the Defocused verdict's evidence ([`PlaneMeasurement::readable_seeds`] and
-    /// [`PlaneMeasurement::ring_seeds`]): the detection's seeds whose width start is readable, and the ones of those the donut test
-    /// refuses. `None` when the plane was not counted; read whether or not the frame is measured.
-    pub readable_seeds: Option<u32>,
-    pub ring_seeds: Option<u32>,
+    /// The ring census, the Defocused verdict's evidence ([`PlaneMeasurement::ring_tested`] and [`PlaneMeasurement::rings`]): the testable
+    /// stars among the brightest (at most 30) and the ring stars among them. `None` when the plane was not counted; read whether or not
+    /// the frame is measured.
+    pub ring_tested: Option<u32>,
+    pub rings: Option<u32>,
     /// Where the frame's gain came from.
     pub gain_source: GainSource,
 }
@@ -530,8 +530,8 @@ impl FrameSummary {
             top_axis: f.top_axis,
             top_n: f.top_n,
             extended_share: f.extended_share,
-            readable_seeds: pm.readable_seeds,
-            ring_seeds: pm.ring_seeds,
+            ring_tested: pm.ring_tested,
+            rings: pm.rings,
             gain_source: pm.gain_source,
         }
     }
@@ -2318,28 +2318,34 @@ mod tests {
     fn the_ring_census_reaches_the_analysis_summary_and_the_judge() {
         use crate::star_measure::verdict::{judge, FrameSignals, Verdict};
         let (w, h) = (330usize, 100usize);
-        let donuts: Vec<f32> = crate::test_support::donut_field(w, h, 5).iter().map(|v| v * 20_000.0).collect();
+        // the fixture's annuli, six times brighter so that a tenth of their depth stands out of the noise (the census's significance bar)
+        let mut donuts = vec![0.05f32; w * h];
+        for i in 0..16 {
+            crate::test_support::add_donut_gain(&mut donuts, w, 30 + 35 * (i % 8), 30 + 35 * (i / 8), 6.0);
+        }
+        crate::test_support::add_noise(&mut donuts, 0.002, 5);
+        let donuts: Vec<f32> = donuts.iter().map(|v| v * 20_000.0).collect();
         let o = FrameOptions::default();
         let s = summary(&mono(donuts, w, h), &o);
-        let (ring, readable) = (s.ring_seeds.expect("counted"), s.readable_seeds.expect("counted"));
-        assert!(ring >= 5 && f64::from(ring) >= 0.25 * f64::from(readable), "{ring} of {readable}");
+        let (ring, tested) = (s.rings.expect("counted"), s.ring_tested.expect("counted"));
+        assert!(ring >= 5 && f64::from(ring) >= 0.25 * f64::from(tested), "{ring} of {tested}");
         let signals = FrameSignals {
             measured: s.measured,
             chi: s.chi,
             ecc: s.median_eccentricity,
             top_axis: s.top_axis,
-            readable_seeds: s.readable_seeds,
-            ring_seeds: s.ring_seeds,
+            ring_tested: s.ring_tested,
+            rings: s.rings,
         };
         assert!(judge(&signals).verdicts.iter().any(|(v, _)| *v == Verdict::Defocused));
         // round stars: counted, no ring, no Defocused
         let round = summary(&mono_frame(60, 360, 300, 1000.0, 11), &o);
-        assert_eq!(round.ring_seeds, Some(0));
-        assert!(round.readable_seeds.is_some_and(|n| n > 0));
+        assert_eq!(round.rings, Some(0));
+        assert!(round.ring_tested.is_some_and(|n| n > 0));
         let signals = FrameSignals {
             measured: round.measured,
-            readable_seeds: round.readable_seeds,
-            ring_seeds: round.ring_seeds,
+            ring_tested: round.ring_tested,
+            rings: round.rings,
             ..Default::default()
         };
         assert!(!judge(&signals).verdicts.iter().any(|(v, _)| *v == Verdict::Defocused));
@@ -2351,6 +2357,6 @@ mod tests {
         };
         let cfa = RawFrame { planes: RawPlanes::Cfa { mosaic, pattern: BayerPattern::Rggb }, w: mw, h: mh, domain: RAW, flip_vertical: false, channels: 1 };
         let g = summary(&cfa, &o);
-        assert!(g.readable_seeds.is_some() && g.ring_seeds == Some(0), "{:?} {:?}", g.readable_seeds, g.ring_seeds);
+        assert!(g.ring_tested.is_some() && g.rings == Some(0), "{:?} {:?}", g.ring_tested, g.rings);
     }
 }

@@ -16,13 +16,14 @@
 //!    - the median axis ratio of the 200 brightest seeds' fits is at most [`TRAIL_TOP_AXIS`] ([`Reason::TopAxis`]): a trail longer than the fit
 //!      window is fitted as fragments, so the eccentricity and |<chi>| underread, while the brightest seeds are the streaks themselves. A satellite's
 //!      fragments on a frame of round stars read the same, and no stored signal tells the two apart.
-//! 3. **Defocused**, ring-shaped stars (owner, 2026-12-18; the rule of the owner's ruling of 2026-10-08, which the one measurement path had
-//!    dropped): at least [`DEFOCUS_MIN_RINGS`] of the frame's readable seeds are refused as donuts (a core darker than its ring), and those are at
-//!    least [`DEFOCUS_RING_SHARE`] of its readable seeds ([`Reason::RingStars`]). A core darker than its ring is a star of an obstructed telescope far
-//!    out of focus: the central obstruction's shadow. The counts are the ring census of the Analysis measurement
-//!    ([`crate::star_measure::PlaneMeasurement::ring_seeds`]), among the seeds the star limit visited, those whose peak stands 10 sigma above the rim of their
-//!    box and the donut test's refusals among them. A soft filled disc (a defocus short of the ring, or a telescope with no obstruction) is not caught: no fixed bar on the
-//!    frame alone tells it from a soft sky, and the stacking weights such a frame down instead.
+//! 3. **Defocused**, ring-shaped stars (owner, 2026-12-18): at least [`DEFOCUS_MIN_RINGS`] of the frame's testable stars are rings, and those are at
+//!    least [`DEFOCUS_RING_SHARE`] of them ([`Reason::RingStars`]). A star far out of focus is the image of the telescope's pupil: a filled
+//!    annulus whose hole is the shadow of the central obstruction (Tokovinin and Heathcote 2006). The counts are the ring census of the Analysis
+//!    measurement ([`crate::star_measure::PlaneMeasurement::rings`] of [`crate::star_measure::PlaneMeasurement::ring_tested`]; the test is the
+//!    module `ring`'s): the brightest 30 testable stars by seed flux, each read from its own radial profile (a core mean under 0.9 of the ring's,
+//!    at least 4 of 8 octants lit, a footprint filling 0.6 of its disc), a star with a clipped core or a hole too shallow for its noise not
+//!    testable. A soft filled disc (a defocus short of the ring, or a telescope with no obstruction) is not caught: no fixed bar on the frame alone
+//!    tells it from a soft sky, and the stacking weights such a frame down instead.
 //!
 //! [`Verdict::withholds`] decides which figures a frame loses (the union over its verdicts); [`Verdict::makes_unusable`] decides the frame's
 //! verdict column.
@@ -32,9 +33,10 @@
 //!   ellipticity; a trail adds L^2/12 to one second moment, at one angle across the field; second moments add under convolution).
 //! - Kaiser N., Squires G., Broadhurst T. (1995), "A Method for Weak Lensing Observations", ApJ 449:460-475 (a field's PSF anisotropy as the mean
 //!   of the stars' complex ellipticities).
-//! - The donut test the ring census counts, and the 5 / quarter rule, are Athenaeum's own and published nowhere: the test is the fit's step 4
-//!   (core mean below 0.8 of the ring's, [`crate::star_measure::fit`], Task 6b rounds 2-3, rulings R7 and R8) and the rule is the owner's ruling
-//!   of 2026-10-08.
+//! - Tokovinin A., Heathcote S. (2006), "Donut: measuring optical aberrations from a single extrafocal image", PASP 118:1165-1175 (a far-defocused
+//!   star is the pupil's image, the obstruction's shadow at its centre).
+//! - The census's thresholds and the 5 / quarter rule are Athenaeum's own and published nowhere: the thresholds were set on the catalog's frames
+//!   (the reasons are on the constants of the module `ring`) and the rule is the owner's ruling of 2026-10-08.
 
 /// Trailed: the frame eccentricity at least this (ruling R2: 0.88). For a coherent elongation it is |<chi>| 0.63, a trail 2.7 star widths long.
 pub const TRAIL_ECC: f64 = 0.88;
@@ -44,9 +46,9 @@ pub const TRAIL_CHI: f64 = 0.32;
 /// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this: the brightest seeds are streaks (trails, or a
 /// satellite's fragments on a frame of round stars).
 pub const TRAIL_TOP_AXIS: f64 = 0.47;
-/// Defocused: at least this many of the frame's readable seeds are ring stars (the owner's 2026-10-08 ruling: 5).
+/// Defocused: at least this many of the frame's testable stars are ring stars (the owner's 2026-10-08 ruling: 5).
 pub const DEFOCUS_MIN_RINGS: u32 = 5;
-/// Defocused: the ring stars are at least this share of the frame's readable seeds (a quarter; exactly a quarter fires).
+/// Defocused: the ring stars are at least this share of the frame's testable stars (a quarter; exactly a quarter fires).
 pub const DEFOCUS_RING_SHARE: f64 = 0.25;
 /// The focus reference of a night's figure: the percentile (nearest rank) of the night figures of one setup, filter and binning. A figure
 /// only, no note: there is no judgement of a night as soft.
@@ -65,10 +67,10 @@ pub struct FrameSignals {
     pub ecc: Option<f64>,
     /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits.
     pub top_axis: Option<f64>,
-    /// The ring census: the readable seeds and the ring stars among them ([`crate::star_measure::PlaneMeasurement::readable_seeds`] and
-    /// `ring_seeds`). `None` = not counted; Defocused never fires without both.
-    pub readable_seeds: Option<u32>,
-    pub ring_seeds: Option<u32>,
+    /// The ring census: the testable stars (at most 30) and the ring stars among them ([`crate::star_measure::PlaneMeasurement::ring_tested`]
+    /// and `rings`). `None` = not counted; Defocused never fires without both.
+    pub ring_tested: Option<u32>,
+    pub rings: Option<u32>,
 }
 
 /// A frame's verdict.
@@ -111,7 +113,7 @@ pub enum Reason {
     Chi,
     /// Trailed: the brightest seeds' axis ratio at most [`TRAIL_TOP_AXIS`].
     TopAxis,
-    /// Defocused: at least [`DEFOCUS_MIN_RINGS`] ring stars, and at least [`DEFOCUS_RING_SHARE`] of the readable seeds.
+    /// Defocused: at least [`DEFOCUS_MIN_RINGS`] ring stars, and at least [`DEFOCUS_RING_SHARE`] of the testable stars.
     RingStars,
 }
 
@@ -160,10 +162,10 @@ pub fn focus_reference(night_figures: &[f64]) -> Option<f64> {
 }
 
 /// The ring census says the frame's stars are rings: at least [`DEFOCUS_MIN_RINGS`] of them and at least [`DEFOCUS_RING_SHARE`] of the
-/// readable seeds (the pre-port `plane_is_defocused`, owner ruling 2026-10-08). Both counts must be there.
+/// testable stars (the owner's ruling 2026-10-08). Both counts must be there.
 fn rings_fire(f: &FrameSignals) -> bool {
-    match (f.ring_seeds, f.readable_seeds) {
-        (Some(ring), Some(readable)) => ring >= DEFOCUS_MIN_RINGS && f64::from(ring) >= DEFOCUS_RING_SHARE * f64::from(readable),
+    match (f.rings, f.ring_tested) {
+        (Some(ring), Some(tested)) => ring >= DEFOCUS_MIN_RINGS && f64::from(ring) >= DEFOCUS_RING_SHARE * f64::from(tested),
         _ => false,
     }
 }
@@ -304,9 +306,9 @@ mod tests {
         assert!(Verdict::NotMeasured.makes_unusable() && Verdict::Trailed.makes_unusable() && Verdict::Defocused.makes_unusable());
     }
 
-    /// A frame whose seeds are `ring` rings among `readable` readable ones, otherwise round.
-    fn rings(ring: u32, readable: u32) -> FrameSignals {
-        FrameSignals { readable_seeds: Some(readable), ring_seeds: Some(ring), ..round() }
+    /// A frame whose `tested` testable stars hold `ring` rings, otherwise round.
+    fn rings(ring: u32, tested: u32) -> FrameSignals {
+        FrameSignals { ring_tested: Some(tested), rings: Some(ring), ..round() }
     }
 
     fn defocused(f: &FrameSignals) -> bool {
@@ -314,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_rule_needs_five_rings_and_a_quarter_of_the_readable_seeds() {
+    fn the_ring_rule_needs_five_rings_and_a_quarter_of_the_ring_tested() {
         assert_eq!((DEFOCUS_MIN_RINGS, DEFOCUS_RING_SHARE), (5, 0.25));
         // the minimum: 4 of 4 are all rings but too few; 5 of 5 fire
         assert!(!defocused(&rings(4, 4)));
@@ -323,7 +325,7 @@ mod tests {
         assert!(defocused(&rings(5, 20)));
         assert!(!defocused(&rings(5, 21)));
         assert!(defocused(&rings(6, 24)) && !defocused(&rings(6, 25)));
-        // nothing readable, nothing counted
+        // nothing testable, nothing counted
         assert!(!defocused(&rings(0, 0)));
         assert!(!defocused(&round()));
         assert_eq!(judge(&rings(5, 5)).verdicts, vec![(Verdict::Defocused, vec![Reason::RingStars])]);
@@ -331,15 +333,15 @@ mod tests {
 
     #[test]
     fn a_missing_count_never_fires_the_ring_rule() {
-        let none = FrameSignals { readable_seeds: None, ring_seeds: None, ..round() };
+        let none = FrameSignals { ring_tested: None, rings: None, ..round() };
         assert!(!defocused(&none));
-        assert!(!defocused(&FrameSignals { readable_seeds: Some(5), ring_seeds: None, ..round() }));
-        assert!(!defocused(&FrameSignals { readable_seeds: None, ring_seeds: Some(5), ..round() }));
+        assert!(!defocused(&FrameSignals { ring_tested: Some(5), rings: None, ..round() }));
+        assert!(!defocused(&FrameSignals { ring_tested: None, rings: Some(5), ..round() }));
     }
 
     #[test]
     fn a_not_measured_frame_with_rings_reads_both_verdicts_and_a_trailed_one_reads_trailed_then_defocused() {
-        let f = FrameSignals { measured: false, ring_seeds: Some(8), readable_seeds: Some(10), ..Default::default() };
+        let f = FrameSignals { measured: false, rings: Some(8), ring_tested: Some(10), ..Default::default() };
         assert_eq!(
             judge(&f).verdicts,
             vec![(Verdict::NotMeasured, vec![Reason::FewerThanTenVoters]), (Verdict::Defocused, vec![Reason::RingStars])]

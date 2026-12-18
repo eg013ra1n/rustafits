@@ -98,11 +98,15 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   `ListMeasurement::refusal` is `ListRefusal::NotMeasured` (`"not_measured"`) and `fits` is empty.
 - `star_measure::verdict` (the bad-frame judge): one frame judged alone from its own signals by fixed bars, never against the night or its
   peers (Athenaeum #34). Not measured, Trailed (`TRAIL_ECC`, `TRAIL_CHI`, `TRAIL_TOP_AXIS`) and Defocused: at least `DEFOCUS_MIN_RINGS` (5)
-  ring stars and at least `DEFOCUS_RING_SHARE` (a quarter) of the readable seeds, reason `RingStars` (`ring_stars`). The ring census is
-  `MeasureOptions::ring_census` (off by default; `analysis_mode` sets it), read from `PlaneMeasurement::readable_seeds` / `ring_seeds` and
-  `FrameSummary::readable_seeds` / `ring_seeds` (`None` = not counted); no measured number moves. There is no Bright sky and no ephemeris:
-  `Verdict::BrightSky`, the sky `Reason`s, `sky_of`, `target_alt_of`, `target_altitude_deg`, `sky_reason`, the `ephemeris` module and
-  `FrameSignals`' `mid_exposure_jd`, `site` and `target` never shipped.
+  ring stars and at least `DEFOCUS_RING_SHARE` (a quarter) of the testable stars, reason `RingStars` (`ring_stars`). The ring census
+  is `MeasureOptions::ring_census` (off by default; `analysis_mode` sets it), read from `PlaneMeasurement::ring_tested` / `rings` and
+  `FrameSummary::ring_tested` / `rings` (`None` = not counted; `FrameSignals::ring_tested` / `rings`). The census (the module `ring`, crate-private)
+  reads each of the plane's brightest detection seeds from its own radial profile, after Tokovinin and Heathcote (2006): a far-defocused star is
+  the image of an obstructed pupil, a filled annulus whose hole is the obstruction's shadow. It builds distinct stars brightest-first until 30 are
+  testable (a clipped core or a hole too shallow for its noise is not) or 1 000 are built; a ring has a core under 0.9 of its ring, at least 4 of 8
+  octants lit and a footprint filling 0.6 of its disc. No measured number moves. There is no Bright sky and no ephemeris: `Verdict::BrightSky`,
+  the sky `Reason`s, `sky_of`, `target_alt_of`, `target_altitude_deg`, `sky_reason`, the `ephemeris` module and `FrameSignals`' `mid_exposure_jd`,
+  `site` and `target` never shipped.
 
 ## [1.10.0] — 2026-11-24
 
