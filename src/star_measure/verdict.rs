@@ -73,9 +73,10 @@ pub const TRAIL_ECC: f64 = 0.88;
 /// calls normal, but owner-trailed entry 42 reads 0.596, so a floor would be fitted on two or three points; a watch item for the owner's smoke).
 /// The same bar, read a second time (issue #28): the frame's smear in sensor pixels less the peers' median smear, over the peers' median major-axis
 /// FWHM, must also be at least this. Since e = s / a, that is the eccentricity excess the frame's smear shows on the peers' typical star, so a
-/// frame is not "more oval" only because its stars are smaller (the sharpest round frames of a night); no new fitted number. The smear reading is
-/// waived when the brightest seeds' axis ratio is at most [`LONE_TRAIL_AXIS`]: a trail longer than the fit window is fitted as a fragment whose
-/// axes do not hold its length, so the smear underreads (issue #28).
+/// frame is not "more oval" only because its stars are smaller (the sharpest round frames of a night); no new fitted number. The smear's
+/// bar is waived when the brightest seeds' axis ratio is at most [`LONE_TRAIL_AXIS`]: a trail longer than the fit window is fitted as a fragment
+/// whose axes do not hold its length, so the smear underreads (issue #28). The comparison itself is still required: a frame without the smear
+/// figures, or with no peers carrying them, does not fire (Codex r7).
 pub const RELATIVE_ECC: f64 = 0.10;
 /// Trailed, with too few own-night frames for chi-z: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this.
 /// In a group the same ratio at most this also stands in for the smear reading of the relative rule ([`RELATIVE_ECC`]): round, sharper stars cannot
@@ -452,7 +453,11 @@ pub fn judge_night(own_night: &[FrameSignals], shape: &[FrameSignals]) -> Vec<Ju
                     trailed.push(Reason::LoneAxis);
                 }
             }
-            let smear_hit = ev.smear_excess.is_some_and(|x| x >= RELATIVE_ECC) || finite(f.top_axis).is_some_and(|a| a <= LONE_TRAIL_AXIS);
+            // the trail guard waives the smear's bar, never the smear comparison itself: a frame without the figures, or without peers carrying
+            // them, does not fire (Codex r7 on issue #28)
+            let smear_hit = ev
+                .smear_excess
+                .is_some_and(|x| x >= RELATIVE_ECC || finite(f.top_axis).is_some_and(|a| a <= LONE_TRAIL_AXIS));
             if ev.ecc_excess.is_some_and(|x| x >= RELATIVE_ECC) && smear_hit {
                 trailed.push(Reason::MoreOvalThanPeers);
             }
@@ -689,6 +694,15 @@ mod tests {
         let round = FrameSignals { top_axis: Some(0.30), ..from_axes(4.0, 0.6, 1.0) };
         let j = judge_among(round, &mixed_peers());
         assert!(j.evidence.ecc_excess.unwrap() < RELATIVE_ECC, "{:?}", j.evidence.ecc_excess);
+        assert!(!more_oval(&j), "{j:?}");
+        // the guard waives the smear's bar, not the comparison: no smear or major axis on the frame, no fire
+        let j = judge_among(FrameSignals { smear: None, major: None, top_axis: Some(0.30), ..trail }, &mixed_peers());
+        assert!(j.evidence.ecc_excess.unwrap() >= RELATIVE_ECC && j.evidence.smear_excess.is_none(), "{j:?}");
+        assert!(!more_oval(&j), "{j:?}");
+        // ... nor when no peer carries the figures (no peers' median smear)
+        let bare: Vec<FrameSignals> = mixed_peers().into_iter().map(|p| FrameSignals { smear: None, major: None, ..p }).collect();
+        let j = judge_among(FrameSignals { top_axis: Some(0.30), ..trail }, &bare);
+        assert!(j.evidence.ecc_excess.unwrap() >= RELATIVE_ECC && j.evidence.smear_excess.is_none(), "{j:?}");
         assert!(!more_oval(&j), "{j:?}");
     }
 
