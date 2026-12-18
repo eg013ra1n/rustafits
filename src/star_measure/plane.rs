@@ -817,10 +817,11 @@ pub(crate) fn assemble(
 /// The lab's ring-census probe (Athenaeum #34, the census variants): armed by the example on its own thread, it keeps for the next plane
 /// measured on that thread the per-seed `(readable, ring)` flags of every seed the limit visited, at the plane's field width and at the frame's
 /// measured FWHM, with each seed's flux and peak. Reported only, read by nothing; unarmed (the default) it costs one thread-local read per
-/// plane that asked for the census.
+/// plane that asked for the census. [`arm_ring2`] keeps instead the radial-profile ring probe ([`ring2_stars`], #34 ring2) of the plane's
+/// brightest distinct stars, and its time.
 #[doc(hidden)]
 pub mod ring_probe {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::sync::Arc;
 
     use super::{fit, FitParams, Inputs, SeedOutcome};
@@ -846,14 +847,41 @@ pub mod ring_probe {
         pub field_fwhm: f64,
         pub frame_fwhm: Option<f64>,
         pub seeds: Vec<ProbeSeed>,
+        /// The ring2 probe's distinct stars, brightest seed first (empty unless armed by [`arm_ring2`]).
+        pub stars2: Vec<Ring2Star>,
+        /// The ring2 probe's own time, ns.
+        pub ring2_ns: u128,
+        /// The distinct stars the ring2 probe built, and of them the ones it left out of `stars2`: [core at the saturation level,
+        /// footprint at the box's edge, faint, no sky or light].
+        pub ring2_built: u32,
+        pub ring2_left: [u32; 4],
+        /// The plane's pixel noise σ and saturation level, as the probe read them.
+        pub sigma: f64,
+        pub sat_level: f64,
     }
 
     thread_local! {
         static SINK: RefCell<Option<Option<Probe>>> = const { RefCell::new(None) };
+        /// bit 1: the census flags (the variants); bit 2: the ring2 stars.
+        static MODE: Cell<u8> = const { Cell::new(0) };
+        /// The ring2 footprint's level, a fraction of the seed's height ([`FOOT_FRAC`] unless set).
+        static FOOT: Cell<f64> = const { Cell::new(FOOT_FRAC) };
     }
 
-    /// Ask for the next plane measured on this thread.
+    /// The ring2 footprint's level for the planes measured next on this thread, a fraction of the seed's smoothed height.
+    pub fn set_ring2_foot(frac: f64) {
+        FOOT.with(|f| f.set(frac));
+    }
+
+    /// Ask for the next plane measured on this thread (the census flags).
     pub fn arm() {
+        MODE.with(|m| m.set(1));
+        SINK.with(|s| *s.borrow_mut() = Some(None));
+    }
+
+    /// Ask for the next plane measured on this thread, the ring2 stars only.
+    pub fn arm_ring2() {
+        MODE.with(|m| m.set(m.get() | 2));
         SINK.with(|s| *s.borrow_mut() = Some(None));
     }
 
@@ -869,18 +897,374 @@ pub mod ring_probe {
         frame_fwhm: Option<f64>,
         pool: Option<&Arc<rayon::ThreadPool>>,
     ) {
-        if SINK.with(|s| s.borrow().is_none()) || !ctx.field_fwhm.is_finite() {
+        if SINK.with(|s| s.borrow().is_none()) {
             return;
         }
-        let visited: Vec<fit::Seed> = stars.iter().filter(|s| s.visited).map(|s| s.seed).collect();
-        let p = FitParams::default();
-        let d = fit::ring_census_flags(inp.data, inp.w, inp.h, &visited, inp.mask, ctx.field_fwhm, &p, pool);
-        let f = match frame_fwhm.filter(|f| f.is_finite() && *f > 0.0) {
-            Some(f) => fit::ring_census_flags(inp.data, inp.w, inp.h, &visited, inp.mask, f, &p, pool),
-            None => d.clone(),
+        let mode = MODE.with(Cell::get);
+        let mut seeds = Vec::new();
+        if mode & 1 != 0 {
+            if !ctx.field_fwhm.is_finite() {
+                return;
+            }
+            let visited: Vec<fit::Seed> = stars.iter().filter(|s| s.visited).map(|s| s.seed).collect();
+            let p = FitParams::default();
+            let d = fit::ring_census_flags(inp.data, inp.w, inp.h, &visited, inp.mask, ctx.field_fwhm, &p, pool);
+            let f = match frame_fwhm.filter(|f| f.is_finite() && *f > 0.0) {
+                Some(f) => fit::ring_census_flags(inp.data, inp.w, inp.h, &visited, inp.mask, f, &p, pool),
+                None => d.clone(),
+            };
+            seeds = visited.iter().zip(d.iter().zip(f.iter())).map(|(s, (d, f))| ProbeSeed { flux: s.flux, peak: s.peak, d: (d.0, d.1), f: (f.0, f.1), x: s.x, y: s.y, d_why: d.2 }).collect();
+        }
+        let (mut stars2, mut ring2_ns, mut ring2_built, mut ring2_left) = (Vec::new(), 0, 0, [0; 4]);
+        if mode & 2 != 0 {
+            let t = std::time::Instant::now();
+            (stars2, ring2_built, ring2_left) =
+                ring2_stars(inp.data, inp.mask, inp.w, inp.h, inp.seeds, inp.noise.sigma, inp.sat_level, RING2_STARS, RING2_BUILT, FOOT.with(Cell::get));
+            ring2_ns = t.elapsed().as_nanos();
+        }
+        let probe = Probe {
+            field_fwhm: ctx.field_fwhm,
+            frame_fwhm,
+            seeds,
+            stars2,
+            ring2_ns,
+            ring2_built,
+            ring2_left,
+            sigma: inp.noise.sigma,
+            sat_level: inp.sat_level,
         };
-        let seeds = visited.iter().zip(d.iter().zip(f.iter())).map(|(s, (d, f))| ProbeSeed { flux: s.flux, peak: s.peak, d: (d.0, d.1), f: (f.0, f.1), x: s.x, y: s.y, d_why: d.2 }).collect();
-        SINK.with(|s| *s.borrow_mut() = Some(Some(Probe { field_fwhm: ctx.field_fwhm, frame_fwhm, seeds })));
+        SINK.with(|s| *s.borrow_mut() = Some(Some(probe)));
+    }
+
+    /// How many candidate stars the ring2 probe keeps (read, core below the saturation level; the lab applies the noise bar and cuts
+    /// K = 20, 30, 50 of them), and the most distinct stars it builds to find them.
+    pub const RING2_STARS: usize = 60;
+    pub const RING2_BUILT: usize = 1000;
+    /// The half side of the box a star is read in, px: a ring up to ~90 px across fits.
+    const BOX_HALF: i64 = 48;
+    /// The sky band: the box's outer pixels at Chebyshev distance at least `BOX_HALF - SKY_BAND` from the seed.
+    const SKY_BAND: i64 = 3;
+    /// The footprint's level: this fraction of the seed's smoothed height above the sky (and at least 1 σ, 3 σ of the 3x3 mean).
+    const FOOT_FRAC: f64 = 0.2;
+    /// A seed this close to a built star's extent is the same star.
+    const MERGE_PAD: f64 = 1.5;
+    /// The core: the pixels whose centres lie within this distance of the star's centre.
+    const CORE_RADIUS: f64 = 1.5;
+
+    /// One distinct star of the ring2 probe (#34): its footprint, light centre, radial profile and the two ring readings.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Ring2Star {
+        pub seed_x: f64,
+        pub seed_y: f64,
+        pub seed_flux: f64,
+        /// The light centroid of the footprint.
+        pub cx: f64,
+        pub cy: f64,
+        /// The footprint's largest distance from the centre, + 0.5 px.
+        pub extent: f64,
+        pub area: u32,
+        /// Σ max(v − sky, 0) over the footprint.
+        pub fp_flux: f64,
+        /// The seed's smoothed (3x3 mean) peak above the sky.
+        pub height: f64,
+        pub sky: f64,
+        /// max(plane σ, local σ from the sky band's MAD).
+        pub sigma: f64,
+        /// The mean above the sky of the pixels within 1.5 px of the centre, and their count.
+        pub core: f64,
+        pub n_core: u32,
+        /// The radial profile's largest bin mean above the sky at r ≥ 2 px (1-px bins about the centre, out to the extent + 1), its radius
+        /// and its count.
+        pub ring: f64,
+        pub kmax: u32,
+        pub n_ring: u32,
+        /// Of 8 octants of the band |r − kmax| ≤ 1, how many have a mean above the sky of at least (core + ring) / 2.
+        pub octants: u32,
+        /// Of the same 8 octants, how many have a mean above the core's.
+        pub octants_core: u32,
+        /// Candidate (i): the RMS radius √(l1 + l2) of the footprint's light above half its maximum, about the centre, and the existing
+        /// donut test's two means (`fit::core_and_ring`) at max(1.5, it): the 3x3 core and the 1-px ring, both above the sky.
+        pub rms_r: f64,
+        pub core3: f64,
+        pub ring1: f64,
+        /// A footprint pixel at or above the plane's saturation level.
+        pub saturated: bool,
+        /// A core pixel (within 1.5 px of the centre) at or above the plane's saturation level: the core's mean is a lower bound.
+        pub core_sat: bool,
+        /// 0 read; 1 faint (smoothed peak under 1 σ above the sky); 2 the footprint reaches the box's or the image's edge; 3 no sky or no
+        /// light.
+        pub flag: u8,
+    }
+
+    /// The ring2 probe (#34): from the seeds in flux order, distinct stars (a seed within a built star's extent + 1.5 px is that star),
+    /// built until `want` of them are read with no core pixel at `sat_level` (those are returned, brightest seed first) or `max_built`
+    /// are built; also returned, the count built and the counts left out (core clipped, footprint at the box's edge, faint, no sky or
+    /// light). Per star: the sky and σ from the box's outer band; the footprint, 8-connected from the seed's smoothed peak over 3x3 means
+    /// of present pixels (computed where the fill reaches) at sky + max(σ, `foot_frac` × the peak's height); the light centroid of the
+    /// footprint; the azimuthally averaged radial profile about it in 1-px bins; the octant counts; and candidate (i)'s RMS radius and the
+    /// existing core/ring means at it. The lab applies the noise bar, the ring rule and the frame rule (athenaeum-lab `ring34.py score2`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ring2_stars(
+        data: &[f32],
+        mask: Option<&[bool]>,
+        w: usize,
+        h: usize,
+        seeds: &[fit::Seed],
+        sigma_plane: f64,
+        sat_level: f64,
+        want: usize,
+        max_built: usize,
+        foot_frac: f64,
+    ) -> (Vec<Ring2Star>, u32, [u32; 4]) {
+        let present = |i: usize| data[i].is_finite() && mask.map_or(true, |m| m[i]);
+        // the 3x3 mean of present pixels at (x, y), NaN where none
+        let smooth_at = |x: i64, y: i64| -> f64 {
+            let (mut sum, mut n) = (0.0f64, 0u32);
+            for yy in (y - 1).max(0)..=(y + 1).min(h as i64 - 1) {
+                for xx in (x - 1).max(0)..=(x + 1).min(w as i64 - 1) {
+                    let i = yy as usize * w + xx as usize;
+                    if present(i) {
+                        sum += f64::from(data[i]);
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 { sum / f64::from(n) } else { f64::NAN }
+        };
+        let mut order: Vec<usize> = (0..seeds.len()).filter(|&i| seeds[i].x.is_finite() && seeds[i].y.is_finite()).collect();
+        order.sort_by(|a, b| seeds[*b].flux.total_cmp(&seeds[*a].flux).then(a.cmp(b)));
+        let side = (2 * BOX_HALF + 1) as usize;
+        // the box's smoothed values and footprint marks, valid where their stamp is the current star's
+        let mut sm = vec![f64::NAN; side * side];
+        let mut sm_stamp = vec![0u32; side * side];
+        let mut fp_stamp = vec![0u32; side * side];
+        let mut gen = 0u32;
+        let mut stack: Vec<(i64, i64)> = Vec::new();
+        let mut band: Vec<f64> = Vec::new();
+        let mut out: Vec<Ring2Star> = Vec::new();
+        let mut built: Vec<(f64, f64, f64)> = Vec::new();
+        let mut left = [0u32; 4];
+        for &si in &order {
+            if out.len() >= want || built.len() >= max_built {
+                break;
+            }
+            let s = &seeds[si];
+            if built.iter().any(|&(cx, cy, e)| (s.x - cx).hypot(s.y - cy) <= e + MERGE_PAD) {
+                continue;
+            }
+            // `keep` files a finished star: its merge disc always, the star itself only when read with an unclipped core
+            let mut keep = |st: Ring2Star, out: &mut Vec<Ring2Star>, built: &mut Vec<(f64, f64, f64)>| {
+                built.push((st.cx, st.cy, st.extent));
+                match (st.flag, st.core_sat) {
+                    (0, false) => out.push(st),
+                    (0, true) => left[0] += 1,
+                    (2, _) => left[1] += 1,
+                    (1, _) => left[2] += 1,
+                    _ => left[3] += 1,
+                }
+            };
+            gen += 1;
+            let (sx, sy) = (s.x.round() as i64, s.y.round() as i64);
+            if sx < 0 || sy < 0 || sx >= w as i64 || sy >= h as i64 {
+                continue;
+            }
+            let mut st = Ring2Star { seed_x: s.x, seed_y: s.y, seed_flux: s.flux, cx: s.x, cy: s.y, extent: 2.0, flag: 3, ..Default::default() };
+            let (x0, x1) = ((sx - BOX_HALF).max(0), (sx + BOX_HALF).min(w as i64 - 1));
+            let (y0, y1) = ((sy - BOX_HALF).max(0), (sy + BOX_HALF).min(h as i64 - 1));
+            let li = |x: i64, y: i64| ((y - (sy - BOX_HALF)) as usize) * side + (x - (sx - BOX_HALF)) as usize;
+            band.clear();
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if (x - sx).abs().max((y - sy).abs()) < BOX_HALF - SKY_BAND {
+                        continue;
+                    }
+                    let i = y as usize * w + x as usize;
+                    if present(i) {
+                        band.push(f64::from(data[i]));
+                    }
+                }
+            }
+            if band.len() < 20 {
+                keep(st, &mut out, &mut built);
+                continue;
+            }
+            let mid = band.len() / 2;
+            let sky = *band.select_nth_unstable_by(mid, f64::total_cmp).1;
+            for v in band.iter_mut() {
+                *v = (*v - sky).abs();
+            }
+            let sigma = sigma_plane.max(1.4826 * *band.select_nth_unstable_by(mid, f64::total_cmp).1);
+            st.sky = sky;
+            st.sigma = sigma;
+            if !(sigma > 0.0) {
+                keep(st, &mut out, &mut built);
+                continue;
+            }
+            // the seed's smoothed peak within 2 px
+            let (mut peak, mut q) = (f64::NEG_INFINITY, (sx, sy));
+            for y in (sy - 2).max(y0)..=(sy + 2).min(y1) {
+                for x in (sx - 2).max(x0)..=(sx + 2).min(x1) {
+                    let k = li(x, y);
+                    if sm_stamp[k] != gen {
+                        sm[k] = smooth_at(x, y);
+                        sm_stamp[k] = gen;
+                    }
+                    let v = sm[k];
+                    if v > peak {
+                        peak = v;
+                        q = (x, y);
+                    }
+                }
+            }
+            st.height = peak - sky;
+            if !(st.height >= sigma) {
+                st.flag = 1;
+                keep(st, &mut out, &mut built);
+                continue;
+            }
+            let level = sky + sigma.max(foot_frac * st.height);
+            let mut touches = false;
+            let (mut sw, mut swx, mut swy, mut area, mut rawmax) = (0.0f64, 0.0f64, 0.0f64, 0u32, f64::NEG_INFINITY);
+            let mut sat = false;
+            stack.clear();
+            stack.push(q);
+            fp_stamp[li(q.0, q.1)] = gen;
+            let mut fp: Vec<(i64, i64)> = Vec::new();
+            while let Some((x, y)) = stack.pop() {
+                fp.push((x, y));
+                area += 1;
+                if x == x0 || x == x1 || y == y0 || y == y1 {
+                    touches = true;
+                }
+                let i = y as usize * w + x as usize;
+                if present(i) {
+                    let v = f64::from(data[i]);
+                    let wt = (v - sky).max(0.0);
+                    sw += wt;
+                    swx += wt * x as f64;
+                    swy += wt * y as f64;
+                    rawmax = rawmax.max(v);
+                    sat |= v >= sat_level;
+                }
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if (dx == 0 && dy == 0) || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
+                            continue;
+                        }
+                        let k = li(nx, ny);
+                        if fp_stamp[k] == gen {
+                            continue;
+                        }
+                        if sm_stamp[k] != gen {
+                            sm[k] = smooth_at(nx, ny);
+                            sm_stamp[k] = gen;
+                        }
+                        if sm[k] >= level {
+                            fp_stamp[k] = gen;
+                            stack.push((nx, ny));
+                        }
+                    }
+                }
+            }
+            st.area = area;
+            st.fp_flux = sw;
+            st.saturated = sat;
+            if !(sw > 0.0) {
+                keep(st, &mut out, &mut built);
+                continue;
+            }
+            let (cx, cy) = (swx / sw, swy / sw);
+            st.cx = cx;
+            st.cy = cy;
+            st.extent = fp.iter().map(|&(x, y)| (x as f64 - cx).hypot(y as f64 - cy)).fold(0.0, f64::max) + 0.5;
+            // candidate (i): the RMS radius of the light above half the footprint's maximum
+            let half = sky + 0.5 * (rawmax - sky);
+            let (mut uw, mut urr) = (0.0f64, 0.0f64);
+            for &(x, y) in &fp {
+                let i = y as usize * w + x as usize;
+                if present(i) {
+                    let u = (f64::from(data[i]) - half).max(0.0);
+                    uw += u;
+                    urr += u * ((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2));
+                }
+            }
+            st.rms_r = if uw > 0.0 { (urr / uw).sqrt() } else { f64::NAN };
+            if let Some((c3, r1)) = fit::core_and_ring(data, mask, w, h, (cx, cy), 1.5f64.max(st.rms_r.max(0.0)), sky) {
+                st.core3 = c3;
+                st.ring1 = r1;
+            }
+            // the radial profile about the centre, 1-px bins out to the extent + 1
+            let kout = (st.extent.ceil() as i64 + 1).min(BOX_HALF);
+            let nb = kout as usize + 1;
+            let (mut bs, mut bn) = (vec![0.0f64; nb], vec![0u32; nb]);
+            let (mut cs, mut cn) = (0.0f64, 0u32);
+            let reach = kout + 1;
+            let (px, py) = (cx.round() as i64, cy.round() as i64);
+            for y in (py - reach).max(0)..=(py + reach).min(h as i64 - 1) {
+                for x in (px - reach).max(0)..=(px + reach).min(w as i64 - 1) {
+                    let i = y as usize * w + x as usize;
+                    if !present(i) {
+                        continue;
+                    }
+                    let d = (x as f64 - cx).hypot(y as f64 - cy);
+                    let v = f64::from(data[i]) - sky;
+                    if d < CORE_RADIUS {
+                        cs += v;
+                        cn += 1;
+                        st.core_sat |= f64::from(data[i]) >= sat_level;
+                    }
+                    let k = (d + 0.5).floor() as usize;
+                    if k < nb {
+                        bs[k] += v;
+                        bn[k] += 1;
+                    }
+                }
+            }
+            if cn == 0 {
+                keep(st, &mut out, &mut built);
+                continue;
+            }
+            st.core = cs / f64::from(cn);
+            st.n_core = cn;
+            let mut best: Option<(usize, f64)> = None;
+            for k in 2..nb {
+                if bn[k] == 0 {
+                    continue;
+                }
+                let m = bs[k] / f64::from(bn[k]);
+                if best.map_or(true, |(_, b)| m > b) {
+                    best = Some((k, m));
+                }
+            }
+            if let Some((k, m)) = best {
+                st.ring = m;
+                st.kmax = k as u32;
+                st.n_ring = bn[k];
+                let mid = 0.5 * (st.core + m);
+                let (mut os, mut on) = ([0.0f64; 8], [0u32; 8]);
+                for y in (py - reach).max(0)..=(py + reach).min(h as i64 - 1) {
+                    for x in (px - reach).max(0)..=(px + reach).min(w as i64 - 1) {
+                        let i = y as usize * w + x as usize;
+                        if !present(i) {
+                            continue;
+                        }
+                        let (dx, dy) = (x as f64 - cx, y as f64 - cy);
+                        if (dx.hypot(dy) - k as f64).abs() > 1.0 {
+                            continue;
+                        }
+                        let o = (((dy.atan2(dx) + std::f64::consts::PI) / std::f64::consts::FRAC_PI_4).floor() as usize).min(7);
+                        os[o] += f64::from(data[i]) - sky;
+                        on[o] += 1;
+                    }
+                }
+                st.octants = (0..8).filter(|&o| on[o] > 0 && os[o] / f64::from(on[o]) >= mid).count() as u32;
+                st.octants_core = (0..8).filter(|&o| on[o] > 0 && os[o] / f64::from(on[o]) > st.core).count() as u32;
+            }
+            st.flag = if touches { 2 } else { 0 };
+            keep(st, &mut out, &mut built);
+        }
+        (out, built.len() as u32, left)
     }
 }
 

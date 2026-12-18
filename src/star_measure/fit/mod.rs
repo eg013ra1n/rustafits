@@ -906,7 +906,7 @@ fn ring_radius(
 /// offset of even 1e-12 px puts one of them at d > 1, inside the ring, so a knife edge remains on that one side — the
 /// verdict is unharmed, every core/ring ratio sits well clear of 0.8). Only present pixels
 /// inside the image count; `None` when the core or the ring holds none.
-fn core_and_ring(
+pub(super) fn core_and_ring(
     data: &[f32],
     mask: Option<&[bool]>,
     w: usize,

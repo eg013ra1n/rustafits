@@ -6,6 +6,9 @@
 //!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N] [--ring-variants FILE]
 //!     cargo run -p rustafits --example star_dump --release -- --judge IN.tsv > OUT.tsv
 //!
+//! `--ring2 FILE` writes the ring2 probe (Athenaeum #34): one row per candidate star (read, core unclipped; the first 60 of at most 1 000 built,
+//! `ring_probe::ring2_stars`) with the frame's counts of the stars left out,
+//! with the frame's measure time and the probe's own time on every row; `--ring2-foot F` sets its footprint level (default 0.2 of the seed's height).
 //! `--ring-variants FILE` also writes the lab's ring-census variants (Athenaeum #34): one row per frame, the census of the one measurement taken
 //! at two scales (`D` the plane's field width, `F` the frame's measured FWHM, `D` where it has none) over four populations of the visited seeds
 //! (`all`; `top300`, `top100`, `top30` and `top10`, the brightest by seed flux; `top300x`, the brightest 5 % of the visited dropped, then 300), each as
@@ -421,6 +424,42 @@ fn ring_variants_row(label: &str, pm: &PlaneMeasurement, probe: Option<&astroima
     row
 }
 
+const RING2_HEADER: &str = "label\tmeasure_ms\tring2_ms\tplane_sigma\tsat_level\tbuilt\tleft_core_sat\tleft_edge\tleft_faint\tleft_none\tidx\tseed_x\tseed_y\tseed_flux\tcx\tcy\textent\tarea\tfp_flux\theight\tsky\tsigma\tcore\tn_core\tring\tkmax\tn_ring\toctants\toctants_core\trms_r\tcore3\tring1\tsaturated\tcore_sat\tflag\n";
+
+/// One frame's ring2 rows (`--ring2`): one per distinct star, brightest seed first; a frame with no probe or no star gets one row with
+/// `idx` -1.
+fn ring2_rows(label: &str, measure_ns: u128, probe: Option<&astroimage::star_measure::plane::ring_probe::Probe>) -> String {
+    let ms = |ns: u128| format!("{:.3}", ns as f64 / 1e6);
+    let Some(p) = probe else {
+        return format!("{label}\t{}\tnone\tnone\tnone{}\t-1{}\n", ms(measure_ns), "\tnone".repeat(5), "\tnone".repeat(24));
+    };
+    let l = &p.ring2_left;
+    let head = format!(
+        "{label}\t{}\t{}\t{:e}\t{:e}\t{}\t{}\t{}\t{}\t{}",
+        ms(measure_ns),
+        ms(p.ring2_ns),
+        p.sigma,
+        p.sat_level,
+        p.ring2_built,
+        l[0],
+        l[1],
+        l[2],
+        l[3]
+    );
+    if p.stars2.is_empty() {
+        return format!("{head}\t-1{}\n", "\tnone".repeat(24));
+    }
+    let mut s = String::new();
+    for (i, t) in p.stars2.iter().enumerate() {
+        s.push_str(&format!(
+            "{head}\t{i}\t{:.2}\t{:.2}\t{:.4e}\t{:.3}\t{:.3}\t{:.2}\t{}\t{:.5e}\t{:.5e}\t{:.6e}\t{:.5e}\t{:.5e}\t{}\t{:.5e}\t{}\t{}\t{}\t{}\t{:.3}\t{:.5e}\t{:.5e}\t{}\t{}\t{}\n",
+            t.seed_x, t.seed_y, t.seed_flux, t.cx, t.cy, t.extent, t.area, t.fp_flux, t.height, t.sky, t.sigma, t.core, t.n_core, t.ring, t.kmax,
+            t.n_ring, t.octants, t.octants_core, t.rms_r, t.core3, t.ring1, u8::from(t.saturated), u8::from(t.core_sat), t.flag
+        ));
+    }
+    s
+}
+
 /// `--judge`: the table of signals, each row judged alone. Prints the table to stdout.
 fn judge_mode(input: &Path) -> Result<()> {
     use astroimage::star_measure::verdict::{self, FrameSignals};
@@ -499,6 +538,7 @@ fn main() -> Result<()> {
     };
     let (mut max_stars, mut config, mut cfa_only, mut figures, mut runs) = (None, "cli".to_string(), false, None::<PathBuf>, None::<usize>);
     let mut variants = None::<PathBuf>;
+    let mut ring2 = None::<PathBuf>;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--max-stars" => {
@@ -508,6 +548,11 @@ fn main() -> Result<()> {
             "--config" => config = args.next().context("--config needs a name")?,
             "--cfa-only" => cfa_only = true,
             "--ring-variants" => variants = Some(PathBuf::from(args.next().context("--ring-variants needs a file")?)),
+            "--ring2" => ring2 = Some(PathBuf::from(args.next().context("--ring2 needs a file")?)),
+            "--ring2-foot" => {
+                let v = args.next().context("--ring2-foot needs a fraction")?;
+                astroimage::star_measure::plane::ring_probe::set_ring2_foot(v.parse::<f64>().with_context(|| format!("--ring2-foot {v}"))?);
+            }
             "--figures" => figures = Some(PathBuf::from(args.next().context("--figures needs a file")?)),
             "--runs" => {
                 let v = args.next().context("--runs needs a number")?;
@@ -529,13 +574,19 @@ fn main() -> Result<()> {
     table.pop();
     table.push_str("\tv1_readable_seeds\tv1_ring_seeds\n");
     let mut vtable = ring_variants_header();
+    let mut r2table = String::from(RING2_HEADER);
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (label, path) = line.split_once('\t').unwrap_or((line, line));
         if variants.is_some() {
             astroimage::star_measure::plane::ring_probe::arm();
         }
+        if ring2.is_some() {
+            astroimage::star_measure::plane::ring_probe::arm_ring2();
+        }
+        let t_measure = std::time::Instant::now();
         let measured = measure_file(label, path, &config, max_stars, cfa_only, runs)?;
-        let probe = if variants.is_some() { astroimage::star_measure::plane::ring_probe::take() } else { None };
+        let measure_ns = t_measure.elapsed().as_nanos();
+        let probe = if variants.is_some() || ring2.is_some() { astroimage::star_measure::plane::ring_probe::take() } else { None };
         let run = match measured {
             Measured::Run(r) => r,
             Measured::Left => continue,
@@ -546,6 +597,9 @@ fn main() -> Result<()> {
         };
         if variants.is_some() {
             vtable.push_str(&ring_variants_row(label, &run.pm, probe.as_ref()));
+        }
+        if ring2.is_some() {
+            r2table.push_str(&ring2_rows(label, measure_ns, probe.as_ref()));
         }
         let file = out.join(dump_file_name(&config, label, run.plane));
         std::fs::write(&file, run.dump.as_bytes()).with_context(|| file.display().to_string())?;
@@ -561,6 +615,9 @@ fn main() -> Result<()> {
             pm.frame.fwhm_px.map_or("NaN".to_string(), |f| format!("{f:.5}"))
         );
         written += 1;
+    }
+    if let Some(f) = ring2 {
+        std::fs::write(&f, r2table).with_context(|| f.display().to_string())?;
     }
     if let Some(f) = variants {
         std::fs::write(&f, vtable).with_context(|| f.display().to_string())?;
