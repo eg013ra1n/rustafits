@@ -18,7 +18,9 @@
 //!    - with [`MIN_GROUP`] shape peers carrying an eccentricity, the frame's eccentricity less their median is at least [`RELATIVE_ECC`] and,
 //!      with [`MIN_GROUP`] shape peers carrying a smear and a major axis as well (the shape voters' medians of each star's paired axes, before the
 //!      pixel's box: `shape::figure`), its smear (in sensor pixels) less the peers' median smear, over the peers' median major-axis FWHM, is at
-//!      least [`RELATIVE_ECC`] too ([`Reason::MoreOvalThanPeers`]; no absolute floor). Eccentricity is scale-free (e = s / a, s the smear, a the
+//!      least [`RELATIVE_ECC`] too, or the axis ratio of the 200 brightest seeds is at most [`LONE_TRAIL_AXIS`] ([`Reason::MoreOvalThanPeers`]; no
+//!      absolute floor; a trail longer than the fit window is fitted as a fragment whose axes do not hold its length, so its smear underreads,
+//!      and an axis ratio at the lone-frame trail bar says the stars are trails, which round, sharper stars cannot produce; issue #28). Eccentricity is scale-free (e = s / a, s the smear, a the
 //!      major axis), so the same smear reads a higher e on a smaller star and the sharpest round frames of a night would read "more oval" only for
 //!      their size; the second condition asks for more smear. The smear and the major axis of a frame come from the same stars as its eccentricity
 //!      and, star by star, from one star's two axes, so equal physical smear reads equal whatever the mix of star sizes in a frame. A frame with no
@@ -71,9 +73,13 @@ pub const TRAIL_ECC: f64 = 0.88;
 /// calls normal, but owner-trailed entry 42 reads 0.596, so a floor would be fitted on two or three points; a watch item for the owner's smoke).
 /// The same bar, read a second time (issue #28): the frame's smear in sensor pixels less the peers' median smear, over the peers' median major-axis
 /// FWHM, must also be at least this. Since e = s / a, that is the eccentricity excess the frame's smear shows on the peers' typical star, so a
-/// frame is not "more oval" only because its stars are smaller (the sharpest round frames of a night); no new fitted number.
+/// frame is not "more oval" only because its stars are smaller (the sharpest round frames of a night); no new fitted number. The smear reading is
+/// waived when the brightest seeds' axis ratio is at most [`LONE_TRAIL_AXIS`]: a trail longer than the fit window is fitted as a fragment whose
+/// axes do not hold its length, so the smear underreads (issue #28).
 pub const RELATIVE_ECC: f64 = 0.10;
 /// Trailed, with too few own-night frames for chi-z: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this.
+/// In a group the same ratio at most this also stands in for the smear reading of the relative rule ([`RELATIVE_ECC`]): round, sharper stars cannot
+/// read it, trails can (issue #28); no new number.
 pub const LONE_TRAIL_AXIS: f64 = 0.47;
 /// Defocused: FWHM at least this times the own-night median ...
 pub const DEFOCUS_FWHM: f64 = 1.34;
@@ -446,7 +452,8 @@ pub fn judge_night(own_night: &[FrameSignals], shape: &[FrameSignals]) -> Vec<Ju
                     trailed.push(Reason::LoneAxis);
                 }
             }
-            if ev.ecc_excess.is_some_and(|x| x >= RELATIVE_ECC) && ev.smear_excess.is_some_and(|x| x >= RELATIVE_ECC) {
+            let smear_hit = ev.smear_excess.is_some_and(|x| x >= RELATIVE_ECC) || finite(f.top_axis).is_some_and(|a| a <= LONE_TRAIL_AXIS);
+            if ev.ecc_excess.is_some_and(|x| x >= RELATIVE_ECC) && smear_hit {
                 trailed.push(Reason::MoreOvalThanPeers);
             }
             if !trailed.is_empty() {
@@ -662,6 +669,27 @@ mod tests {
         // just under the bar: smear 0.99 reads 0.0975
         let j = judge_among(from_axes(1.6, 0.99, 1.0), &mixed_peers());
         assert!(j.evidence.smear_excess.unwrap() < RELATIVE_ECC && j.verdicts.is_empty(), "{j:?}");
+    }
+
+    #[test]
+    fn a_gross_trail_fires_the_relative_rule_without_the_smear_reading() {
+        // the frame's smear equals the peers' (excess 0) but its brightest seeds' axis ratio is at the lone-frame trail bar: the stars are trails
+        let trail = FrameSignals { top_axis: Some(LONE_TRAIL_AXIS), ..from_axes(1.6, 0.6, 1.0) };
+        let j = judge_among(trail, &mixed_peers());
+        assert!(j.evidence.ecc_excess.unwrap() >= RELATIVE_ECC && j.evidence.smear_excess.unwrap() < RELATIVE_ECC, "{j:?}");
+        assert!(!j.evidence.lone, "premise: a chi-z run, the lone rules do not apply: {j:?}");
+        assert_eq!(j.verdicts, vec![(Verdict::Trailed, vec![Reason::MoreOvalThanPeers])]);
+        // just above the bar the smear reading is needed again
+        let j = judge_among(FrameSignals { top_axis: Some(0.48), ..trail }, &mixed_peers());
+        assert!(!more_oval(&j) && j.verdicts.is_empty(), "{j:?}");
+        // a non-finite axis ratio waives nothing
+        let j = judge_among(FrameSignals { top_axis: Some(f64::NAN), ..trail }, &mixed_peers());
+        assert!(!more_oval(&j), "{j:?}");
+        // a trail axis ratio with the eccentricity not in excess does not fire the relative reason
+        let round = FrameSignals { top_axis: Some(0.30), ..from_axes(4.0, 0.6, 1.0) };
+        let j = judge_among(round, &mixed_peers());
+        assert!(j.evidence.ecc_excess.unwrap() < RELATIVE_ECC, "{:?}", j.evidence.ecc_excess);
+        assert!(!more_oval(&j), "{j:?}");
     }
 
     #[test]
