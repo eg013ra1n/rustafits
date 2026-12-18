@@ -2,8 +2,9 @@
 //! read. A pure function of one frame's signals: nothing here reads pixels or a catalog, and no rule compares a frame with other frames (the
 //! night, its peers or the setup's history; owner, 2026-12-18, Athenaeum #34). The caller measures the signals.
 //!
-//! **The verdicts** ([`judge`]; Not measured and Trailed are the only ones judged):
-//! 1. **Not measured**: the measurement gave the frame no figures (fewer than ten voters, [`Reason::FewerThanTenVoters`]). Nothing else is read.
+//! **The verdicts** ([`judge`]; Not measured, Trailed and Defocused are the only ones, listed in this order):
+//! 1. **Not measured**: the measurement gave the frame no figures (fewer than ten voters, [`Reason::FewerThanTenVoters`]). Trailed is not read
+//!    on such a frame (its signals are the voters'); Defocused is, because its evidence does not depend on the voters.
 //! 2. **Trailed**, any of the three bars, each a fixed number on one signal of the frame (a missing or non-finite signal never fires; the reasons
 //!    come in this order):
 //!    - the frame eccentricity is at least [`TRAIL_ECC`] ([`Reason::Eccentricity`]): a trail 2.7 star widths long;
@@ -15,9 +16,13 @@
 //!    - the median axis ratio of the 200 brightest seeds' fits is at most [`TRAIL_TOP_AXIS`] ([`Reason::TopAxis`]): a trail longer than the fit
 //!      window is fitted as fragments, so the eccentricity and |<chi>| underread, while the brightest seeds are the streaks themselves. A satellite's
 //!      fragments on a frame of round stars read the same, and no stored signal tells the two apart.
-//!
-//! **Defocused and Bright sky are not judged** (pending the owner): [`Verdict`] keeps both, [`Reason`] keeps the four sky reasons, and
-//! [`sky_of`], [`target_alt_of`] and [`sky_reason`] stay for what reads the sky; [`judge`] returns neither.
+//! 3. **Defocused**, ring-shaped stars (owner, 2026-12-18; the rule of the owner's ruling of 2026-10-08, which the one measurement path had
+//!    dropped): at least [`DEFOCUS_MIN_RINGS`] of the frame's readable seeds are refused as donuts (a core darker than its ring), and those are at
+//!    least [`DEFOCUS_RING_SHARE`] of its readable seeds ([`Reason::RingStars`]). A core darker than its ring is a star of an obstructed telescope far
+//!    out of focus: the central obstruction's shadow. The counts are the ring census of the Analysis measurement
+//!    ([`crate::star_measure::PlaneMeasurement::ring_seeds`]), among the seeds the star limit visited, those whose peak stands 10 sigma above the rim of their
+//!    box and the donut test's refusals among them. A soft filled disc (a defocus short of the ring, or a telescope with no obstruction) is not caught: no fixed bar on the
+//!    frame alone tells it from a soft sky, and the stacking weights such a frame down instead.
 //!
 //! [`Verdict::withholds`] decides which figures a frame loses (the union over its verdicts); [`Verdict::makes_unusable`] decides the frame's
 //! verdict column.
@@ -27,14 +32,9 @@
 //!   ellipticity; a trail adds L^2/12 to one second moment, at one angle across the field; second moments add under convolution).
 //! - Kaiser N., Squires G., Broadhurst T. (1995), "A Method for Weak Lensing Observations", ApJ 449:460-475 (a field's PSF anisotropy as the mean
 //!   of the stars' complex ellipticities).
-//! - Krisciunas K., Schaefer B.E. (1991), "A model of the brightness of moonlight", PASP 103:1033-1039 (the dark sky's brightening with airmass,
-//!   which sets [`LOW_ALT_DEG`]).
-//! - The sky's ephemeris, its target altitude and their references (Fliegel and Van Flandern 1968; Aoki et al. 1982; the Astronomical
-//!   Almanac; Chapront-Touze and Chapront 1983; NIMA TR8350.2; Lieske et al. 1977): [`ephemeris`].
-
-pub mod ephemeris;
-
-pub use ephemeris::{RaDec, Site, SkyState};
+//! - The donut test the ring census counts, and the 5 / quarter rule, are Athenaeum's own and published nowhere: the test is the fit's step 4
+//!   (core mean below 0.8 of the ring's, [`crate::star_measure::fit`], Task 6b rounds 2-3, rulings R7 and R8) and the rule is the owner's ruling
+//!   of 2026-10-08.
 
 /// Trailed: the frame eccentricity at least this (ruling R2: 0.88). For a coherent elongation it is |<chi>| 0.63, a trail 2.7 star widths long.
 pub const TRAIL_ECC: f64 = 0.88;
@@ -44,13 +44,10 @@ pub const TRAIL_CHI: f64 = 0.32;
 /// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this: the brightest seeds are streaks (trails, or a
 /// satellite's fragments on a frame of round stars).
 pub const TRAIL_TOP_AXIS: f64 = 0.47;
-/// Twilight while the Sun's centre is above this altitude (astronomical twilight), degrees.
-pub const TWILIGHT_SUN_ALT: f64 = -18.0;
-/// Moonlight while the Moon's centre is above this altitude (the geometric horizon), degrees.
-pub const MOON_UP_ALT: f64 = 0.0;
-/// The sky reason "low in the sky": the target below this altitude, degrees (airmass 2.0), a convention from physics, not fitted: by Krisciunas and
-/// Schaefer (1991) the dark sky at X = 2 is about 1.7 times the zenith's. A label only. Precedence: twilight, moonlight, low in the sky, unknown.
-pub const LOW_ALT_DEG: f64 = 30.0;
+/// Defocused: at least this many of the frame's readable seeds are ring stars (the owner's 2026-10-08 ruling: 5).
+pub const DEFOCUS_MIN_RINGS: u32 = 5;
+/// Defocused: the ring stars are at least this share of the frame's readable seeds (a quarter; exactly a quarter fires).
+pub const DEFOCUS_RING_SHARE: f64 = 0.25;
 /// The focus reference of a night's figure: the percentile (nearest rank) of the night figures of one setup, filter and binning. A figure
 /// only, no note: there is no judgement of a night as soft.
 pub const FOCUS_BEST_PERCENTILE: usize = 20;
@@ -68,11 +65,10 @@ pub struct FrameSignals {
     pub ecc: Option<f64>,
     /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits.
     pub top_axis: Option<f64>,
-    /// Mid-exposure as a Julian Date (UTC), for [`sky_of`] and [`target_alt_of`].
-    pub mid_exposure_jd: Option<f64>,
-    pub site: Option<Site>,
-    /// Where the frame points (J2000), for [`target_alt_of`]; `None` when unknown.
-    pub target: Option<RaDec>,
+    /// The ring census: the readable seeds and the ring stars among them ([`crate::star_measure::PlaneMeasurement::readable_seeds`] and
+    /// `ring_seeds`). `None` = not counted; Defocused never fires without both.
+    pub readable_seeds: Option<u32>,
+    pub ring_seeds: Option<u32>,
 }
 
 /// A frame's verdict.
@@ -81,7 +77,6 @@ pub enum Verdict {
     NotMeasured,
     Trailed,
     Defocused,
-    BrightSky,
 }
 
 impl Verdict {
@@ -90,24 +85,22 @@ impl Verdict {
             Verdict::NotMeasured => "not-measured",
             Verdict::Trailed => "trailed",
             Verdict::Defocused => "defocused",
-            Verdict::BrightSky => "bright-sky",
         }
     }
 
     /// The verdict takes the frame's star figures away (FWHM, β, eccentricity, every voter figure): Not measured and Trailed (owner, 2026-12-12).
-    /// Defocused and Bright sky keep them.
+    /// Defocused keeps them.
     pub fn withholds(self) -> bool {
         matches!(self, Verdict::NotMeasured | Verdict::Trailed)
     }
 
-    /// The verdict makes the frame unusable (its `frame_verdict`): Not measured, Trailed and Defocused. A Defocused frame is unusable and keeps its
-    /// figures; Bright sky is a note on a usable frame.
+    /// The verdict makes the frame unusable (its `frame_verdict`): every verdict does. A Defocused frame is unusable and keeps its figures.
     pub fn makes_unusable(self) -> bool {
         matches!(self, Verdict::NotMeasured | Verdict::Trailed | Verdict::Defocused)
     }
 }
 
-/// Why: which bars fired, or what lit the sky.
+/// Why: which bars fired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     /// Not measured: the measurement found fewer than ten voters.
@@ -118,14 +111,8 @@ pub enum Reason {
     Chi,
     /// Trailed: the brightest seeds' axis ratio at most [`TRAIL_TOP_AXIS`].
     TopAxis,
-    /// The Sun above [`TWILIGHT_SUN_ALT`].
-    Twilight,
-    /// The Moon above [`MOON_UP_ALT`].
-    Moonlight,
-    /// The target below [`LOW_ALT_DEG`].
-    LowInTheSky,
-    /// None of these, or no time, site or target to tell.
-    Unknown,
+    /// Defocused: at least [`DEFOCUS_MIN_RINGS`] ring stars, and at least [`DEFOCUS_RING_SHARE`] of the readable seeds.
+    RingStars,
 }
 
 impl Reason {
@@ -135,10 +122,7 @@ impl Reason {
             Reason::Eccentricity => "eccentricity",
             Reason::Chi => "chi",
             Reason::TopAxis => "top_axis",
-            Reason::Twilight => "twilight",
-            Reason::Moonlight => "moonlight",
-            Reason::LowInTheSky => "low_in_the_sky",
-            Reason::Unknown => "unknown",
+            Reason::RingStars => "ring_stars",
         }
     }
 }
@@ -149,45 +133,12 @@ pub struct Evidence {
     pub signals: FrameSignals,
 }
 
-/// One frame's judgement: its verdicts, each with its reasons, in the order Not measured, Trailed (empty = nothing wrong found), and the evidence.
+/// One frame's judgement: its verdicts, each with its reasons, in the order Not measured, Trailed, Defocused (empty = nothing wrong found), and
+/// the evidence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Judgement {
     pub verdicts: Vec<(Verdict, Vec<Reason>)>,
     pub evidence: Evidence,
-}
-
-/// The target's altitude at mid-exposure (degrees): the J2000 position precessed to the date ([`ephemeris::target_altitude_deg`]).
-pub fn target_altitude_deg(jd_utc: f64, site: &Site, target: &RaDec) -> f64 {
-    ephemeris::target_altitude_deg(jd_utc, site, target)
-}
-
-/// The Sun and Moon of a frame at mid-exposure, when it has a time and a site.
-pub fn sky_of(f: &FrameSignals) -> Option<SkyState> {
-    let jd = f.mid_exposure_jd.filter(|j| j.is_finite())?;
-    let site = valid_site(f)?;
-    Some(ephemeris::sky_state(jd, &site))
-}
-
-/// The target's altitude of a frame at mid-exposure, when it has a time, a site and a target.
-pub fn target_alt_of(f: &FrameSignals) -> Option<f64> {
-    let jd = f.mid_exposure_jd.filter(|j| j.is_finite())?;
-    let site = valid_site(f)?;
-    let t = f.target.filter(|t| t.ra_deg.is_finite() && t.dec_deg.is_finite())?;
-    Some(target_altitude_deg(jd, &site, &t))
-}
-
-fn valid_site(f: &FrameSignals) -> Option<Site> {
-    f.site.filter(|s| s.lat_deg.is_finite() && s.lon_deg.is_finite() && s.lat_deg.abs() <= 90.0)
-}
-
-/// What lit the sky at mid-exposure: twilight, moonlight, low in the sky or unknown.
-pub fn sky_reason(sky: Option<&SkyState>, target_alt_deg: Option<f64>) -> Reason {
-    match sky {
-        Some(s) if s.sun_alt_deg > TWILIGHT_SUN_ALT => Reason::Twilight,
-        Some(s) if s.moon_alt_deg > MOON_UP_ALT => Reason::Moonlight,
-        Some(_) if target_alt_deg.is_some_and(|a| a < LOW_ALT_DEG) => Reason::LowInTheSky,
-        _ => Reason::Unknown,
-    }
 }
 
 fn finite(x: Option<f64>) -> Option<f64> {
@@ -208,24 +159,40 @@ pub fn focus_reference(night_figures: &[f64]) -> Option<f64> {
     Some(v[rank.max(1) - 1])
 }
 
+/// The ring census says the frame's stars are rings: at least [`DEFOCUS_MIN_RINGS`] of them and at least [`DEFOCUS_RING_SHARE`] of the
+/// readable seeds (the pre-port `plane_is_defocused`, owner ruling 2026-10-08). Both counts must be there.
+fn rings_fire(f: &FrameSignals) -> bool {
+    match (f.ring_seeds, f.readable_seeds) {
+        (Some(ring), Some(readable)) => ring >= DEFOCUS_MIN_RINGS && f64::from(ring) >= DEFOCUS_RING_SHARE * f64::from(readable),
+        _ => false,
+    }
+}
+
 /// Judge one frame from its own signals alone.
 pub fn judge(f: &FrameSignals) -> Judgement {
     let evidence = Evidence { signals: *f };
+    let mut verdicts = Vec::new();
     if !f.measured {
-        // a frame with no figures: nothing else is read
-        return Judgement { verdicts: vec![(Verdict::NotMeasured, vec![Reason::FewerThanTenVoters])], evidence };
+        // a frame with no figures: no Trailed (its signals are the voters'); the ring census does not depend on them
+        verdicts.push((Verdict::NotMeasured, vec![Reason::FewerThanTenVoters]));
+    } else {
+        let mut trailed = Vec::new();
+        if finite(f.ecc).is_some_and(|e| e >= TRAIL_ECC) {
+            trailed.push(Reason::Eccentricity);
+        }
+        if finite(f.chi).is_some_and(|c| c.abs() >= TRAIL_CHI) {
+            trailed.push(Reason::Chi);
+        }
+        if finite(f.top_axis).is_some_and(|a| a <= TRAIL_TOP_AXIS) {
+            trailed.push(Reason::TopAxis);
+        }
+        if !trailed.is_empty() {
+            verdicts.push((Verdict::Trailed, trailed));
+        }
     }
-    let mut trailed = Vec::new();
-    if finite(f.ecc).is_some_and(|e| e >= TRAIL_ECC) {
-        trailed.push(Reason::Eccentricity);
+    if rings_fire(f) {
+        verdicts.push((Verdict::Defocused, vec![Reason::RingStars]));
     }
-    if finite(f.chi).is_some_and(|c| c.abs() >= TRAIL_CHI) {
-        trailed.push(Reason::Chi);
-    }
-    if finite(f.top_axis).is_some_and(|a| a <= TRAIL_TOP_AXIS) {
-        trailed.push(Reason::TopAxis);
-    }
-    let verdicts = if trailed.is_empty() { Vec::new() } else { vec![(Verdict::Trailed, trailed)] };
     Judgement { verdicts, evidence }
 }
 
@@ -329,69 +296,69 @@ mod tests {
     #[test]
     fn only_not_measured_and_trailed_withhold() {
         assert!(Verdict::NotMeasured.withholds() && Verdict::Trailed.withholds());
-        assert!(!Verdict::Defocused.withholds() && !Verdict::BrightSky.withholds());
+        assert!(!Verdict::Defocused.withholds());
     }
 
     #[test]
-    fn a_defocused_frame_is_unusable_and_a_bright_sky_frame_is_not() {
+    fn every_verdict_makes_the_frame_unusable() {
         assert!(Verdict::NotMeasured.makes_unusable() && Verdict::Trailed.makes_unusable() && Verdict::Defocused.makes_unusable());
-        assert!(!Verdict::BrightSky.makes_unusable());
     }
 
-    fn at_site(site: Option<Site>, jd: Option<f64>, target: Option<RaDec>) -> FrameSignals {
-        FrameSignals { site, mid_exposure_jd: jd, target, ..round() }
+    /// A frame whose seeds are `ring` rings among `readable` readable ones, otherwise round.
+    fn rings(ring: u32, readable: u32) -> FrameSignals {
+        FrameSignals { readable_seeds: Some(readable), ring_seeds: Some(ring), ..round() }
     }
 
-    fn reason_of(f: &FrameSignals) -> Reason {
-        sky_reason(sky_of(f).as_ref(), target_alt_of(f))
-    }
-
-    #[test]
-    fn the_sky_reason_order_is_twilight_moonlight_low_unknown() {
-        let site = Some(Site { lat_deg: 34.93, lon_deg: 32.918, height_m: 300.0 });
-        let at = |t: &str| ephemeris::julian_date_iso(t);
-        // 2024-09-01 02:22 UTC: the Sun at -12.5 (dawn); 2025-09-14 01:10 UTC: Sun -28, a 54 % Moon at 62; 2024-09-08 01:00 UTC: Sun about -28 and
-        // the Moon down
-        let twilight = at_site(site, at("2024-09-01T02:22:20"), None);
-        let moon = at_site(site, at("2025-09-14T01:10:05"), None);
-        let dark_jd = at("2024-09-08T01:00:00");
-        let s = ephemeris::sky_state(dark_jd.unwrap(), &site.unwrap());
-        assert!(s.sun_alt_deg < TWILIGHT_SUN_ALT && s.moon_alt_deg < MOON_UP_ALT, "{s:?}");
-        // a target at the local zenith: the declination of the latitude, the right ascension of the local sidereal time (of the date; J2000's
-        // differs by the precession, under half a degree)
-        let lst = (ephemeris::gmst_deg(dark_jd.unwrap()) + 32.918).rem_euclid(360.0);
-        let zenith = at_site(site, dark_jd, Some(RaDec { ra_deg: lst, dec_deg: 34.93 }));
-        // a target 20 degrees up: the same right ascension, the declination 70 degrees south of the zenith's
-        let low = at_site(site, dark_jd, Some(RaDec { ra_deg: lst, dec_deg: 34.93 - 70.0 }));
-        assert_eq!(reason_of(&twilight), Reason::Twilight);
-        assert_eq!(reason_of(&moon), Reason::Moonlight);
-        assert!(target_alt_of(&zenith).unwrap() > 85.0, "{:?}", target_alt_of(&zenith));
-        assert_eq!(reason_of(&zenith), Reason::Unknown);
-        assert!(target_alt_of(&low).unwrap() < LOW_ALT_DEG, "{:?}", target_alt_of(&low));
-        assert_eq!(reason_of(&low), Reason::LowInTheSky);
-        // twilight and moonlight outrank low in the sky: a target at declination -80 (never above the horizon from 34.9 N)
-        let south = Some(RaDec { ra_deg: 0.0, dec_deg: -80.0 });
-        let (t, m) = (FrameSignals { target: south, ..twilight }, FrameSignals { target: south, ..moon });
-        assert!(target_alt_of(&t).unwrap() < LOW_ALT_DEG && target_alt_of(&m).unwrap() < LOW_ALT_DEG, "premise: both targets are low");
-        assert_eq!(reason_of(&t), Reason::Twilight);
-        assert_eq!(reason_of(&m), Reason::Moonlight);
-        // a site and a time, no target: nothing says why, so the reason is unknown
-        let no_target = FrameSignals { target: None, ..low };
-        assert!(sky_of(&no_target).is_some() && target_alt_of(&no_target).is_none());
-        assert_eq!(reason_of(&no_target), Reason::Unknown);
+    fn defocused(f: &FrameSignals) -> bool {
+        judge(f).verdicts.iter().any(|(v, _)| *v == Verdict::Defocused)
     }
 
     #[test]
-    fn no_site_gives_unknown() {
-        let f = at_site(None, ephemeris::julian_date_iso("2024-09-01T02:22:20"), Some(RaDec { ra_deg: 10.0, dec_deg: 10.0 }));
-        assert_eq!(reason_of(&f), Reason::Unknown);
-        assert!(sky_of(&f).is_none() && target_alt_of(&f).is_none());
-        // a site with no time, a time with no site: no sky either way
-        let site = Site { lat_deg: 34.93, lon_deg: 32.918, height_m: 0.0 };
-        assert!(sky_of(&FrameSignals { site: Some(site), ..Default::default() }).is_none());
-        assert!(sky_of(&FrameSignals { mid_exposure_jd: Some(2_460_000.5), ..Default::default() }).is_none());
-        // a target and a site but no time: no altitude
-        assert!(target_alt_of(&FrameSignals { site: Some(site), target: Some(RaDec { ra_deg: 1.0, dec_deg: 1.0 }), ..Default::default() }).is_none());
+    fn the_ring_rule_needs_five_rings_and_a_quarter_of_the_readable_seeds() {
+        assert_eq!((DEFOCUS_MIN_RINGS, DEFOCUS_RING_SHARE), (5, 0.25));
+        // the minimum: 4 of 4 are all rings but too few; 5 of 5 fire
+        assert!(!defocused(&rings(4, 4)));
+        assert!(defocused(&rings(5, 5)));
+        // the fraction: exactly a quarter fires (5 of 20), just under does not (5 of 21)
+        assert!(defocused(&rings(5, 20)));
+        assert!(!defocused(&rings(5, 21)));
+        assert!(defocused(&rings(6, 24)) && !defocused(&rings(6, 25)));
+        // nothing readable, nothing counted
+        assert!(!defocused(&rings(0, 0)));
+        assert!(!defocused(&round()));
+        assert_eq!(judge(&rings(5, 5)).verdicts, vec![(Verdict::Defocused, vec![Reason::RingStars])]);
+    }
+
+    #[test]
+    fn a_missing_count_never_fires_the_ring_rule() {
+        let none = FrameSignals { readable_seeds: None, ring_seeds: None, ..round() };
+        assert!(!defocused(&none));
+        assert!(!defocused(&FrameSignals { readable_seeds: Some(5), ring_seeds: None, ..round() }));
+        assert!(!defocused(&FrameSignals { readable_seeds: None, ring_seeds: Some(5), ..round() }));
+    }
+
+    #[test]
+    fn a_not_measured_frame_with_rings_reads_both_verdicts_and_a_trailed_one_reads_trailed_then_defocused() {
+        let f = FrameSignals { measured: false, ring_seeds: Some(8), readable_seeds: Some(10), ..Default::default() };
+        assert_eq!(
+            judge(&f).verdicts,
+            vec![(Verdict::NotMeasured, vec![Reason::FewerThanTenVoters]), (Verdict::Defocused, vec![Reason::RingStars])]
+        );
+        // a frame with no figures reads no Trailed whatever its signals
+        let g = FrameSignals { chi: Some(0.9), ..f };
+        assert_eq!(judge(&g).verdicts, judge(&f).verdicts);
+        // the list order: Not measured, Trailed, Defocused
+        let t = FrameSignals { chi: Some(0.5), ..rings(8, 10) };
+        assert_eq!(
+            judge(&t).verdicts,
+            vec![(Verdict::Trailed, vec![Reason::Chi]), (Verdict::Defocused, vec![Reason::RingStars])]
+        );
+    }
+
+    #[test]
+    fn the_defocused_frame_keeps_its_figures_and_is_unusable() {
+        assert!(!Verdict::Defocused.withholds());
+        assert!(Verdict::Defocused.makes_unusable());
     }
 
     #[test]
@@ -415,19 +382,9 @@ mod tests {
 
     #[test]
     fn the_verdict_and_reason_names_are_stable() {
-        let v = [Verdict::NotMeasured, Verdict::Trailed, Verdict::Defocused, Verdict::BrightSky].map(Verdict::as_str);
-        assert_eq!(v, ["not-measured", "trailed", "defocused", "bright-sky"]);
-        let r = [
-            Reason::FewerThanTenVoters,
-            Reason::Eccentricity,
-            Reason::Chi,
-            Reason::TopAxis,
-            Reason::Twilight,
-            Reason::Moonlight,
-            Reason::LowInTheSky,
-            Reason::Unknown,
-        ]
-        .map(Reason::as_str);
-        assert_eq!(r, ["fewer_than_ten_voters", "eccentricity", "chi", "top_axis", "twilight", "moonlight", "low_in_the_sky", "unknown"]);
+        let v = [Verdict::NotMeasured, Verdict::Trailed, Verdict::Defocused].map(Verdict::as_str);
+        assert_eq!(v, ["not-measured", "trailed", "defocused"]);
+        let r = [Reason::FewerThanTenVoters, Reason::Eccentricity, Reason::Chi, Reason::TopAxis, Reason::RingStars].map(Reason::as_str);
+        assert_eq!(r, ["fewer_than_ten_voters", "eccentricity", "chi", "top_axis", "ring_stars"]);
     }
 }

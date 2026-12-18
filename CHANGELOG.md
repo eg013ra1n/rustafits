@@ -96,7 +96,13 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   refusal, the duplicate drop (two positions on one star keep one fit; the other is refused `Duplicate`) and the
   aperture noise of the measurement. A frame that is not measured (under 10 voters) measures no list:
   `ListMeasurement::refusal` is `ListRefusal::NotMeasured` (`"not_measured"`) and `fits` is empty.
-- `star_measure::verdict` (the bad-frame judge): `julian_date_iso` returns `None` for text with a non-ASCII character.
+- `star_measure::verdict` (the bad-frame judge): one frame judged alone from its own signals by fixed bars, never against the night or its
+  peers (Athenaeum #34). Not measured, Trailed (`TRAIL_ECC`, `TRAIL_CHI`, `TRAIL_TOP_AXIS`) and Defocused: at least `DEFOCUS_MIN_RINGS` (5)
+  ring stars and at least `DEFOCUS_RING_SHARE` (a quarter) of the readable seeds, reason `RingStars` (`ring_stars`). The ring census is
+  `MeasureOptions::ring_census` (off by default; `analysis_mode` sets it), read from `PlaneMeasurement::readable_seeds` / `ring_seeds` and
+  `FrameSummary::readable_seeds` / `ring_seeds` (`None` = not counted); no measured number moves. There is no Bright sky and no ephemeris:
+  `Verdict::BrightSky`, the sky `Reason`s, `sky_of`, `target_alt_of`, `target_altitude_deg`, `sky_reason`, the `ephemeris` module and
+  `FrameSignals`' `mid_exposure_jd`, `site` and `target` never shipped.
 
 ## [1.10.0] — 2026-11-24
 

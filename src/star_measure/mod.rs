@@ -242,6 +242,8 @@ impl SnrNoise {
 /// built on them); a curve that was finite is not moved.
 /// Issue #25: a Gaussian-limit fit whose window grew after the switch gets its Moffat at β's bound refit there, so its
 /// Δχ² is measured and it can vote.
+/// Issue #34: the Analysis entry also counts the plane's ring stars ([`PlaneMeasurement::ring_seeds`]) with the fit's steps 1-4 beside the
+/// fit; no measured number moves, and the stacking Measure does not count.
 ///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),

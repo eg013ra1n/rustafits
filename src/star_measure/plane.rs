@@ -90,6 +90,10 @@ pub struct MeasureOptions {
     /// list star's aperture shot variance is `1 / share` times the white value ([`PlaneMeasurement::shot_spread`]).
     /// `None` (every plane whose pixels are sites) is 1; no figure of the measurement reads it.
     pub cfa_site_share: Option<f64>,
+    /// Count the plane's ring stars and its readable seeds ([`PlaneMeasurement::ring_seeds`], [`PlaneMeasurement::readable_seeds`]):
+    /// the Defocused verdict's evidence (Athenaeum #34). Off by default: the stacking Measure never asks, so its output and its time do
+    /// not move; the Analysis entry ([`super::analysis_mode::measure_raw_frame`]) asks. No figure of the measurement reads the counts.
+    pub ring_census: bool,
 }
 
 impl MeasureOptions {
@@ -106,6 +110,7 @@ impl MeasureOptions {
             colour: false,
             pixel_noise: PixelNoise::White,
             cfa_site_share: None,
+            ring_census: false,
         }
     }
 }
@@ -252,6 +257,14 @@ pub struct PlaneMeasurement {
     /// The aperture shot noise's spreading by a debayered plane's CFA site share, `1 / share` (1 when the pixels are
     /// sites). Reported only.
     pub shot_spread: f64,
+    /// Among the seeds the star limit visited ([`SeedOutcome::visited`]; every candidate when the limit does not bind), the ones whose
+    /// width start is readable (the peak at least 10 sigma above the rim of its box, at the plane's field width) and,
+    /// of those, the ones the donut test refuses (a core darker than its ring: a star out of focus far enough to be a ring). The
+    /// Defocused verdict's evidence ([`crate::star_measure::verdict::judge`]); `None` unless [`MeasureOptions::ring_census`] asked
+    /// (the plane's seeds were not counted), `Some(0)` for a plane that visited no seed. A mosaic's are counted on its green sites. Reported
+    /// only: no figure reads them.
+    pub readable_seeds: Option<u32>,
+    pub ring_seeds: Option<u32>,
 }
 
 impl PlaneMeasurement {
@@ -764,6 +777,7 @@ pub(crate) fn assemble(
     let extended_seeds = frame.extended_seeds;
     let clip = clip_floor_of(inp, figures_ctx, pool);
     let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
+    let census = figures_ctx.ring_census.then(|| ring_census_of(inp, &stars, figures_ctx, pool)).flatten();
     PlaneMeasurement {
         stars,
         frame,
@@ -792,7 +806,29 @@ pub(crate) fn assemble(
         clip_evidence: clip.map_or(0, |(_, n)| n),
         rho,
         shot_spread: shot_spread(figures_ctx.cfa_site_share),
+        readable_seeds: census.map(|c| c.0),
+        ring_seeds: census.map(|c| c.1),
     }
+}
+
+/// The plane's ring census ([`fit::ring_census`]) over the seeds the star limit visited (the list the one path fits: every candidate when the
+/// limit does not bind, as on a frame of rings, which has few voters; else the limit's spread sample of them, brightest block included) at
+/// the plane's field width, the width `clip_floor_of`'s verdict pass reads. `(0, 0)` for a plane that visited no seed, `None` where the field
+/// width is not a number (no census to take).
+fn ring_census_of(
+    inp: &Inputs,
+    stars: &[SeedOutcome],
+    ctx: &figures::Context,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Option<(u32, u32)> {
+    let visited: Vec<Seed> = stars.iter().filter(|s| s.visited).map(|s| s.seed).collect();
+    if visited.is_empty() {
+        return Some((0, 0));
+    }
+    if !ctx.field_fwhm.is_finite() {
+        return None;
+    }
+    Some(fit::ring_census(inp.data, inp.w, inp.h, &visited, inp.mask, ctx.field_fwhm, &FitParams::default(), pool))
 }
 
 /// The plane's near-clip floor and the evidence count behind it, in working units, by the released rule
@@ -922,6 +958,7 @@ pub fn measure_plane(
         working_scale: figures::working_scale(&opts.domain),
         pixel_noise,
         cfa_site_share: opts.cfa_site_share,
+        ring_census: opts.ring_census,
     };
     assemble(&inp, &ctx, gain_source, sky, detection, pool)
 }
@@ -1105,6 +1142,7 @@ mod tests {
             working_scale: figures::working_scale(domain),
             pixel_noise: PixelNoise::White,
             cfa_site_share: None,
+            ring_census: false,
         };
         f(&inp, &ctx, stars)
     }
@@ -1975,5 +2013,31 @@ mod tests {
             n += 1;
         }
         assert!(n >= 5, "{n} accepted");
+    }
+
+    /// The ring census is asked for and never read by a figure: a measurement without it has no counts, one with it carries them,
+    /// and every star, every frame figure and every other field is the same (the stacking Measure never asks).
+    #[test]
+    fn the_ring_census_is_the_analysis_entrys_and_moves_no_measured_number() {
+        let d = scene(48, |k| 800.0 + 30.0 * k as f64, 12);
+        let off = measure_plane(&d, W, H, &opts(), None);
+        assert_eq!((off.readable_seeds, off.ring_seeds), (None, None));
+        let on = measure_plane(&d, W, H, &MeasureOptions { ring_census: true, ..opts() }, None);
+        // round stars: some seeds are readable, none is a ring
+        assert!(on.readable_seeds.is_some_and(|n| n >= 40), "{:?}", on.readable_seeds);
+        assert_eq!(on.ring_seeds, Some(0));
+        let text = |pm: &PlaneMeasurement| {
+            (
+                format!("{:?}", pm.stars),
+                format!("{:?}", pm.frame),
+                format!("{:?}", (pm.noise, pm.sky, pm.seeds, pm.candidates, pm.visited, pm.whole, pm.gain, &pm.refused)),
+                format!("{:?}", (pm.aperture_correction, pm.clip_floor, pm.clip_evidence, pm.lm_iters, pm.lm_evals)),
+            )
+        };
+        assert_eq!(text(&off), text(&on));
+        // a plane with no star visits no seed: nothing to count, counted as nothing
+        let blank = vec![SKY; W * H];
+        let none = measure_plane(&blank, W, H, &MeasureOptions { ring_census: true, ..opts() }, None);
+        assert_eq!((none.readable_seeds, none.ring_seeds), (Some(0), Some(0)));
     }
 }

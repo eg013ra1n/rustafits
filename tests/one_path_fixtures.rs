@@ -361,6 +361,10 @@ fn bits_of_with(pm: &PlaneMeasurement, view: View) -> Vec<String> {
         clip_evidence,
         rho,
         shot_spread,
+        // the ring census is the Analysis entry's: the fixtures measure without it, and a measurement with it is the same bits but
+        // these two (`the_ring_census_moves_no_measured_number`)
+        readable_seeds: _,
+        ring_seeds: _,
     } = pm;
     let mut out: Vec<String> = stars.iter().flat_map(|o| outcome_bits_of(o, view)).collect();
     out.extend(frame_bits(frame));
@@ -524,6 +528,19 @@ fn the_fixture_bits_are_pinned_per_platform() {
             assert_eq!(got, digests(), "two runs on {key} disagree");
             println!("no pinned row for {key}: determinism checked only; record the row above");
         }
+    }
+}
+
+/// The example measures with the ring census on (the Analysis entry's setting), and the pinned digests above were recorded without it:
+/// a digest that did not move is the proof that the census moves no measured number. Here the counts are there on every fixture, round
+/// stars among them.
+#[test]
+fn the_ring_census_moves_no_measured_number() {
+    for set in SETS {
+        let pm = measure(set, 20).pm;
+        let (readable, ring) = (pm.readable_seeds.expect("counted"), pm.ring_seeds.expect("counted"));
+        assert!(ring <= readable && readable > 0, "{set}: {ring} of {readable}");
+        assert!(ring < 5, "{set}: a fixture of round stars has no ring frame's count: {ring} of {readable}");
     }
 }
 

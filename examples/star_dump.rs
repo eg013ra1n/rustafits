@@ -113,8 +113,8 @@ struct Facts {
 }
 
 /// An angle in degrees written as a number or sexagesimally (`+34 55 59.9`, `34:55:59.9`, `-032d55m`): degrees, minutes and
-/// seconds with one sign. The record's own reader, kept here because the library has none yet; the verdict module's
-/// `ephemeris::parse_angle` (Task V) replaces this copy.
+/// seconds with one sign. The record's own reader, kept here because the library has none (the sky reasons of the verdict
+/// module, and its ephemeris, are gone, #34); the time and site columns stay for the lab's tables.
 fn parse_angle(text: &str) -> Option<f64> {
     let s = text.trim().trim_matches('\'').trim();
     if s.is_empty() {
@@ -217,7 +217,7 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
     if cfa_only && matches!(frame.planes, RawPlanes::Mono(_)) {
         return Ok(Measured::Left);
     }
-    let opts = MeasureOptions { domain: frame.domain, pixel_noise: PixelNoise::White, ..MeasureOptions::with_limit(max_stars) };
+    let opts = MeasureOptions { domain: frame.domain, pixel_noise: PixelNoise::White, ring_census: true, ..MeasureOptions::with_limit(max_stars) };
     let plane = match &frame.planes {
         RawPlanes::Mono(_) => "mono",
         RawPlanes::Cfa { .. } => "cfa-green",
@@ -355,6 +355,9 @@ fn judge_mode(input: &Path) -> Result<()> {
     let need = |name: &str| head.iter().position(|h| *h == name).with_context(|| format!("{}: no column {name}", input.display()));
     let (c_label, c_meas) = (need("label")?, need("measured")?);
     let (c_chi, c_ecc, c_axis) = (need("chi")?, need("ecc")?, need("top_axis")?);
+    // the ring census (`v1_readable_seeds`, `v1_ring_seeds`, or `readable_seeds` / `ring_seeds`): a table without the columns has no count
+    let col = |a: &str, b: &str| head.iter().position(|h| *h == a || *h == b);
+    let (c_read, c_ring) = (col("v1_readable_seeds", "readable_seeds"), col("v1_ring_seeds", "ring_seeds"));
     let num = |s: Option<&&str>| -> Option<f64> {
         let s = s?.trim();
         if s.is_empty() || s == "none" || s == "-" {
@@ -363,7 +366,8 @@ fn judge_mode(input: &Path) -> Result<()> {
         s.parse::<f64>().ok().filter(|v| v.is_finite())
     };
     let o = |x: Option<f64>| x.map_or("none".to_string(), |v| format!("{v:e}"));
-    let mut s = String::from("label\tverdict\treason\tchi\tecc\ttop_axis\tverdicts\n");
+    let count_of = |c: &[&str], at: Option<usize>| -> Option<u32> { c.get(at?)?.trim().parse::<u32>().ok() };
+    let mut s = String::from("label\tverdict\treason\tchi\tecc\ttop_axis\treadable_seeds\tring_seeds\tverdicts\n");
     let mut count: std::collections::BTreeMap<&str, usize> = Default::default();
     let mut frames = 0usize;
     for l in lines {
@@ -373,7 +377,8 @@ fn judge_mode(input: &Path) -> Result<()> {
             chi: num(c.get(c_chi)),
             ecc: num(c.get(c_ecc)),
             top_axis: num(c.get(c_axis)),
-            ..Default::default()
+            readable_seeds: count_of(&c, c_read),
+            ring_seeds: count_of(&c, c_ring),
         };
         let j = verdict::judge(&f);
         let (first, first_reasons) = match j.verdicts.first() {
@@ -392,11 +397,13 @@ fn judge_mode(input: &Path) -> Result<()> {
                 .join(";")
         };
         s.push_str(&format!(
-            "{}\t{first}\t{first_reasons}\t{}\t{}\t{}\t{all}\n",
+            "{}\t{first}\t{first_reasons}\t{}\t{}\t{}\t{}\t{}\t{all}\n",
             c.get(c_label).unwrap_or(&""),
             o(f.chi),
             o(f.ecc),
             o(f.top_axis),
+            f.readable_seeds.map_or("none".to_string(), |n| n.to_string()),
+            f.ring_seeds.map_or("none".to_string(), |n| n.to_string()),
         ));
     }
     print!("{s}");
@@ -439,7 +446,11 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&out).with_context(|| out.display().to_string())?;
     let text = std::fs::read_to_string(&list).with_context(|| list.clone())?;
     let (mut written, mut skipped) = (0usize, 0usize);
+    // the ring census (the Defocused verdict's evidence, Athenaeum #34) follows the probe's columns in the table this binary writes; the
+    // probe's own table, which `measure_file` and `table_header` match, has none
     let mut table = table_header(runs.is_some());
+    table.pop();
+    table.push_str("\tv1_readable_seeds\tv1_ring_seeds\n");
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (label, path) = line.split_once('\t').unwrap_or((line, line));
         let run = match measure_file(label, path, &config, max_stars, cfa_only, runs)? {
@@ -452,8 +463,8 @@ fn main() -> Result<()> {
         };
         let file = out.join(dump_file_name(&config, label, run.plane));
         std::fs::write(&file, run.dump.as_bytes()).with_context(|| file.display().to_string())?;
-        table.push_str(&run.row);
-        table.push('\n');
+        let count = |n: Option<u32>| n.map_or("none".to_string(), |n| n.to_string());
+        table.push_str(&format!("{}\t{}\t{}\n", run.row, count(run.pm.readable_seeds), count(run.pm.ring_seeds)));
         let pm = &run.pm;
         eprintln!(
             "ok\t{label}\t{}\tvoters {}\tvisited {}\twhole {}\tfwhm_px {}",

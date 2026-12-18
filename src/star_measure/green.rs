@@ -97,6 +97,7 @@ pub fn measure_green_sites(
         // a mosaic's pixels are sensor sites: white, every pixel a site of the green plane
         pixel_noise: PixelNoise::White,
         cfa_site_share: None,
+        ring_census: opts.ring_census,
     };
     plane::assemble(&inp, &ctx, gain_source, sky, Some(report), pool)
 }
@@ -961,6 +962,7 @@ mod tests {
             working_scale: figures::working_scale(&opts.domain),
             pixel_noise: PixelNoise::White,
             cfa_site_share: None,
+            ring_census: false,
         };
         plane::assemble(&inp, &ctx, gain_source, sky, Some(report), None)
     }

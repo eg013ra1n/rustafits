@@ -101,6 +101,8 @@ pub(crate) struct Context<'a> {
     pub pixel_noise: PixelNoise,
     /// The share of the plane's pixels that are CFA sites of its own colour; `None` = every pixel is a site.
     pub cfa_site_share: Option<f64>,
+    /// Count the plane's ring stars ([`MeasureOptions::ring_census`]).
+    pub ring_census: bool,
 }
 
 /// The factor from a domain's native units to its working units.

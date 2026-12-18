@@ -26,8 +26,8 @@
 //!
 //! The row mapping (the per-star rows, the frame row's ids, `config_hash`, `analyzed_at`, `quality_score`, the detection
 //! threshold, the frame's size and channel count and the measurement version) stays in Athenaeum, which builds a
-//! [`FrameOptions`] from its own `AnalysisConfig`. The frame verdicts are not here: the judge reads the figures against
-//! peers (spec §5.9).
+//! [`FrameOptions`] from its own `AnalysisConfig`. The frame verdicts are not here: [`super::verdict::judge`] reads one
+//! frame's signals ([`FrameSummary`]'s `chi`, `top_axis` and ring census, and the frame's eccentricity), never its peers (spec §5.9).
 //!
 //! **In rustafits** (port plan phase 4, `docs/superpowers/plans/2026-11-04-star-measure-port-phase-4.md`): copied from
 //! Athenaeum's `analysis/analyzer.rs` at e6344ddd. `AnalysisConfig` becomes [`FrameOptions`], and what Athenaeum's
@@ -103,6 +103,8 @@ fn measure_options(frame: &RawFrame, opts: &FrameOptions) -> MeasureOptions {
         domain: frame.domain,
         detection_threshold: opts.detection_threshold,
         pixel_noise: PixelNoise::White,
+        // the Defocused verdict's evidence: the Analysis entry counts the ring stars, the stacking Measure does not
+        ring_census: true,
         ..MeasureOptions::with_limit(opts.max_stars)
     }
 }
@@ -463,6 +465,11 @@ pub struct FrameSummary {
     pub top_axis: Option<f64>,
     pub top_n: usize,
     pub extended_share: f64,
+    /// The ring census, the Defocused verdict's evidence ([`PlaneMeasurement::readable_seeds`] and
+    /// [`PlaneMeasurement::ring_seeds`]): the detection's seeds whose width start is readable, and the ones of those the donut test
+    /// refuses. `None` when the plane was not counted; read whether or not the frame is measured.
+    pub readable_seeds: Option<u32>,
+    pub ring_seeds: Option<u32>,
     /// Where the frame's gain came from.
     pub gain_source: GainSource,
 }
@@ -523,6 +530,8 @@ impl FrameSummary {
             top_axis: f.top_axis,
             top_n: f.top_n,
             extended_share: f.extended_share,
+            readable_seeds: pm.readable_seeds,
+            ring_seeds: pm.ring_seeds,
             gain_source: pm.gain_source,
         }
     }
@@ -979,6 +988,7 @@ mod tests {
                 colour: true,
                 pixel_noise: PixelNoise::Mixed,
                 cfa_site_share: Some(0.5),
+                ring_census: true,
                 ..MeasureOptions::with_limit(o.max_stars)
             },
             None,
@@ -2299,5 +2309,48 @@ mod tests {
         assert!(pass.fits.iter().filter(|f| f.accepted).count() >= 20);
         assert_eq!(pass.aperture_correction, Some(1.0));
         assert_eq!(pass.aperture_stars, 0);
+    }
+
+    /// A donut plane (eight annular stars on a 330 x 100 plane, scaled to ADU) read through the Analysis entry carries the ring census
+    /// in its summary, and the judge reads it Defocused; a frame of round stars is counted and clear. A mosaic is counted on its green
+    /// sites.
+    #[test]
+    fn the_ring_census_reaches_the_analysis_summary_and_the_judge() {
+        use crate::star_measure::verdict::{judge, FrameSignals, Verdict};
+        let (w, h) = (330usize, 100usize);
+        let donuts: Vec<f32> = crate::test_support::donut_field(w, h, 5).iter().map(|v| v * 20_000.0).collect();
+        let o = FrameOptions::default();
+        let s = summary(&mono(donuts, w, h), &o);
+        let (ring, readable) = (s.ring_seeds.expect("counted"), s.readable_seeds.expect("counted"));
+        assert!(ring >= 5 && f64::from(ring) >= 0.25 * f64::from(readable), "{ring} of {readable}");
+        let signals = FrameSignals {
+            measured: s.measured,
+            chi: s.chi,
+            ecc: s.median_eccentricity,
+            top_axis: s.top_axis,
+            readable_seeds: s.readable_seeds,
+            ring_seeds: s.ring_seeds,
+        };
+        assert!(judge(&signals).verdicts.iter().any(|(v, _)| *v == Verdict::Defocused));
+        // round stars: counted, no ring, no Defocused
+        let round = summary(&mono_frame(60, 360, 300, 1000.0, 11), &o);
+        assert_eq!(round.ring_seeds, Some(0));
+        assert!(round.readable_seeds.is_some_and(|n| n > 0));
+        let signals = FrameSignals {
+            measured: round.measured,
+            readable_seeds: round.readable_seeds,
+            ring_seeds: round.ring_seeds,
+            ..Default::default()
+        };
+        assert!(!judge(&signals).verdicts.iter().any(|(v, _)| *v == Verdict::Defocused));
+        // a mosaic of round stars is counted on its green sites
+        let (mw, mh) = (360usize, 300usize);
+        let mosaic = match mono_frame(60, mw, mh, 1000.0, 11).planes {
+            RawPlanes::Mono(p) => p,
+            _ => unreachable!(),
+        };
+        let cfa = RawFrame { planes: RawPlanes::Cfa { mosaic, pattern: BayerPattern::Rggb }, w: mw, h: mh, domain: RAW, flip_vertical: false, channels: 1 };
+        let g = summary(&cfa, &o);
+        assert!(g.readable_seeds.is_some() && g.ring_seeds == Some(0), "{:?} {:?}", g.readable_seeds, g.ring_seeds);
     }
 }
