@@ -1581,6 +1581,12 @@ mod tests {
         out
     }
 
+    /// The relative Trailed rule's two frame figures (`smear_px`, `major_px`) as bits, compared beside [`bits_of`] where a result must not
+    /// depend on the pool; `frame_bits` leaves them out so the historical comparisons stay as they were.
+    fn figure_bits(pm: &PlaneMeasurement) -> Vec<String> {
+        vec![opt_bits(pm.frame.smear_px), opt_bits(pm.frame.major_px)]
+    }
+
     /// Every outcome and the frame's figures and the limit's counts of a measurement, as bits.
     fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
         let mut out: Vec<String> = pm.stars.iter().flat_map(outcome_bits).collect();
@@ -1758,6 +1764,8 @@ mod tests {
             let c = measure_plane(&d, W, H, &limited(n), None);
             assert_eq!(bits_of(&a), bits_of(&b), "N {n}: 1 against 4 threads");
             assert_eq!(bits_of(&a), bits_of(&c), "N {n}: 1 thread against the global pool");
+            assert_eq!(figure_bits(&a), figure_bits(&b), "N {n}: smear and major, 1 against 4 threads");
+            assert_eq!(figure_bits(&a), figure_bits(&c), "N {n}: smear and major, 1 thread against the global pool");
             let kept: Vec<(usize, u64)> =
                 a.stars.iter().enumerate().filter(|(_, s)| s.visited).map(|(i, s)| (i, s.fit.weight.to_bits())).collect();
             assert!(!kept.is_empty());
