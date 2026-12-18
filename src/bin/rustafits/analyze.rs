@@ -240,7 +240,7 @@ fn verdict_cell(measured: bool) -> &'static str {
 }
 
 /// The `frame_verdict` value (Athenaeum's `FrameVerdict`, snake_case); empty for a frame that is measured. The judge's
-/// other verdicts read the figures against peers and are not made here.
+/// Trailed verdict reads chi and the brightest seeds' axis ratio, which the CLI does not print, and is not made here.
 fn verdict_key(measured: bool) -> Option<&'static str> {
     (!measured).then_some("no_stars")
 }

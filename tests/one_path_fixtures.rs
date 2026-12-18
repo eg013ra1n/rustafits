@@ -60,38 +60,6 @@ fn not_written(c: &str) -> bool {
     c.starts_with("prod_") || c.starts_with("ms_") || matches!(c, "oy_ms" | "ratio" | "oy_trail_r2w" | "oy_s6_hfr_n")
 }
 
-/// The columns the port appends to the probe's summary row (issue #28): the shape voters' median smear and major axis, in image
-/// pixels. The frozen probe tables predate them, so they are validated on their own, never against the probe.
-const PORT_COLS: [&str; 2] = ["oy_smear", "oy_major"];
-
-/// What the two port columns of a row must be: written as the library's `FrameAggregates::smear_px` / `major_px` (the figures
-/// `FrameSummary::median_smear` / `median_major` read), both finite on a measured frame with the smear not above the major axis.
-fn port_figure_failures(what: &str, head: &[String], cells: &[&str], frame: &FrameAggregates) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut read = |name: &str, lib: Option<f64>| -> Option<f64> {
-        let cell = cells[col(head, name)];
-        let Ok(v) = cell.parse::<f64>() else {
-            out.push(format!("{what} column {name}: `{cell}` is not a number"));
-            return None;
-        };
-        if !v.is_finite() {
-            out.push(format!("{what} column {name}: {cell} is not finite on a measured frame"));
-        }
-        if lib.map(f64::to_bits) != Some(v.to_bits()) {
-            out.push(format!("{what} column {name}: {cell} is not the library's figure {lib:?}"));
-        }
-        Some(v)
-    };
-    let smear = read("oy_smear", frame.smear_px);
-    let major = read("oy_major", frame.major_px);
-    if let (Some(s), Some(m)) = (smear, major) {
-        if s > m {
-            out.push(format!("{what}: oy_smear {s} is above oy_major {m}"));
-        }
-    }
-    out
-}
-
 const F_SAT: u32 = 1;
 const F_VOTE: u32 = 16;
 const F_GLIM: u32 = 512;
@@ -183,13 +151,8 @@ fn the_one_path_reproduces_the_record_on_the_fixtures() {
         let (ehead, erows) = parse_tsv(&expected);
         let ours_head = star_dump::table_header(false);
         let ours_head: Vec<String> = ours_head.trim_end().split('\t').map(String::from).collect();
-        // the port's own columns, the probe's table has none (issue #28): the relative rule's two frame figures, checked on their own below
-        for c in ours_head.iter().filter(|c| !PORT_COLS.contains(&c.as_str())) {
+        for c in &ours_head {
             assert!(ehead.contains(c), "N {n}: the port writes column {c}, the probe's table has none");
-        }
-        for c in PORT_COLS {
-            assert!(ours_head.iter().any(|h| h == c), "N {n}: the port does not write column {c}");
-            assert!(!ehead.iter().any(|h| h == c), "N {n}: the probe's table has column {c}: compare it as the others");
         }
         for c in ehead.iter().filter(|c| !not_written(c)) {
             assert!(ours_head.contains(c), "N {n}: the probe's column {c} is not written and not in the list of left-out ones");
@@ -199,13 +162,12 @@ fn the_one_path_reproduces_the_record_on_the_fixtures() {
             let cells: Vec<&str> = run.row.split('\t').collect();
             assert_eq!(cells.len(), ours_head.len(), "{set} N {n}: one cell per column");
             let want = erows.iter().find(|r| r[col(&ehead, "label")] == set).unwrap_or_else(|| panic!("{set}: no row in expected-N{n}.tsv"));
-            for (ci, c) in ours_head.iter().enumerate().filter(|(_, c)| !PORT_COLS.contains(&c.as_str())) {
+            for (ci, c) in ours_head.iter().enumerate() {
                 let w = &want[col(&ehead, c)];
                 if cells[ci] != w {
                     failures.push(format!("{set} N {n} column {c}: {w} -> {}", cells[ci]));
                 }
             }
-            failures.extend(port_figure_failures(&format!("{set} N {n}"), &ours_head, &cells, &run.pm.frame));
             let file = star_dump::dump_file_name("cli", set, run.plane);
             let reference = std::fs::read_to_string(dir().join("expected_dumps").join(format!("{set}-N{n}")).join(&file)).unwrap();
             for d in contract_diffs(&reference, &run.dump, n) {
@@ -334,9 +296,6 @@ fn frame_bits(f: &FrameAggregates) -> Vec<String> {
         fwhm_prepixel_px,
         beta,
         eccentricity,
-        // the relative rule's two figures are pinned apart, in `smear_bits`: this digest stays the one recorded before them
-        smear_px: _,
-        major_px: _,
         shape_n,
         shape_cov,
         hfr_median,
@@ -360,13 +319,6 @@ fn frame_bits(f: &FrameAggregates) -> Vec<String> {
     out.push(bits(*extended_share));
     out.push(format!("{voters} {shape_n} {shape_cov} {extended_seeds} {chi_n} {top_n}"));
     out
-}
-
-/// The relative Trailed rule's two frame figures as bits (issue #28), kept apart from [`frame_bits`] so the historical digests
-/// stay what they were: a change to either figure moves `pinned_smear` and nothing else.
-fn smear_bits(pm: &PlaneMeasurement) -> Vec<String> {
-    let FrameAggregates { smear_px, major_px, .. } = &pm.frame;
-    vec![opt_bits(*smear_px), opt_bits(*major_px)]
 }
 
 /// Every field of a measurement as bits: every outcome, the frame's figures, the plane's sky and noise, the detection's
@@ -455,11 +407,6 @@ fn digests_but_ring() -> Vec<u64> {
 /// The same digests over every field but `peak5` ([`without_peak5`]).
 fn digests_but_peak5() -> Vec<u64> {
     LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&measure(s, n).pm, without_peak5)))).collect()
-}
-
-/// The digests of the two frame figures of the relative rule ([`smear_bits`]), in the order of [`digests`].
-fn digests_smear() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&smear_bits(&measure(s, n).pm)))).collect()
 }
 
 /// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9). The aarch64-macos row was
@@ -575,38 +522,6 @@ fn the_fixture_bits_are_pinned_per_platform() {
         Some(want) => assert_eq!(&got[..], &want[..], "the fixture bits moved on {key}; the row it would record: [{}]", row.join(", ")),
         None => {
             assert_eq!(got, digests(), "two runs on {key} disagree");
-            println!("no pinned row for {key}: determinism checked only; record the row above");
-        }
-    }
-}
-
-/// The pinned rows of the digests over the two frame figures of the relative Trailed rule (issue #28, Codex r3), per
-/// `<arch>-<os>` like the rows above. Recorded on the dev Mac (aarch64-macos); a platform with no row checks determinism only
-/// and prints the row it would record, and the Linux and Windows rows are copied from CI logs, never computed by hand.
-fn pinned_smear() -> HashMap<&'static str, [u64; 6]> {
-    HashMap::from([(
-        "aarch64-macos",
-        [0xdddbed388be2c758, 0xba8b5e91eeedb5dd, 0x06088726f51c346f, 0xc86f716517599e4d, 0x35a31d63720d164e, 0x06088726f51c346f],
-    )])
-}
-
-#[test]
-fn the_relative_rules_frame_figures_are_pinned_per_platform() {
-    let key = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
-    let got = digests_smear();
-    let row: Vec<String> = got.iter().map(|d| format!("0x{d:016x}")).collect();
-    println!("row smear for {key}: [{}]", row.join(", "));
-    // the figures are there on every fixture: a pin of two `none`s would pin nothing
-    for &n in &LIMITS {
-        for set in SETS {
-            let f = measure(set, n).pm.frame;
-            assert!(f.smear_px.is_some_and(f64::is_finite) && f.major_px.is_some_and(f64::is_finite), "{set} N {n}: {:?} {:?}", f.smear_px, f.major_px);
-        }
-    }
-    match pinned_smear().get(key.as_str()) {
-        Some(want) => assert_eq!(&got[..], &want[..], "the smear and major figures moved on {key}; the row it would record: [{}]", row.join(", ")),
-        None => {
-            assert_eq!(got, digests_smear(), "two runs on {key} disagree");
             println!("no pinned row for {key}: determinism checked only; record the row above");
         }
     }

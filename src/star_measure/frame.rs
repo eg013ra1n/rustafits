@@ -98,11 +98,6 @@ pub struct FrameAggregates {
     pub beta: Option<f64>,
     /// The median debiased eccentricity of the shape voters (Task 7s).
     pub eccentricity: Option<f64>,
-    /// The median smear s = a · e of the shape voters, image pixels, from each star's own paired axes (see [`super::shape`]); the relative Trailed
-    /// rule's figure. `None` where no shape voter gives a finite one.
-    pub smear_px: Option<f64>,
-    /// The median major-axis FWHM a of the shape voters, image pixels, as `smear_px`.
-    pub major_px: Option<f64>,
     /// The shape voters, and how many of them took the covariance's σ_d (Task 7s).
     pub shape_n: usize,
     pub shape_cov: usize,

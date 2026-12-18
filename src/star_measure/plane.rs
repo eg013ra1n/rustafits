@@ -723,8 +723,6 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
         let shape = shape::figure(&voters);
         f.beta = shape.beta;
         f.eccentricity = shape.eccentricity;
-        f.smear_px = shape.smear;
-        f.major_px = shape.major;
         f.shape_n = shape.n;
         f.shape_cov = shape.cov;
     }
@@ -1555,8 +1553,6 @@ mod tests {
             fwhm_prepixel_px,
             beta,
             eccentricity,
-            smear_px: _,
-            major_px: _,
             shape_n,
             shape_cov,
             hfr_median,
@@ -1579,12 +1575,6 @@ mod tests {
         out.push(bits(*extended_share));
         out.push(format!("{voters} {shape_n} {shape_cov} {extended_seeds} {chi_n} {top_n}"));
         out
-    }
-
-    /// The relative Trailed rule's two frame figures (`smear_px`, `major_px`) as bits, compared beside [`bits_of`] where a result must not
-    /// depend on the pool; `frame_bits` leaves them out so the historical comparisons stay as they were.
-    fn figure_bits(pm: &PlaneMeasurement) -> Vec<String> {
-        vec![opt_bits(pm.frame.smear_px), opt_bits(pm.frame.major_px)]
     }
 
     /// Every outcome and the frame's figures and the limit's counts of a measurement, as bits.
@@ -1764,8 +1754,6 @@ mod tests {
             let c = measure_plane(&d, W, H, &limited(n), None);
             assert_eq!(bits_of(&a), bits_of(&b), "N {n}: 1 against 4 threads");
             assert_eq!(bits_of(&a), bits_of(&c), "N {n}: 1 thread against the global pool");
-            assert_eq!(figure_bits(&a), figure_bits(&b), "N {n}: smear and major, 1 against 4 threads");
-            assert_eq!(figure_bits(&a), figure_bits(&c), "N {n}: smear and major, 1 thread against the global pool");
             let kept: Vec<(usize, u64)> =
                 a.stars.iter().enumerate().filter(|(_, s)| s.visited).map(|(i, s)| (i, s.fit.weight.to_bits())).collect();
             assert!(!kept.is_empty());

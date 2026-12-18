@@ -6,16 +6,11 @@
 //!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]
 //!     cargo run -p rustafits --example star_dump --release -- --judge IN.tsv > OUT.tsv
 //!
-//! `--judge IN.tsv` measures nothing: it judges a table of per-frame signals (`star_measure::verdict`, plan Task 8v) and prints
-//! 3aaab3a's judge columns plus `verdicts`, `ecc_peers_median` and the relative rule's smear figures `smear`, `smear_peers_median`,
-//! `major_peers_median` and `smear_excess` (issue #28; sensor pixels). The table's columns are read by name: `label`, `group` (the own night's
-//! peers), `measured`, `chi`, `ecc`, `top_axis`, `fwhm`, `stars`, `bg` (or `v1_bg`), `dateobs`, `exptime`, `lat`, `lon`, and optional `elev`,
-//! `shape_group` (the all-nights shape peers; default = `group`), `ra` and `dec` (the target, J2000 degrees; absent = the target is unknown),
-//! `binning` (the frame's binning factor, which scales `smear` and `major` to sensor pixels for the relative rule; absent or empty = 1),
-//! `smear` and `major` (the shape voters' median smear s = a e and major axis a, image pixels, each star's own paired axes before the pixel's box:
-//! the `oy_smear` and `oy_major` columns of `--figures`; absent or empty in either = no smear, the rule does not fire) and `exptime_hdr` (read in place of `exptime` where it is not empty). `none`, `nan`, `-` or an empty cell is a missing value. Mid-exposure is
-//! DATE-OBS plus half the exposure (UTC). The `verdict` column is the first verdict (`-` for none) and `reason` its reasons joined by `+`;
-//! `verdicts` lists all of them as `verdict[reason+reason];verdict[reason]`.
+//! `--judge IN.tsv` measures nothing: it judges each row of a table of per-frame signals alone (`star_measure::verdict::judge`; no row is
+//! compared with another). The table's columns are read by name: `label`, `measured`, `chi`, `ecc` and `top_axis`; any other column is ignored.
+//! `none`, `nan`, `-` or an empty cell is a missing value. It prints `label`, `verdict` (the first verdict, `-` for none), `reason` (its reasons
+//! joined by `+`), the three signals, and `verdicts`, which lists all of them as `verdict[reason+reason];verdict[reason]`
+//! (`trailed[eccentricity+chi+top_axis]`).
 //!
 //! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path); a file's domain is decided by
 //! the library (`astroimage::star_measure::raw::read_measurement_frame`, DOMAIN RULING r2) on the file's sample format: an
@@ -39,8 +34,7 @@
 //! oy_psf_signal`, `oy_stars_detected oy_trail_r2 oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c`, and every `v1_*` column
 //! (`v1_measured v1_voters`, the verdict signals `v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share
 //! v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc`, `v1_domain v1_gain` and the header's time and site `v1_dateobs v1_exptime
-//! v1_lat v1_lon v1_elev`, then the port's own `oy_smear oy_major` (the shape voters' median smear and major axis, image pixels, appended last; the
-//! `--judge` table's `smear` and `major`); the probe's `{:e}` spelling, `none` for an absent value). No timing column and no `prod_*` column is
+//! v1_lat v1_lon v1_elev`; the probe's `{:e}` spelling, `none` for an absent value). No timing column and no `prod_*` column is
 //! written unless `--runs N` is given: the measurement is then run N times (N >= 1; the table and dumps are the last run's)
 //! and the column `oy_ms` (after `oy_ecc`, where the probe writes it) carries the median wall time of one run in ms. The probe's `oy_trail_r2w` and `oy_s6_hfr_n` are
 //! not written (`oy_trail_r2` is: the voters' trail R^2, Task 8; the weighted one is the probe's own variant), the port keeps no count of the voters with a finite HFR, and the probe's
@@ -181,7 +175,7 @@ pub fn table_header(timed: bool) -> String {
     head.extend(
         ("oy_shape_n oy_shape_cov oy_hfr oy_snr oy_snr_weight oy_psf_signal oy_stars_detected oy_trail_r2 oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c \
           v1_measured v1_voters v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc v1_domain v1_gain \
-          v1_dateobs v1_exptime v1_lat v1_lon v1_elev oy_smear oy_major")
+          v1_dateobs v1_exptime v1_lat v1_lon v1_elev")
             .split(' ')
             .filter(|c| !c.is_empty())
             .map(String::from),
@@ -341,9 +335,6 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
         full(facts.lat),
         full(facts.lon),
         full(facts.elev),
-        // appended last (the lab reads the columns by name): the shape voters' median smear and major axis, image pixels
-        full(fr.smear_px),
-        full(fr.major_px),
     ]);
     Ok(Measured::Run(Box::new(FrameRun { plane, dump: dump(&pm), row: cells.join("\t"), pm })))
 }
@@ -355,22 +346,15 @@ pub fn dump_file_name(config: &str, label: &str, plane: &str) -> String {
     format!("{config}__{safe}__{plane}.tsv")
 }
 
-/// `--judge`: the table of signals judged night by night (the groups in their first appearance, the frames in input order; the shape peers of a
-/// night are the frames sharing its first frame's `shape_group`). Prints the table to stdout.
+/// `--judge`: the table of signals, each row judged alone. Prints the table to stdout.
 fn judge_mode(input: &Path) -> Result<()> {
-    use astroimage::star_measure::verdict::{self, ephemeris, FrameSignals, RaDec, Site};
+    use astroimage::star_measure::verdict::{self, FrameSignals};
     let text = std::fs::read_to_string(input).with_context(|| input.display().to_string())?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let head: Vec<&str> = lines.next().with_context(|| format!("{}: empty", input.display()))?.split('\t').collect();
-    let col = |name: &str| head.iter().position(|h| *h == name);
-    let need = |name: &str| col(name).with_context(|| format!("{}: no column {name}", input.display()));
-    let (c_label, c_group, c_meas) = (need("label")?, need("group")?, need("measured")?);
-    let c_bg = col("bg").or_else(|| col("v1_bg")).with_context(|| format!("{}: no column bg (or v1_bg)", input.display()))?;
-    let (c_chi, c_ecc, c_axis, c_fwhm, c_stars) = (need("chi")?, need("ecc")?, need("top_axis")?, need("fwhm")?, need("stars")?);
-    let (c_date, c_exp, c_lat, c_lon) = (need("dateobs")?, need("exptime")?, need("lat")?, need("lon")?);
-    let (c_elev, c_shape, c_ra, c_dec, c_exp_hdr) = (col("elev"), col("shape_group"), col("ra"), col("dec"), col("exptime_hdr"));
-    let c_bin = col("binning");
-    let (c_smear, c_major) = (col("smear"), col("major"));
+    let need = |name: &str| head.iter().position(|h| *h == name).with_context(|| format!("{}: no column {name}", input.display()));
+    let (c_label, c_meas) = (need("label")?, need("measured")?);
+    let (c_chi, c_ecc, c_axis) = (need("chi")?, need("ecc")?, need("top_axis")?);
     let num = |s: Option<&&str>| -> Option<f64> {
         let s = s?.trim();
         if s.is_empty() || s == "none" || s == "-" {
@@ -378,83 +362,26 @@ fn judge_mode(input: &Path) -> Result<()> {
         }
         s.parse::<f64>().ok().filter(|v| v.is_finite())
     };
-    struct Row {
-        label: String,
-        group: String,
-        shape: String,
-        f: FrameSignals,
-    }
-    let mut rows: Vec<Row> = Vec::new();
+    let o = |x: Option<f64>| x.map_or("none".to_string(), |v| format!("{v:e}"));
+    let mut s = String::from("label\tverdict\treason\tchi\tecc\ttop_axis\tverdicts\n");
+    let mut count: std::collections::BTreeMap<&str, usize> = Default::default();
+    let mut frames = 0usize;
     for l in lines {
         let c: Vec<&str> = l.split('\t').collect();
-        let start = ephemeris::julian_date_iso(c.get(c_date).copied().unwrap_or(""));
-        let exp_hdr = c_exp_hdr.and_then(|k| c.get(k)).filter(|v| !v.trim().is_empty());
-        let exp = num(exp_hdr.or_else(|| c.get(c_exp)));
-        let mid = match (start, exp) {
-            (Some(j), Some(e)) if e >= 0.0 => Some(j + 0.5 * e / 86_400.0),
-            _ => None,
+        let f = FrameSignals {
+            measured: c.get(c_meas).is_some_and(|v| v.trim() == "1"),
+            chi: num(c.get(c_chi)),
+            ecc: num(c.get(c_ecc)),
+            top_axis: num(c.get(c_axis)),
+            ..Default::default()
         };
-        let site = match (num(c.get(c_lat)), num(c.get(c_lon))) {
-            (Some(lat), Some(lon)) => Some(Site { lat_deg: lat, lon_deg: lon, height_m: c_elev.and_then(|k| num(c.get(k))).unwrap_or(0.0) }),
-            _ => None,
-        };
-        let target = match (c_ra.and_then(|k| num(c.get(k))), c_dec.and_then(|k| num(c.get(k)))) {
-            (Some(ra_deg), Some(dec_deg)) => Some(RaDec { ra_deg, dec_deg }),
-            _ => None,
-        };
-        let group = c.get(c_group).unwrap_or(&"").to_string();
-        let shape = c_shape.and_then(|k| c.get(k)).filter(|v| !v.is_empty()).map_or_else(|| group.clone(), |v| v.to_string());
-        rows.push(Row {
-            label: c.get(c_label).unwrap_or(&"").to_string(),
-            group,
-            shape,
-            f: FrameSignals {
-                measured: c.get(c_meas).is_some_and(|v| v.trim() == "1"),
-                chi: num(c.get(c_chi)),
-                ecc: num(c.get(c_ecc)),
-                top_axis: num(c.get(c_axis)),
-                fwhm: num(c.get(c_fwhm)),
-                smear: c_smear.and_then(|k| num(c.get(k))),
-                major: c_major.and_then(|k| num(c.get(k))),
-                binning: c_bin.and_then(|k| num(c.get(k))),
-                stars: num(c.get(c_stars)),
-                background: num(c.get(c_bg)),
-                mid_exposure_jd: mid,
-                site,
-                target,
-            },
-        });
-    }
-    let mut order: Vec<String> = Vec::new();
-    let mut members: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
-    let mut shape_members: std::collections::HashMap<String, Vec<FrameSignals>> = std::collections::HashMap::new();
-    for (k, r) in rows.iter().enumerate() {
-        if !members.contains_key(&r.group) {
-            order.push(r.group.clone());
-        }
-        members.entry(r.group.clone()).or_default().push(k);
-        shape_members.entry(r.shape.clone()).or_default().push(r.f);
-    }
-    let mut judged: Vec<Option<verdict::Judgement>> = vec![None; rows.len()];
-    for g in &order {
-        let idx = &members[g];
-        let own: Vec<FrameSignals> = idx.iter().map(|&k| rows[k].f).collect();
-        let shape = &shape_members[&rows[idx[0]].shape];
-        for (k, j) in idx.iter().zip(verdict::judge_night(&own, shape)) {
-            judged[*k] = Some(j);
-        }
-    }
-    let o = |x: Option<f64>| x.map_or("none".to_string(), |v| format!("{v:e}"));
-    let mut s = String::from("label\tgroup\tgroup_frames\tlone\tverdict\treason\tchi\tchi_median\tchi_scale\tchi_z\tecc\ttop_axis\tfwhm\tfwhm_median\tfwhm_ratio\tstars\tstars_median\tstars_ratio\tbg\tbg_median\tbg_ratio\tjd_mid\tsun_alt\tmoon_alt\tmoon_illum\tsky_reason\tverdicts\tecc_peers_median\tsmear\tsmear_peers_median\tmajor_peers_median\tsmear_excess\n");
-    let mut count: std::collections::BTreeMap<&str, usize> = Default::default();
-    for (r, j) in rows.iter().zip(&judged) {
-        let j = j.as_ref().expect("every frame is in a group");
-        let e = &j.evidence;
+        let j = verdict::judge(&f);
         let (first, first_reasons) = match j.verdicts.first() {
             Some((v, rs)) => (v.as_str(), rs.iter().map(|x| x.as_str()).collect::<Vec<_>>().join("+")),
             None => ("-", "-".to_string()),
         };
         *count.entry(first).or_default() += 1;
+        frames += 1;
         let all = if j.verdicts.is_empty() {
             "-".to_string()
         } else {
@@ -464,42 +391,16 @@ fn judge_mode(input: &Path) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(";")
         };
-        let sky = e.sky;
         s.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{first}\t{first_reasons}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{all}\t{}\t{}\t{}\t{}\t{}\n",
-            r.label,
-            r.group,
-            e.group_frames,
-            e.lone as u8,
-            o(e.signals.chi),
-            o(e.chi_median),
-            o(e.chi_scale),
-            o(e.chi_z),
-            o(e.signals.ecc),
-            o(e.signals.top_axis),
-            o(e.signals.fwhm),
-            o(e.fwhm_median),
-            o(e.fwhm_ratio),
-            o(e.signals.stars),
-            o(e.stars_median),
-            o(e.stars_ratio),
-            o(e.signals.background),
-            o(e.background_median),
-            o(e.background_ratio),
-            o(e.signals.mid_exposure_jd),
-            o(sky.map(|k| k.sun_alt_deg)),
-            o(sky.map(|k| k.moon_alt_deg)),
-            o(sky.map(|k| k.moon_illuminated)),
-            verdict::sky_reason(sky.as_ref(), e.target_alt_deg).as_str(),
-            o(e.ecc_peers_median),
-            o(e.smear),
-            o(e.smear_peers_median),
-            o(e.major_peers_median),
-            o(e.smear_excess),
+            "{}\t{first}\t{first_reasons}\t{}\t{}\t{}\t{all}\n",
+            c.get(c_label).unwrap_or(&""),
+            o(f.chi),
+            o(f.ecc),
+            o(f.top_axis),
         ));
     }
     print!("{s}");
-    eprintln!("judged {} frames in {} nights: {count:?}", rows.len(), order.len());
+    eprintln!("judged {frames} frames: {count:?}");
     Ok(())
 }
 
