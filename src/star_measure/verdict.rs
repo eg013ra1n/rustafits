@@ -21,7 +21,10 @@
 //!      least [`RELATIVE_ECC`] too, or the axis ratio of the 200 brightest seeds is at most [`LONE_TRAIL_AXIS`] ([`Reason::MoreOvalThanPeers`]; no
 //!      absolute floor; a trail longer than the fit window is fitted as a fragment whose axes do not hold its length, so its smear underreads,
 //!      and an axis ratio at the lone-frame trail bar says the brightest seeds are streaks (trails, or a satellite's fragments on a frame of round
-//!      stars); it waives only the smear's bar, so the eccentricity excess, which a round-star frame does not show, still decides; issue #28). Eccentricity is scale-free (e = s / a, s the smear, a the
+//!      stars); it waives only the smear's bar, so the eccentricity excess still decides; a round-star frame sharper than its peers can show that
+//!      excess, and with a satellite's streaks among its brightest seeds it then fires as before issue #28, the one place the size dependence
+//!      survives: no stored signal tells the two kinds of streak apart (Codex r8, Fable's judge ruling; owed Athenaeum #33)). Eccentricity is
+//!      scale-free (e = s / a, s the smear, a the
 //!      major axis), so the same smear reads a higher e on a smaller star and the sharpest round frames of a night would read "more oval" only for
 //!      their size; the second condition asks for more smear. The smear and the major axis of a frame come from the same stars as its eccentricity
 //!      and, star by star, from one star's two axes, so equal physical smear reads equal whatever the mix of star sizes in a frame. A frame with no
@@ -82,6 +85,8 @@ pub const RELATIVE_ECC: f64 = 0.10;
 /// Trailed, with too few own-night frames for chi-z: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this.
 /// In a group the same ratio at most this also stands in for the smear's bar in the relative rule ([`RELATIVE_ECC`]): a low ratio says the brightest
 /// seeds are streaks (trails, or a satellite's fragments on a round-star frame), so it fires only with the eccentricity excess (issue #28); no new number.
+/// A round-star frame sharper than its peers can carry that excess, and with a satellite among its brightest seeds it fires as before #28 (Codex r8,
+/// kept by Fable's judge ruling: the guard's fires are a subset of the old rule's; owed Athenaeum #33).
 pub const LONE_TRAIL_AXIS: f64 = 0.47;
 /// Defocused: FWHM at least this times the own-night median ...
 pub const DEFOCUS_FWHM: f64 = 1.34;
