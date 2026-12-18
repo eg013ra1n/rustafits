@@ -22,7 +22,9 @@
 //!      major axis), so the same smear reads a higher e on a smaller star and the sharpest round frames of a night would read "more oval" only for
 //!      their size; the second condition asks for more smear. The smear and the major axis of a frame come from the same stars as its eccentricity
 //!      and, star by star, from one star's two axes, so equal physical smear reads equal whatever the mix of star sizes in a frame. A frame with no
-//!      smear or major axis, or a group without the medians, does not fire this rule; no FWHM stands in for them.
+//!      smear or major axis, or a group without the medians, does not fire this rule; no FWHM stands in for them. The smear has the eccentricity
+//!      debias's noise floor (`shape`, "The noise floor"): peers whose shape voters mostly sit under it read smear 0, and a sharper frame with
+//!      the same smear can then fire; no measured group sits there (lowest peers' smear over major axis 0.30), and no guard is applied.
 //! 3. **Defocused**, on a normal sky only (the background ratio is known and under [`BRIGHT_SKY`]): with [`MIN_GROUP`] own-night frames carrying a
 //!    FWHM and as many a star count, the FWHM is at least [`DEFOCUS_FWHM`] times and the star count at most [`DEFOCUS_STARS`] times their medians
 //!    ([`Reason::SofterThanNight`]). A missing background ratio blocks it.
@@ -808,6 +810,53 @@ mod tests {
         assert!(j.evidence.ecc_excess.unwrap() >= RELATIVE_ECC, "premise: the eccentricity alone would fire, {j:?}");
         assert!(j.evidence.smear_excess.unwrap().abs() < 1e-5, "{j:?}");
         assert!(!more_oval(&j) && j.verdicts.is_empty(), "{j:?}");
+    }
+
+    /// Issue #28, Fable's ruling on Codex r3: with the noise the debias is for, it does not bring the size dependence back. Shape voters at SNR 100
+    /// (sigma_d = C_D / 100 = 0.015, the fallback) with seeded noise of sigma_d on each of the two ellipticity components, each star of one true
+    /// smear of 1 px: eight peers of sqrt(26) x 5 px stars and a frame of sqrt(5) x 2 px stars, 2 000 stars each. The frame's eccentricity alone
+    /// would fire; its smear excess stays well under the bar (Fable's simulation: peers 0.80 px, frame 0.995 px, excess about 0.04).
+    #[test]
+    fn equal_smear_with_real_noise_on_two_star_sizes_does_not_fire() {
+        use crate::geometry::ransac::SplitMix64;
+        use crate::star_measure::{shape, StarFit};
+        use std::f64::consts::PI;
+        fn gauss(rng: &mut SplitMix64) -> f64 {
+            let u1 = rng.next_f64().max(1e-300);
+            let u2 = rng.next_f64();
+            (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+        }
+        // one star of true axes (major, minor) at SNR 100, its axis at a random angle: the measured complex ellipticity is d e^{2i theta} plus
+        // noise of sigma_d on each component; the axes keep the true geometric FWHM
+        fn noisy_star(rng: &mut SplitMix64, major: f64, minor: f64) -> StarFit {
+            let sd = shape::C_D / 100.0;
+            let d = 1.0 - minor / major;
+            let phi = 2.0 * PI * rng.next_f64();
+            let (c1, c2) = (d * phi.cos() + sd * gauss(rng), d * phi.sin() + sd * gauss(rng));
+            let q = 1.0 - (c1 * c1 + c2 * c2).sqrt().min(0.99);
+            let f = (major * minor).sqrt();
+            let mut s = StarFit::test_at(0.0, 0.0, 1.0);
+            s.snr = 100.0;
+            s.beta = 3.0;
+            s.fwhm_x = f / q.sqrt();
+            s.fwhm_y = f * q.sqrt();
+            s.sigma_d = None;
+            s
+        }
+        let mut rng = SplitMix64(28);
+        let mut signals = |major: f64, minor: f64| {
+            let stars: Vec<StarFit> = (0..2000).map(|_| noisy_star(&mut rng, major, minor)).collect();
+            let refs: Vec<&StarFit> = stars.iter().collect();
+            let fig = shape::figure(&refs);
+            FrameSignals { ecc: fig.eccentricity, smear: fig.smear, major: fig.major, ..plain(0) }
+        };
+        let peers: Vec<FrameSignals> = (0..8).map(|_| signals(26f64.sqrt(), 5.0)).collect();
+        let frame = signals(5f64.sqrt(), 2.0);
+        let j = judge_among(frame, &peers);
+        assert!(j.evidence.ecc_excess.unwrap() >= RELATIVE_ECC, "premise: the eccentricity alone would fire, {j:?}");
+        let excess = j.evidence.smear_excess.unwrap();
+        assert!(excess < 0.07, "excess {excess}, {j:?}");
+        assert!(!more_oval(&j), "{j:?}");
     }
 
     /// The smear bar is inclusive. Peers with no smear and a major axis of exactly 4 make the median smear 0 and the median major axis 4, so the excess

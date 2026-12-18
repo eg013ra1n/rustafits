@@ -24,6 +24,14 @@
 //!   smear reads equal whatever the mix of star sizes in the frame; a smear from one population of stars (all voters, weighted) and an
 //!   eccentricity from another (the shape voters) is not one star's and reads a frame of bright sharp stars among faint wide ones as smeared when
 //!   every star has the same smear.
+//! - **The noise floor** (issue #28, Fable's ruling on Codex r3). Each star's smear reads its debiased eccentricity, so it has the debias's floor:
+//!   a star whose true d = 1 − minor / major is under about its σ_d reads e 0 and smear 0, and the frame's median reads 0 when more than half
+//!   of its shape voters do (a frame median e under about 0.17 with every shape voter at SNR 90, about 0.15 at SNR 100, about 0.10 with SNRs
+//!   spread over 90–300). A group of such peers reads smear 0, and a sharper frame with the same smear can then fire the relative rule. The raw
+//!   fitted axes would be worse (a round star at SNR 100 reads 0.95 px of smear at 5 px and 0.38 px at 2 px, the size dependence the smear is
+//!   there to remove), and a clip after the median changes nothing (the median commutes with it). No measured data sits there: the lowest
+//!   peers' median smear over major axis is 0.348 on the catalog copy, 0.334 on V2 and 0.303 on the corpus (athenaeum-lab
+//!   `star-lab/results/one-yardstick-28/summary.txt`); Athenaeum issue #32 watches a released catalog for a group under 0.20.
 //! - Both medians are plain, also under a binding star limit: the thinly sampled rest carries heavy weights, and a
 //!   weighted median over the few of them that reach the shape voters is a noisy estimate. The shape wants the stars
 //!   that fix one, which are the brightest; the frame FWHM keeps the weighted median.
@@ -162,6 +170,26 @@ mod tests {
 
     fn refs(v: &[StarFit]) -> Vec<&StarFit> {
         v.iter().collect()
+    }
+
+    /// The noise floor, pinned as known behaviour (issue #28, Fable's ruling on Codex r3): stars of fitted axes exactly sqrt(26) x 5 px at SNR 100
+    /// (sigma_d = C_D / 100 = 0.015) carry a true smear of 1 px, but their d (0.0194) is under the debias (d^2 0.000377 < 2 sigma_d^2 0.00045), so
+    /// each reads e 0 and the frame reads smear 0. The same smear on sqrt(5) x 2 px stars (d 0.106) is above it and reads about 1 px.
+    #[test]
+    fn noise_free_axes_under_the_debias_floor_read_smear_zero() {
+        let star = |x: f64, y: f64| {
+            let mut f = voter(100.0);
+            f.fwhm_x = x;
+            f.fwhm_y = y;
+            f
+        };
+        let wide: Vec<StarFit> = (0..10).map(|_| star(26f64.sqrt(), 5.0)).collect();
+        let fig = figure(&refs(&wide));
+        assert_eq!((fig.eccentricity, fig.smear), (Some(0.0), Some(0.0)), "{fig:?}");
+        assert!((fig.major.unwrap() - (26f64.sqrt() * 5.0).sqrt()).abs() < 1e-12, "{fig:?}");
+        let sharp: Vec<StarFit> = (0..10).map(|_| star(5f64.sqrt(), 2.0)).collect();
+        let s = figure(&refs(&sharp)).smear.unwrap();
+        assert!((s - 1.0).abs() < 0.02, "{s}");
     }
 
     #[test]
