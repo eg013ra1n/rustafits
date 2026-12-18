@@ -778,6 +778,9 @@ pub(crate) fn assemble(
     let clip = clip_floor_of(inp, figures_ctx, pool);
     let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
     let census = figures_ctx.ring_census.then(|| ring_census_of(inp, &stars, figures_ctx, pool)).flatten();
+    if figures_ctx.ring_census {
+        ring_probe::record(inp, &stars, figures_ctx, frame.fwhm_px, pool);
+    }
     PlaneMeasurement {
         stars,
         frame,
@@ -808,6 +811,76 @@ pub(crate) fn assemble(
         shot_spread: shot_spread(figures_ctx.cfa_site_share),
         readable_seeds: census.map(|c| c.0),
         ring_seeds: census.map(|c| c.1),
+    }
+}
+
+/// The lab's ring-census probe (Athenaeum #34, the census variants): armed by the example on its own thread, it keeps for the next plane
+/// measured on that thread the per-seed `(readable, ring)` flags of every seed the limit visited, at the plane's field width and at the frame's
+/// measured FWHM, with each seed's flux and peak. Reported only, read by nothing; unarmed (the default) it costs one thread-local read per
+/// plane that asked for the census.
+#[doc(hidden)]
+pub mod ring_probe {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use super::{fit, FitParams, Inputs, SeedOutcome};
+
+    /// One visited seed.
+    #[derive(Debug, Clone, Copy)]
+    pub struct ProbeSeed {
+        pub flux: f64,
+        pub peak: f64,
+        /// `(readable, ring)` at the plane's field width.
+        pub d: (bool, bool),
+        /// `(readable, ring)` at the frame's measured FWHM; `d` where the frame has none.
+        pub f: (bool, bool),
+        pub x: f64,
+        pub y: f64,
+        /// What the census's steps said of the seed at the field width: `ok` (no refusal), else the refusal's name (`Donut` is a ring).
+        pub d_why: &'static str,
+    }
+
+    /// One plane's probe.
+    #[derive(Debug, Clone)]
+    pub struct Probe {
+        pub field_fwhm: f64,
+        pub frame_fwhm: Option<f64>,
+        pub seeds: Vec<ProbeSeed>,
+    }
+
+    thread_local! {
+        static SINK: RefCell<Option<Option<Probe>>> = const { RefCell::new(None) };
+    }
+
+    /// Ask for the next plane measured on this thread.
+    pub fn arm() {
+        SINK.with(|s| *s.borrow_mut() = Some(None));
+    }
+
+    /// The probe of the plane measured since [`arm`], and disarm.
+    pub fn take() -> Option<Probe> {
+        SINK.with(|s| s.borrow_mut().take().flatten())
+    }
+
+    pub(super) fn record(
+        inp: &Inputs,
+        stars: &[SeedOutcome],
+        ctx: &crate::star_measure::figures::Context,
+        frame_fwhm: Option<f64>,
+        pool: Option<&Arc<rayon::ThreadPool>>,
+    ) {
+        if SINK.with(|s| s.borrow().is_none()) || !ctx.field_fwhm.is_finite() {
+            return;
+        }
+        let visited: Vec<fit::Seed> = stars.iter().filter(|s| s.visited).map(|s| s.seed).collect();
+        let p = FitParams::default();
+        let d = fit::ring_census_flags(inp.data, inp.w, inp.h, &visited, inp.mask, ctx.field_fwhm, &p, pool);
+        let f = match frame_fwhm.filter(|f| f.is_finite() && *f > 0.0) {
+            Some(f) => fit::ring_census_flags(inp.data, inp.w, inp.h, &visited, inp.mask, f, &p, pool),
+            None => d.clone(),
+        };
+        let seeds = visited.iter().zip(d.iter().zip(f.iter())).map(|(s, (d, f))| ProbeSeed { flux: s.flux, peak: s.peak, d: (d.0, d.1), f: (f.0, f.1), x: s.x, y: s.y, d_why: d.2 }).collect();
+        SINK.with(|s| *s.borrow_mut() = Some(Some(Probe { field_fwhm: ctx.field_fwhm, frame_fwhm, seeds })));
     }
 }
 

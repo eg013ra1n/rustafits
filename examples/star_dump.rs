@@ -3,8 +3,13 @@
 //! files with `--dump-exact` (`oy_probe-3aaab3a`; `port/seed-dump-format-3aaab3a.txt`). The port's identity proof reads
 //! them against the probe's (`port/tools/cmp_port.py --contract`, plan one-yardstick Task 7a, ruling 7a-IDENTITY).
 //!
-//!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]
+//!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N] [--ring-variants FILE]
 //!     cargo run -p rustafits --example star_dump --release -- --judge IN.tsv > OUT.tsv
+//!
+//! `--ring-variants FILE` also writes the lab's ring-census variants (Athenaeum #34): one row per frame, the census of the one measurement taken
+//! at two scales (`D` the plane's field width, `F` the frame's measured FWHM, `D` where it has none) over four populations of the visited seeds
+//! (`all`; `top300`, `top100`, `top30` and `top10`, the brightest by seed flux; `top300x`, the brightest 5 % of the visited dropped, then 300), each as
+//! `readable ring share fires` (`fires`: ring >= 5 and ring >= 0.25 x readable; `share` is `none` with no readable seed). Production output is unchanged.
 //!
 //! `--judge IN.tsv` measures nothing: it judges each row of a table of per-frame signals alone (`star_measure::verdict::judge`; no row is
 //! compared with another). The table's columns are read by name: `label`, `measured`, `chi`, `ecc` and `top_axis`; any other column is ignored.
@@ -346,6 +351,76 @@ pub fn dump_file_name(config: &str, label: &str, plane: &str) -> String {
     format!("{config}__{safe}__{plane}.tsv")
 }
 
+/// The census variants' scales and populations, in the column order of `--ring-variants`.
+const VARIANT_SCALES: [&str; 2] = ["D", "F"];
+const VARIANT_POPS: [&str; 6] = ["all", "top300", "top100", "top300x", "top30", "top10"];
+
+fn ring_variants_header() -> String {
+    let mut h = String::from("label\tfield_fwhm\tframe_fwhm\tvoters\tvisited\tprod_readable\tprod_ring");
+    for s in VARIANT_SCALES {
+        for p in VARIANT_POPS {
+            for c in ["readable", "ring", "share", "fires"] {
+                h.push_str(&format!("\t{s}_{p}_{c}"));
+            }
+        }
+    }
+    h.push('\n');
+    h
+}
+
+/// One frame's row of the census variants. The visited seeds are ranked by seed flux, brightest first; `top300x` drops the brightest
+/// `floor(5 % of the visited)` first. `none` cells where the plane has no probe (not measured, no field width).
+fn ring_variants_row(label: &str, pm: &PlaneMeasurement, probe: Option<&astroimage::star_measure::plane::ring_probe::Probe>) -> String {
+    let n = |v: Option<u32>| v.map_or("none".to_string(), |v| v.to_string());
+    let mut row = format!(
+        "{label}\t{}\t{}\t{}\t{}\t{}\t{}",
+        probe.map_or("none".to_string(), |p| format!("{:.5}", p.field_fwhm)),
+        probe.and_then(|p| p.frame_fwhm).map_or("none".to_string(), |f| format!("{f:.5}")),
+        pm.frame.voters,
+        pm.visited,
+        n(pm.readable_seeds),
+        n(pm.ring_seeds)
+    );
+    let Some(p) = probe else {
+        row.push_str(&"\tnone".repeat(VARIANT_SCALES.len() * VARIANT_POPS.len() * 4));
+        row.push('\n');
+        return row;
+    };
+    let mut order: Vec<usize> = (0..p.seeds.len()).collect();
+    order.sort_by(|a, b| p.seeds[*b].flux.total_cmp(&p.seeds[*a].flux).then(a.cmp(b)));
+    // RING_SEEDS=N: the N brightest visited seeds, one line each (position, flux, readable, the steps' answer at the field width), on stderr
+    if let Some(n) = std::env::var("RING_SEEDS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        for &i in order.iter().take(n) {
+            let q = &p.seeds[i];
+            eprintln!("ring-seed\t{label}\t{:.1}\t{:.1}\tflux {:.3e}\tpeak {:.3e}\treadable {}\twhy {}\tF-ring {}", q.x, q.y, q.flux, q.peak, u8::from(q.d.0), q.d_why, u8::from(q.f.1));
+        }
+    }
+    let drop = p.seeds.len() / 20;
+    let pops: [&[usize]; 6] = [
+        &order,
+        &order[..order.len().min(300)],
+        &order[..order.len().min(100)],
+        &order[drop.min(order.len())..][..(order.len() - drop.min(order.len())).min(300)],
+        &order[..order.len().min(30)],
+        &order[..order.len().min(10)],
+    ];
+    for scale in 0..VARIANT_SCALES.len() {
+        for idx in pops {
+            let (mut readable, mut ring) = (0u32, 0u32);
+            for &i in idx {
+                let f = if scale == 0 { p.seeds[i].d } else { p.seeds[i].f };
+                readable += u32::from(f.0);
+                ring += u32::from(f.1);
+            }
+            let share = if readable > 0 { format!("{:.4}", f64::from(ring) / f64::from(readable)) } else { "none".to_string() };
+            let fires = ring >= 5 && f64::from(ring) >= 0.25 * f64::from(readable);
+            row.push_str(&format!("\t{readable}\t{ring}\t{share}\t{}", u8::from(fires)));
+        }
+    }
+    row.push('\n');
+    row
+}
+
 /// `--judge`: the table of signals, each row judged alone. Prints the table to stdout.
 fn judge_mode(input: &Path) -> Result<()> {
     use astroimage::star_measure::verdict::{self, FrameSignals};
@@ -420,9 +495,10 @@ fn main() -> Result<()> {
         return judge_mode(Path::new(&input));
     }
     let (Some(list), Some(out)) = (args.next(), args.next()) else {
-        bail!("usage: star_dump LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]");
+        bail!("usage: star_dump LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N] [--ring-variants FILE]");
     };
     let (mut max_stars, mut config, mut cfa_only, mut figures, mut runs) = (None, "cli".to_string(), false, None::<PathBuf>, None::<usize>);
+    let mut variants = None::<PathBuf>;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--max-stars" => {
@@ -431,6 +507,7 @@ fn main() -> Result<()> {
             }
             "--config" => config = args.next().context("--config needs a name")?,
             "--cfa-only" => cfa_only = true,
+            "--ring-variants" => variants = Some(PathBuf::from(args.next().context("--ring-variants needs a file")?)),
             "--figures" => figures = Some(PathBuf::from(args.next().context("--figures needs a file")?)),
             "--runs" => {
                 let v = args.next().context("--runs needs a number")?;
@@ -451,9 +528,15 @@ fn main() -> Result<()> {
     let mut table = table_header(runs.is_some());
     table.pop();
     table.push_str("\tv1_readable_seeds\tv1_ring_seeds\n");
+    let mut vtable = ring_variants_header();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (label, path) = line.split_once('\t').unwrap_or((line, line));
-        let run = match measure_file(label, path, &config, max_stars, cfa_only, runs)? {
+        if variants.is_some() {
+            astroimage::star_measure::plane::ring_probe::arm();
+        }
+        let measured = measure_file(label, path, &config, max_stars, cfa_only, runs)?;
+        let probe = if variants.is_some() { astroimage::star_measure::plane::ring_probe::take() } else { None };
+        let run = match measured {
             Measured::Run(r) => r,
             Measured::Left => continue,
             Measured::Skipped => {
@@ -461,6 +544,9 @@ fn main() -> Result<()> {
                 continue;
             }
         };
+        if variants.is_some() {
+            vtable.push_str(&ring_variants_row(label, &run.pm, probe.as_ref()));
+        }
         let file = out.join(dump_file_name(&config, label, run.plane));
         std::fs::write(&file, run.dump.as_bytes()).with_context(|| file.display().to_string())?;
         let count = |n: Option<u32>| n.map_or("none".to_string(), |n| n.to_string());
@@ -475,6 +561,9 @@ fn main() -> Result<()> {
             pm.frame.fwhm_px.map_or("NaN".to_string(), |f| format!("{f:.5}"))
         );
         written += 1;
+    }
+    if let Some(f) = variants {
+        std::fs::write(&f, vtable).with_context(|| f.display().to_string())?;
     }
     if let Some(f) = figures {
         std::fs::write(&f, table).with_context(|| f.display().to_string())?;

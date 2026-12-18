@@ -1233,6 +1233,36 @@ pub(super) fn ring_census(
     super::install_in_span(pool, body)
 }
 
+/// The ring census's per-seed flags `(readable, ring)`, in seed order, at `field_width`: [`ring_census`] without its sum. For the lab's
+/// census probe only ([`super::plane::ring_probe`]); no production path calls it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ring_census_flags(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    mask: Option<&[bool]>,
+    field_width: f64,
+    p: &FitParams,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Vec<(bool, bool, &'static str)> {
+    let body = || {
+        seeds
+            .par_iter()
+            .map_init(FitScratch::default, |scratch, s| {
+                let mut trace = FitTrace::before_region(field_width);
+                let refused = region_steps(data, mask, w, h, s, field_width, p, scratch, &mut trace);
+                (
+                    trace.readable,
+                    trace.readable && matches!(refused, Err(RefusalReason::Donut)),
+                    refused.err().map_or("ok", |r| r.name()),
+                )
+            })
+            .collect()
+    };
+    super::install_in_span(pool, body)
+}
+
 /// Is the offset `(dx, dy)` from a fit's centre inside its half-maximum contour (Task 10b ruling A4-2)? The contour is
 /// the ellipse of semi-axes `(semi_x, semi_y)` (half the FWHMs) turned by `theta` — `(u/α_x)² + (v/α_y)² ≤ 2^(1/β) − 1`
 /// in the fit's axes. One definition: the acceptance test, the verdict fit's `centred` and LN's seed link all read it.
