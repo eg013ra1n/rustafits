@@ -723,6 +723,8 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
         let shape = shape::figure(&voters);
         f.beta = shape.beta;
         f.eccentricity = shape.eccentricity;
+        f.smear_px = shape.smear;
+        f.major_px = shape.major;
         f.shape_n = shape.n;
         f.shape_cov = shape.cov;
     }
@@ -1553,6 +1555,8 @@ mod tests {
             fwhm_prepixel_px,
             beta,
             eccentricity,
+            smear_px: _,
+            major_px: _,
             shape_n,
             shape_cov,
             hfr_median,

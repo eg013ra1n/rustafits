@@ -16,12 +16,25 @@
 //!   2σ_d² is the mean excess of a squared Rice modulus over the true square, E[d̂²] = d² + 2σ_d². σ_d is the noise of
 //!   one component of χ from the fit's own covariance ([`StarFit::sigma_d`]); where the matrix gave none it is the
 //!   Cramér–Rao constant [`C_D`] / snr. The frame eccentricity is the plain median of the debiased values.
+//! - The same stars give the frame's **smear** and **major axis**, in image pixels, for the relative Trailed rule of the verdicts. Each shape
+//!   voter's axes are paired: F = √(fwhm_x · fwhm_y) before the pixel's box, its debiased eccentricity e, the major axis a = F / (1 − e²)^¼ and
+//!   the smear s = a · e = √(a² − b²) (b the minor axis). The frame's smear and major axis are the plain medians of s and a over the shape
+//!   voters that give finite values. The reason is that both figures are then one star's axes: the smear is the same in a bright, sharp star and
+//!   in a faint, wide one when a trail or a drift adds the same second moment to both (second moments add under convolution), so equal physical
+//!   smear reads equal whatever the mix of star sizes in the frame; a smear from one population of stars (all voters, weighted) and an
+//!   eccentricity from another (the shape voters) is not one star's and reads a frame of bright sharp stars among faint wide ones as smeared when
+//!   every star has the same smear.
 //! - Both medians are plain, also under a binding star limit: the thinly sampled rest carries heavy weights, and a
 //!   weighted median over the few of them that reach the shape voters is a noisy estimate. The shape wants the stars
 //!   that fix one, which are the brightest; the frame FWHM keeps the weighted median.
 //!
 //! # References
 //!
+//! - Bernstein, G. M., & Jarvis, M. (2002). Shapes and shears, stars and smears: optimal measurements for weak lensing. *The Astronomical
+//!   Journal*, 123, 583. (A trail adds the same second moment to every star; second moments add under convolution.)
+//! - Hirata, C., & Seljak, U. (2003). Shear calibration biases in weak-lensing surveys. *Monthly Notices of the Royal Astronomical Society*, 343,
+//!   459. (A fixed anisotropic kernel's ellipticity is diluted by the size of what it convolves: the smear, not the eccentricity, is the one
+//!   figure that does not depend on the star's size.)
 //! - Rice, S. O. (1944, 1945). Mathematical analysis of random noise. *Bell System Technical Journal*, 23, 282 and 24,
 //!   46. (The modulus of a noisy two-component number and its bias.)
 //! - Wardle, J. F. C., & Kronberg, P. P. (1974). The linear polarization of quasi-stellar radio sources at 3.71 and
@@ -58,6 +71,11 @@ pub(crate) struct ShapeFigure {
     pub beta: Option<f64>,
     /// The plain median of the shape voters' debiased eccentricities; `None` without a shape voter.
     pub eccentricity: Option<f64>,
+    /// The plain median of the shape voters' smear s = a · e (image pixels, one star's paired axes: a = F / (1 − e²)^¼, F the pre-pixel geometric
+    /// FWHM, e the debiased eccentricity); `None` when no shape voter gives a finite one.
+    pub smear: Option<f64>,
+    /// The plain median of the shape voters' major axis a (image pixels, as for `smear`); `None` as `smear`.
+    pub major: Option<f64>,
     /// The shape voters.
     pub n: usize,
     /// The shape voters whose σ_d came from the covariance.
@@ -102,12 +120,29 @@ pub(crate) fn figure(voters: &[&StarFit]) -> ShapeFigure {
         sel.iter().map(|&i| voters[i].beta).filter(|b| b.is_finite()).map(|b| (b, 1.0)).collect();
     let mut cov = 0usize;
     let mut eccs: Vec<(f64, f64)> = Vec::with_capacity(sel.len());
+    let mut smears: Vec<(f64, f64)> = Vec::with_capacity(sel.len());
+    let mut majors: Vec<(f64, f64)> = Vec::with_capacity(sel.len());
     for &i in &sel {
         let (e, from_cov) = star_ecc(voters[i]);
         cov += from_cov as usize;
         eccs.push((e, 1.0));
+        // one star's paired axes: F = sqrt(fwhm_x fwhm_y), a = F / (1 - e^2)^(1/4), s = a e (two square roots, correctly rounded everywhere)
+        let f = (voters[i].fwhm_x * voters[i].fwhm_y).sqrt();
+        let a = f / (1.0 - e * e).sqrt().sqrt();
+        let s = a * e;
+        if a.is_finite() && s.is_finite() {
+            majors.push((a, 1.0));
+            smears.push((s, 1.0));
+        }
     }
-    ShapeFigure { beta: weighted_median(&mut betas), eccentricity: weighted_median(&mut eccs), n: sel.len(), cov }
+    ShapeFigure {
+        beta: weighted_median(&mut betas),
+        eccentricity: weighted_median(&mut eccs),
+        smear: weighted_median(&mut smears),
+        major: weighted_median(&mut majors),
+        n: sel.len(),
+        cov,
+    }
 }
 
 #[cfg(test)]
@@ -273,5 +308,45 @@ mod tests {
         // the weighted median of the same figures is elsewhere: the test could tell
         let mut b: Vec<(f64, f64)> = v.iter().map(|f| (f.beta, f.weight)).collect();
         assert_eq!(weighted_median(&mut b), Some(v[11].beta));
+    }
+
+    /// Issue #28, Codex r2: the smear and the major axis are one star's paired axes over the shape voters, whatever the faint stars of the frame are.
+    /// Ten bright stars of axes sqrt(2) x 1 and twenty faint ones of sqrt(5) x 2: every star's smear is exactly 1 px, the bright ones' major axis sqrt(2);
+    /// the faint stars (SNR under 90) are no shape voter and move neither figure.
+    #[test]
+    fn the_smear_and_major_axis_are_the_shape_voters_paired_axes() {
+        let star = |snr: f64, x: f64, y: f64| {
+            let mut f = voter(snr);
+            f.fwhm_x = x;
+            f.fwhm_y = y;
+            f.sigma_d = Some(1e-9); // no debias to speak of
+            f
+        };
+        let mut v: Vec<StarFit> = (0..10).map(|i| star(200.0 + i as f64, 2f64.sqrt(), 1.0)).collect();
+        v.extend((0..20).map(|i| star(30.0 + i as f64, 5f64.sqrt(), 2.0)));
+        let fig = figure(&refs(&v));
+        assert_eq!(fig.n, 10);
+        assert!((fig.smear.unwrap() - 1.0).abs() < 1e-6, "{fig:?}");
+        assert!((fig.major.unwrap() - 2f64.sqrt()).abs() < 1e-6, "{fig:?}");
+        // the peers' stars, all of them sqrt(5) x 2: the same smear on a larger star
+        let peers: Vec<StarFit> = (0..30).map(|i| star(100.0 + i as f64, 2.0, 5f64.sqrt())).collect();
+        let p = figure(&refs(&peers));
+        assert!((p.smear.unwrap() - 1.0).abs() < 1e-6 && (p.major.unwrap() - 5f64.sqrt()).abs() < 1e-6, "{p:?}");
+        // the figures are plain medians of the paired per-star values: a minority of different stars does not move them
+        let mut mixed = v[..10].to_vec();
+        mixed[0] = star(500.0, 4.0, 1.0);
+        mixed[1] = star(500.0, 4.0, 1.0);
+        let m = figure(&refs(&mixed));
+        assert!((m.smear.unwrap() - 1.0).abs() < 1e-6 && (m.major.unwrap() - 2f64.sqrt()).abs() < 1e-6, "{m:?}");
+        // a round star has no smear, a major axis equal to its FWHM
+        let round: Vec<StarFit> = (0..12).map(|i| voter(100.0 + i as f64)).collect();
+        let r = figure(&refs(&round));
+        assert_eq!((r.smear, r.major), (Some(0.0), Some(3.0)));
+        // a star with no usable axes is skipped, never a NaN in the medians; no voter at all gives none
+        let mut bad = round.clone();
+        bad[0].fwhm_x = f64::NAN;
+        let b = figure(&refs(&bad));
+        assert_eq!((b.smear, b.major), (Some(0.0), Some(3.0)));
+        assert_eq!((figure(&[]).smear, figure(&[]).major), (None, None));
     }
 }

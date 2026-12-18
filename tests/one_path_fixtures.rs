@@ -296,6 +296,8 @@ fn frame_bits(f: &FrameAggregates) -> Vec<String> {
         fwhm_prepixel_px,
         beta,
         eccentricity,
+        smear_px: _,
+        major_px: _,
         shape_n,
         shape_cov,
         hfr_median,

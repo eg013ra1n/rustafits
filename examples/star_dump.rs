@@ -11,9 +11,9 @@
 //! `major_peers_median` and `smear_excess` (issue #28; sensor pixels). The table's columns are read by name: `label`, `group` (the own night's
 //! peers), `measured`, `chi`, `ecc`, `top_axis`, `fwhm`, `stars`, `bg` (or `v1_bg`), `dateobs`, `exptime`, `lat`, `lon`, and optional `elev`,
 //! `shape_group` (the all-nights shape peers; default = `group`), `ra` and `dec` (the target, J2000 degrees; absent = the target is unknown),
-//! `binning` (the frame's binning factor, which scales `fwhm_prepixel` to sensor pixels for the relative rule; absent or empty = 1),
-//! `fwhm_prepixel` (the fitted geometric FWHM before the pixel's box, the axes `ecc` is read on, which the relative rule's smear reads; absent
-//! or empty = no smear, the rule does not fire) and `exptime_hdr` (read in place of `exptime` where it is not empty). `none`, `nan`, `-` or an empty cell is a missing value. Mid-exposure is
+//! `binning` (the frame's binning factor, which scales `smear` and `major` to sensor pixels for the relative rule; absent or empty = 1),
+//! `smear` and `major` (the shape voters' median smear s = a e and major axis a, image pixels, each star's own paired axes before the pixel's box:
+//! the `oy_smear` and `oy_major` columns of `--figures`; absent or empty in either = no smear, the rule does not fire) and `exptime_hdr` (read in place of `exptime` where it is not empty). `none`, `nan`, `-` or an empty cell is a missing value. Mid-exposure is
 //! DATE-OBS plus half the exposure (UTC). The `verdict` column is the first verdict (`-` for none) and `reason` its reasons joined by `+`;
 //! `verdicts` lists all of them as `verdict[reason+reason];verdict[reason]`.
 //!
@@ -39,7 +39,8 @@
 //! oy_psf_signal`, `oy_stars_detected oy_trail_r2 oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c`, and every `v1_*` column
 //! (`v1_measured v1_voters`, the verdict signals `v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share
 //! v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc`, `v1_domain v1_gain` and the header's time and site `v1_dateobs v1_exptime
-//! v1_lat v1_lon v1_elev`; the probe's `{:e}` spelling, `none` for an absent value). No timing column and no `prod_*` column is
+//! v1_lat v1_lon v1_elev`, then the port's own `oy_smear oy_major` (the shape voters' median smear and major axis, image pixels, appended last; the
+//! `--judge` table's `smear` and `major`); the probe's `{:e}` spelling, `none` for an absent value). No timing column and no `prod_*` column is
 //! written unless `--runs N` is given: the measurement is then run N times (N >= 1; the table and dumps are the last run's)
 //! and the column `oy_ms` (after `oy_ecc`, where the probe writes it) carries the median wall time of one run in ms. The probe's `oy_trail_r2w` and `oy_s6_hfr_n` are
 //! not written (`oy_trail_r2` is: the voters' trail R^2, Task 8; the weighted one is the probe's own variant), the port keeps no count of the voters with a finite HFR, and the probe's
@@ -180,7 +181,7 @@ pub fn table_header(timed: bool) -> String {
     head.extend(
         ("oy_shape_n oy_shape_cov oy_hfr oy_snr oy_snr_weight oy_psf_signal oy_stars_detected oy_trail_r2 oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c \
           v1_measured v1_voters v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc v1_domain v1_gain \
-          v1_dateobs v1_exptime v1_lat v1_lon v1_elev")
+          v1_dateobs v1_exptime v1_lat v1_lon v1_elev oy_smear oy_major")
             .split(' ')
             .filter(|c| !c.is_empty())
             .map(String::from),
@@ -340,6 +341,9 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
         full(facts.lat),
         full(facts.lon),
         full(facts.elev),
+        // appended last (the lab reads the columns by name): the shape voters' median smear and major axis, image pixels
+        full(fr.smear_px),
+        full(fr.major_px),
     ]);
     Ok(Measured::Run(Box::new(FrameRun { plane, dump: dump(&pm), row: cells.join("\t"), pm })))
 }
@@ -366,7 +370,7 @@ fn judge_mode(input: &Path) -> Result<()> {
     let (c_date, c_exp, c_lat, c_lon) = (need("dateobs")?, need("exptime")?, need("lat")?, need("lon")?);
     let (c_elev, c_shape, c_ra, c_dec, c_exp_hdr) = (col("elev"), col("shape_group"), col("ra"), col("dec"), col("exptime_hdr"));
     let c_bin = col("binning");
-    let c_pre = col("fwhm_prepixel");
+    let (c_smear, c_major) = (col("smear"), col("major"));
     let num = |s: Option<&&str>| -> Option<f64> {
         let s = s?.trim();
         if s.is_empty() || s == "none" || s == "-" {
@@ -410,7 +414,8 @@ fn judge_mode(input: &Path) -> Result<()> {
                 ecc: num(c.get(c_ecc)),
                 top_axis: num(c.get(c_axis)),
                 fwhm: num(c.get(c_fwhm)),
-                fwhm_prepixel: c_pre.and_then(|k| num(c.get(k))),
+                smear: c_smear.and_then(|k| num(c.get(k))),
+                major: c_major.and_then(|k| num(c.get(k))),
                 binning: c_bin.and_then(|k| num(c.get(k))),
                 stars: num(c.get(c_stars)),
                 background: num(c.get(c_bg)),
