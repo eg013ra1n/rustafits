@@ -753,6 +753,20 @@ mod tests {
         assert!(judge_among(fired, &fewer).evidence.smear_peers_median.is_none());
     }
 
+    /// Issue #28, Codex r1: one smear of 1 px before the pixel on stars of minor axis 0.7 px (the frame) and 1.8 px (eight peers). Their effective
+    /// FWHM, the fitted profile convolved with the pixel, is 1.23229 and 2.04936 px; read beside the pre-pixel eccentricity (0.819 and 0.486) it made
+    /// the frame's smear excess 0.123 and fired. On the fitted axes both smears are 1 px: no excess, no fire, whatever the effective figure says.
+    #[test]
+    fn equal_prepixel_smear_on_sharper_stars_does_not_fire() {
+        let major = |minor: f64| (minor * minor + 1.0).sqrt();
+        let peers: Vec<FrameSignals> = (0..8).map(|_| FrameSignals { fwhm: Some(2.04936), ..from_axes(major(1.8), 1.0, 1.0) }).collect();
+        let frame = FrameSignals { fwhm: Some(1.23229), ..from_axes(major(0.7), 1.0, 1.0) };
+        let j = judge_among(frame, &peers);
+        assert!(j.evidence.ecc_excess.unwrap() >= RELATIVE_ECC, "premise: the eccentricity alone would fire, {j:?}");
+        assert!(j.evidence.smear_excess.unwrap().abs() < 1e-9, "{j:?}");
+        assert!(!more_oval(&j) && j.verdicts.is_empty(), "{j:?}");
+    }
+
     /// The smear bar is inclusive. Peers round (e 0) at FWHM 4 make the median smear 0 and the median major axis exactly 4, so the excess is the frame's
     /// smear over 4: a frame of e 0.3 and the FWHM below gives a smear of 0.4 and an excess of 0.1 to the bit (found offline; `smear_figures` takes two
     /// square roots, correctly rounded everywhere, not a powf), and the FWHM one step lower gives 0.09999999999999999.
