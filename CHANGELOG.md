@@ -82,11 +82,16 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Added
 
-- **`MeasureOptions::block_min`**, the least voters rule D's block holds (Athenaeum #37). The block is the brightest
-  `max(⌈N / 2⌉, block_min)` voters; the rest keeps its own `N − ⌈N / 2⌉`, in the same van der Corput order over what is
-  left. A host that reads the block (a registration with a budget above ⌈N / 2⌉) passes its budget so a star limit under
-  twice the budget does not starve it. `with_limit` sets 0, and 0 or any floor up to ⌈N / 2⌉ leaves every bit as the
-  limit alone gives it (`MEASURE_VERSION` stays 11).
+- **`MeasureOptions::block_floor`** (`BlockFloor`), a host's floor on rule D's block (Athenaeum #37). A host that reads the
+  block for registration states its budget `stars` and its cuts `max_eccentricity` and `min_fit_snr`; the one predicate
+  `BlockFloor::keeps(&StarFit)` (eccentricity at most the cut, `1 / residual` at least the cut, a residual of 0 or less
+  passes) says which accepted fits it keeps. When `stars` is above ⌈N / 2⌉ the block is visited brightest first until it
+  holds ⌈N / 2⌉ voters and `stars` kept fits, or the candidates end; the rest keeps its own `N − ⌈N / 2⌉` voters, drawn
+  over what the longer block left. `with_limit` sets `BlockFloor::NONE`, and `stars` of 0 or up to ⌈N / 2⌉ leaves every
+  bit as the limit alone gives it (`MEASURE_VERSION` stays 11: the Analysis passes none).
+- **`StarFlags::BLOCK` is on the clipped stars fitted apart** (Athenaeum #35's flagged fits, when their fit ran), so a
+  reader of the block tells them from a rest fit that is `SATURATED` alone (its window met a clipped pixel). BLOCK now
+  means "a fit every frame of a field shares"; these fits never vote and are in no frame figure, so none moves.
 - **The measurement's list fits carry their ring-pass fields.** Each accepted `PlaneMeasurement::stars[i].fit` now has
   `signal` (the model's flux inside the FWTM ellipse times the plane's applied `c`), `area`, `sky_ring`,
   `sky_ring_sigma`, `sky_ring_n`, `ap_sum` and `hfr`, the values the voter figures' ring pass already computed and

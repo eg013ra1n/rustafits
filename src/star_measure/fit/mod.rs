@@ -176,9 +176,12 @@ impl StarFlags {
     /// ν₀ and it carries none of saturated, faint, β fixed, Gaussian-limit refused or weak, β at the upper bound.
     /// Set by `fit::one`; the released path never sets it.
     pub const VOTER: StarFlags = StarFlags(32);
-    /// The fit is in the star limit's block (spec §4.6): the driver sets it on every fit that RAN in the block
-    /// (a visited seed the screen or the window refused has none), at weight 1, voter or not. Set by the driver, never
-    /// by one star's fit.
+    /// The fit is one every frame of a field shares (spec §4.6): the driver sets it on every fit that RAN in the star
+    /// limit's block (a visited seed the screen or the window refused has none), at weight 1, voter or not, and on the
+    /// clipped stars fitted apart (SATURATED, Athenaeum #35; their test reads the detection's data only, so they are the
+    /// same stars in every frame; Athenaeum #37). A fit of the rest, a per-frame sample, never has it, whatever else it
+    /// carries (a rest fit whose window meets a clipped pixel is SATURATED and has no BLOCK). Only the block's fits vote;
+    /// the clipped stars fitted apart never do. Set by the driver, never by one star's fit.
     pub const BLOCK: StarFlags = StarFlags(64);
     /// The fit of record refit the star as a Gaussian, the Moffat's β → ∞ limit (spec §4.4): its β sat at the upper
     /// bound and the Gaussian limit was fitted (the flag is set at the switch, so it stays on a refit that is refused
@@ -230,7 +233,8 @@ impl StarFlags {
         self.contains(StarFlags::VOTER)
     }
 
-    /// [`StarFlags::BLOCK`] is set: the star belongs to the star limit's block.
+    /// [`StarFlags::BLOCK`] is set: the star is one every frame of a field shares (the star limit's block or a clipped
+    /// star fitted apart).
     pub const fn block(self) -> bool {
         self.contains(StarFlags::BLOCK)
     }

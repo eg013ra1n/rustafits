@@ -80,6 +80,7 @@ pub use domain::{
 pub use fit::{fwtm_from_alpha, FitOutcome, FitParams, Seed, StarFit, StarFlags};
 pub use frame::{signal_totals, FrameAggregates, SignalTotals, MIN_VOTERS, RCR_LIMIT};
 pub use gain::GainSource;
+pub use limit::BlockFloor;
 pub use plane::{measure_plane, MeasureOptions, PlaneMeasurement, SeedOutcome};
 pub use photometry::{
     hfr, model_flux_in_fwtm, star_snr, ApertureNoise, ApertureRatio, ApertureScreens,

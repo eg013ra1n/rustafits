@@ -9,13 +9,15 @@
 //!
 //! The limit N counts VOTERS (a voter is a fit that is accepted and votes). [`run_limit`] visits the candidates:
 //!
-//! 1. **Block.** Brightest first (list order is flux rank) until `max(⌈N / 2⌉, block_min)` voters are found or the
-//!    candidates end, each visited fit at weight 1 and in the block. `block_min` is the host's floor on the block, in
-//!    voters (Athenaeum #37: a registration whose budget is above ⌈N / 2⌉ reads the block, so a limit under twice its
-//!    budget would starve it); 0, or anything up to ⌈N / 2⌉, leaves the block ⌈N / 2⌉ and every bit as it was.
+//! 1. **Block.** Brightest first (list order is flux rank) until ⌈N / 2⌉ voters are found or the candidates end, each
+//!    visited fit at weight 1 and in the block. A host that reads the block for registration states a [`BlockFloor`]
+//!    (Athenaeum #37): when its `stars` is above ⌈N / 2⌉ the block goes on until it also holds that many fits the host
+//!    keeps ([`BlockFloor::keeps`]: an accepted fit under the host's eccentricity and fit-SNR cuts, a voter or not), so a
+//!    limit under twice the budget still hands registration its budget after its own cuts; a `stars` of 0, or anything up
+//!    to ⌈N / 2⌉, leaves the block ⌈N / 2⌉ voters and every bit as it was. The stop is a function of the visit order alone.
 //! 2. **Rest.** The R candidates after the block, in a van der Corput order over their flux rank ([`vdc_order`]), until
-//!    the rest's own `N − ⌈N / 2⌉` voters are found (whatever the block's floor made the block: the floor adds voters to
-//!    the block and takes none from the rest) or the candidates end. The `v` visited ones weigh R / v, so a kept fit
+//!    the rest's own `N − ⌈N / 2⌉` voters are found (whatever the floor made the block: the floor lengthens the block and
+//!    asks no voter of the rest, but the rest is drawn over the candidates the longer block left) or the candidates end. The `v` visited ones weigh R / v, so a kept fit
 //!    stands for that many of the frame's candidates (a Horvitz and Thompson sampling weight; the weights select
 //!    nothing and re-measure nothing).
 //! 3. **Whole.** When every candidate was visited, every weight is 1 and the frame's figures are the uncapped ones, bit
@@ -37,12 +39,49 @@
 //!   number of successes: the stop at the N-th voter.)
 
 use super::fit::window::median;
-use super::Seed;
+use super::{Seed, StarFit};
 
 /// The least start-window half-size (`window::HALF_MIN`): a seed nearer than this to an edge is a `Border` window
 /// whatever its size.
 pub(crate) const MIN_HALF_PX: i64 = 5;
 const _: () = assert!(MIN_HALF_PX == super::fit::window::HALF_MIN as i64, "the candidate's border is the window's least half");
+
+/// A host's floor on rule D's block (Athenaeum #37): registration reads the block, so a limit N under twice its budget
+/// must still leave it that many stars it keeps. The block is visited brightest first until it holds ⌈N / 2⌉ voters and,
+/// when [`BlockFloor::stars`] is above ⌈N / 2⌉, that many fits [`BlockFloor::keeps`] says the host keeps, or the
+/// candidates end. The default asks nothing (`stars` 0): the block is ⌈N / 2⌉ voters, every bit as the limit alone gives it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockFloor {
+    /// The fits the block must hold that the host keeps (a registration's `maxStars`); 0 asks nothing.
+    pub stars: usize,
+    /// The host's eccentricity cut: a fit above it is not kept.
+    pub max_eccentricity: f64,
+    /// The host's cut on `1 / residual`, the fit's amplitude-to-noise: a fit under it is not kept (a residual of 0 or
+    /// less is never cut).
+    pub min_fit_snr: f64,
+}
+
+impl BlockFloor {
+    /// No floor: the block is ⌈N / 2⌉ voters.
+    pub const NONE: BlockFloor = BlockFloor { stars: 0, max_eccentricity: 1.0, min_fit_snr: 0.0 };
+
+    /// Whether the host keeps the accepted fit `fit`: its eccentricity is at most `max_eccentricity` and its
+    /// `1 / residual` at least `min_fit_snr` (a residual of 0 or less passes). The one predicate starloom's registration
+    /// cuts and this floor's count share, so the two cannot differ.
+    pub fn keeps(&self, fit: &StarFit) -> bool {
+        if fit.eccentricity() > self.max_eccentricity {
+            return false;
+        }
+        let snr = if fit.residual > 0.0 { 1.0 / fit.residual } else { f64::INFINITY };
+        snr >= self.min_fit_snr
+    }
+}
+
+impl Default for BlockFloor {
+    fn default() -> BlockFloor {
+        BlockFloor::NONE
+    }
+}
 
 /// Whether detection's own data leave seed `s` a chance to vote. `data` is the fit's plane (working units), `mask` its
 /// present pixels, `sat_level` the level from which a pixel is saturated (infinite: none, only the border counts).
@@ -117,8 +156,22 @@ pub(crate) fn visit<T: Send>(
     run: impl Fn(&[usize]) -> Vec<T> + Sync,
     is_vote: impl Fn(&T) -> bool,
 ) -> (Vec<T>, usize) {
+    visit_until(order, need, 0, run, is_vote, |_| false)
+}
+
+/// [`visit`] that goes on past the `need`-th voter until `need_kept` results are also `is_kept` (a result may be both, or
+/// either): the cut is the first result in visit order at which both counts are reached, so the kept set stays a function
+/// of the order alone. `need_kept` 0 is [`visit`] exactly.
+pub(crate) fn visit_until<T: Send>(
+    order: &[usize],
+    need: usize,
+    need_kept: usize,
+    run: impl Fn(&[usize]) -> Vec<T> + Sync,
+    is_vote: impl Fn(&T) -> bool,
+    is_kept: impl Fn(&T) -> bool,
+) -> (Vec<T>, usize) {
     let mut kept: Vec<T> = Vec::new();
-    let mut votes = 0usize;
+    let (mut votes, mut held) = (0usize, 0usize);
     if need == 0 {
         return (kept, 0);
     }
@@ -126,14 +179,12 @@ pub(crate) fn visit<T: Send>(
         let results = run(idx);
         debug_assert_eq!(results.len(), idx.len(), "`run` returns one result per index, in order");
         for r in results {
-            let v = is_vote(&r);
+            votes += usize::from(is_vote(&r));
+            held += usize::from(need_kept > 0 && is_kept(&r));
             kept.push(r);
-            if v {
-                votes += 1;
-                if votes == need {
-                    let n = kept.len();
-                    return (kept, n);
-                }
+            if votes >= need && held >= need_kept {
+                let n = kept.len();
+                return (kept, n);
             }
         }
     }
@@ -162,30 +213,32 @@ pub(crate) struct Visited<T> {
 }
 
 /// Visit the candidates `cand` (indices into the detection list, flux order) under the limit `n` (rule D, the module
-/// doc), the block holding at least `block_min` voters (0: no floor). `step(idx)` windows and fits the seeds `idx` and
-/// returns their results in order.
+/// doc). `step(idx)` windows and fits the seeds `idx` and returns their results in order. `block_stars` is the host's
+/// floor on the block ([`BlockFloor::stars`]): above ⌈n / 2⌉ the block goes on until it also holds that many results
+/// `is_kept` says the host keeps; 0 or anything up to ⌈n / 2⌉ is the block of ⌈n / 2⌉ voters alone.
 pub(crate) fn run_limit<T: Send>(
     cand: &[usize],
     n: usize,
-    block_min: usize,
+    block_stars: usize,
     step: impl Fn(&[usize]) -> Vec<T> + Sync,
     is_vote: impl Fn(&T) -> bool,
+    is_kept: impl Fn(&T) -> bool,
 ) -> Visited<T> {
     let half = n.div_ceil(2);
     // limit 0 visits nothing, a floor or not
-    let block_need = if n == 0 { 0 } else { half.max(block_min) };
-    // the rest keeps its own count whatever the floor made the block; at `block_min <= half` that is `n - bvotes`
+    let (block_need, kept_need) = if n == 0 { (0, 0) } else { (half, if block_stars > half { block_stars } else { 0 }) };
+    // the rest keeps its own count whatever the floor made the block
     let rest_need = n - half;
-    let (block, _) = visit(cand, block_need, &step, &is_vote);
+    let (block, _) = visit_until(cand, block_need, kept_need, &step, &is_vote, &is_kept);
     let nb = block.len();
-    let bvotes = block.iter().filter(|r| is_vote(r)).count();
     let mut kept: Vec<Kept<T>> = block
         .into_iter()
         .enumerate()
         .map(|(k, result)| Kept { seed: cand[k], result, weight: 1.0, block: true })
         .collect();
+    // the block stopped on its counts, or the candidates ended and the rest is empty
     let rest = &cand[nb..];
-    if bvotes >= block_need && !rest.is_empty() && rest_need > 0 {
+    if !rest.is_empty() && rest_need > 0 {
         let order: Vec<usize> = vdc_order(rest.len()).into_iter().map(|k| rest[k]).collect();
         let (tail, visited) = visit(&order, rest_need, &step, &is_vote);
         let weight = rest.len() as f64 / visited.max(1) as f64;
@@ -223,6 +276,7 @@ pub(crate) fn weighted_median(v: &mut [(f64, f64)]) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fit::one::StarOutcome;
     use super::*;
 
     fn seed(x: f64, y: f64) -> Seed {
@@ -339,7 +393,7 @@ mod tests {
     /// A limit run over `cand` where seed `i` votes when `votes(i)`; each result is the seed's index.
     fn limited(len: usize, n: usize, votes: impl Fn(usize) -> bool + Sync) -> Visited<usize> {
         let cand: Vec<usize> = (0..len).collect();
-        run_limit(&cand, n, 0, |idx| idx.to_vec(), |&i| votes(i))
+        run_limit(&cand, n, 0, |idx| idx.to_vec(), |&i| votes(i), |_| false)
     }
 
     #[test]
@@ -431,17 +485,24 @@ mod tests {
         assert!(!v.whole && v.kept[0].block);
     }
 
-    /// A limit run with the block's floor `block_min` (see [`limited`]).
-    fn floored(len: usize, n: usize, block_min: usize, votes: impl Fn(usize) -> bool + Sync) -> Visited<usize> {
+    /// A limit run with the block's floor of `stars` kept fits (see [`limited`]): seed `i` votes when `votes(i)` and is a
+    /// fit the host keeps when `keeps(i)`.
+    fn floored(
+        len: usize,
+        n: usize,
+        stars: usize,
+        votes: impl Fn(usize) -> bool + Sync,
+        keeps: impl Fn(usize) -> bool + Sync,
+    ) -> Visited<usize> {
         let cand: Vec<usize> = (0..len).collect();
-        run_limit(&cand, n, block_min, |idx| idx.to_vec(), |&i| votes(i))
+        run_limit(&cand, n, stars, |idx| idx.to_vec(), |&i| votes(i), |&i| keeps(i))
     }
 
     #[test]
-    fn a_floor_above_half_n_makes_the_block_that_many_voters_and_leaves_the_rest_its_own_count() {
-        // every third seed votes; N 20 with a floor of 50: the block is the brightest 50 voters (seeds 0, 3, ..., 147,
-        // 148 visits) at weight 1; the rest still wants N - ceil(N / 2) = 10 voters
-        let v = floored(900, 20, 50, |i| i % 3 == 0);
+    fn a_floor_above_half_n_makes_the_block_that_many_kept_fits_and_leaves_the_rest_its_own_count() {
+        // every third seed votes and is kept; N 20 with a floor of 50: the block is the brightest 50 of them (seeds 0, 3,
+        // ..., 147, 148 visits) at weight 1; the rest still wants N - ceil(N / 2) = 10 voters
+        let v = floored(900, 20, 50, |i| i % 3 == 0, |i| i % 3 == 0);
         let block: Vec<&Kept<usize>> = v.kept.iter().filter(|k| k.block).collect();
         assert_eq!(block.len(), 148);
         assert!(block.iter().enumerate().all(|(k, b)| b.seed == k && b.weight == 1.0));
@@ -456,13 +517,35 @@ mod tests {
         assert!(!v.whole);
     }
 
+    /// Codex r1 P1-1: the floor counts the fits the host keeps, not the voters. Every second seed votes; only every fifth
+    /// seed is a fit the host keeps (the others fail its cuts): a floor of 40 takes the block to the 40th kept fit, seed
+    /// 195, where 98 voters are in it, not to the 40th voter.
+    #[test]
+    fn the_floor_counts_the_fits_the_host_keeps_not_the_voters() {
+        let v = floored(900, 20, 40, |i| i % 2 == 0, |i| i % 5 == 0);
+        let block: Vec<usize> = v.kept.iter().filter(|k| k.block).map(|k| k.seed).collect();
+        assert_eq!(block, (0..=195).collect::<Vec<_>>());
+        assert_eq!(v.kept.iter().filter(|k| k.block && k.result % 5 == 0).count(), 40);
+        // counting the voters as kept fits stops at the 40th voter (seed 78): the block is the shorter one
+        let by_votes = floored(900, 20, 40, |i| i % 2 == 0, |i| i % 2 == 0);
+        assert_eq!(by_votes.kept.iter().filter(|k| k.block).count(), 79);
+        // the voter count is not given up: with kept fits all up front, the block still ends at ceil(N / 2) voters
+        let early = floored(900, 20, 11, |i| i % 2 == 0, |i| i < 11);
+        let block: Vec<usize> = early.kept.iter().filter(|k| k.block).map(|k| k.seed).collect();
+        assert_eq!(block, (0..=18).collect::<Vec<_>>(), "10 voters (seeds 0, 2, .., 18), 11 kept fits (seeds 0..=10)");
+        // a kept fit that does not vote counts for the floor and not for the block's voters
+        let silent = floored(900, 20, 30, |i| i % 3 == 0, |i| i % 3 != 0);
+        let block = silent.kept.iter().filter(|k| k.block).count();
+        assert_eq!(block, 45, "30 kept (seeds not divisible by 3) are reached at seed 44; 15 voters are in it");
+    }
+
     #[test]
     fn a_floor_at_or_under_half_n_and_no_floor_give_the_visit_the_limit_alone_gives() {
         for n in [1usize, 2, 3, 5, 10, 21, 40, 99] {
             let half = n.div_ceil(2);
-            let alone = floored(700, n, 0, |i| i % 3 == 0);
+            let alone = floored(700, n, 0, |i| i % 3 == 0, |i| i % 7 == 0);
             for fl in [1usize, half / 2, half.saturating_sub(1), half] {
-                assert_eq!(floored(700, n, fl, |i| i % 3 == 0), alone, "n {n} floor {fl}");
+                assert_eq!(floored(700, n, fl, |i| i % 3 == 0, |i| i % 7 == 0), alone, "n {n} floor {fl}");
             }
             // and the one without the parameter's meaning is the pre-#37 count: block half voters
             let block: Vec<&Kept<usize>> = alone.kept.iter().filter(|k| k.block).collect();
@@ -471,13 +554,39 @@ mod tests {
     }
 
     #[test]
-    fn a_floor_over_the_voters_there_are_makes_the_frame_whole_and_limit_0_visits_nothing() {
+    fn a_floor_over_the_fits_there_are_makes_the_frame_whole_and_limit_0_visits_nothing() {
         // 10 voters in all: a floor of 500 ends the block at the list's end, whole, every weight 1
-        let v = floored(100, 20, 500, |i| i % 10 == 0);
+        let v = floored(100, 20, 500, |i| i % 10 == 0, |i| i % 10 == 0);
         assert!(v.whole && v.kept.iter().all(|k| k.block && k.weight == 1.0));
         // limit 0: nothing is visited, whatever the floor
-        let v = floored(100, 0, 500, |_| true);
+        let v = floored(100, 0, 500, |_| true, |_| true);
         assert!(v.kept.is_empty() && !v.whole);
+    }
+
+    #[test]
+    fn the_cut_is_the_same_whatever_the_chunk_a_floored_block_ends_in() {
+        // the block ends in the second chunk (CHUNK 256): the kept fits equal the one-by-one scan
+        let (votes, keeps) = (|i: usize| i % 2 == 0, |i: usize| i % 5 == 0);
+        let v = floored(3000, 20, 80, votes, keeps);
+        let end = (0..).filter(|&i| keeps(i)).nth(79).unwrap();
+        assert!(end > CHUNK && v.kept.iter().filter(|k| k.block).count() == end + 1);
+    }
+
+    #[test]
+    fn the_block_floor_keeps_a_fit_by_eccentricity_and_fit_snr_like_registration() {
+        let f = |fwhm_x: f64, fwhm_y: f64, residual: f64| {
+            let mut s = StarOutcome::blank().fit;
+            s.fwhm_x = fwhm_x;
+            s.fwhm_y = fwhm_y;
+            s.residual = residual;
+            s
+        };
+        let floor = BlockFloor { stars: 10, max_eccentricity: 0.5, min_fit_snr: 10.0 };
+        assert!(floor.keeps(&f(3.0, 3.0, 0.02)));
+        assert!(!floor.keeps(&f(10.0, 1.0, 0.02)), "elongated");
+        assert!(!floor.keeps(&f(3.0, 3.0, 0.5)), "1 / residual 2 is under 10");
+        assert!(floor.keeps(&f(3.0, 3.0, 0.0)) && floor.keeps(&f(3.0, 3.0, -1.0)), "a residual of 0 or less passes");
+        assert!(floor.keeps(&f(3.0, 3.0, 0.1)), "1 / residual exactly 10 passes");
     }
 
     #[test]

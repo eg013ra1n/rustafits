@@ -40,6 +40,7 @@ use tracing::error;
 
 use crate::star_measure::gain::{frame_gain};
 use crate::star_measure::figures;
+use crate::star_measure::limit::BlockFloor;
 use crate::star_measure::plane::{self, Inputs, MeasureOptions, PlaneMeasurement};
 use crate::star_measure::sat;
 use crate::star_measure::{domain, install_in_span, seeds, NoiseSource, PixelNoise};
@@ -121,7 +122,7 @@ pub(crate) fn measure_green_sites_by(
         sat_level,
         sat: Some(&star_sat),
         max_stars: opts.max_stars,
-        block_min: opts.block_min,
+        block_floor: opts.block_floor,
     };
     let ctx = figures::Context {
         sat: &saturation,
@@ -991,7 +992,7 @@ mod tests {
             sat_level,
             sat: Some(&star_sat),
             max_stars: opts.max_stars,
-            block_min: opts.block_min,
+            block_floor: opts.block_floor,
         };
         let ctx = figures::Context {
             sat: &saturation,
@@ -1101,13 +1102,14 @@ mod tests {
     }
 
     /// Athenaeum #37: the block's floor reads on a mosaic's green sites too: a limit under twice the floor still gives
-    /// the block `block_min` voters, the rest its own `N − ⌈N / 2⌉`.
+    /// the block the floor's kept fits, the rest its own `N − ⌈N / 2⌉`.
     #[test]
-    fn a_mosaics_block_holds_block_min_voters_when_n_is_under_twice_it() {
+    fn a_mosaics_block_holds_the_floors_kept_fits_when_n_is_under_twice_it() {
         let stars = field_stars((100.3, 80.7), 256, 256, 11);
         let m = mosaic(BayerPattern::Rggb, 256, 256, &stars, 21);
         let at = |n: usize, floor: usize| {
-            let o = MeasureOptions { block_min: floor, domain: base().domain, ..MeasureOptions::with_limit(n) };
+            let block_floor = BlockFloor { stars: floor, max_eccentricity: 1.0, min_fit_snr: 0.0 };
+            let o = MeasureOptions { block_floor, domain: base().domain, ..MeasureOptions::with_limit(n) };
             measure_green_sites(&m, 256, 256, BayerPattern::Rggb, &o, None)
         };
         let total = at(1_000_000, 0).frame.voters;
@@ -1176,7 +1178,7 @@ mod tests {
             }
             n_clipped += 1;
             for o in pm.stars.iter().filter(|o| (o.seed.x - s.x).hypot(o.seed.y - s.y) <= 2.0) {
-                assert!(!o.voter() && !o.fit.flags.block(), "a clipped star votes: {s:?} {o:?}");
+                assert!(!o.voter(), "a clipped star votes: {s:?} {o:?}");
             }
         }
         assert!(n_clipped >= 20, "{n_clipped} clipped stars");

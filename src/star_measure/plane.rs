@@ -57,6 +57,7 @@ use super::shape;
 use super::photometry::{self, PLATEAU_RANGE};
 use super::{figures, signals};
 use super::FitParams;
+use super::limit::BlockFloor;
 use super::{install_in_span, limit, saturation_plane, seeds, PixelNoise, DEFAULT_THRESHOLD};
 use crate::stats::ScaleEstimator;
 
@@ -90,12 +91,14 @@ pub struct MeasureOptions {
     /// still carries SATURATED (with its clip and floor). That test's verdict fits (`sat::star_saturation`) still run at
     /// 0: they are the evidence the flags and floors are read from, not outcomes (Athenaeum #35 A5).
     pub max_stars: usize,
-    /// The least voters the block holds: a host's registration budget (Athenaeum #37). Rule D's block is the brightest
-    /// `max(⌈N / 2⌉, block_min)` voters (`limit`), so a limit N under twice the budget still hands a reader of the block
-    /// the budget's worth of stars; the rest keeps its own `N − ⌈N / 2⌉`. 0 (what [`MeasureOptions::with_limit`] sets)
-    /// and anything up to ⌈N / 2⌉ leave every bit as the limit alone gives it. A host that reads no block passes 0:
-    /// the Analysis does, so none of its figures moves.
-    pub block_min: usize,
+    /// A host's floor on the block (Athenaeum #37): the fits it keeps for registration, its budget and its cuts
+    /// ([`BlockFloor`]). Rule D's block is the brightest candidates visited until ⌈N / 2⌉ voters and, when
+    /// [`BlockFloor::stars`] is above ⌈N / 2⌉, that many fits [`BlockFloor::keeps`] too, so a limit N under twice the
+    /// budget still hands a reader of the block the budget's worth of stars after its own cuts; the rest keeps its own
+    /// `N − ⌈N / 2⌉` voters, drawn over the candidates the longer block left. [`BlockFloor::NONE`] (what
+    /// [`MeasureOptions::with_limit`] sets) and a `stars` up to ⌈N / 2⌉ leave every bit as the limit alone gives it. A host
+    /// that reads no block passes none: the Analysis does, so none of its figures moves.
+    pub block_floor: BlockFloor,
     /// The scale estimator the plane's sky statistic uses.
     pub scale_estimator: ScaleEstimator,
     /// The plane's pixel mask (`false` = absent); `None` = every pixel present. A mosaic's is its green sites, set by
@@ -127,7 +130,7 @@ impl MeasureOptions {
             domain: Domain::Calibrated { gain_e_per_unit: None },
             detection_threshold: DEFAULT_THRESHOLD,
             max_stars,
-            block_min: 0,
+            block_floor: BlockFloor::NONE,
             scale_estimator: ScaleEstimator::Bwmv,
             mask: None,
             colour: false,
@@ -346,8 +349,8 @@ pub(crate) struct Inputs<'a> {
     pub sat: Option<&'a StarSat>,
     /// The star limit N, counted in voters.
     pub max_stars: usize,
-    /// The least voters the block holds ([`MeasureOptions::block_min`]).
-    pub block_min: usize,
+    /// The host's floor on the block ([`MeasureOptions::block_floor`]).
+    pub block_floor: BlockFloor,
 }
 
 impl Inputs<'_> {
@@ -709,7 +712,7 @@ pub(crate) fn fit_at(
         sat_level: stats.sat_level,
         sat: None,
         max_stars: usize::MAX,
-        block_min: 0,
+        block_floor: BlockFloor::NONE,
     };
     let grid = SeedGrid::new(seeds, w, h);
     let stars: Vec<SeedOutcome> = install_in_span(pool, || {
@@ -781,8 +784,10 @@ pub(crate) struct Fitted {
 
 /// The limit's visit (rule D, `limit`): the candidates in chunks, each chunk's windows, screens and fits in parallel
 /// (each seed reads only the seed list, so the order of the work moves no bit), the scan in visit order cutting at the
-/// N-th voter; the block's fits (`max(⌈N / 2⌉, block_min)` voters, [`MeasureOptions::block_min`]) at weight 1 with BLOCK,
-/// the rest's (its own `N − ⌈N / 2⌉`) at R / visited; then the frame figures. The list is never cut: an unvisited seed
+/// N-th voter; the block's fits (⌈N / 2⌉ voters, and the host's [`MeasureOptions::block_floor`] of kept fits above
+/// that) at weight 1 with BLOCK, the rest's (its own `N − ⌈N / 2⌉` voters) at R / visited; the clipped stars fitted apart
+/// at weight 1 with BLOCK too (they are the same stars in every frame of a field, and a reader of the block reads them);
+/// then the frame figures. The list is never cut: an unvisited seed
 /// and a non-candidate stay `Unfitted`.
 pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> Fitted {
     let n = inp.seeds.len();
@@ -802,13 +807,14 @@ pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> 
     let visits = limit::run_limit(
         &cand,
         inp.max_stars,
-        inp.block_min,
+        inp.block_floor.stars,
         |idx: &[usize]| {
             install_in_span(pool, || {
                 idx.par_iter().map_init(RingScratch::default, |sc, &i| outcome_of(inp, &grid, i, sc)).collect()
             })
         },
         |o: &SeedOutcome| o.voter(),
+        |o: &SeedOutcome| o.accepted() && inp.block_floor.keeps(&o.fit),
     );
     debug_assert!(visits.kept.iter().all(|k| k.seed < n));
     let (candidates, visited, whole) = (visits.candidates, visits.visited, visits.whole);
@@ -831,7 +837,12 @@ pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> 
         let apart: Vec<SeedOutcome> = install_in_span(pool, || {
             flagged.par_iter().map_init(RingScratch::default, |sc, &i| outcome_flagged(inp, &grid, i, sc)).collect()
         });
-        for (&i, o) in flagged.iter().zip(apart) {
+        for (&i, mut o) in flagged.iter().zip(apart) {
+            // the clipped stars fitted apart are the block's too (their test reads the detection's data only: the same
+            // stars in every frame of a field); the fits that ran, as the block's own
+            if o.fitted {
+                o.fit.flags |= StarFlags::BLOCK;
+            }
             stars[i] = o;
         }
     }
@@ -1131,7 +1142,7 @@ pub(crate) fn measure_plane_by(
         sat_level,
         sat: Some(&star_sat),
         max_stars: opts.max_stars,
-        block_min: opts.block_min,
+        block_floor: opts.block_floor,
     };
     let ctx = figures::Context {
         sat: &saturation,
@@ -1317,7 +1328,7 @@ mod tests {
             sat_level: f64::INFINITY,
             sat: None,
             max_stars: 9000,
-            block_min: 0,
+            block_floor: BlockFloor::NONE,
         };
         let ctx = figures::Context {
             sat: &crate::star_measure::SaturationPlane::UNTESTED,
@@ -1577,7 +1588,7 @@ mod tests {
     }
 
     fn quiet_inputs<'a>(d: &'a [f32], seeds: &'a [Seed], extended: &'a [bool], noise: &'a NoiseModel) -> Inputs<'a> {
-        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, gain: 1.0, sat_level: f64::INFINITY, sat: None, max_stars: 9000, block_min: 0 }
+        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, gain: 1.0, sat_level: f64::INFINITY, sat: None, max_stars: 9000, block_floor: BlockFloor::NONE }
     }
 
     fn noise_of(sigma: f64) -> NoiseModel {
@@ -1671,7 +1682,7 @@ mod tests {
             sat_level: f64::INFINITY,
             sat: None,
             max_stars: 9000,
-            block_min: 0,
+            block_floor: BlockFloor::NONE,
         };
         let again = fit_seeds(&inp, None);
         assert!(again.stars[first].fit.flags.extended());
@@ -1830,14 +1841,21 @@ mod tests {
         assert_eq!(bits_of(&capped), bits_of(&uncapped));
     }
 
-    /// Athenaeum #37: a floor on the block (`block_min`) over ⌈N / 2⌉ makes the block that many voters; the rest keeps
-    /// its own N − ⌈N / 2⌉; a floor at or under ⌈N / 2⌉ moves no bit.
+    /// A floor of `stars` kept fits that keeps every accepted fit (no cut of its own).
+    fn floor_of(stars: usize) -> BlockFloor {
+        BlockFloor { stars, max_eccentricity: 1.0, min_fit_snr: 0.0 }
+    }
+
+    /// Athenaeum #37: a floor on the block over ⌈N / 2⌉ makes the block that many kept fits; the rest keeps its own
+    /// N − ⌈N / 2⌉; a floor at or under ⌈N / 2⌉ moves no bit.
     #[test]
-    fn the_block_holds_block_min_voters_when_n_is_under_twice_it() {
+    fn the_block_holds_the_floors_kept_fits_when_n_is_under_twice_it() {
         let d = scene(48, |k| 900.0 + 40.0 * k as f64, 22);
-        let at = |n: usize, floor: usize| measure_plane(&d, W, H, &MeasureOptions { block_min: floor, ..limited(n) }, None);
+        let at = |n: usize, floor: usize| {
+            measure_plane(&d, W, H, &MeasureOptions { block_floor: floor_of(floor), ..limited(n) }, None)
+        };
         let block_voters = |pm: &PlaneMeasurement| pm.voters().filter(|s| s.fit.flags.block()).count();
-        // N 20 under twice a floor of 30: 30 block voters and the rest's own 10
+        // N 20 under twice a floor of 30: 30 block voters (every accepted fit here votes) and the rest's own 10
         let pm = at(20, 30);
         assert!(!pm.whole);
         assert_eq!((block_voters(&pm), pm.voters().count()), (30, 40));
@@ -1850,6 +1868,49 @@ mod tests {
         for floor in [1usize, 5, 10] {
             assert_eq!(bits_of(&at(20, floor)), bits_of(&none), "floor {floor}");
         }
+    }
+
+    /// 48 stars on the grid, the brightest 24 elongated (axes 3 : 2, a fitted eccentricity near 0.75, over 0.5 and under
+    /// the `Line` refusal: they vote), the other 24 round.
+    fn trailed_head_scene(seed: u64) -> Vec<f32> {
+        let alpha = 4.0 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+        let stars: Vec<MoffatStar> = (0..48usize)
+            .map(|k| {
+                let (x, y, amp) = (30.0 + 40.0 * (k % 8) as f64, 30.0 + 40.0 * (k / 8) as f64, 900.0 + 40.0 * k as f64);
+                if k >= 24 {
+                    MoffatStar { x, y, amp, alpha_x: 1.2 * alpha, alpha_y: 0.8 * alpha, theta: 0.0 }
+                } else {
+                    star(x, y, amp, 4.0)
+                }
+            })
+            .collect();
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut d, NOISE, seed);
+        d
+    }
+
+    /// Codex r1 P1-1: the floor counts what registration keeps. A field whose brightest voters fail registration's
+    /// eccentricity cut: N 20, a budget of 14. A floor that counted voters (I1) stopped the block at the 14th voter, all
+    /// trailed, and left registration none; this one goes on into the round stars until 14 fits are kept.
+    #[test]
+    fn the_floor_counts_the_fits_registration_keeps_where_many_voters_fail_its_cuts() {
+        let d = trailed_head_scene(26);
+        let floor = BlockFloor { stars: 14, max_eccentricity: 0.5, min_fit_snr: 0.0 };
+        let kept_in_block = |pm: &PlaneMeasurement| {
+            pm.stars.iter().filter(|s| s.fit.flags.block() && s.accepted() && floor.keeps(&s.fit)).count()
+        };
+        let voters_only = BlockFloor { max_eccentricity: 1.0, ..floor };
+        let before = measure_plane(&d, W, H, &MeasureOptions { block_floor: voters_only, ..limited(20) }, None);
+        let after = measure_plane(&d, W, H, &MeasureOptions { block_floor: floor, ..limited(20) }, None);
+        // the elongated ones vote (the cut is registration's, not Measure's) and head the order
+        assert!(kept_in_block(&before) < 14, "{} kept fits in the voter-counted block", kept_in_block(&before));
+        assert_eq!(kept_in_block(&after), 14, "the block holds the budget after the cuts");
+        assert!(after.stars.iter().filter(|s| s.fit.flags.block()).count() > before.stars.iter().filter(|s| s.fit.flags.block()).count());
+        // the rest keeps its own 10 voters
+        assert_eq!(after.voters().filter(|s| !s.fit.flags.block()).count(), 10);
+        // and the cut is the visit order's alone: the block is a prefix of the flux order
+        let edge = after.stars.iter().rposition(|s| s.fit.flags.block()).unwrap();
+        assert!(after.stars[..=edge].iter().all(|s| !s.visited || s.fit.flags.block() == s.fitted));
     }
 
     /// The block's rule at limit `n` on the 48-star scene: the first ⌈n / 2⌉ voters in list order and every candidate in
@@ -2362,7 +2423,7 @@ mod tests {
             if raw_clipped(s) {
                 n_clipped += 1;
                 let o = &new.stars[i];
-                assert!(!o.voter() && !o.fit.flags.block(), "a clipped star votes: {s:?} {o:?}");
+                assert!(!o.voter(), "a clipped star votes: {s:?} {o:?}");
                 assert!(!o.candidate || o.fit.flags.saturated(), "a clipped star is a candidate and not flagged: {o:?}");
                 old_clipped_voters += usize::from(old.stars[j].voter());
             } else {
@@ -2463,6 +2524,14 @@ mod tests {
             .collect();
         assert!(flagged.len() >= 10, "{} flagged fits in the list", flagged.len());
         assert!(flagged.iter().all(|&i| !pm.stars[i].voter() && pm.stars[i].fit.fwhm_x.is_finite()));
+        // Athenaeum #37 (Codex r1 P2-4): a clipped star fitted apart is one every frame shares, so it carries BLOCK, which
+        // a rest fit never does (a rest fit whose window meets a clipped pixel is SATURATED alone); it carries no weight
+        assert!(flagged.iter().all(|&i| pm.stars[i].fitted && pm.stars[i].fit.flags.block() && pm.stars[i].fit.weight == 1.0));
+        assert!(pm.stars.iter().all(|s| !s.fit.flags.block() || s.fitted), "BLOCK is on the fits that ran");
+        assert!(pm.stars.iter().all(|s| !s.candidate || s.fit.flags.block() == (s.fitted && s.fit.weight == 1.0)));
+        // limit 0 visits nothing and fits no clipped star apart: no BLOCK anywhere
+        let none = measure_plane(&d, W, H, &MeasureOptions { max_stars: 0, ..opts() }, None);
+        assert!(none.stars.iter().all(|s| !s.fit.flags.block() && !s.fitted));
         let stripped: Vec<SeedOutcome> = pm
             .stars
             .iter()
