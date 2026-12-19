@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — the one yardstick (a breaking release: the major bump is made at release time)
 
-`MEASURE_VERSION` 10. Star measurement is ONE path: a matched filter lists the stars, rule D's star limit picks the voters,
+`MEASURE_VERSION` 11. Star measurement is ONE path: a matched filter lists the stars, rule D's star limit picks the voters,
 the fit of record runs on every seed, the frame figures are read off the voters. The released path (the frame beta and
 its sample, the plane-level defocus and trail verdicts, the budget and population modes, the cross-plane rule) is gone.
 Every number a fit, a frame or a list star carries is recomputed (the stage hashes and Analysis rows that read one with it).
@@ -61,6 +61,13 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Fixed
 
+- **A clipped star is judged on its own region and listed flagged, never a voter** (`MEASURE_VERSION` 11, issue #35).
+  The one saturation level per plane is replaced by the released verdict's three clauses run per star at the local clip
+  of the nearest certified cores (`star_measure::sat`): a clip under 0.9 of full scale, a full-well clip under the ADC
+  tie, a clip where the flat is high and a core clipped on one to four pixels are flagged, and an unclipped star above
+  the centre's clip votes. A flagged star stays in the list flagged `SATURATED`, fitted without its pixels at or above its
+  level; it is in no frame figure, and a core with too few pixels under its level is refused `MostlySaturated`. The list
+  and `stars_refused` (stored in Analysis rows) move on a raw frame with clipped stars.
 - **A crowded star is no longer refused `NoFlux` for a sky its neighbours own** (`MEASURE_VERSION` 10, issue #24). The
   fit window's growth curve returned a non-finite half-flux radius when the outer 30 % of its rings held no pixel because
   neighbour masks or the frame's edge cut the star's area short; the curve now goes back to half its rings and ends there

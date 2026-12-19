@@ -251,12 +251,17 @@ impl SnrNoise {
 /// Issue #35: the saturation verdict is per star ([`sat`]: the local clip of the nearest certified cores), a flagged
 /// star is fitted apart and listed; on a raw frame a clip that is not the ADC tie (a full well under it) now flags its
 /// stars out of every frame figure, and a tied raw plane's flagged stars join the list (the accepted count and
-/// `stars_refused` move; its voters and frame figures do not, on the fixtures). The version stays this plan's 10.
+/// `stars_refused` move; its voters and frame figures do not, on the fixtures).
+/// 11 = issue #35's per-star clipped-star test ([`sat`]): the measurement's list and refusal counts changed (a clipped
+/// star is an accepted list entry flagged `SATURATED`, and a clipped core with too few pixels under its level is refused
+/// `MostlySaturated`), and `FrameSummary::stars_refused`, which an Analysis row stores, rises on a raw frame with clipped
+/// stars (the stars the tie rule left `Unfitted`, uncounted, are now listed or refused). Every Analysis row and every
+/// stage hash that reads the list recomputes.
 ///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),
 /// Plan D = 8. `AnalysisConfig::config_hash` is Plan D's.
-pub const MEASURE_VERSION: u32 = 10;
+pub const MEASURE_VERSION: u32 = 11;
 
 /// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate); a phase
 /// that was not run reads 0.
@@ -474,8 +479,8 @@ mod tests {
     /// unmasked pixels, whichever blocks the parallel scan cuts the plane into (the maximum sits in the last block, in
     /// the first, in several, in none; a masked or non-finite pixel is above it).
     #[test]
-    fn measure_version_is_10() {
-        assert_eq!(MEASURE_VERSION, 10);
+    fn measure_version_is_11() {
+        assert_eq!(MEASURE_VERSION, 11);
     }
 
     #[test]
