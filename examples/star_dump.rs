@@ -467,12 +467,14 @@ fn main() -> Result<()> {
         table.push_str(&format!("{}\t{}\t{}\n", run.row, count(run.pm.ring_tested), count(run.pm.rings)));
         let pm = &run.pm;
         eprintln!(
-            "ok\t{label}\t{}\tvoters {}\tvisited {}\twhole {}\tfwhm_px {}",
+            "ok\t{label}\t{}\tvoters {}\tvisited {}\twhole {}\tfwhm_px {}\tsat_level {}\tsat_evidence {}",
             pm.seeds,
             pm.frame.voters,
             pm.visited,
             pm.whole,
-            pm.frame.fwhm_px.map_or("NaN".to_string(), |f| format!("{f:.5}"))
+            pm.frame.fwhm_px.map_or("NaN".to_string(), |f| format!("{f:.5}")),
+            pm.sat_level,
+            pm.sat_evidence
         );
         written += 1;
     }

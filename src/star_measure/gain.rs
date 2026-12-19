@@ -79,8 +79,9 @@ pub enum GainSource {
 ///
 /// The record's two calls, which the driver must repeat to keep the gain's bits:
 ///
-/// - **Mono:** `working` is the plane, `mask` its mask, `sat_level` the plane's maximum when at least two pixels sit at
-///   it, else infinite; `sky` and `noise` are the plane's.
+/// - **Mono:** `working` is the plane, `mask` its mask, `sat_level` the plane's saturation level
+///   (`plane::saturation_level`: the plane's maximum when at least two pixels sit at it, a calibrated plane's clip floor
+///   when nothing ties and its cores certify one (Athenaeum #35), else infinite); `sky` and `noise` are the plane's.
 /// - **OSC (a mosaic):** the gain is read on the green phase plane (one green site per 2 × 2 cell, in working units)
 ///   with NO mask (`None`) and `sat_level` infinite, and `sky` and `noise` are that phase plane's. The mosaic's own
 ///   `sat_level` and its green-site mask go to the fits only: passing them here would drop the plane's maximum pixels

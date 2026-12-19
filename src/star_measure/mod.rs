@@ -287,9 +287,11 @@ pub struct FitStarsOptions<'a> {
     pub colour: bool,
     /// The scale estimator the plane's sky statistic uses, as [`MeasureOptions::scale_estimator`].
     pub scale_estimator: crate::stats::ScaleEstimator,
-    /// The level from which a pixel is saturated, in the working units: `None` = [`measure_plane`]'s own rule (the plane's
-    /// maximum when at least two pixels sit at it, else none). A caller that already has the measurement's level
-    /// (a refit on a plane this module measured) passes it.
+    /// The level from which a pixel is saturated, in the working units: `None` = [`measure_plane`]'s tie rule (the
+    /// plane's maximum when at least two pixels sit at it, else none). A calibrated plane's clip floor
+    /// (`plane::saturation_level`, Athenaeum #35) needs the detection's seeds and field width, which given positions do
+    /// not carry, so `None` never takes one. A caller that already has the measurement's level (a refit on a plane this
+    /// module measured: [`PlaneMeasurement::sat_level`]) passes it.
     pub sat_level: Option<f64>,
     /// `mask[i] == false` makes pixel `i` absent, like a non-finite one, in the fit's region and aperture (Plan C's
     /// CFA green sites); `None` = every pixel present.

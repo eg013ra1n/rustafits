@@ -24,6 +24,17 @@
 //!   point-spread function. *Publications of the Astronomical Society of the Pacific*, 112, 1360. (The effective width
 //!   the frame figure is the median of.)
 //! - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press. (The frame's gain, [`super::gain`].)
+//! - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics
+//!   Supplement Series*, 117, 393. (A saturation flag per object, against a level in the image's own units: the
+//!   plane's saturation level, [`saturation_level`].)
+//!
+//! Programs read for the saturation level (no code taken; Siril is GPL and was read only): Siril
+//! `src/algos/star_finder.c` at 2a724774d (the plateau test, `has_saturated` = the fitted amplitude beyond the frame's
+//! range, the FWHM read without saturated stars); PixInsight PCL `PSFEstimator` (LocalNormalization's 0.75 × the
+//! image maximum, a level relative to the frame); Rubin's instrument signature removal ("Instrument Signature Removal
+//! and Calibration Products for the Rubin Legacy Survey of Space and Time", arXiv:2404.14516): the saturation flagged
+//! on the raw frame and carried with the calibrated one as a mask, the alternative not taken here (the stack measures a
+//! calibrated plane that carries no mask).
 
 use std::sync::Arc;
 
@@ -253,6 +264,14 @@ pub struct PlaneMeasurement {
     pub clip_floor: Option<f64>,
     /// How many pieces of evidence set [`Self::clip_floor`].
     pub clip_evidence: usize,
+    /// The level from which a pixel of the plane is saturated, in working units, as the fits read it
+    /// ([`saturation_level`], Athenaeum #35): the tied plane maximum, a calibrated plane's clip floor read on the plane
+    /// anchored at full scale, or infinite (no level). The list entry fits its positions at this level, never at one it
+    /// re-derives.
+    pub sat_level: f64,
+    /// The evidence behind [`Self::sat_level`]: 1 for a tie, the certified clipped cores for a calibrated plane's clip
+    /// floor, 0 when the plane has no level.
+    pub sat_evidence: usize,
     /// The plane's pixel-noise correlation `rho` (the matched filter's own read) the aperture SNR's `kappa(A)` sums;
     /// `None` on a plane stated white and where the read failed. Reported only.
     pub rho: Option<[[f64; 5]; 5]>,
@@ -520,6 +539,13 @@ struct GivenStats {
 /// The statistics of `working` (the native `plane` converted by `opts.domain`) a given-positions call reads. The
 /// saturation level is `opts.sat_level` when the caller has it, the gain `opts.gain_e_per_working_adu` when it is a
 /// positive number: both are the frame's own otherwise ([`frame_gain`]), the one gain [`measure_plane`] reads.
+///
+/// The level's fallback is [`saturation_level`] with no seeds and no field width: the tie rule alone. A calibrated
+/// plane's clip floor needs the detection's seeds and its field width, and a given-positions call has neither; the
+/// caller's positions are not the plane's detection (a list of chosen stars holds few or no clipped cores, so its own
+/// evidence would miss the floor the plane shows, as the list entry's floor does, [`super::list`]). A caller that
+/// measured the plane passes its [`PlaneMeasurement::sat_level`]; LN's fits on given positions keep the tie rule and
+/// their own saturation cuts.
 fn given_stats(
     plane: &[f32],
     working: &[f32],
@@ -533,7 +559,9 @@ fn given_stats(
     let noise = domain::noise_model_timed(working, w, h, Some(&mesh), pool, None).0;
     let sky = install_in_span(pool, || domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator));
     let saturation = install_in_span(pool, || saturation_plane(working, mask, &noise, &sky, &opts.domain, opts.colour));
-    let sat_level = opts.sat_level.unwrap_or(if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY });
+    let sat_level = opts.sat_level.unwrap_or_else(|| {
+        saturation_level(working, mask, w, h, &[], &saturation, f64::NAN, &opts.domain, pool).level
+    });
     let gain = match opts.gain_e_per_working_adu.filter(|g| g.is_finite() && *g > 0.0) {
         Some(g) => g,
         None => frame_gain(working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool).0,
@@ -758,7 +786,9 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
 }
 
 /// The plane's gain, the fits and the result's plane-level fields: the part of a plane's measurement the mono and the
-/// mosaic paths share. `gain` is read by the caller (the mosaic's is read on its green phase plane).
+/// mosaic paths share. `gain` is read by the caller (the mosaic's is read on its green phase plane). `level` is the
+/// plane's [`saturation_level`], whose `level` the caller put in `inp.sat_level`; its clip floor of the plane's own
+/// range, when it read one, is the reported [`PlaneMeasurement::clip_floor`] (the verdict pass is not run twice).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble(
     inp: &Inputs,
@@ -766,8 +796,10 @@ pub(crate) fn assemble(
     gain_source: GainSource,
     sky: SkyLevel,
     detection: Option<DetectionReport>,
+    level: SatLevel,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> PlaneMeasurement {
+    debug_assert_eq!(level.level.to_bits(), inp.sat_level.to_bits(), "the fits read the plane's own level");
     let fitted = fit_seeds(inp, pool);
     let seed_extended: Vec<bool> = (0..inp.seeds.len()).map(|i| inp.extended.get(i).copied().unwrap_or(false)).collect();
     let mut frame = fitted.frame;
@@ -777,7 +809,7 @@ pub(crate) fn assemble(
     // and the ring pass's own fields onto every accepted fit of the list (Task 8y: the list's fits carry `signal`)
     figures::keep_ring_fields(&mut stars, accepted);
     let extended_seeds = frame.extended_seeds;
-    let clip = clip_floor_of(inp, figures_ctx, pool);
+    let clip = level.own_floor.unwrap_or_else(|| clip_floor_of(inp, figures_ctx, pool));
     let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
     let census = figures_ctx
         .ring_census
@@ -808,6 +840,8 @@ pub(crate) fn assemble(
         reported_aperture_se: aperture.reported_se,
         clip_floor: clip.map(|(f, _)| (f - figures_ctx.sat.bg) / figures_ctx.sat.range),
         clip_evidence: clip.map_or(0, |(_, n)| n),
+        sat_level: inp.sat_level,
+        sat_evidence: level.evidence,
         rho,
         shot_spread: shot_spread(figures_ctx.cfa_site_share),
         ring_tested: census.map(|c| c.tested),
@@ -817,32 +851,48 @@ pub(crate) fn assemble(
 
 /// The plane's near-clip floor and the evidence count behind it, in working units, by the released rule
 /// ([`photometry::derive_clip_floor`]): the tied plane maximum, and the cores of the verdicts flagged both by amplitude
-/// and by plateau clip. The one path runs no verdict pass of its own, so the released verdict pass runs here, on the
-/// seeds whose pixel at the rounded centre stands within the plateau band of the clip: a seed below it has no plateau-clip
-/// clause, so its verdict is no evidence and is not made (the floor is the same one the pass over every seed gives).
+/// and by plateau clip, read on the plane's own saturation plane (`ctx.sat`). The reported floor
+/// ([`PlaneMeasurement::clip_floor`]); [`clip_floor_on`] is the pass.
 fn clip_floor_of(inp: &Inputs, ctx: &figures::Context, pool: Option<&Arc<rayon::ThreadPool>>) -> Option<(f64, usize)> {
-    let sat = ctx.sat;
+    clip_floor_on(inp.data, inp.mask, inp.w, inp.h, inp.seeds, ctx.sat, ctx.field_fwhm, pool)
+}
+
+/// The released clip floor of `sat` over `seeds` ([`photometry::derive_clip_floor`]), in working units, with its
+/// evidence count. The one path runs no verdict pass of its own, so the released verdict pass runs here, on the seeds
+/// whose pixel at the rounded centre stands within the plateau band of the clip: a seed below it has no plateau-clip
+/// clause, so its verdict is no evidence and is not made (the floor is the same one the pass over every seed gives).
+/// No verdict is made without a finite `field_fwhm`.
+#[allow(clippy::too_many_arguments)]
+fn clip_floor_on(
+    data: &[f32],
+    mask: Option<&[bool]>,
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    sat: &SaturationPlane,
+    field_fwhm: f64,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Option<(f64, usize)> {
     if !sat.range.is_finite() {
         return None;
     }
     let band = (1.0 - PLATEAU_RANGE) * sat.range;
-    let high: Vec<Seed> = inp
-        .seeds
+    let high: Vec<Seed> = seeds
         .iter()
         .filter(|s| {
             let (px, py) = ((s.x + 0.5).floor(), (s.y + 0.5).floor());
-            if !(px >= 0.0 && py >= 0.0 && px < inp.w as f64 && py < inp.h as f64) {
+            if !(px >= 0.0 && py >= 0.0 && px < w as f64 && py < h as f64) {
                 return false;
             }
-            let i = py as usize * inp.w + px as usize;
-            inp.mask.map_or(true, |m| m[i]) && inp.data[i].is_finite() && f64::from(inp.data[i]) - sat.bg >= band
+            let i = py as usize * w + px as usize;
+            mask.map_or(true, |m| m[i]) && data[i].is_finite() && f64::from(data[i]) - sat.bg >= band
         })
         .copied()
         .collect();
-    let verdicts = if high.is_empty() || !ctx.field_fwhm.is_finite() {
+    let verdicts = if high.is_empty() || !field_fwhm.is_finite() {
         Vec::new()
     } else {
-        fit::verdict_pass(inp.data, inp.w, inp.h, &high, &FitParams::default(), inp.mask, Some(ctx.field_fwhm), sat, pool).1
+        fit::verdict_pass(data, w, h, &high, &FitParams::default(), mask, Some(field_fwhm), sat, pool).1
     };
     photometry::derive_clip_floor(
         sat,
@@ -851,6 +901,91 @@ fn clip_floor_of(inp: &Inputs, ctx: &figures::Context, pool: Option<&Arc<rayon::
             _ => None,
         }),
     )
+}
+
+/// A plane's saturation level ([`saturation_level`]) and what set it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SatLevel {
+    /// The level from which a pixel is saturated, in working units; infinite when the plane has none.
+    pub level: f64,
+    /// 1 for a tie, the certified cores for a calibrated plane's clip floor, 0 for no level.
+    pub evidence: usize,
+    /// The clip floor of the plane's OWN range, when the level's pass already read it: the anchored plane is the
+    /// plane's own when the plane maximum reaches full scale (`min(max, norm) = norm`, the same range). `None` when
+    /// the pass did not run on the plane's own range; [`assemble`] then derives the reported floor itself.
+    pub own_floor: Option<Option<(f64, usize)>>,
+}
+
+impl SatLevel {
+    /// No level, no evidence, no floor read: a plane on which nothing is saturated.
+    #[cfg(test)]
+    pub(crate) const NONE: SatLevel = SatLevel { level: f64::INFINITY, evidence: 0, own_floor: None };
+}
+
+/// The plane's saturation level (Athenaeum #35), in working units: the one level every saturation test of the fits
+/// reads, the candidates' 3 × 3 ([`limit::is_candidate`]: a seed with a pixel at or above it is no candidate, never
+/// fitted), the screen's start window ([`prescreen`]: flagged SATURATED, not fitted), the fit's window ([`fit_one`]:
+/// the pixels left out, the fit flagged SATURATED, no vote), the mono frame's gain cells ([`frame_gain`]) and the ring
+/// census ([`ring::census`]). The list entry reads the measured plane's own ([`PlaneMeasurement::sat_level`]).
+///
+/// - **A tie** (two or more present pixels at the plane maximum, `max_count >= 2`): the plane maximum. A raw clip is
+///   the ADC code every clipped pixel shares, so a raw plane with a clipped star ties.
+/// - **No tie, [`Domain::Calibrated`]**: the plane's clip floor by the released rule ([`photometry::derive_clip_floor`]:
+///   `pixel0` of the cores whose verdict is flagged both by clause 1, the fitted amplitude beyond the range, and by
+///   clause 2, a plateau whose `pixel0` lies within the clip band), read on the plane anchored at full scale
+///   (`range = norm − bg`, production's R13b-12 plane, rustafits 456fa4d `population.rs`). Flat division spreads a clip
+///   `C` over `C / flat(x, y)`, so nothing ties, and the lowest certified core is the lowest clip the plane shows; no
+///   margin (as the released floor). No certified core: infinite, the old rule's answer.
+/// - **No tie, [`Domain::RawAdu`]**: infinite. A raw plane never takes a floor (a raw clip ties), so a raw frame's
+///   measurement is the tie rule's.
+///
+/// It reads only the data, the mask, the detection's seeds, the saturation plane and the detection's field width, so it
+/// is computed after the detection and before the fits. A given-positions call has no detection: `seeds` empty, the
+/// tie rule alone ([`given_stats`]). The failure modes, each with where it is handled:
+///
+/// - (a) A calibrated frame with no clipped star keeps its brightest stars: a core is evidence only when both clauses
+///   flag it on the anchored plane, a plateau whose `pixel0` lies within 10 % of full scale (`pixel0 − bg ≥ 0.9 ·
+///   (norm − bg)`, [`photometry::plateau_test`] with [`PLATEAU_RANGE`]) and a fitted amplitude beyond full scale
+///   ([`photometry::saturation_verdict`]'s clause 1). The anchor is full scale, never the plane maximum, so the band
+///   does not sink under the brightest star of a clip-free plane; a bright, oversampled, flat-topped star below 0.9 of
+///   full scale is not evidence.
+/// - (b) Vignetting: the clip is `C / flat(x, y)` and the floor is the lowest certified clip. A star clipped below it
+///   (a clip that no certified core shows at its level, or one whose only cores are refused `MostlySaturated` and are
+///   never evidence) is missed and votes, as before this rule. A clip under 0.9 of full scale (a mean-normalized flat
+///   whose centre stands above about 1.1, a large dark, another program's scaling) is not certified (clause 2's band),
+///   so such a plane takes no level. An unclipped star whose core lies between the floor and its own local clip is
+///   flagged: one level per plane is the cost.
+/// - (c) A hot pixel or a cosmic above the clip: the band is anchored at full scale and the range is at most
+///   `norm − bg`, so a lone high pixel moves neither; it is no plateau (clause 2 needs at least 3 neighbours above the
+///   threshold on a mono plane, 8 on a colour one) and so no evidence.
+/// - (d) A truncated output (a writer clipping at full scale) re-ties: the tie rule takes it.
+/// - (e) A mosaic: the cores are read on the green sites only (the mask, [`super::green::measure_green_sites`]), so
+///   one channel's clip is certified and the red and blue sites' levels never mix with it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn saturation_level(
+    data: &[f32],
+    mask: Option<&[bool]>,
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    sat: &SaturationPlane,
+    field_fwhm: f64,
+    domain: &Domain,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> SatLevel {
+    if sat.max_count >= 2 {
+        return SatLevel { level: sat.plane_max, evidence: 1, own_floor: None };
+    }
+    if !matches!(domain, Domain::Calibrated { .. }) {
+        return SatLevel { level: f64::INFINITY, evidence: 0, own_floor: None };
+    }
+    let anchored = SaturationPlane { range: sat.norm - sat.bg, ..*sat };
+    let floor = clip_floor_on(data, mask, w, h, seeds, &anchored, field_fwhm, pool);
+    SatLevel {
+        level: floor.map_or(f64::INFINITY, |(f, _)| f),
+        evidence: floor.map_or(0, |(_, n)| n),
+        own_floor: (anchored.range.to_bits() == sat.range.to_bits()).then_some(floor),
+    }
 }
 
 /// The noise correlation the aperture SNR sums: none on a plane stated white, else the matched filter's own read.
@@ -876,6 +1011,19 @@ pub fn measure_plane(
     h: usize,
     opts: &MeasureOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
+) -> PlaneMeasurement {
+    measure_plane_by(plane, w, h, opts, pool, |_, level| level)
+}
+
+/// [`measure_plane`] with the plane's saturation level passed through `level_of` before the fits read it (the
+/// production path passes it unchanged; a test hands the old tie rule's level to hold the two against each other).
+fn measure_plane_by(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    opts: &MeasureOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    level_of: impl FnOnce(&SaturationPlane, SatLevel) -> SatLevel,
 ) -> PlaneMeasurement {
     let mask_bad = matches!(opts.mask.as_deref(), Some(m) if m.len() != w * h);
     if mask_bad {
@@ -921,7 +1069,9 @@ pub fn measure_plane(
     if noise.source == NoiseSource::None && !found.is_empty() {
         tracing::warn!(count = found.len(), "measure: no noise estimate; the saturation test's threshold is the sky median");
     }
-    let sat_level = if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY };
+    let level =
+        level_of(&saturation, saturation_level(&working, mask, w, h, &found, &saturation, field_fwhm, &opts.domain, pool));
+    let sat_level = level.level;
     let (gain, gain_source) = frame_gain(&working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool);
     let inp = Inputs {
         data: &working,
@@ -944,7 +1094,7 @@ pub fn measure_plane(
         cfa_site_share: opts.cfa_site_share,
         ring_census: opts.ring_census,
     };
-    assemble(&inp, &ctx, gain_source, sky, detection, pool)
+    assemble(&inp, &ctx, gain_source, sky, detection, level, pool)
 }
 
 #[cfg(test)]
@@ -2023,5 +2173,212 @@ mod tests {
         let blank = vec![SKY; W * H];
         let none = measure_plane(&blank, W, H, &MeasureOptions { ring_census: true, ..opts() }, None);
         assert_eq!((none.ring_tested, none.rings), (Some(0), Some(0)));
+    }
+
+    // The saturation level (Athenaeum #35).
+
+    /// A calibrated plane's full scale in working units, and the synthetic sensor's ADC clip.
+    const FS: f64 = 65535.0;
+    /// The synthetic sensor's dark level, ADU.
+    const DARK: f64 = 400.0;
+
+    /// The level before Athenaeum #35: a tie's maximum, else none.
+    fn tie_rule(sat: &SaturationPlane, level: SatLevel) -> SatLevel {
+        if sat.max_count >= 2 {
+            level
+        } else {
+            SatLevel::NONE
+        }
+    }
+
+    /// A calibrated plane with a stated gain of 1 e- per working ADU.
+    fn cal_opts() -> MeasureOptions {
+        MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS) }, ..MeasureOptions::with_limit(9000) }
+    }
+
+    /// 56 stars on a 40 px grid, amplitude `amp_of(k)`, FWHM `fwhm`.
+    fn grid_stars(amp_of: impl Fn(usize) -> f64, fwhm: f64) -> Vec<MoffatStar> {
+        (0..56).map(|k| star(30.3 + 40.0 * (k % 8) as f64, 30.6 + 40.0 * (k / 8) as f64, amp_of(k), fwhm)).collect()
+    }
+
+    /// Every third star clipped on the raw (150 000 to 250 000 ADU), the rest 2 000 to 40 500 ADU (unclipped).
+    fn clip_amp(k: usize) -> f64 {
+        if k % 3 == 0 {
+            150_000.0 + 25_000.0 * (k % 5) as f64
+        } else {
+            2_000.0 + 700.0 * k as f64
+        }
+    }
+
+    /// A sensor's frame and its calibration: `stars` on the sky, times a vignetting flat (1 at the centre, `1 - vig` at
+    /// the corners), plus `DARK` and noise 6, clipped at the ADC's `FS` (every raw-clipped pixel at `FS`: a tie); then
+    /// the dark subtracted and divided by the master flat, the vignetting times a pixel noise of 0.3 %. The clip spreads
+    /// over `(FS - DARK) / flat(x, y)` and nothing ties. Returns the calibrated plane in `[0, 1]` units and which
+    /// pixels the raw clipped.
+    fn calibrated_field(stars: &[MoffatStar], vig: f64, seed: u64) -> (Vec<f32>, Vec<bool>) {
+        let flat_at = |i: usize| {
+            let (x, y) = ((i % W) as f64 - W as f64 / 2.0, (i / W) as f64 - H as f64 / 2.0);
+            1.0 - vig * (x * x + y * y) / ((W * W + H * H) as f64 / 4.0)
+        };
+        let signal = moffat_field(W, H, stars, 4.0, SKY);
+        let mut raw: Vec<f32> = signal.iter().enumerate().map(|(i, &v)| (f64::from(v) * flat_at(i) + DARK) as f32).collect();
+        add_noise(&mut raw, NOISE, seed);
+        let clipped: Vec<bool> = raw.iter().map(|&v| f64::from(v) >= FS).collect();
+        let mut flat_noise = vec![0.0f32; W * H];
+        add_noise(&mut flat_noise, 0.003, seed ^ 0x9e37_79b9);
+        let cal = raw
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| ((f64::from(v).min(FS) - DARK) / (flat_at(i) * (1.0 + f64::from(flat_noise[i]))) / FS) as f32)
+            .collect();
+        (cal, clipped)
+    }
+
+    /// The list index of the seed within 2 px of `(x, y)`, if any.
+    fn near(pm: &PlaneMeasurement, x: f64, y: f64) -> Option<usize> {
+        pm.stars.iter().position(|s| (s.seed.x - x).hypot(s.seed.y - y) <= 2.0)
+    }
+
+    /// An outcome without the ring pass's fields (its `c` reads the plane's voters, so it moves with the voter set).
+    fn ringless(o: &SeedOutcome) -> SeedOutcome {
+        SeedOutcome { fit: without_ring_fields(&o.fit), ..o.clone() }
+    }
+
+    /// Every measured number of a measurement as text (each float's shortest round trip), the level's fields apart.
+    fn measured_text(pm: &PlaneMeasurement) -> [String; 4] {
+        [
+            format!("{:?}", pm.stars),
+            format!("{:?}", pm.frame),
+            format!("{:?}", (pm.noise, pm.sky, pm.seeds, pm.candidates, pm.visited, pm.whole, pm.gain, &pm.refused)),
+            format!("{:?}", (pm.aperture_correction, pm.clip_floor, pm.clip_evidence, pm.lm_iters, pm.lm_evals)),
+        ]
+    }
+
+    /// A calibrated plane whose clip flat division spread (no tie) takes its clip floor as its level: the clipped stars
+    /// reach no voter, the frame's width is the unclipped stars' own (within 1 % of the same field measured without
+    /// them), and every unclipped star's fit is the old rule's, bit for bit (its ring-pass fields apart). Under the
+    /// tie rule alone the plane had no level and its clipped stars were fitted as stars.
+    #[test]
+    fn a_calibrated_plane_with_a_spread_clip_takes_its_clip_floor() {
+        let stars = grid_stars(clip_amp, 4.0);
+        let (cal, clipped) = calibrated_field(&stars, 0.08, 41);
+        let working: Vec<f64> = cal.iter().map(|&v| f64::from(v) * FS).collect();
+        let max = working.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(working.iter().filter(|&&v| v == max).count(), 1, "nothing ties at the plane maximum");
+        let spread: Vec<f64> = (0..W * H).filter(|&i| clipped[i]).map(|i| working[i]).collect();
+        let lo = spread.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = spread.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(lo < FS && hi > FS * 1.05, "the clip spreads across full scale: {lo} to {hi}");
+
+        let new = measure_plane(&cal, W, H, &cal_opts(), None);
+        let old = measure_plane_by(&cal, W, H, &cal_opts(), None, tie_rule);
+        assert!(old.sat_level.is_infinite() && old.sat_evidence == 0);
+        assert!(new.sat_level.is_finite() && new.sat_evidence >= 1, "level {} evidence {}", new.sat_level, new.sat_evidence);
+        assert!(new.sat_level >= lo && new.sat_level <= hi, "the level {} is a clipped value ({lo} to {hi})", new.sat_level);
+        // the reported floor keeps its definition: here the plane's own range is the anchored one, the same floor
+        assert_eq!(new.clip_floor.map(f64::to_bits), old.clip_floor.map(f64::to_bits));
+        assert_eq!(new.clip_evidence, old.clip_evidence);
+        assert_eq!(new.clip_evidence, new.sat_evidence);
+
+        let raw_clipped = |s: &MoffatStar| clipped[s.y.round() as usize * W + s.x.round() as usize];
+        let (mut n_clipped, mut old_clipped_voters, mut n_clean) = (0usize, 0usize, 0usize);
+        for s in &stars {
+            let i = near(&new, s.x, s.y).unwrap_or_else(|| panic!("no seed at {s:?}"));
+            let j = near(&old, s.x, s.y).expect("the same detection");
+            if raw_clipped(s) {
+                n_clipped += 1;
+                let o = &new.stars[i];
+                assert!(!o.voter() && !o.fit.flags.block(), "a clipped star votes: {s:?} {o:?}");
+                assert!(!o.candidate || o.fit.flags.saturated(), "a clipped star is a candidate and not flagged: {o:?}");
+                old_clipped_voters += usize::from(old.stars[j].voter());
+            } else {
+                n_clean += 1;
+                assert_eq!(outcome_bits(&ringless(&new.stars[i])), outcome_bits(&ringless(&old.stars[j])), "{s:?}");
+            }
+        }
+        assert!(n_clipped >= 15 && n_clean >= 30, "{n_clipped} clipped, {n_clean} unclipped");
+        // the old rule let some of them vote: this test fails on it
+        assert!(old_clipped_voters >= 1, "under the tie rule no clipped star voted");
+        eprintln!("clipped stars {n_clipped}: voters under the tie rule {old_clipped_voters}, now 0");
+
+        // the frame's width is the unclipped stars' own: the same field without its clipped stars
+        let clean_stars: Vec<MoffatStar> = stars.iter().filter(|s| !raw_clipped(s)).copied().collect();
+        let (clean, none) = calibrated_field(&clean_stars, 0.08, 41);
+        assert!(!none.contains(&true));
+        let reference = measure_plane(&clean, W, H, &cal_opts(), None);
+        assert!(reference.sat_level.is_infinite(), "a clip-free plane takes no level");
+        let (f_new, f_ref) = (new.frame.fwhm_px.unwrap(), reference.frame.fwhm_px.unwrap());
+        assert!((f_new / f_ref - 1.0).abs() < 0.01, "frame FWHM {f_new} vs the unclipped field's {f_ref}");
+        assert_eq!(new.frame.voters, reference.frame.voters);
+        eprintln!("frame FWHM {f_new} (unclipped field {f_ref}, tie rule {:?})", old.frame.fwhm_px);
+    }
+
+    /// A clip-free calibrated plane of bright, oversampled stars (FWHM 12 px) whose peaks stand at 0.85 to 0.9 of full
+    /// scale, their tops flat to the plateau test's tolerance: no core is certified (the amplitude is under full scale
+    /// and `pixel0` under the 0.9 band), so the plane takes no level and its measurement is the old rule's, bit for bit.
+    #[test]
+    fn a_clip_free_calibrated_plane_keeps_its_brightest_stars() {
+        let stars: Vec<MoffatStar> = (0..20)
+            .map(|k| {
+                let peak = (0.85 + 0.05 * k as f64 / 19.0) * FS;
+                star(40.3 + 70.0 * (k % 5) as f64, 40.6 + 70.0 * (k / 5) as f64, peak - f64::from(SKY), 12.0)
+            })
+            .collect();
+        let (cal, clipped) = calibrated_field(&stars, 0.08, 43);
+        assert!(!clipped.contains(&true), "no raw pixel clipped");
+        // the tops are flat to the plateau test's tolerance on the full-scale plane: 8 neighbours within 0.1 of the range
+        let range = FS - f64::from(SKY);
+        let flat_tops = stars
+            .iter()
+            .filter(|s| {
+                let (cx, cy) = (s.x.round() as usize, s.y.round() as usize);
+                let p0 = f64::from(cal[cy * W + cx]) * FS;
+                (0..9).filter(|&k| k != 4).all(|k| {
+                    let v = f64::from(cal[(cy + k / 3 - 1) * W + cx + k % 3 - 1]) * FS;
+                    p0 - v <= 0.1 * range && v - f64::from(SKY) >= 0.7 * range
+                })
+            })
+            .count();
+        assert!(flat_tops >= 15, "{flat_tops} of 20 tops flat to the plateau test");
+        let new = measure_plane(&cal, W, H, &cal_opts(), None);
+        let old = measure_plane_by(&cal, W, H, &cal_opts(), None, tie_rule);
+        assert!(new.sat_level.is_infinite() && new.sat_evidence == 0, "level {} evidence {}", new.sat_level, new.sat_evidence);
+        assert_eq!(measured_text(&new), measured_text(&old));
+        assert!(new.frame.voters >= 10, "the bright stars vote: {}", new.frame.voters);
+    }
+
+    /// A raw plane never takes a clip floor: the spread-clip pixels of the calibrated test handed as raw ADU (no tie, the
+    /// same flat-topped clipped cores) keep no level and the old rule's measurement, bit for bit; as a calibrated plane
+    /// the same pixels take one, so the domain is the guard.
+    #[test]
+    fn a_raw_plane_with_no_tie_never_takes_a_clip_floor() {
+        let (cal, _) = calibrated_field(&grid_stars(clip_amp, 4.0), 0.08, 41);
+        let adu: Vec<f32> = cal.iter().map(|&v| (f64::from(v) * FS) as f32).collect();
+        let new = measure_plane(&adu, W, H, &opts(), None);
+        let old = measure_plane_by(&adu, W, H, &opts(), None, tie_rule);
+        assert!(new.sat_level.is_infinite() && new.sat_evidence == 0, "level {} evidence {}", new.sat_level, new.sat_evidence);
+        assert_eq!(measured_text(&new), measured_text(&old));
+        assert!(measure_plane(&cal, W, H, &cal_opts(), None).sat_level.is_finite());
+    }
+
+    /// A tie keeps the tie rule: a raw plane clipped at the ADC code, and a calibrated plane truncated at full scale (a
+    /// writer clipping its output re-ties the spread clip), each take the plane maximum with one piece of evidence, and
+    /// the raw one's measurement is the old rule's, bit for bit.
+    #[test]
+    fn a_tie_keeps_the_tie_level() {
+        let stars = grid_stars(clip_amp, 4.0);
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut d, NOISE, 45);
+        for v in &mut d {
+            *v = v.min(FS as f32);
+        }
+        let new = measure_plane(&d, W, H, &opts(), None);
+        let old = measure_plane_by(&d, W, H, &opts(), None, tie_rule);
+        assert_eq!((new.sat_level, new.sat_evidence), (FS, 1));
+        assert_eq!(measured_text(&new), measured_text(&old));
+        let (cal, _) = calibrated_field(&stars, 0.08, 41);
+        let truncated: Vec<f32> = cal.iter().map(|&v| v.min(1.0)).collect();
+        let pm = measure_plane(&truncated, W, H, &cal_opts(), None);
+        assert_eq!((pm.sat_level, pm.sat_evidence), (FS, 1));
     }
 }

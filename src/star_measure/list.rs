@@ -5,7 +5,8 @@
 //! A list star is not refitted at a frame β and field width any more. A position within the match radius of an accepted
 //! star of the measurement takes that star's fit (the nearest one); an unmatched one is fitted once, at its position, by
 //! the one fit ([`fit_one`]) with a window of its own growth curve, outside the screen and the limit, on the
-//! measurement's own noise, gain and saturation level. Every fit then goes through the post-fit steps the measure path
+//! measurement's own noise, gain and saturation level ([`PlaneMeasurement::sat_level`]: the tie rule's maximum or a
+//! calibrated plane's clip floor, Athenaeum #35, as the measurement's fits read it). Every fit then goes through the post-fit steps the measure path
 //! runs on its voters ([`fit::correct_at_ring`]): the ring sky (the detected seeds, except a list star's own detection,
 //! keep their `3F` discs out), the aperture SNR and the half-flux radius, with no aperture correction measured
 //! ([`FluxCorrection::Given`] of 1, so no growth curve runs). A list star keeps production's classes (Ruling L, as the
@@ -24,6 +25,9 @@
 //! - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and
 //!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616. (The
 //!   aperture SNR of a list fit.)
+//! - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics
+//!   Supplement Series*, 117, 393. (A saturation flag per object against one level in the image's units: the list's
+//!   fits read the measured plane's level, `plane::saturation_level`.)
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -308,14 +312,11 @@ impl<'a> PassContext<'a> {
         self.saturation.clip_floor
     }
 
-    /// The level from which a pixel of the plane is saturated, as the measurement's fits left it out: the plane's maximum
-    /// when at least two pixels sit at it, infinite otherwise.
+    /// The level from which a pixel of the plane is saturated, as the measurement's fits left it out: the measured plane's
+    /// own ([`PlaneMeasurement::sat_level`], `plane::saturation_level`), never one re-derived here (a calibrated plane's
+    /// clip floor is read on the detection's cores, which a list of positions does not hold).
     fn sat_level(&self) -> f64 {
-        if self.saturation.max_count >= 2 {
-            self.saturation.plane_max
-        } else {
-            f64::INFINITY
-        }
+        self.pm.sat_level
     }
 
     /// Fit `positions` (seeds, in request order): a position off the plane or not finite keeps its refused row. A

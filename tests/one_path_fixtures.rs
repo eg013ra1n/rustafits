@@ -359,6 +359,10 @@ fn bits_of_with(pm: &PlaneMeasurement, view: View) -> Vec<String> {
         reported_aperture_se,
         clip_floor,
         clip_evidence,
+        // the saturation level is an input of the fits (Athenaeum #35): every fit's bits above carry its effect, and the
+        // pins were recorded before the field existed, so it is named and not hashed
+        sat_level: _,
+        sat_evidence: _,
         rho,
         shot_spread,
         // the ring census is the Analysis entry's: the fixtures measure without it, and a measurement with it is the same bits but

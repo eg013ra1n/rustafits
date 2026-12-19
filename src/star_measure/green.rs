@@ -13,6 +13,18 @@
 //! Positions are in FILE row order (the pattern addresses that order, see `raw::RawPlanes`): the caller flips them
 //! for display.
 //!
+//! The mosaic's saturation level (Athenaeum #35) is `plane::saturation_level` on the green sites: a tie at the green
+//! sites' maximum, or on a calibrated mosaic with no tie the clip floor certified on green-site cores only (the mask),
+//! so the green clip is read alone and the red and blue sites' clips (another flat scale, often another clip level)
+//! never mix with it. The gain, read on the green phase plane, takes no level (as before).
+//!
+//! # References
+//!
+//! - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics
+//!   Supplement Series*, 117, 393. (A saturation flag per object against a level in the image's units.)
+//! - Siril `src/algos/star_finder.c` at 2a724774d (read only, GPL; no code taken): a colour plane's plateau needs all 8
+//!   neighbours, the clip read per channel.
+//!
 //! **In rustafits** (port plan phase 4, `docs/superpowers/plans/2026-11-04-star-measure-port-phase-4.md`): copied from
 //! Athenaeum's `analysis/cfa.rs` at e6344ddd, paths only. The rulings the docs cite (`PC-…`, `R-PC-…`) are Athenaeum's.
 
@@ -70,11 +82,17 @@ pub fn measure_green_sites(
     let working = domain::to_working_units(mosaic, &opts.domain);
     let saturation =
         super::saturation_plane(&working, Some(&gmask), &noise, &sky, &opts.domain, false);
-    let sat_level = if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY };
     // the list is never cut: the detection is asked for every seed it finds
     let (native, width, report) =
         seeds::detect_osc(&working, w, h, opts.detection_threshold, usize::MAX, pool);
     let extended = report.extended.clone();
+    // the detection's width is in super-pixel units: doubled to native pixels, as the released path hands it (record
+    // 3aaab3a `seeds/e5f.rs` 295 `2.0 * width.fwhm_px`)
+    let field_fwhm = 2.0 * width.fwhm_px;
+    // the plane's saturation level (Athenaeum #35), certified on the green sites' cores only (the mask): one channel's
+    // clip, never mixed with the red and blue sites' levels
+    let level = plane::saturation_level(&working, Some(&gmask), w, h, &native, &saturation, field_fwhm, &opts.domain, pool);
+    let sat_level = level.level;
     let inp = Inputs {
         data: &working,
         mask: Some(&gmask),
@@ -89,9 +107,7 @@ pub fn measure_green_sites(
     };
     let ctx = figures::Context {
         sat: &saturation,
-        // the detection's width is in super-pixel units: doubled to native pixels, as the released path hands it (record
-        // 3aaab3a `seeds/e5f.rs` 295 `2.0 * width.fwhm_px`)
-        field_fwhm: 2.0 * width.fwhm_px,
+        field_fwhm,
         report_aperture: true,
         working_scale: figures::working_scale(&opts.domain),
         // a mosaic's pixels are sensor sites: white, every pixel a site of the green plane
@@ -99,7 +115,7 @@ pub fn measure_green_sites(
         cfa_site_share: None,
         ring_census: opts.ring_census,
     };
-    plane::assemble(&inp, &ctx, gain_source, sky, Some(report), pool)
+    plane::assemble(&inp, &ctx, gain_source, sky, Some(report), level, pool)
 }
 
 #[cfg(test)]
@@ -940,9 +956,11 @@ mod tests {
         let gmask = green_mask(w, h, pattern);
         let working = domain::to_working_units(m, &opts.domain);
         let saturation = crate::star_measure::saturation_plane(&working, Some(&gmask), &noise, &sky, &opts.domain, false);
-        let sat_level = if saturation.max_count >= 2 { saturation.plane_max } else { f64::INFINITY };
         let (native, width, report) = seeds::detect_osc(&working, w, h, opts.detection_threshold, usize::MAX, None);
         let extended = report.extended.clone();
+        let level =
+            plane::saturation_level(&working, Some(&gmask), w, h, &native, &saturation, 2.0 * width.fwhm_px, &opts.domain, None);
+        let sat_level = level.level;
         let inp = Inputs {
             data: &working,
             mask: Some(&gmask),
@@ -964,7 +982,7 @@ mod tests {
             cfa_site_share: None,
             ring_census: false,
         };
-        plane::assemble(&inp, &ctx, gain_source, sky, Some(report), None)
+        plane::assemble(&inp, &ctx, gain_source, sky, Some(report), level, None)
     }
 
     fn assert_same_but_the_report(a: &PlaneMeasurement, b: &PlaneMeasurement, what: &str) {
@@ -1060,5 +1078,66 @@ mod tests {
         assert!((fw - 4.0).abs() < 0.6, "frame width {fw}");
         // a seed sits at its native pixels: every voter lies on a green site's neighbourhood of its seed
         assert!(pm.voters().all(|v| (v.fit.x - v.seed.x).abs() < 3.0 && (v.fit.y - v.seed.y).abs() < 3.0));
+    }
+
+    /// A calibrated mosaic whose clip flat division spread on every channel (Athenaeum #35): the green sites' clip over
+    /// `(FS − DARK) / flat(x, y)` (a vignetting of 8 % and a pixel noise of 0.3 %), the red and blue sites' (0.6 of
+    /// green's response) over 1 / 0.6 of that, above every green one (asserted). The level is
+    /// read on the green sites' cores only (the mask): a clipped green value, under every clipped red or blue one, and no
+    /// raw-clipped star votes.
+    #[test]
+    fn a_calibrated_mosaic_takes_its_level_from_green_site_cores() {
+        const N: usize = 400;
+        const FS: f64 = 65535.0;
+        const DARK: f64 = 400.0;
+        let p = BayerPattern::Rggb;
+        let stars: Vec<MoffatStar> = (0..64)
+            .map(|k| {
+                let amp = if k % 3 == 0 { 200_000.0 } else { 3_000.0 + 400.0 * k as f64 };
+                star(25.3 + 50.0 * (k % 8) as f64, 25.6 + 50.0 * (k / 8) as f64, amp, 5.0)
+            })
+            .collect();
+        let signal = moffat_field(N, N, &stars, 4.0, 1000.0);
+        let flat = |i: usize| {
+            let (x, y) = (i % N, i / N);
+            let (dx, dy) = (x as f64 - N as f64 / 2.0, y as f64 - N as f64 / 2.0);
+            let v = 1.0 - 0.08 * (dx * dx + dy * dy) / (N * N / 2) as f64;
+            if site(p, x, y) == 'G' { v } else { 0.6 * v }
+        };
+        let mut raw: Vec<f32> = (0..N * N).map(|i| (f64::from(signal[i]) * flat(i) + DARK) as f32).collect();
+        add_noise(&mut raw, 6.0, 51);
+        let clipped: Vec<bool> = raw.iter().map(|&v| f64::from(v) >= FS).collect();
+        let mut flat_noise = vec![0.0f32; N * N];
+        add_noise(&mut flat_noise, 0.003, 52);
+        let cal: Vec<f32> = (0..N * N)
+            .map(|i| ((f64::from(raw[i]).min(FS) - DARK) / (flat(i) * (1.0 + f64::from(flat_noise[i]))) / FS) as f32)
+            .collect();
+        let clip_of = |green: bool| -> Vec<f64> {
+            (0..N * N).filter(|&i| clipped[i] && (site(p, i % N, i / N) == 'G') == green).map(|i| f64::from(cal[i]) * FS).collect()
+        };
+        let (g, rb) = (clip_of(true), clip_of(false));
+        assert!(!g.is_empty() && !rb.is_empty());
+        let (g_lo, g_hi) = (g.iter().copied().fold(f64::INFINITY, f64::min), g.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let rb_lo = rb.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(g_hi < rb_lo, "the channels' clips do not overlap: green {g_lo} to {g_hi}, red and blue from {rb_lo}");
+
+        let opts = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS) }, ..MeasureOptions::with_limit(9000) };
+        let pm = measure_green_sites(&cal, N, N, p, &opts, None);
+        assert!(pm.sat_level.is_finite() && pm.sat_evidence >= 1, "level {} evidence {}", pm.sat_level, pm.sat_evidence);
+        assert!(pm.sat_level >= g_lo && pm.sat_level <= g_hi, "the level {} is a green clip ({g_lo} to {g_hi})", pm.sat_level);
+        let mut n_clipped = 0usize;
+        for s in &stars {
+            let (cx, cy) = (s.x.round() as usize, s.y.round() as usize);
+            let hit = (cy - 1..=cy + 1).any(|y| (cx - 1..=cx + 1).any(|x| clipped[y * N + x] && site(p, x, y) == 'G'));
+            if !hit {
+                continue;
+            }
+            n_clipped += 1;
+            for o in pm.stars.iter().filter(|o| (o.seed.x - s.x).hypot(o.seed.y - s.y) <= 2.0) {
+                assert!(!o.voter() && !o.fit.flags.block(), "a clipped star votes: {s:?} {o:?}");
+            }
+        }
+        assert!(n_clipped >= 20, "{n_clipped} clipped stars");
+        assert!(pm.frame.voters >= 10, "the unclipped stars vote: {}", pm.frame.voters);
     }
 }
