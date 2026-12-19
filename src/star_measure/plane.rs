@@ -1096,7 +1096,7 @@ pub(crate) fn measure_plane_by(
     // the per-star clipped-star test (Athenaeum #35), after the detection and before the fits
     let star_sat = level_of(
         &saturation,
-        sat::star_saturation(&working, mask, w, h, &found, &saturation, field_fwhm, pool, prefilter),
+        sat::star_saturation(&working, mask, w, h, &found, &saturation, field_fwhm, &opts.domain, pool, prefilter),
     );
     let sat_level = star_sat.lowest;
     let (gain, gain_source) = frame_gain(&working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool);

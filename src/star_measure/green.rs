@@ -107,7 +107,7 @@ pub(crate) fn measure_green_sites_by(
     let field_fwhm = 2.0 * width.fwhm_px;
     // the per-star clipped-star test (Athenaeum #35) on the green sites (the mask): one channel's clip, never mixed with
     // the red and blue sites' levels
-    let star_sat = sat::star_saturation(&working, Some(&gmask), w, h, &native, &saturation, field_fwhm, pool, prefilter);
+    let star_sat = sat::star_saturation(&working, Some(&gmask), w, h, &native, &saturation, field_fwhm, &opts.domain, pool, prefilter);
     let sat_level = star_sat.lowest;
     let inp = Inputs {
         data: &working,
@@ -976,7 +976,7 @@ mod tests {
         let (native, width, report) = seeds::detect_osc(&working, w, h, opts.detection_threshold, usize::MAX, None);
         let extended = report.extended.clone();
         let star_sat =
-            sat::star_saturation(&working, Some(&gmask), w, h, &native, &saturation, 2.0 * width.fwhm_px, None, true);
+            sat::star_saturation(&working, Some(&gmask), w, h, &native, &saturation, 2.0 * width.fwhm_px, &opts.domain, None, true);
         let sat_level = star_sat.lowest;
         let inp = Inputs {
             data: &working,

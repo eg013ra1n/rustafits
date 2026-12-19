@@ -2,7 +2,9 @@
 //! at rustafits ae3a8a1 and the review's L1), each a synthetic sensor frame measured by the public entries
 //! (`measure_plane`, `green::measure_green_sites`) and judged against the raw frame's own clip. Every test here but
 //! [`the_brightest_star_of_a_clip_free_plane_votes`] fails on ae3a8a1 (recorded in the #35 phase A return); that one
-//! guards the released verdict's clip-free false positive, which the per-star test does not repeat.
+//! guards the released verdict's clip-free false positive, which the per-star test does not repeat. The #35 A4 tests
+//! (a calibrated 14-bit clip, a clipped star near an edge) fail on 59afb62; their guards (the brightest star of a
+//! clip-free calibrated plane at 0.3 of full scale, the all-clipped field) pass there and hold the new paths.
 //!
 //! The sensor: the sky and the stars times the flat, plus a dark and read noise, clipped at the ADC code (a tie) or at
 //! each pixel's full well (no tie); a calibrated frame is the dark subtracted and divided by the master flat (the flat
@@ -34,6 +36,8 @@ enum Clip {
     Adc,
     /// Each pixel at its own full well, `well · (1 + 0.003 n)`: no tie.
     FullWell(f64),
+    /// Every pixel at an ADC code under full scale (a 14-bit camera's 16 383 in a 16-bit file): a tie on the raw.
+    Code(f64),
 }
 
 /// The vignetting flat `centre` at the plane's centre, `centre - vig` at its corners.
@@ -59,6 +63,7 @@ fn raw_frame(w: usize, h: usize, stars: &[MoffatStar], flat: &dyn Fn(usize) -> f
             let top = match clip {
                 Clip::Adc => FS,
                 Clip::FullWell(c) => c * (1.0 + f64::from(well[i])),
+                Clip::Code(c) => c,
             };
             clipped[i] = f64::from(v) >= top;
             f64::from(v).min(top).round()
@@ -436,4 +441,92 @@ fn an_unclipped_star_above_full_scale_and_under_its_floor_votes() {
     let what = near.iter().map(|&i| (pm.stars[i].reason, pm.stars[i].fit.flags, pm.stars[i].sat_clip, pm.stars[i].sat_floor)).collect::<Vec<_>>();
     assert!(near.iter().all(|&i| four.iter().all(|&v| v < pm.stars[i].sat_floor)), "the premise: the pixels lie under the floor: {what:?}");
     assert!(near.iter().any(|&i| pm.stars[i].voter()), "the probe does not vote: {what:?}");
+}
+
+/// A calibrated 14-bit clip (#35 A4, Codex r2 P1-2): a camera whose ADC clips at 16 383 in a 16-bit file, calibrated to
+/// float, clips near 0.25 of full scale with no tie (the flat spread it). The plateau test on the plane anchored at full
+/// scale needs neighbours at 0.7 of it, so 59afb62 found no core, gave no star a floor and flagged none of them; the
+/// plane's own band certifies its cores.
+#[test]
+fn a_calibrated_14_bit_clip_at_025_of_full_scale_is_flagged() {
+    let code = 16_383.0;
+    let stars: Vec<MoffatStar> = grid(4.0).iter().map(|s| MoffatStar { amp: 0.25 * s.amp, ..*s }).collect();
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Code(code), 81);
+    let cal = calibrate(&raw, &flat, 0.003, 81);
+    let max = cal.iter().map(|&v| f64::from(v) * FS).fold(f64::NEG_INFINITY, f64::max);
+    assert!(max < 0.3 * FS, "the premise: the clip under 0.3 of full scale ({max})");
+    assert_eq!(cal.iter().filter(|&&v| f64::from(v) * FS == max).count(), 1, "the premise: no tie");
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    let n = assert_clipped_flagged(&pm, &stars, &clipped, W, "14-bit clip");
+    assert!(n >= 15 && pm.frame.voters >= 10, "{n} clipped, {} voters", pm.frame.voters);
+}
+
+/// The third evidence's guard (#35 A4): a clip-free calibrated plane whose brightest star (FWHM 3) peaks at 0.3 of full
+/// scale votes. Its own band holds that star alone, which is no plateau, so no core is certified and the plane keeps the
+/// range anchored at full scale. 59afb62 let it vote too: the test guards the new path rather than failing on the old.
+#[test]
+fn the_brightest_star_of_a_clip_free_calibrated_plane_at_030_of_full_scale_votes() {
+    let mut stars: Vec<MoffatStar> =
+        (0..30).map(|k| star(30.3 + 50.0 * (k % 6) as f64, 30.6 + 50.0 * (k / 6) as f64, 2_000.0 + 400.0 * k as f64, 3.0)).collect();
+    stars.push(star(185.4, 155.7, 0.3 * FS - SKY, 3.0));
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 82);
+    assert!(!clipped.contains(&true));
+    let cal = calibrate(&raw, &flat, 0.003, 82);
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    let near = seeds_near(&pm, 185.4, 155.7, 2.0);
+    assert!(near.iter().any(|&i| pm.stars[i].voter()), "the brightest star does not vote: {:?}",
+        near.iter().map(|&i| (pm.stars[i].reason, pm.stars[i].fit.flags)).collect::<Vec<_>>());
+    assert!(!pm.stars.iter().any(|o| o.fit.flags.saturated()), "a clip-free plane flags a star");
+    assert_eq!(pm.sat_evidence, 0, "no clip evidence");
+}
+
+/// A clipped star 3 to 6 px from an edge is flagged (#35 A4, Codex r2 P2; set 174 frame 79979, seed (6241.60, 774.00):
+/// a 3 x 3 maximum above its floor, `Unfitted`, flags 0). Its width-start box leaves the image, so the verdict has no
+/// region; 59afb62 read that as clear. The pixel-only clauses judge it on its 3 x 3: a plateau at 0.9 R (clause 2) or a
+/// plateau-free maximum at its floor (clause 3). Its refusal is the flagged fit's, and it never votes.
+#[test]
+fn a_clipped_star_near_an_edge_is_flagged() {
+    let mut stars = grid(4.0);
+    let first_edge = stars.len();
+    for &(x, y) in &[(4.4, 75.3), (355.2, 120.6), (150.3, 5.6), (250.7, 295.4), (3.6, 215.2), (95.5, 296.7)] {
+        stars.push(star(x, y, 200_000.0, 4.0));
+    }
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 83);
+    let cal = calibrate(&raw, &flat, 0.003, 83);
+    for (pm, what) in [(measure_plane(&cal, W, H, &cal_opts(), None), "calibrated"), (measure_plane(&raw.iter().map(|&v| v as f32).collect::<Vec<_>>(), W, H, &raw_opts(), None), "raw")] {
+        let n = assert_clipped_flagged(&pm, &stars[first_edge..], &clipped, W, what);
+        assert_eq!(n, stars.len() - first_edge, "{what}: every edge star is clipped on the raw");
+        assert_clipped_flagged(&pm, &stars[..first_edge], &clipped, W, what);
+    }
+}
+
+/// An all-clipped field leaves the frame figures empty, never read from a clipped star (the port of
+/// `all_saturated_sample_leaves_the_frame_statistic_empty_not_wrong`, #35 A4, Codex r2 P3): every star clipped on the
+/// raw, raw (a tie) and calibrated (no tie). Every clipped star is flagged and listed, its accepted flagged fit kept in
+/// the list (reason none, SATURATED, not a voter); the plane has no voter and no FWHM.
+#[test]
+fn all_saturated_sample_leaves_the_frame_statistic_empty_not_wrong() {
+    let stars: Vec<MoffatStar> = (0..42)
+        .map(|k| star(30.3 + 50.0 * (k % 7) as f64, 30.6 + 45.0 * (k / 7) as f64, 150_000.0 + 20_000.0 * (k % 6) as f64, 4.0))
+        .collect();
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 84);
+    let cal = calibrate(&raw, &flat, 0.003, 84);
+    let plane: Vec<f32> = raw.iter().map(|&v| v as f32).collect();
+    for (pm, what) in [(measure_plane(&plane, W, H, &raw_opts(), None), "raw"), (measure_plane(&cal, W, H, &cal_opts(), None), "calibrated")] {
+        let n = assert_clipped_flagged(&pm, &stars, &clipped, W, what);
+        assert_eq!(n, stars.len(), "{what}: the premise, every star clipped on the raw");
+        let accepted = pm.stars.iter().filter(|o| o.fit.flags.saturated() && o.reason.is_none() && o.fitted).count();
+        let flagged_near = stars
+            .iter()
+            .filter(|s| seeds_near(&pm, s.x, s.y, 2.0).iter().any(|&i| pm.stars[i].reason.is_none() && pm.stars[i].fit.flags.saturated()))
+            .count();
+        assert!(flagged_near >= stars.len() * 3 / 4, "{what}: {flagged_near} of {} clipped stars have an accepted flagged fit listed", stars.len());
+        assert!(accepted >= flagged_near, "{what}: {accepted} accepted flagged fits");
+        assert_eq!(pm.frame.voters, 0, "{what}: a clipped star votes");
+        assert!(pm.frame.fwhm_px.is_none() && pm.frame.fwhm_prepixel_px.is_none() && pm.frame.beta.is_none(), "{what}: a frame figure from clipped stars: {:?}", pm.frame);
+    }
 }
