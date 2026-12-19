@@ -15,16 +15,25 @@
 //!    anchored at full scale (`range = norm − bg`). Without evidence the anchored `norm − bg`, so the brightest star of a
 //!    clip-free plane does not set the range itself (production's R13b-12 rule for its pre-fit clauses, 456fa4d
 //!    `population.rs`, applied here to the verdict too; the released verdict read the plane's own range always, which
-//!    flagged that star). **The third evidence, a calibrated plane's alone:** with no tie and no anchored plateau, the
-//!    band seeds of the plane's own range (step 2 on `min(plane max, norm) − bg`) are judged, and when one of them is
-//!    certified the plane takes its own range and those are its certified cores; else the anchored plane. The reason:
-//!    a calibrated clip stands wherever the flat and the camera put it, `C / flat` in the file's scale, so a 14-bit
-//!    camera calibrated to float clips near 0.25 of full scale, and a clip anywhere under 0.7 of it fails the anchored
-//!    plateau test (neighbours at 0.7 of the full-scale range); with no tie (the flat spread it) 59afb62 certified no
-//!    core there, gave no star a floor and let every clipped star vote (#35 A4, Codex r2: the committed clipped crop at
-//!    half its values). A clip-free plane's brightest star is rarely flat-topped (at FWHM 3 px its neighbours stand at
-//!    0.5 to 0.75 of its peak, outside the plateau's 0.1 band), so its band certifies none and it keeps the anchored
-//!    range. A raw plane keeps the two evidences (a raw clip is an ADC code, a tie, or a full well near it).
+//!    flagged that star). **The third evidence, a calibrated plane's alone, on a supported top:** with no tie, the range
+//!    is anchored on a supported top, not on the plane maximum: the seeds by `pixel0` descending, the first whose 3 × 3
+//!    passes the plateau test on its own range (`min(pixel0, norm) − bg`, no fit) and whose band (step 2 on that range)
+//!    then certifies a core; the plane takes that range and those are its certified cores. At most [`ANCHOR_TRIES`]
+//!    supported tops are tried (one band pass each, a range already tried is not tried again), and the walk ends where
+//!    more than [`ANCHOR_TRIES`] seeds stand beyond a top's reach (`range / (1 − PLATEAU_RANGE)` above the sky: brighter
+//!    stars stand above it, so it is no top of the plane). None certifies: the plane as before, its own range with an
+//!    anchored plateau, the anchored plane without. The reason for the third evidence: a calibrated clip stands wherever
+//!    the flat and the camera put it, `C / flat` in the file's scale, so a 14-bit camera calibrated to float clips near
+//!    0.25 of full scale, and a clip anywhere under 0.7 of it fails the anchored plateau test (neighbours at 0.7 of the
+//!    full-scale range); with no tie (the flat spread it) 59afb62 certified no core there, gave no star a floor and let
+//!    every clipped star vote (#35 A4, Codex r2: the committed clipped crop at half its values). The reason for the
+//!    supported top: the plane maximum may be one pixel with no support (a one-pixel clip where the flat is lowest, a hot
+//!    pixel), and dbc88a8's band `0.9 × (min(plane max, norm) − bg)` then held no clipped core, so none was certified and
+//!    every clipped star voted (#35 A5, Codex r3: the crop at half its values with one green pixel at 0.8); at or above
+//!    full scale that pixel gave the plane's own range the anchored range's bits and the third evidence was skipped,
+//!    and on a clip at 0.75 to 0.9 of full scale (an anchored plateau) one pixel above `clip / 0.9` did the same through
+//!    the plane's own range. A raw plane and a tie plane keep their evidence as it was (a raw clip is an ADC code, a tie,
+//!    or a full well near it).
 //! 2. **The certified cores.** The released evidence ([`photometry::derive_clip_floor`]): the seeds whose `pixel0` lies
 //!    within the clip band of that range (`pixel0 − bg ≥ 0.9·range`) are judged on it, and a core is certified when its
 //!    verdict is flagged both by clause 1 (the fitted amplitude beyond the range) and by clause 2 (a plateau whose
@@ -82,11 +91,24 @@
 //! limit:** a flat-divided file that ties (an integer file read as raw, or a calibrated file a writer truncated at full
 //! scale) whose maximum ties inside a core where the flat is low (a vignetted corner, whose clip is the highest) takes
 //! the tie as its one level: its clipped stars where the flat is higher are flagged by their plateaus alone (clause 2),
-//! and one clipped on too few pixels for a plateau is missed. **The third evidence's limits:** a calibrated clip-free
-//! plane whose brightest stars are flat-topped within a tenth of its maximum (oversampled, defocused or bloated stars)
-//! reads as clipped there and its brightest stars are flagged, as the anchored plane already reads such stars at 0.7 of
-//! full scale and above; a raw plane whose clip lies under 0.7 of full scale with no tie (a full well spread pixel to
-//! pixel) shows no core and stays missed, but by clause 1 against the full-scale range.
+//! and one clipped on too few pixels for a plateau is missed. **The third evidence's limits:** a clip-free plane's
+//! brightest star is rarely flat-topped (at FWHM 3 px its neighbours stand at 0.5 to 0.75 of its peak, outside the
+//! plateau's 0.1 band), so it is no supported top and the plane keeps the anchored range; but a calibrated clip-free
+//! plane whose brightest stars are flat-topped (oversampled, defocused or bloated stars, a galaxy's core) reads as
+//! clipped at the first of them whose band certifies it: at most [`ANCHOR_TRIES`] of them are tried, each among the
+//! seeds no more than [`ANCHOR_TRIES`] of which stand beyond its reach, and that star, the stars of its band and the
+//! seeds above it are flagged, as the anchored plane already reads such stars at 0.7 of full scale and above; a clip
+//! whose supported tops are all beyond the walk (more than [`ANCHOR_TRIES`] unsupported tops or uncertified plateaus
+//! above them, or more than [`ANCHOR_TRIES`] seeds above their reach: hot pixels, or one-pixel clips where the flat is
+//! lower by more than a tenth) falls back to the plane maximum's range or the anchored plane and stays missed, as in
+//! dbc88a8; a raw plane whose clip lies under 0.7 of full scale with no tie (a full well spread pixel to pixel) shows no
+//! core and stays missed, but by clause 1 against the full-scale range. Left open (Athenaeum #47, the re-audit of
+//! low-clip calibrated planes): (c) vignetting over about 10 % on a low-clip plane: the band of one top holds only the
+//! cores where the flat is lowest (the corners), and a star in the centre takes the higher local clip of those far
+//! cores (step 3, the least of the [`LOCAL_CORES`] nearest), so its clip there is missed; (d) a tie at two unrelated
+//! pixels above a clip under 0.9 of the tie: the tie plane keeps the tie's range (as the released path), whose band
+//! holds no core, and the tie is the local clip and floor of every seed, so the clipped stars under it are missed but by
+//! clause 1 (a censored fit beyond the tie's range).
 //!
 //! # References
 //!
@@ -102,8 +124,8 @@
 //!   flat field's pixel response non-uniformity that spreads a clip after the flat.)
 //! - Stetson, P. B. (1987). DAOPHOT: A computer program for crowded-field stellar photometry. *Publications of the
 //!   Astronomical Society of the Pacific*, 99, 191. (A saturation level in the image's own units, its "high good datum",
-//!   above which a pixel is not used: the third evidence reads that level from the plane's own maximum where the plane's
-//!   own cores show it, not from the file's full scale.)
+//!   above which a pixel is not used: the third evidence reads that level from a supported top of the plane where the
+//!   plane's own cores show it, not from the file's full scale nor from one unsupported pixel.)
 //! - Pence, W. D., Chiappetti, L., Page, C. G., Shaw, R. A., & Stobie, E. (2010). Definition of the Flexible Image
 //!   Transport System (FITS), version 3.0. *Astronomy and Astrophysics*, 524, A42. (`DATAMAX`, the largest valid value,
 //!   which a file need not state: a float file's full scale says nothing of the camera's bit depth.)
@@ -131,6 +153,11 @@ pub(crate) const LOCAL_CORES: usize = 6;
 pub(crate) const FLOOR_SCATTER: f64 = 0.01;
 /// The seeds judged: those whose 3 × 3 maximum stands at least this share of the star's range above the sky.
 pub(crate) const PREFILTER: f64 = 0.25;
+/// The supported tops a calibrated plane with no tie tries as the anchor of its range (each a band pass), and the most
+/// seeds that may stand beyond an anchor's reach (`range / (1 − PLATEAU_RANGE)` above the sky) before the walk ends. Set
+/// 174's 16 mosaics (#35 A5, `r35/a5/anchor-rank.txt`): the first seed by `pixel0` whose 3 × 3 is a plateau on its own
+/// range stands 1st to 9th (one-pixel and partial clips stand above it), every one of them within 3 % of the plane's top.
+pub(crate) const ANCHOR_TRIES: usize = 6;
 
 /// A seed's verdict.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -233,6 +260,16 @@ fn stamp3(data: &[f32], mask: Option<&[bool]>, w: usize, h: usize, s: &Seed, sta
         }
     }
     top
+}
+
+/// Seed `s`'s `pixel0`: the present, finite pixel at its rounded centre (none off the plane, off a mosaic's green sites).
+fn pixel0(data: &[f32], mask: Option<&[bool]>, w: usize, h: usize, s: &Seed) -> Option<f64> {
+    let (px, py) = ((s.x + 0.5).floor(), (s.y + 0.5).floor());
+    if !(px >= 0.0 && py >= 0.0 && px < w as f64 && py < h as f64) {
+        return None;
+    }
+    let j = py as usize * w + px as usize;
+    (mask.map_or(true, |m| m[j]) && data[j].is_finite()).then(|| f64::from(data[j]))
 }
 
 /// Clauses 2 and 3 of the verdict on seed `s`'s 3 × 3 alone, for a seed whose verdict region cannot be built: a plateau
@@ -364,15 +401,7 @@ pub(crate) fn star_saturation(
     let band_pass = |plane: &SaturationPlane| -> (Vec<usize>, Vec<SeedPass>) {
         let band = (1.0 - PLATEAU_RANGE) * plane.range;
         let high: Vec<usize> = (0..n)
-            .filter(|&i| {
-                let s = &seeds[i];
-                let (px, py) = ((s.x + 0.5).floor(), (s.y + 0.5).floor());
-                if !(px >= 0.0 && py >= 0.0 && px < w as f64 && py < h as f64) {
-                    return false;
-                }
-                let j = py as usize * w + px as usize;
-                mask.map_or(true, |m| m[j]) && data[j].is_finite() && f64::from(data[j]) - sat.bg >= band
-            })
+            .filter(|&i| pixel0(data, mask, w, h, &seeds[i]).is_some_and(|p| p - sat.bg >= band))
             .collect();
         let pass = if fw_ok && !high.is_empty() {
             let hs: Vec<Seed> = high.iter().map(|&i| seeds[i]).collect();
@@ -385,23 +414,55 @@ pub(crate) fn star_saturation(
     let certifies = |pass: &[SeedPass]| {
         pass.iter().any(|p| matches!(&p.verdict, Some(Ok(v)) if v.by_amplitude && v.by_plateau_clip && v.pixel0.is_finite()))
     };
-    // the third evidence, a calibrated plane's alone: with no tie and no anchored plateau, a core certified in the band
-    // of the plane's own range (#35 A4: a clip the flat or the camera's bit depth put under 0.7 of full scale, which the
-    // anchored plateau test cannot pass); else the anchored plane, so a clip-free plane's brightest star votes
-    let (plane, high, pass1) = if tie.is_finite() || plateau_core {
+    // a calibrated plane with no tie takes its range from a supported top, not the plane maximum (#35 A5, Codex r3: one
+    // pixel above a low clip's band, a one-pixel clip where the flat is lowest, lifted the band over every core): the
+    // seeds by `pixel0` descending, the first whose 3 × 3 is a plateau on its own range and whose band certifies a core
+    let supported = || -> Option<(SaturationPlane, Vec<usize>, Vec<SeedPass>)> {
+        let mut order: Vec<(f64, usize)> = (0..n).filter_map(|i| pixel0(data, mask, w, h, &seeds[i]).map(|p| (p, i))).collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let top_of = |p: f64| p.min(sat.norm) - sat.bg;
+        let mut stamp: Vec<PixelSample> = Vec::with_capacity(9);
+        let mut tried: Vec<u64> = Vec::with_capacity(ANCHOR_TRIES);
+        let mut beyond = 0usize;
+        for &(p0, i) in &order {
+            let top = top_of(p0);
+            if !(top > 0.0) || tried.len() == ANCHOR_TRIES {
+                break;
+            }
+            // the walk ends where more than ANCHOR_TRIES seeds stand beyond this top's reach (their band would not
+            // hold it): a lower seed is then no top of the plane, brighter stars stand above it
+            while beyond < order.len() && top_of(order[beyond].0) > top / (1.0 - PLATEAU_RANGE) {
+                beyond += 1;
+            }
+            if beyond > ANCHOR_TRIES {
+                break;
+            }
+            let own = SaturationPlane { range: top, ..*sat };
+            stamp3(data, mask, w, h, &seeds[i], &mut stamp);
+            if tried.contains(&top.to_bits()) || plateau_test(&stamp, seeds[i].x, seeds[i].y, &own).is_none() {
+                continue;
+            }
+            tried.push(top.to_bits());
+            let (high, pass) = band_pass(&own);
+            if certifies(&pass) {
+                return Some((own, high, pass));
+            }
+        }
+        None
+    };
+    // the third evidence, a calibrated plane's alone: with no tie, a core certified in the band of a supported top (#35
+    // A4: a clip the flat or the camera's bit depth put under 0.7 of full scale, which the anchored plateau test cannot
+    // pass; A5: anchored on a supported top); else, as before, the plane's own range when it shows an anchored plateau
+    // and the anchored plane when it does not, so a clip-free plane's brightest star votes
+    let found = (tie.is_infinite() && matches!(domain, Domain::Calibrated { .. })).then(supported).flatten();
+    let (plane, high, pass1) = if let Some(found) = found {
+        found
+    } else if tie.is_finite() || plateau_core {
         let (high, pass) = band_pass(sat);
         (*sat, high, pass)
     } else {
-        let own = (matches!(domain, Domain::Calibrated { .. }) && sat.range.to_bits() != anchored.range.to_bits())
-            .then(|| band_pass(sat))
-            .filter(|(_, pass)| certifies(pass));
-        match own {
-            Some((high, pass)) => (*sat, high, pass),
-            None => {
-                let (high, pass) = band_pass(&anchored);
-                (anchored, high, pass)
-            }
-        }
+        let (high, pass) = band_pass(&anchored);
+        (anchored, high, pass)
     };
     let ok_verdicts = || {
         pass1.iter().filter_map(|p| match &p.verdict {
@@ -559,22 +620,37 @@ mod tests {
     /// within 3 px of its centroid carries SATURATED) and none votes, and the crop is still measured.
     #[test]
     fn an_untied_clip_at_half_full_scale_is_flagged_on_a_calibrated_plane() {
+        let (pm, bad, max) = clipped_crop(0.5, None);
+        assert!(max < 0.6, "the premise: the green maximum {max} under 0.6 of full scale");
+        assert!(bad.is_empty(), "clipped components not flagged or voting at half scale:\n{}", bad.join("\n"));
+        assert!(pm.sat_level.is_finite(), "a floor read from the crop's own cores");
+        assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
+    }
+
+    /// The committed clipped crop scaled by `scale`, its green pixel at (1, 0) set to `poke` (of full scale) when one is
+    /// given, measured as `star_dump` measures it (N 1 000 000): the measurement, the record's eight clipped components
+    /// that are not flagged or that vote (a seed within 3 px of the component's centroid), and the scaled crop's green
+    /// maximum before the poke (the premise: no tie on the green sites).
+    fn clipped_crop(scale: f32, poke: Option<f32>) -> (plane::PlaneMeasurement, Vec<String>, f32) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path");
         let frame = read_measurement_frame(&dir.join("osc_clipped_s174_352.fits")).expect("a readable frame");
         let RawPlanes::Cfa { mosaic, pattern } = &frame.planes else { panic!("the crop is a mosaic") };
-        let half: Vec<f32> = mosaic.iter().map(|&v| 0.5 * v).collect();
+        let mut scaled: Vec<f32> = mosaic.iter().map(|&v| scale * v).collect();
         let gm = crate::processing::cfa::green_mask(frame.w, frame.h, *pattern);
-        let green: Vec<f32> = half.iter().zip(&gm).filter(|(v, &g)| g && v.is_finite()).map(|(&v, _)| v).collect();
+        let green: Vec<f32> = scaled.iter().zip(&gm).filter(|(v, &g)| g && v.is_finite()).map(|(&v, _)| v).collect();
         let max = green.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        assert!(max < 0.6, "the premise: the green maximum {max} under 0.6 of full scale");
         assert_eq!(green.iter().filter(|&&v| v == max).count(), 1, "the premise: no tie on the green sites");
+        if let Some(v) = poke {
+            assert!(gm[1], "the premise: (1, 0) is a green site");
+            scaled[1] = v;
+        }
         let opts = MeasureOptions {
             domain: frame.domain,
             pixel_noise: PixelNoise::White,
             ring_census: true,
             ..MeasureOptions::with_limit(1_000_000)
         };
-        let pm = green::measure_green_sites_by(&half, frame.w, frame.h, *pattern, &opts, None, true);
+        let pm = green::measure_green_sites_by(&scaled, frame.w, frame.h, *pattern, &opts, None, true);
         let text = std::fs::read_to_string(dir.join("osc_clipped_s174_352-clipped.tsv")).expect("the clipped list");
         let mut bad = Vec::new();
         let mut n = 0usize;
@@ -583,14 +659,47 @@ mod tests {
             n += 1;
             let near: Vec<_> = pm.stars.iter().filter(|o| (o.seed.x - c[0]).hypot(o.seed.y - c[1]) <= 3.0).collect();
             let flagged = near.iter().any(|o| o.fit.flags.saturated());
-            let votes = near.iter().any(|o| o.voter());
+            let votes = near.iter().any(|o| o.voter() || o.fit.flags.voter());
             if near.is_empty() || !flagged || votes {
                 bad.push(format!("({}, {}): seeds {} flagged {flagged} votes {votes}", c[0], c[1], near.len()));
             }
         }
         assert_eq!(n, 8, "the record's clipped components");
-        assert!(bad.is_empty(), "clipped components not flagged or voting at half scale:\n{}", bad.join("\n"));
-        assert!(pm.sat_level.is_finite(), "a floor read from the crop's own cores");
+        (pm, bad, max)
+    }
+
+    /// An isolated high pixel does not lift a low clip's band (#35 A5, Codex r3 P1-2): the crop at half its values (its
+    /// clip near 0.5 of full scale, no tie) with one green pixel at 0.8. dbc88a8 anchored the band on the plane maximum
+    /// (`0.9 × (0.8 − bg)`), which no clipped core reaches, so none was certified, the fallback read full scale, and the
+    /// clipped stars voted. The range is anchored on a supported top (a seed whose own 3 × 3 is a plateau and whose band
+    /// certifies a core): all eight components are flagged and none votes, so none is in the voters' flux the PSF weight
+    /// reads.
+    #[test]
+    fn an_isolated_high_pixel_does_not_lift_a_low_clip_band() {
+        let (pm, bad, max) = clipped_crop(0.5, Some(0.8));
+        assert!(max < 0.6, "the premise: the clip {max} under 0.6 of full scale, the poked pixel above clip / 0.9");
+        assert!(bad.is_empty(), "clipped components not flagged or voting beside a 0.8 pixel:\n{}", bad.join("\n"));
+        assert!(pm.sat_level < 0.6 * f64::from(crate::star_measure::ADU_SCALE), "the floor from the crop's own cores: {}", pm.sat_level);
+        assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
+    }
+
+    /// The same with the pixel at 1.2 of full scale (#35 A5, sibling (a)): the plane maximum at or above full scale gave
+    /// the plane's own range the full-scale range's bits, so dbc88a8 skipped the third evidence altogether.
+    #[test]
+    fn a_high_pixel_above_full_scale_does_not_hide_a_low_clip() {
+        let (pm, bad, _) = clipped_crop(0.5, Some(1.2));
+        assert!(bad.is_empty(), "clipped components not flagged or voting beside a 1.2 pixel:\n{}", bad.join("\n"));
+        assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
+    }
+
+    /// A clip between 0.75 and 0.9 of full scale with one pixel above clip / 0.9 (#35 A5, sibling (b)): the crop at 0.8
+    /// of its values shows a plateau on the plane anchored at full scale, so dbc88a8 took the plane's own range, the
+    /// band of the 1.0 pixel, which holds no clipped core. The supported anchor certifies them.
+    #[test]
+    fn a_high_pixel_does_not_lift_the_band_of_a_clip_under_090_of_full_scale() {
+        let (pm, bad, max) = clipped_crop(0.8, Some(1.0));
+        assert!((0.75..0.9).contains(&max), "the premise: the clip {max} at 0.75 to 0.9 of full scale");
+        assert!(bad.is_empty(), "clipped components not flagged or voting beside a 1.0 pixel:\n{}", bad.join("\n"));
         assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
     }
 

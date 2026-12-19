@@ -4,7 +4,9 @@
 //! [`the_brightest_star_of_a_clip_free_plane_votes`] fails on ae3a8a1 (recorded in the #35 phase A return); that one
 //! guards the released verdict's clip-free false positive, which the per-star test does not repeat. The #35 A4 tests
 //! (a calibrated 14-bit clip, a clipped star near an edge) fail on 59afb62; their guards (the brightest star of a
-//! clip-free calibrated plane at 0.3 of full scale, the all-clipped field) pass there and hold the new paths.
+//! clip-free calibrated plane at 0.3 of full scale, the all-clipped field) pass there and hold the new paths. The #35 A5
+//! guards of the supported anchor: that clip-free plane with a lone 0.8 pixel added (passes on dbc88a8 too) and a
+//! near-equal 2 x 2 blob above a low clip (fails on dbc88a8, which anchored the band on the blob's maximum).
 //!
 //! The sensor: the sky and the stars times the flat, plus a dark and read noise, clipped at the ADC code (a tie) or at
 //! each pixel's full well (no tie); a calibrated frame is the dark subtracted and divided by the master flat (the flat
@@ -474,12 +476,41 @@ fn the_brightest_star_of_a_clip_free_calibrated_plane_at_030_of_full_scale_votes
     let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 82);
     assert!(!clipped.contains(&true));
     let cal = calibrate(&raw, &flat, 0.003, 82);
+    // and the same plane with a lone pixel at 0.8 of full scale, away from every star (#35 A5: the supported anchor's
+    // walk passes it, and no star of the plane is a supported top whose band certifies a core)
+    let mut lone = cal.clone();
+    lone[280 * W + 330] = 0.8;
+    for (cal, what) in [(&cal, "clip-free"), (&lone, "clip-free with a lone 0.8 pixel")] {
+        let pm = measure_plane(cal, W, H, &cal_opts(), None);
+        let near = seeds_near(&pm, 185.4, 155.7, 2.0);
+        assert!(near.iter().any(|&i| pm.stars[i].voter()), "{what}: the brightest star does not vote: {:?}",
+            near.iter().map(|&i| (pm.stars[i].reason, pm.stars[i].fit.flags)).collect::<Vec<_>>());
+        assert!(!pm.stars.iter().any(|o| o.fit.flags.saturated()), "{what}: a clip-free plane flags a star");
+        assert_eq!(pm.sat_evidence, 0, "{what}: no clip evidence");
+    }
+}
+
+/// A 4-pixel blob of near-equal pixels above a low clip does not capture the range (#35 A5, the supported anchor's
+/// guard): the calibrated 14-bit clip near 0.25 of full scale with a 2 x 2 blob at 0.5, away from every star. The blob
+/// is a plateau on its own range (three neighbours within a tenth of it), but its censored fit, every blob pixel left
+/// out, has no amplitude beyond that range, so its band certifies no core and the walk goes on to the clipped cores:
+/// every clipped star is flagged and the plane's lowest floor is the 14-bit clip's, not the blob's.
+#[test]
+fn a_near_equal_blob_above_a_low_clip_does_not_capture_the_range() {
+    let code = 16_383.0;
+    let stars: Vec<MoffatStar> = grid(4.0).iter().map(|s| MoffatStar { amp: 0.25 * s.amp, ..*s }).collect();
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Code(code), 81);
+    let mut cal = calibrate(&raw, &flat, 0.003, 81);
+    let max = cal.iter().map(|&v| f64::from(v) * FS).fold(f64::NEG_INFINITY, f64::max);
+    assert!(max < 0.3 * FS, "the premise: the clip under 0.3 of full scale ({max})");
+    for (k, v) in [(0usize, 0.500f32), (1, 0.503), (W, 0.498), (W + 1, 0.501)] {
+        cal[290 * W + 340 + k] = v;
+    }
     let pm = measure_plane(&cal, W, H, &cal_opts(), None);
-    let near = seeds_near(&pm, 185.4, 155.7, 2.0);
-    assert!(near.iter().any(|&i| pm.stars[i].voter()), "the brightest star does not vote: {:?}",
-        near.iter().map(|&i| (pm.stars[i].reason, pm.stars[i].fit.flags)).collect::<Vec<_>>());
-    assert!(!pm.stars.iter().any(|o| o.fit.flags.saturated()), "a clip-free plane flags a star");
-    assert_eq!(pm.sat_evidence, 0, "no clip evidence");
+    let n = assert_clipped_flagged(&pm, &stars, &clipped, W, "14-bit clip beside a blob");
+    assert!(n >= 15 && pm.frame.voters >= 10, "{n} clipped, {} voters", pm.frame.voters);
+    assert!(pm.sat_level < 0.3 * FS, "the lowest floor {} is not the 14-bit clip's", pm.sat_level);
 }
 
 /// A clipped star 3 to 6 px from an edge is flagged (#35 A4, Codex r2 P2; set 174 frame 79979, seed (6241.60, 774.00):

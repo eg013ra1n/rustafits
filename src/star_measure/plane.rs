@@ -86,7 +86,9 @@ pub struct MeasureOptions {
     pub detection_threshold: f64,
     /// The star limit N, counted in voters (spec §4.6). The detection list is never cut by it. 0 visits nothing: every
     /// seed stays `Unfitted` and the frame is `whole` only when there are no candidates; a host's range is 10 to
-    /// 1 000 000.
+    /// 1 000 000. At 0 a seed the per-star clipped-star test flagged is not fitted apart either: it stays `Unfitted` and
+    /// still carries SATURATED (with its clip and floor). That test's verdict fits (`sat::star_saturation`) still run at
+    /// 0: they are the evidence the flags and floors are read from, not outcomes (Athenaeum #35 A5).
     pub max_stars: usize,
     /// The scale estimator the plane's sky statistic uses.
     pub scale_estimator: ScaleEstimator,
@@ -806,9 +808,14 @@ pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> 
         }
         stars[k.seed] = o;
     }
-    // the flagged seeds, fitted apart for the list (Athenaeum #35): no frame figure reads them
+    // the flagged seeds, fitted apart for the list (Athenaeum #35): no frame figure reads them; limit 0 visits nothing,
+    // so there they stay `Unfitted` and carry SATURATED, the verdict's evidence, with no fit (#35 A5, Codex r3 P2)
     let flagged: Vec<usize> = (0..n).filter(|&i| inp.verdict(i) != Verdict::Clear).collect();
-    if !flagged.is_empty() {
+    if inp.max_stars == 0 {
+        for &i in &flagged {
+            stars[i].fit.flags |= StarFlags::SATURATED;
+        }
+    } else if !flagged.is_empty() {
         let apart: Vec<SeedOutcome> = install_in_span(pool, || {
             flagged.par_iter().map_init(RingScratch::default, |sc, &i| outcome_flagged(inp, &grid, i, sc)).collect()
         });
@@ -2473,6 +2480,31 @@ mod tests {
             let o = &pm.stars[near(&pm, s.x, s.y).expect("a seed")];
             assert!(!o.voter() && o.fit.flags.saturated(), "{o:?}");
         }
+    }
+
+    /// Limit 0 visits nothing (Athenaeum #35 A5, Codex r3 P2): `a_tie_keeps_the_tie_level`'s clipped field measured at
+    /// limit 0 leaves every seed `Unfitted`, the flagged ones too: dbc88a8 fitted the flagged seeds apart at any limit.
+    /// A flagged seed still carries SATURATED (the verdict's evidence, no fit), never a candidate.
+    #[test]
+    fn limit_0_leaves_every_seed_unfitted() {
+        let stars = grid_stars(clip_amp, 4.0);
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut d, NOISE, 45);
+        for v in &mut d {
+            *v = v.min(FS as f32);
+        }
+        let pm = measure_plane(&d, W, H, &MeasureOptions { max_stars: 0, ..opts() }, None);
+        let bad: Vec<_> = pm
+            .stars
+            .iter()
+            .filter(|o| o.reason != Some(RefusalReason::Unfitted) || o.fitted || o.visited || o.lm_iters != 0)
+            .map(|o| (o.seed.x, o.seed.y, o.reason, o.fit.flags))
+            .collect();
+        assert!(bad.is_empty(), "{} of {} seeds not Unfitted at limit 0: {:?}", bad.len(), pm.stars.len(), &bad[..bad.len().min(5)]);
+        assert_eq!((pm.visited, pm.frame.voters), (0, 0));
+        let flagged: Vec<&SeedOutcome> = pm.stars.iter().filter(|o| o.fit.flags.saturated()).collect();
+        assert!(flagged.len() >= 10, "the clipped seeds carry SATURATED: {}", flagged.len());
+        assert!(flagged.iter().all(|o| !o.candidate && o.fit.weight == 0.0));
     }
 
     /// An exact clip (Athenaeum #35 A2): on a raw plane clipped at the ADC code, whose clipped cores reach the tie, a core
