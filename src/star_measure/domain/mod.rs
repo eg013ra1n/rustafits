@@ -55,8 +55,13 @@ pub enum Domain {
     /// A calibrated float plane in [0, 1]; the module multiplies by `ADU_SCALE` exactly where the adapter did.
     Calibrated { gain_e_per_unit: Option<f64> },
     /// A raw ADU plane; `clip` = the sensor's clip level in the plane's own units (BITPIX/BZERO or DATAMAX).
-    /// `full_scale` = the stored integer type's full scale, `2^bits − 1` from BITPIX/BZERO (65535 for unsigned 16-bit,
-    /// 255 for 8-bit; never DATAMAX): the saturation test's `norm` (F-3, Task 8, Q2). `clip` keeps its own readers.
+    /// `full_scale` = what the reader states for the plane's type: `2^bits − 1` from BITPIX/BZERO for an unsigned
+    /// integer of 16 bits or fewer (65535 for unsigned 16-bit, 255 for 8-bit; never DATAMAX; 32767 for a BITPIX 16 / BZERO 0
+    /// plane whose maximum is at most 32767), and, where no type states it (BITPIX 32, XISF UInt32 and Float32, a float FITS above 1.0 read as raw),
+    /// 65535 or the plane's own finite maximum when that is larger (`raw::finite_max_full_scale`). The saturation test
+    /// reads it as `norm` (F-3, Task 8, Q2) up to 65535, and above that as the smallest `2^k − 1` at or above it
+    /// (`saturation_plane`; #35 A9): an inferred maximum is no independent evidence of a clip. `clip` keeps its own
+    /// readers.
     RawAdu {
         clip: f64,
         full_scale: f64,

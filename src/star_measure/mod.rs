@@ -416,9 +416,35 @@ fn level_rejected(present: usize, c: LevelCounts) -> bool {
     c.twice as f64 > BEYOND_SHARE * p || (present > 0 && c.above as f64 >= ABOVE_SHARE * p)
 }
 
+/// The largest full scale the reader states from a type: a raw plane at or under it keeps its `full_scale` as `norm`
+/// (255, 4095, 32767, 65535). Above it the reader took the plane's own maximum ([`raw`]: `finite_max_full_scale`).
+const STATED_FULL_SCALE: f64 = 65535.0;
+
+/// A `Domain::RawAdu` plane's `norm` from its `full_scale` (#35 A9, Codex r6 P2, the second judge's ruling 2). A full
+/// scale of 65535 or below is the stored type's (`2^bits − 1`, or 32767) and is kept. Above 65535 the reader inferred it
+/// from the plane's own brightest pixel (BITPIX 32, XISF UInt32 and Float32, a float FITS above 1.0 read as raw), so the
+/// anchored range `norm − bg` would stand on that pixel, with no headroom, and the brightest unclipped star would be
+/// flagged by clause 1. `norm` is then the smallest `2^k − 1` at or above it, the width of the integer type the values
+/// fit in. Above `2^24` the plane is `f32`, whose `2^k − 1` is `2^k` (an `i32` clip at `2^31 − 1` reads `2^31`): the
+/// candidates are compared as `f32` values and the one found is the value the plane can hold. A non-finite full scale
+/// (and a NaN) is returned as it is: it sets no cap, as before.
+fn raw_full_scale_norm(full_scale: f64) -> f64 {
+    if !full_scale.is_finite() || full_scale <= STATED_FULL_SCALE {
+        return full_scale;
+    }
+    // the plane is f32: `2^k − 1` is held exactly up to k = 24 and as the nearest f32 (`2^k`) above
+    for k in 17..=127i32 {
+        let width = f64::from((2f64.powi(k) - 1.0) as f32);
+        if width >= full_scale {
+            return width;
+        }
+    }
+    f64::INFINITY
+}
+
 /// The plane-level inputs of the saturation test (spec §2.1, PA-23), in working units: `bg` = the sky median
 /// (`sky.median`, the native plane's, scaled by `ADU_SCALE` for a calibrated plane), σ = `noise.sigma`, `norm` =
-/// `full_scale` for `Domain::RawAdu` (Q2) and, for `Domain::Calibrated`, the plane's own full scale
+/// `full_scale` for `Domain::RawAdu` (Q2; [`raw_full_scale_norm`] above 65535) and, for `Domain::Calibrated`, the plane's own full scale
 /// ([`calibrated_full_scale`]: `ADU_SCALE` for a plane in the unit range, every plane before #35 A6), the plane max
 /// over the working copy's finite, unmasked pixels. Under [`NoiseSource::None`] σ is 0 and the threshold is the sky
 /// median (the caller says so once the seeds are known, Q1). Built before detection (Task 10b: the knot tests'
@@ -499,7 +525,7 @@ fn saturation_plane(
     let bg = sky.median * scale;
     let norm = match domain {
         Domain::Calibrated { .. } => calibrated_full_scale(s.present, s.unit, s.file),
-        Domain::RawAdu { full_scale, .. } => *full_scale,
+        Domain::RawAdu { full_scale, .. } => raw_full_scale_norm(*full_scale),
     };
     SaturationPlane::new(bg, noise.sigma, s.max, norm, colour).with_max_count(s.count)
 }
@@ -564,6 +590,27 @@ mod tests {
     #[test]
     fn measure_version_is_11() {
         assert_eq!(MEASURE_VERSION, 11);
+    }
+
+    /// A raw plane's `norm` is its `full_scale` up to 65535 and the smallest `2^k - 1` at or above it beyond (#35 A9);
+    /// above `2^24` the width is the `f32` the plane holds; a non-finite full scale sets no cap.
+    #[test]
+    fn a_raw_planes_norm_is_the_width_of_its_inferred_full_scale() {
+        for fs in [255.0, 4095.0, 32767.0, 65535.0] {
+            assert_eq!(raw_full_scale_norm(fs), fs);
+        }
+        assert_eq!(raw_full_scale_norm(65536.0), 131_071.0);
+        assert_eq!(raw_full_scale_norm(131_071.0), 131_071.0);
+        assert_eq!(raw_full_scale_norm(131_072.0), 262_143.0);
+        assert_eq!(raw_full_scale_norm(262_143.0), 262_143.0);
+        assert_eq!(raw_full_scale_norm(16_777_215.0), 16_777_215.0);
+        assert_eq!(raw_full_scale_norm(16_777_216.0), f64::from((2f64.powi(25) - 1.0) as f32));
+        // an i32 clip at 2^31 - 1 reads 2^31 in the f32 plane: it maps to itself
+        let two31 = f64::from(2f32.powi(31));
+        assert_eq!(raw_full_scale_norm(two31), two31);
+        assert_eq!(raw_full_scale_norm(f64::from(f32::MAX)), f64::INFINITY);
+        assert!(raw_full_scale_norm(f64::NAN).is_nan());
+        assert_eq!(raw_full_scale_norm(f64::INFINITY), f64::INFINITY);
     }
 
     #[test]

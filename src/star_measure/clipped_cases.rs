@@ -323,6 +323,96 @@ fn the_brightest_star_of_a_clip_free_plane_votes() {
     }
 }
 
+/// A raw plane of a reader that inferred its full scale from its own maximum (BITPIX 32, XISF UInt32 and Float32, a float
+/// FITS above 1.0 read as raw: `raw::finite_max_full_scale`): the samples times `k`, and the domain whose `clip` and
+/// `full_scale` are the plane's finite maximum.
+fn inferred_raw(raw: &[f64], k: f64) -> (Vec<f32>, MeasureOptions) {
+    let plane: Vec<f32> = raw.iter().map(|&v| (v * k) as f32).collect();
+    let max = plane.iter().copied().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, f32::max);
+    let opts = MeasureOptions {
+        domain: Domain::RawAdu { clip: f64::from(max), full_scale: f64::from(max), gain_e_per_adu: Some(1.0) },
+        ..MeasureOptions::with_limit(9000)
+    };
+    (plane, opts)
+}
+
+/// The clip-free plane of [`the_brightest_star_of_a_clip_free_plane_votes`] as a raw sample frame.
+fn clip_free_raw() -> Vec<f64> {
+    let mut stars: Vec<MoffatStar> =
+        (0..30).map(|k| star(30.3 + 50.0 * (k % 6) as f64, 30.6 + 50.0 * (k / 6) as f64, 2_000.0 + 400.0 * k as f64, 3.5)).collect();
+    stars.push(star(185.4, 155.7, 0.6 * FS, 3.5));
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 67);
+    assert!(!clipped.contains(&true));
+    raw
+}
+
+/// A raw plane above 65535 whose full scale the reader took from its own maximum (#35 A9, Codex r6 P2): the clip-free
+/// plane's samples times four, `full_scale` = the maximum, which is the brightest star's peak. `norm` stood on that
+/// pixel and clause 1 flagged the unclipped brightest star (its subpixel peak is above its brightest pixel); `norm` is
+/// now the width of the integer type, `2^18 - 1`, so the star votes and nothing is flagged.
+#[test]
+fn the_brightest_star_of_a_clip_free_plane_votes_when_the_reader_inferred_the_full_scale() {
+    let raw = clip_free_raw();
+    let (plane, opts) = inferred_raw(&raw, 4.0);
+    let Domain::RawAdu { full_scale, .. } = opts.domain else { unreachable!() };
+    assert!(full_scale > 131_071.0 && full_scale < 0.9 * 262_143.0, "the premise: an inferred full scale ({full_scale})");
+    let pm = measure_plane(&plane, W, H, &opts, None);
+    let near = seeds_near(&pm, 185.4, 155.7, 2.0);
+    assert!(near.iter().any(|&i| pm.stars[i].voter()), "the brightest star does not vote");
+    assert!(!pm.stars.iter().any(|o| o.fit.flags.saturated()), "a clip-free plane flags a star");
+}
+
+/// The same plane scaled so that its maximum lies at 0.95 to 0.99 of `2^18 - 1`: the inferred full scale is then nearly
+/// the width itself, and the brightest star still votes.
+#[test]
+fn the_brightest_star_votes_when_the_inferred_full_scale_is_near_the_width() {
+    let raw = clip_free_raw();
+    let top = raw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for frac in [0.95, 0.97, 0.99] {
+        let (plane, opts) = inferred_raw(&raw, frac * 262_143.0 / top);
+        let Domain::RawAdu { full_scale, .. } = opts.domain else { unreachable!() };
+        assert!(full_scale >= 0.9499 * 262_143.0 && full_scale <= 0.9901 * 262_143.0, "the premise ({frac}): {full_scale}");
+        let pm = measure_plane(&plane, W, H, &opts, None);
+        let near = seeds_near(&pm, 185.4, 155.7, 2.0);
+        assert!(near.iter().any(|&i| pm.stars[i].voter()), "{frac}: the brightest star does not vote");
+        assert!(!pm.stars.iter().any(|o| o.fit.flags.saturated()), "{frac}: a clip-free plane flags a star");
+    }
+}
+
+/// Guard: a plane at four times the ADC code ties at 4 x 65535 (the inferred full scale); every clipped star is flagged
+/// by the tie and none votes, before and after `norm` is the width.
+#[test]
+fn a_tie_at_four_times_the_adc_code_is_flagged_and_does_not_vote() {
+    let mut stars = nine_cores();
+    stars.extend(field_rows());
+    let flat = vignetting(W, H, 1.0, 0.0);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 73);
+    let (plane, opts) = inferred_raw(&raw, 4.0);
+    let Domain::RawAdu { full_scale, .. } = opts.domain else { unreachable!() };
+    assert_eq!(full_scale, 4.0 * FS, "the premise: the maximum is the tie");
+    let pm = measure_plane(&plane, W, H, &opts, None);
+    let n = assert_clipped_flagged(&pm, &stars[..9], &clipped, W, "the tie");
+    assert_eq!(n, 9);
+    assert!(pm.frame.voters >= 10, "{} voters", pm.frame.voters);
+}
+
+/// Guard: a full-well clip with no tie, its plateau at 0.97 of the width (`2^18 - 1`) after the samples are times four,
+/// is flagged as on the 16-bit raw: the plateau is within 0.1 of the width and every certified core is flagged.
+#[test]
+fn a_full_well_plateau_at_097_of_the_width_is_flagged_when_the_full_scale_is_inferred() {
+    let mut stars = nine_cores();
+    stars.extend(field_rows());
+    let flat = vignetting(W, H, 1.0, 0.0);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::FullWell(0.97 * FS), 74);
+    let (plane, opts) = inferred_raw(&raw, 4.0);
+    let Domain::RawAdu { full_scale, .. } = opts.domain else { unreachable!() };
+    assert!(full_scale >= 0.9 * 262_143.0 && full_scale <= 262_143.0, "the premise: {full_scale}");
+    assert_eq!(plane.iter().filter(|&&v| f64::from(v) == full_scale).count(), 1, "the premise: no tie");
+    let pm = measure_plane(&plane, W, H, &opts, None);
+    assert_clipped_flagged(&pm, &stars[..9], &clipped, W, "the full-well plateau");
+}
+
 /// Nine clipped cores (FWHM 4, 200 000) at integer centres on a 50 px grid about the plane's centre: each a plateau
 /// whose 3 x 3 is clipped.
 fn nine_cores() -> Vec<MoffatStar> {

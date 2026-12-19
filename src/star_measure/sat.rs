@@ -134,7 +134,15 @@
 //! cores (step 3, the least of the [`LOCAL_CORES`] nearest), so its clip there is missed; (d) a tie at two unrelated
 //! pixels above a clip under 0.9 of the tie: the tie plane keeps the tie's range (as the released path), whose band
 //! holds no core, and the tie is the local clip and floor of every seed, so the clipped stars under it are missed but by
-//! clause 1 (a censored fit beyond the tie's range).
+//! clause 1 (a censored fit beyond the tie's range). **A raw plane whose full scale the reader inferred** (#35 A9, Codex
+//! r6 P2; BITPIX 32, XISF UInt32 and Float32, a float FITS above 1.0 read as raw: `raw::finite_max_full_scale` takes the
+//! plane's own maximum above 65535): `norm` is not that maximum, which stands on the brightest pixel and would flag the
+//! brightest unclipped star by clause 1, but the smallest `2^k − 1` at or above it (`saturation_plane`), the width of
+//! the integer type the values fit in; above `2^24` the plane is `f32` and the width is compared as `f32` (`2^k`, an
+//! `i32` clip at `2^31 − 1` reads `2^31`). The plane's own maximum is still `clip` and `full_scale` for every other
+//! reader (issue #48). On such a plane an untied clip under 0.9 of the inferred width is not seen, as on a 16-bit raw
+//! (issue #48): a full-well clip (no tie) at 0.5 of the width shows no core in the anchored band and its stars vote;
+//! a tie or a plateau within 0.1 of the width is flagged as before.
 //!
 //! # References
 //!
