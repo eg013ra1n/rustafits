@@ -51,6 +51,8 @@ const _: () = assert!(MIN_HALF_PX == super::fit::window::HALF_MIN as i64, "the c
 /// when [`BlockFloor::stars`] is above ⌈N / 2⌉, that many fits [`BlockFloor::keeps`] says the host keeps, or the
 /// candidates end. The default asks nothing (`stars` 0): the block is ⌈N / 2⌉ voters, every bit as the limit alone gives it.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase", default))]
 pub struct BlockFloor {
     /// The fits the block must hold that the host keeps (a registration's `maxStars`); 0 asks nothing.
     pub stars: usize,
