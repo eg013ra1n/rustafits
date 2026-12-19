@@ -188,6 +188,14 @@ impl SeedOutcome {
         self.reason.is_none() && self.fit.flags.voter()
     }
 
+    /// The per-star clipped-star test flagged the star (Athenaeum #35, `sat`): it is fitted apart for the list, flagged
+    /// SATURATED, never a candidate and never visited by the limit (a seed the one path flagged by its start or grown
+    /// window is a candidate). No frame figure and no verdict signal reads its fit; the tie rule before #35 left these
+    /// stars `Unfitted`.
+    pub fn clip_flagged(&self) -> bool {
+        self.fit.flags.saturated() && !self.candidate && !self.visited
+    }
+
     fn unvisited(seed: Seed, candidate: bool) -> SeedOutcome {
         SeedOutcome {
             seed,
@@ -876,7 +884,8 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
     let chi_shape: Vec<(&StarFit, f64)> =
         shape::shape_voters(&chi_fits).into_iter().map(|i| (chi_fits[i], chi_voters[i].theta_solved)).collect();
     (f.chi, f.chi_n) = signals::mean_chi(&chi_shape);
-    (f.top_axis, f.top_n) = signals::top_axis(stars.iter().map(|s| &s.fit));
+    // a flagged star's fit is not a seed the screen read (the tie rule left it `Unfitted`, #35)
+    (f.top_axis, f.top_n) = signals::top_axis(stars.iter().filter(|s| !s.clip_flagged()).map(|s| &s.fit));
     f
 }
 
@@ -906,12 +915,11 @@ pub(crate) fn assemble(
     let extended_seeds = frame.extended_seeds;
     let clip = inp.sat.and_then(|s| s.own_floor).unwrap_or_else(|| clip_floor_of(inp, figures_ctx, pool));
     let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
-    // the census reads each star's flag (a flagged star is built and never testable) and its own floor
+    // the census reads each star at its own floor, flagged or not: its own clip test (a core pixel at the floor makes a
+    // star untestable) is how it read the stars the tie rule left `Unfitted`, and a clipped donut's hole is not clipped,
+    // so it stays a ring (#35 A2)
     let census = figures_ctx.ring_census.then(|| {
-        ring::census_by(inp.data, inp.mask, inp.w, inp.h, inp.seeds, inp.noise.sigma, |i| match inp.verdict(i) {
-            Verdict::Clear => inp.floor(i),
-            _ => f64::NEG_INFINITY,
-        })
+        ring::census_by(inp.data, inp.mask, inp.w, inp.h, inp.seeds, inp.noise.sigma, |i| inp.floor(i))
     });
     PlaneMeasurement {
         stars,
@@ -2430,8 +2438,9 @@ mod tests {
     }
 
     /// A tie keeps the tie rule: a raw plane clipped at the ADC code, and a calibrated plane truncated at full scale (a
-    /// writer clipping its output re-ties the spread clip), each take the plane maximum with one piece of evidence, and
-    /// the raw one's measurement is the old rule's, bit for bit.
+    /// writer clipping its output re-ties the spread clip), each take the plane maximum, and the raw one's measurement
+    /// is the old rule's, bit for bit. The truncated plane's tie lies in its corner cores (where the flat is low), so it
+    /// is an exact clip and the plane's one level (`sat` step 3, the exact clip's limit).
     #[test]
     fn a_tie_keeps_the_tie_level() {
         let stars = grid_stars(clip_amp, 4.0);
@@ -2452,15 +2461,156 @@ mod tests {
         let clipped: Vec<&SeedOutcome> = new.stars.iter().filter(|o| o.fit.flags.saturated()).collect();
         assert!(clipped.iter().filter(|o| o.accepted()).count() >= 10, "the clipped stars are fitted and listed");
         assert!(clipped.iter().all(|o| !o.voter() && !o.candidate));
-        // a calibrated plane truncated at full scale ties there, and the spread clip under the truncation (the centre,
-        // where the flat is 1) is read from its certified cores: the lowest floor is under full scale
+        // a calibrated plane truncated at full scale ties there, in its corner cores: the tie is the clip everywhere, and
+        // every clipped star is flagged
         let (cal, clipped) = calibrated_field(&stars, 0.08, 41);
         let truncated: Vec<f32> = cal.iter().map(|&v| v.min(1.0)).collect();
         let pm = measure_plane(&truncated, W, H, &cal_opts(), None);
-        assert!(pm.sat_level < FS && pm.sat_evidence >= 2, "level {} evidence {}", pm.sat_level, pm.sat_evidence);
+        assert!(pm.sat_level == FS && pm.sat_evidence >= 2, "level {} evidence {}", pm.sat_level, pm.sat_evidence);
         for s in stars.iter().filter(|s| clipped[s.y.round() as usize * W + s.x.round() as usize]) {
             let o = &pm.stars[near(&pm, s.x, s.y).expect("a seed")];
             assert!(!o.voter() && o.fit.flags.saturated(), "{o:?}");
         }
+    }
+
+    /// An exact clip (Athenaeum #35 A2): on a raw plane clipped at the ADC code, whose clipped cores reach the tie, a core
+    /// certified under the tie (a flat top at 64 000 ADU, a full well under the ADC code) is no lower clip. Every seed's
+    /// clip and floor are the tie, so the plane's lowest floor (the gain cells') and the gain are the tie rule's, and an
+    /// unclipped star peaking at 63 900 ADU, 20 px from the flat top, votes; the flat top is flagged by its plateau.
+    /// 7a5d801 took `L = min(tie, the nearest cores' pixel0)`: the flat top's 64 000 put that star's floor at 63 685 and
+    /// flagged it, and the lowest floor moved the gain cells.
+    #[test]
+    fn a_tie_plane_whose_cores_reach_the_tie_takes_the_tie_everywhere() {
+        let mut stars = grid_stars(clip_amp, 4.0);
+        let (top, peak) = ((170.0, 150.0), (170.0, 130.0));
+        stars.push(star(top.0, top.1, 150_000.0, 4.0));
+        stars.push(star(peak.0, peak.1, 62_900.0, 3.0));
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut d, NOISE, 49);
+        for (i, v) in d.iter_mut().enumerate() {
+            let (x, y) = ((i % W) as f64, (i / W) as f64);
+            let clip = if (x - top.0).hypot(y - top.1) <= 6.0 { 64_000.0 } else { FS as f32 };
+            *v = v.min(clip).round();
+        }
+        assert!(d.iter().filter(|&&v| f64::from(v) == FS).count() >= 2, "the premise: the plane ties");
+        let (px, py) = (peak.0 as usize, peak.1 as usize);
+        let m3 = (py - 1..=py + 1).flat_map(|y| (px - 1..=px + 1).map(move |x| (x, y))).map(|(x, y)| d[y * W + x]).fold(f32::MIN, f32::max);
+        assert!(m3 > 63_700.0 && m3 < 64_000.0, "the premise: the star peaks between the old floor and the flat top: {m3}");
+        let o = MeasureOptions { domain: Domain::RawAdu { clip: FS, full_scale: FS, gain_e_per_adu: None }, ..opts() };
+        let new = measure_plane(&d, W, H, &o, None);
+        let old = measure_plane_by(&d, W, H, &o, None, true, tie_rule);
+        let off: Vec<(f64, f64)> =
+            new.stars.iter().filter(|s| s.sat_clip != FS || s.sat_floor != FS).map(|s| (s.sat_clip, s.sat_floor)).collect();
+        assert!(off.is_empty(), "{} seeds off the tie, e.g. {:?}", off.len(), off.first());
+        assert_eq!(new.sat_level, FS);
+        assert_eq!((new.gain.to_bits(), new.gain_source), (old.gain.to_bits(), old.gain_source), "the gain cells' level");
+        let s = &new.stars[near(&new, peak.0, peak.1).expect("a seed at the unclipped star")];
+        assert!(s.voter(), "the unclipped star under the flat top's level votes: {:?} {:?}", s.reason, s.fit.flags);
+        let t = &new.stars[near(&new, top.0, top.1).expect("a seed at the flat top")];
+        assert!(t.fit.flags.saturated() && !t.voter(), "the flat top is flagged: {:?} {:?}", t.reason, t.fit.flags);
+    }
+
+    /// Clause 1 reads the star's own clip (Athenaeum #35 A2): on a raw plane clipped at the ADC code, an unclipped star
+    /// (peak 45 000 ADU, FWHM 4) 10 px from a clipped core (amplitude 300 000) is not flagged: its censored fit's
+    /// amplitude passes the range because the pixels it left out are the neighbour's core, not its own. It votes, and its
+    /// outcome is the tie rule's, bit for bit. 7a5d801 counted any censored fit and flagged it.
+    #[test]
+    fn clause_1_reads_the_stars_own_clip_not_a_neighbours() {
+        let mut stars = Vec::new();
+        let mut unclipped = Vec::new();
+        for k in 0..6 {
+            let (ax, ay) = (30.3 + 55.0 * k as f64, 80.6);
+            stars.push(star(ax, ay, 300_000.0, 4.0));
+            stars.push(star(ax + 10.0, ay + 0.4, 45_000.0, 4.0));
+            unclipped.push((ax + 10.0, ay + 0.4));
+        }
+        for k in 0..24 {
+            stars.push(star(30.0 + 40.0 * (k % 8) as f64, 190.0 + 35.0 * (k / 8) as f64, 3000.0 + 500.0 * k as f64, 4.0));
+        }
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut d, NOISE, 77);
+        for v in &mut d {
+            *v = v.min(FS as f32).round();
+        }
+        let new = measure_plane(&d, W, H, &opts(), None);
+        let old = measure_plane_by(&d, W, H, &opts(), None, true, tie_rule);
+        let mut voted = 0usize;
+        for &(x, y) in &unclipped {
+            let (cx, cy) = (x.round() as usize, y.round() as usize);
+            assert!((cy - 1..=cy + 1).all(|yy| (cx - 1..=cx + 1).all(|xx| f64::from(d[yy * W + xx]) < 0.75 * FS)), "the premise");
+            let Some(i) = near(&new, x, y) else { continue };
+            let o = &new.stars[i];
+            assert!(!o.fit.flags.saturated() || o.candidate, "an unclipped star beside a clipped core is flagged: {o:?}");
+            let j = near(&old, x, y).expect("the same detection");
+            assert_eq!(outcome_bits(&ringless(o)), outcome_bits(&ringless(&old.stars[j])), "({x}, {y})");
+            voted += usize::from(o.voter());
+        }
+        assert!(voted >= 1, "the premise: an unclipped star beside a clipped core votes under the tie rule");
+    }
+
+    /// No frame figure and no verdict signal reads a flagged star (Athenaeum #35 A2): on a raw plane clipped at the ADC
+    /// code whose flags are the tie rule's exclusions (every seed with a tied pixel in its 3 × 3), every frame figure and
+    /// signal, the ring census, the gain, `c` and the voters are the tie rule's bits. The plane holds clipped donuts (an
+    /// obstructed pupil out of focus, its rim clipped, its hole not), seeded on the rim: the census reads a flagged star
+    /// at its own floor, as it read the stars the tie rule left `Unfitted`, so they stay rings; 7a5d801 made a flagged
+    /// star never testable and lost them. The plane is measured with the tie exclusions flagged (`measure_plane_by`),
+    /// so every seed with a tied pixel is flagged whether or not its verdict region could be made, and as measured.
+    #[test]
+    fn a_tie_planes_figures_are_the_tie_rules_when_its_flags_are_the_tie_rules() {
+        let logistic = |t: f64| 1.0 / (1.0 + (-t).exp());
+        let donuts: Vec<(f64, f64)> = (0..10).map(|k| (35.3 + 70.0 * (k % 5) as f64, 40.6 + 70.0 * (k / 5) as f64)).collect();
+        let stars: Vec<MoffatStar> =
+            (0..30).map(|k| star(25.4 + 45.0 * (k % 8) as f64, 190.2 + 30.0 * (k / 8) as f64, 2_000.0 + 600.0 * k as f64, 4.0)).collect();
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        for (i, v) in d.iter_mut().enumerate() {
+            let (x, y) = ((i % W) as f64, (i / W) as f64);
+            for &(cx, cy) in &donuts {
+                let r = (x - cx).hypot(y - cy);
+                if r < 20.0 {
+                    *v += (200_000.0 * logistic((r - 6.0) / 0.5) * logistic((11.0 - r) / 0.5)) as f32;
+                }
+            }
+        }
+        add_noise(&mut d, NOISE, 51);
+        for v in &mut d {
+            *v = v.min(FS as f32).round();
+        }
+        let tied3 = |s: &Seed| {
+            let (cx, cy) = ((s.x + 0.5).floor() as usize, (s.y + 0.5).floor() as usize);
+            (cy - 1..=cy + 1).any(|y| (cx - 1..=cx + 1).any(|x| f64::from(d[y * W + x]) >= FS))
+        };
+        let o = MeasureOptions { ring_census: true, ..opts() };
+        let old = measure_plane_by(&d, W, H, &o, None, true, tie_rule);
+        let seeds = seeds_of(&old);
+        let excluded: Vec<bool> = seeds.iter().map(tied3).collect();
+        let flag_exclusions = |sat: &SaturationPlane, level: StarSat| {
+            let mut s = StarSat::tie_only(sat, level.seeds.len());
+            for (k, e) in s.seeds.iter_mut().enumerate() {
+                if excluded[k] {
+                    e.verdict = Verdict::Flagged { level: e.floor };
+                }
+            }
+            s
+        };
+        let forced = measure_plane_by(&d, W, H, &o, None, true, flag_exclusions);
+        let new = measure_plane(&d, W, H, &o, None);
+        // the premise: the tie rule reads the donuts as rings, and their brightest seeds are on the clipped rim
+        assert!(old.rings.is_some_and(|r| r >= 5), "rings {:?} of {:?}", old.rings, old.ring_tested);
+        let rim = (0..seeds.len()).filter(|&k| excluded[k] && donuts.iter().any(|&(x, y)| (seeds[k].x - x).hypot(seeds[k].y - y) < 16.0)).count();
+        assert!(rim >= 5, "the premise: rim seeds with a tied pixel ({rim})");
+        assert!(forced.stars.iter().filter(|s| s.fit.flags.saturated() && !s.candidate && !s.visited).count() == excluded.iter().filter(|&&e| e).count());
+        // as measured, every flag is a tie exclusion
+        for s in new.stars.iter().filter(|s| s.fit.flags.saturated() && !s.candidate && !s.visited) {
+            assert!(tied3(&s.seed), "a flag the tie rule did not make: {s:?}");
+        }
+        let voters = |pm: &PlaneMeasurement| pm.voters().map(|o| outcome_bits(&ringless(o))).collect::<Vec<_>>();
+        for (pm, what) in [(&forced, "the tie exclusions flagged"), (&new, "as measured")] {
+            assert_eq!(format!("{:?}", pm.frame), format!("{:?}", old.frame), "{what}: the frame figures and signals");
+            assert_eq!((pm.rings, pm.ring_tested), (old.rings, old.ring_tested), "{what}: the ring census");
+            assert_eq!((pm.gain.to_bits(), pm.gain_source), (old.gain.to_bits(), old.gain_source), "{what}: the gain");
+            assert_eq!(pm.aperture_correction.map(f64::to_bits), old.aperture_correction.map(f64::to_bits), "{what}: c");
+            assert_eq!(voters(pm), voters(&old), "{what}: the voters");
+        }
+        eprintln!("donuts: rings {:?} of {:?}, {rim} rim seeds with a tied pixel", old.rings, old.ring_tested);
     }
 }

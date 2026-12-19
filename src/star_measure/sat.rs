@@ -20,26 +20,35 @@
 //!    within the clip band of that range (`pixel0 − bg ≥ 0.9·range`) are judged on it, and a core is certified when its
 //!    verdict is flagged both by clause 1 (the fitted amplitude beyond the range) and by clause 2 (a plateau whose
 //!    `pixel0` lies in the band). Its `pixel0` is a clip the plane shows at that place.
-//! 3. **The local clip** `L` at a seed: the least of the tie level (when the plane ties) and the `pixel0` of the
+//! 3. **The local clip** `L` at a seed. **An exact clip:** when the plane ties and a certified core's 3 × 3 holds a pixel
+//!    at the tie, the tie is the clip everywhere, `L = tie` for every seed (production's first evidence: a core whose
+//!    `pixel0` lies under the tie is a clipped core seen off its centre, its `pixel0` an edge pixel beside tied ones, or a
+//!    flat top under the clip, never a lower clip). Otherwise (no tie, or a tie no certified core touches: hot pixels
+//!    above a full-well clip) `L` is the least of the tie level (when the plane ties) and the `pixel0` of the
 //!    [`LOCAL_CORES`] certified cores nearest the seed; none when the plane has neither. Flat division spreads a clip `C`
 //!    over `C / flat(x, y)`, so one frame-wide level (the lowest core) flags unclipped stars where the flat is low (the
 //!    vignetted corners, whose clip is higher) and misses clips where the flat is higher than at every core. The
 //!    star's range is `R = L − bg` (the plane's range when it has no `L`), its floor `F = L` on a tie and
 //!    `L − FLOOR_SCATTER·(L − bg)` otherwise (the clip's own pixel-to-pixel scatter after the flat; [`FLOOR_SCATTER`]).
 //! 4. **The verdict**, on the star's own region at `R` and `F`, the three clauses of the released verdict, each alone
-//!    enough: (1) the censored fit's amplitude `> R`; (2) a plateau and `pixel0 − bg ≥ 0.9·R`; (3) no plateau and the
-//!    3 × 3 maximum `≥ F`. A core with too few pixels under its level is refused `MostlySaturated`, as the released path
+//!    enough: (1) the censored fit's amplitude `> R`, counted only when a pixel of the star's own 3 × 3 about its seed
+//!    pixel was left out of the fit (its 3 × 3 maximum at or above the verdict's exclusion level: a fit whose excluded
+//!    pixels are a neighbour's clipped core reads the neighbour); (2) a plateau and `pixel0 − bg ≥ 0.9·R`; (3) no plateau
+//!    and the 3 × 3 maximum `≥ F`. A core with too few pixels under its level is refused `MostlySaturated`, as the released path
 //!    refused it. The verdict runs only where a clause can fire: clauses 2 and 3 need the 3 × 3 maximum at
 //!    `0.9·R` or more above the sky, so the seeds whose 3 × 3 maximum stands under [`PREFILTER`] `· R` are not judged
 //!    (clause 1 alone could fire there, from a fit four times its own peak; the measured runs show none).
 //!
-//! On a tie plane (every raw frame with an ADC clip) `L` is the tie wherever no core is certified below it, `F` is the
-//! tie, and the clauses are the released ones; a raw frame's voters move only where clause 1 or 2 flags a star whose
-//! 3 × 3 the tie did not reach.
+//! On a tie plane whose clipped cores reach the tie (every raw frame with an ADC clip on a star) `L` and `F` are the tie
+//! for every seed and the plane's lowest floor is the tie, as before #35; a raw frame's voters move only where clause 2
+//! flags a plateau within 0.1 of the range under the tie (a full-well clip under the ADC code) or clause 1 a star whose
+//! censored fit left out a pixel of its own 3 × 3 under the tie (a plateau's level).
 //!
 //! What reads it: the candidates and the fits read each seed's own floor and flag; the mono gain cells and the list
 //! entry read the plane's lowest floor ([`StarSat::lowest`], the plane's pixels, not its stars); the ring census reads
-//! each star's flag and floor.
+//! each star's floor, flagged or not (its own clip test: a star whose core holds a pixel at its floor is not testable,
+//! and a clipped donut, whose hole is not clipped, stays a ring, as before #35). No frame figure and no verdict signal
+//! reads a flagged star's fit ([`super::plane::SeedOutcome::clip_flagged`]).
 //!
 //! A mosaic is judged on its green sites (the mask): a seed whose rounded centre is not a green site has no `pixel0`,
 //! so no plateau and no clause 2; clauses 1 and 3 still apply.
@@ -47,7 +56,11 @@
 //! Failure modes: a clipped star whose local clip no nearby core shows (a flat bump above every core near it by more
 //! than [`FLOOR_SCATTER`], clipped on too few pixels for a plateau and with a fit amplitude under `R`) is missed; an
 //! unclipped star within [`FLOOR_SCATTER`] of its local clip and without a plateau is flagged; a plane whose clipped
-//! stars are all one-pixel clips and that has no tie shows no core, so only clause 1 flags there.
+//! stars are all one-pixel clips and that has no tie shows no core, so only clause 1 flags there. **The exact clip's
+//! limit:** a flat-divided file that ties (an integer file read as raw, or a calibrated file a writer truncated at full
+//! scale) whose maximum ties inside a core where the flat is low (a vignetted corner, whose clip is the highest) takes
+//! the tie as its one level: its clipped stars where the flat is higher are flagged by their plateaus alone (clause 2),
+//! and one clipped on too few pixels for a plateau is missed.
 //!
 //! # References
 //!
@@ -308,16 +321,20 @@ pub(crate) fn star_saturation(
             _ => None,
         })
     };
-    let cores: Vec<(f64, f64, f64)> = high
+    // the certified cores, each a seed index and its pixel0
+    let certified: Vec<(usize, f64)> = high
         .iter()
         .zip(pass1.iter())
         .filter_map(|(&i, p)| match &p.verdict {
-            Some(Ok(v)) if v.by_amplitude && v.by_plateau_clip && v.pixel0.is_finite() => {
-                Some((seeds[i].x, seeds[i].y, v.pixel0))
-            }
+            Some(Ok(v)) if v.by_amplitude && v.by_plateau_clip && v.pixel0.is_finite() => Some((i, v.pixel0)),
             _ => None,
         })
         .collect();
+    let cores: Vec<(f64, f64, f64)> = certified.iter().map(|&(i, p0)| (seeds[i].x, seeds[i].y, p0)).collect();
+    // an exact clip: a certified core whose 3 × 3 holds a pixel at the tie shows the tie is the clip, so it is the clip
+    // everywhere (production's first evidence); a core under it is a clip seen off its centre or a flat top under the
+    // clip, not a lower clip (#35 A2: on the raw corpus 116 of 169 tie rows took L under the tie, median 0.976 of it)
+    let exact = tie.is_finite() && certified.iter().any(|&(i, _)| tops[i] >= tie);
     let own_floor = (plane.range.to_bits() == sat.range.to_bits())
         .then(|| if fw_ok { photometry::derive_clip_floor(sat, ok_verdicts()) } else { photometry::derive_clip_floor(sat, std::iter::empty()) });
     // 3. each seed's local clip, floor and range
@@ -326,7 +343,7 @@ pub(crate) fn star_saturation(
     let mut out: Vec<SeedSat> = Vec::with_capacity(n);
     let mut ranges: Vec<f64> = Vec::with_capacity(n);
     for s in seeds {
-        let near = grid.least_of_nearest(s.x, s.y, LOCAL_CORES, &mut found);
+        let near = if exact { None } else { grid.least_of_nearest(s.x, s.y, LOCAL_CORES, &mut found) };
         let clip = near.map_or(tie, |c| c.min(tie));
         let floor = if !clip.is_finite() {
             f64::INFINITY
@@ -355,11 +372,14 @@ pub(crate) fn star_saturation(
         let pass2 = fit::verdict_pass_each(data, w, h, &js, &params, mask, field_fwhm, &planes, pool);
         for (&i, p) in judged.iter().zip(pass2.iter()) {
             out[i].verdict = match &p.verdict {
-                // clause 1 reads a censored fit only: a fit that excluded no pixel is the star's own fit on unclipped
-                // samples, and an amplitude above R there is a peak between samples (an undersampled star: at FWHM
-                // 1.7 px the nearest green site of a star centred on a red one holds 0.39 of its peak), not a clip
-                // (set 174: 123 to 245 unclipped voters a frame flagged by it uncensored, #35 phase A)
-                Some(Ok(v)) if v.by_plateau_clip || v.by_near_clip || (v.by_amplitude && v.excluded > 0) => Verdict::Flagged {
+                // clause 1 reads a fit censored at the star's own clip only: a pixel of its own 3 × 3 about the seed
+                // pixel was left out (`top3x3 ≥ level`, the verdict's exclusion). A fit that excluded no pixel is the
+                // star's own fit on unclipped samples, and an amplitude above R there is a peak between samples (an
+                // undersampled star: at FWHM 1.7 px the nearest green site of a star centred on a red one holds 0.39
+                // of its peak), not a clip (set 174: 123 to 245 unclipped voters a frame flagged by it uncensored, #35
+                // phase A); a fit whose excluded pixels are a neighbour's clipped core reads the neighbour's flux (#35
+                // A2: an unclipped star 10 px from a clipped core passes R so, `clause_1_reads_the_stars_own_clip_…`)
+                Some(Ok(v)) if v.by_plateau_clip || v.by_near_clip || (v.by_amplitude && v.top3x3 >= v.level) => Verdict::Flagged {
                     level: if v.plateau {
                         v.level
                     } else if out[i].floor.is_finite() {

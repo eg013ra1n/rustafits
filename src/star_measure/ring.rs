@@ -180,9 +180,8 @@ pub(crate) fn census(
     census_by(data, mask, w, h, seeds, sigma, |_| sat_level)
 }
 
-/// [`census`] with each seed's own saturation level, `level_of(i)` for seed `i` (Athenaeum #35: its floor, negative
-/// infinity for a star the per-star test flagged, which is built, so its footprint is not read again, and is never
-/// testable).
+/// [`census`] with each seed's own saturation level, `level_of(i)` for seed `i` (Athenaeum #35: its floor, whether or not
+/// the per-star test flagged it; a star whose core holds a pixel at its level is not testable).
 pub(crate) fn census_by(
     data: &[f32],
     mask: Option<&[bool]>,
