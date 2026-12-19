@@ -40,7 +40,6 @@ use tracing::error;
 
 use crate::star_measure::gain::{frame_gain};
 use crate::star_measure::figures;
-use crate::star_measure::limit::BlockFloor;
 use crate::star_measure::plane::{self, Inputs, MeasureOptions, PlaneMeasurement};
 use crate::star_measure::sat;
 use crate::star_measure::{domain, install_in_span, seeds, NoiseSource, PixelNoise};
@@ -140,6 +139,7 @@ pub(crate) fn measure_green_sites_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::star_measure::limit::BlockFloor;
     use crate::star_measure::{Domain};
     use crate::test_support::{add_noise, moffat_field, MoffatStar};
 

@@ -92,12 +92,13 @@ pub struct MeasureOptions {
     /// 0: they are the evidence the flags and floors are read from, not outcomes (Athenaeum #35 A5).
     pub max_stars: usize,
     /// A host's floor on the block (Athenaeum #37): the fits it keeps for registration, its budget and its cuts
-    /// ([`BlockFloor`]). Rule D's block is the brightest candidates visited until ⌈N / 2⌉ voters and, when
-    /// [`BlockFloor::stars`] is above ⌈N / 2⌉, that many fits [`BlockFloor::keeps`] too, so a limit N under twice the
-    /// budget still hands a reader of the block the budget's worth of stars after its own cuts; the rest keeps its own
-    /// `N − ⌈N / 2⌉` voters, drawn over the candidates the longer block left. [`BlockFloor::NONE`] (what
-    /// [`MeasureOptions::with_limit`] sets) and a `stars` up to ⌈N / 2⌉ leave every bit as the limit alone gives it. A host
-    /// that reads no block passes none: the Analysis does, so none of its figures moves.
+    /// ([`BlockFloor`]). Rule D's block is the brightest candidates visited until ⌈N / 2⌉ voters and
+    /// [`BlockFloor::stars`] fits [`BlockFloor::keeps`] too, whatever `stars` is against ⌈N / 2⌉, so a limit N under
+    /// twice the budget still hands a reader of the block the budget's worth of stars after its own cuts; the rest keeps
+    /// its own `N − ⌈N / 2⌉` voters, drawn over the candidates the longer block left. [`BlockFloor::NONE`] (what
+    /// [`MeasureOptions::with_limit`] sets) leaves every bit as the limit alone gives it, and so does a frame whose first
+    /// ⌈N / 2⌉ voters already hold `stars` kept fits. A host that reads no block passes none: the Analysis does, so none
+    /// of its figures moves.
     pub block_floor: BlockFloor,
     /// The scale estimator the plane's sky statistic uses.
     pub scale_estimator: ScaleEstimator,

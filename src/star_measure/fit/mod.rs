@@ -406,16 +406,18 @@ impl StarFit {
         (self.fwhm_x * self.fwhm_y).sqrt()
     }
     pub fn eccentricity(&self) -> f64 {
-        let (a, b) = if self.fwhm_x >= self.fwhm_y {
-            (self.fwhm_x, self.fwhm_y)
-        } else {
-            (self.fwhm_y, self.fwhm_x)
-        };
-        if a <= 0.0 {
-            0.0
-        } else {
-            (1.0 - (b / a).powi(2)).max(0.0).sqrt()
-        }
+        eccentricity_of(self.fwhm_x, self.fwhm_y)
+    }
+}
+
+/// The eccentricity of a fit whose two FWHM widths are `fwhm_x` and `fwhm_y`: `sqrt(1 - (short / long)^2)`, 0 for a
+/// non-positive long axis. [`StarFit::eccentricity`] and the block floor's count (at the stored `f32` precision) share it.
+pub(crate) fn eccentricity_of(fwhm_x: f64, fwhm_y: f64) -> f64 {
+    let (a, b) = if fwhm_x >= fwhm_y { (fwhm_x, fwhm_y) } else { (fwhm_y, fwhm_x) };
+    if a <= 0.0 {
+        0.0
+    } else {
+        (1.0 - (b / a).powi(2)).max(0.0).sqrt()
     }
 }
 

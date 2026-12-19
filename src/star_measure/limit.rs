@@ -11,10 +11,12 @@
 //!
 //! 1. **Block.** Brightest first (list order is flux rank) until ⌈N / 2⌉ voters are found or the candidates end, each
 //!    visited fit at weight 1 and in the block. A host that reads the block for registration states a [`BlockFloor`]
-//!    (Athenaeum #37): when its `stars` is above ⌈N / 2⌉ the block goes on until it also holds that many fits the host
-//!    keeps ([`BlockFloor::keeps`]: an accepted fit under the host's eccentricity and fit-SNR cuts, a voter or not), so a
-//!    limit under twice the budget still hands registration its budget after its own cuts; a `stars` of 0, or anything up
-//!    to ⌈N / 2⌉, leaves the block ⌈N / 2⌉ voters and every bit as it was. The stop is a function of the visit order alone.
+//!    (Athenaeum #37): whatever its `stars` is against ⌈N / 2⌉, the block goes on until it also holds that many fits the
+//!    host keeps ([`BlockFloor::keeps`]: an accepted fit under the host's eccentricity and fit-SNR cuts, a voter or not,
+//!    read at the precision a stored list holds), so a limit under twice the budget still hands registration its budget
+//!    after its own cuts. A frame whose first ⌈N / 2⌉ voters already hold `stars` kept fits has the block it had without a
+//!    floor, bit for bit; only a frame where many voters fail the host's cuts gets a longer block. A `stars` of 0 asks
+//!    nothing: the block is ⌈N / 2⌉ voters, every bit as it was. The stop is a function of the visit order alone.
 //! 2. **Rest.** The R candidates after the block, in a van der Corput order over their flux rank ([`vdc_order`]), until
 //!    the rest's own `N − ⌈N / 2⌉` voters are found (whatever the floor made the block: the floor lengthens the block and
 //!    asks no voter of the rest, but the rest is drawn over the candidates the longer block left) or the candidates end. The `v` visited ones weigh R / v, so a kept fit
@@ -38,6 +40,7 @@
 //! - Haldane, J. B. S. (1945). On a method of estimating frequencies. *Biometrika*, 33, 222. (Sampling until a fixed
 //!   number of successes: the stop at the N-th voter.)
 
+use super::fit::eccentricity_of;
 use super::fit::window::median;
 use super::{Seed, StarFit};
 
@@ -47,9 +50,10 @@ pub(crate) const MIN_HALF_PX: i64 = 5;
 const _: () = assert!(MIN_HALF_PX == super::fit::window::HALF_MIN as i64, "the candidate's border is the window's least half");
 
 /// A host's floor on rule D's block (Athenaeum #37): registration reads the block, so a limit N under twice its budget
-/// must still leave it that many stars it keeps. The block is visited brightest first until it holds ⌈N / 2⌉ voters and,
-/// when [`BlockFloor::stars`] is above ⌈N / 2⌉, that many fits [`BlockFloor::keeps`] says the host keeps, or the
-/// candidates end. The default asks nothing (`stars` 0): the block is ⌈N / 2⌉ voters, every bit as the limit alone gives it.
+/// must still leave it that many stars it keeps. The block is visited brightest first until it holds ⌈N / 2⌉ voters and
+/// [`BlockFloor::stars`] fits [`BlockFloor::keeps`] says the host keeps, or the candidates end, whatever `stars` is
+/// against ⌈N / 2⌉ (a voter need not pass the host's cuts). The default asks nothing (`stars` 0): the block is ⌈N / 2⌉
+/// voters, every bit as the limit alone gives it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase", default))]
@@ -68,13 +72,17 @@ impl BlockFloor {
     pub const NONE: BlockFloor = BlockFloor { stars: 0, max_eccentricity: 1.0, min_fit_snr: 0.0 };
 
     /// Whether the host keeps the accepted fit `fit`: its eccentricity is at most `max_eccentricity` and its
-    /// `1 / residual` at least `min_fit_snr` (a residual of 0 or less passes). The one predicate starloom's registration
+    /// `1 / residual` at least `min_fit_snr` (a residual of 0 or less passes). Both are read at the precision a stored
+    /// list holds them (`fwhm_x`, `fwhm_y` and `residual` rounded to `f32`, as the `.athf` artifact writes them), so a fit
+    /// this counts is a fit registration keeps after it reads the list back. The one predicate starloom's registration
     /// cuts and this floor's count share, so the two cannot differ.
     pub fn keeps(&self, fit: &StarFit) -> bool {
-        if fit.eccentricity() > self.max_eccentricity {
+        let stored = |v: f64| f64::from(v as f32);
+        if eccentricity_of(stored(fit.fwhm_x), stored(fit.fwhm_y)) > self.max_eccentricity {
             return false;
         }
-        let snr = if fit.residual > 0.0 { 1.0 / fit.residual } else { f64::INFINITY };
+        let residual = stored(fit.residual);
+        let snr = if residual > 0.0 { 1.0 / residual } else { f64::INFINITY };
         snr >= self.min_fit_snr
     }
 }
@@ -216,8 +224,8 @@ pub(crate) struct Visited<T> {
 
 /// Visit the candidates `cand` (indices into the detection list, flux order) under the limit `n` (rule D, the module
 /// doc). `step(idx)` windows and fits the seeds `idx` and returns their results in order. `block_stars` is the host's
-/// floor on the block ([`BlockFloor::stars`]): above ⌈n / 2⌉ the block goes on until it also holds that many results
-/// `is_kept` says the host keeps; 0 or anything up to ⌈n / 2⌉ is the block of ⌈n / 2⌉ voters alone.
+/// floor on the block ([`BlockFloor::stars`]): the block goes on until it also holds that many results `is_kept` says the
+/// host keeps, whatever it is against ⌈n / 2⌉; 0 asks nothing and the block is ⌈n / 2⌉ voters alone.
 pub(crate) fn run_limit<T: Send>(
     cand: &[usize],
     n: usize,
@@ -228,7 +236,7 @@ pub(crate) fn run_limit<T: Send>(
 ) -> Visited<T> {
     let half = n.div_ceil(2);
     // limit 0 visits nothing, a floor or not
-    let (block_need, kept_need) = if n == 0 { (0, 0) } else { (half, if block_stars > half { block_stars } else { 0 }) };
+    let (block_need, kept_need) = if n == 0 { (0, 0) } else { (half, block_stars) };
     // the rest keeps its own count whatever the floor made the block
     let rest_need = n - half;
     let (block, _) = visit_until(cand, block_need, kept_need, &step, &is_vote, &is_kept);
@@ -541,18 +549,40 @@ mod tests {
         assert_eq!(block, 45, "30 kept (seeds not divisible by 3) are reached at seed 44; 15 voters are in it");
     }
 
+    /// Athenaeum #37, Codex r2 P1-1: the floor holds for every positive budget, also one at or under ⌈N / 2⌉, because a
+    /// voter need not pass the host's cuts. N 40 (⌈N / 2⌉ = 20), a budget of 20: voters at every third seed, fits the host
+    /// keeps at every seventh. The voters alone end the block at the 20th (seed 57) with 9 kept fits; the floor goes on to
+    /// the 20th kept fit, seed 133.
     #[test]
-    fn a_floor_at_or_under_half_n_and_no_floor_give_the_visit_the_limit_alone_gives() {
-        for n in [1usize, 2, 3, 5, 10, 21, 40, 99] {
+    fn a_floor_at_or_under_half_n_still_holds_when_the_voters_fail_the_hosts_cuts() {
+        let v = floored(900, 40, 20, |i| i % 3 == 0, |i| i % 7 == 0);
+        let block: Vec<usize> = v.kept.iter().filter(|k| k.block).map(|k| k.seed).collect();
+        assert_eq!(block, (0..=133).collect::<Vec<_>>());
+        assert_eq!(v.kept.iter().filter(|k| k.block && k.result % 7 == 0).count(), 20, "20 kept fits in the block");
+        assert!(v.kept.iter().filter(|k| k.block && k.result % 3 == 0).count() >= 20, "and the block's 20 voters");
+        let alone = floored(900, 40, 0, |i| i % 3 == 0, |i| i % 7 == 0);
+        assert_eq!(alone.kept.iter().filter(|k| k.block).count(), 58, "no floor: 20 voters, seeds 0..=57");
+        // the rest still draws its own N - ceil(N / 2) = 20 voters
+        assert_eq!(v.kept.iter().filter(|k| !k.block && k.result % 3 == 0).count(), 20);
+    }
+
+    /// A field at the default-like limit where the first ⌈N / 2⌉ voters already hold the budget in kept fits (every
+    /// voter is a fit the host keeps): a floor of any size up to ⌈N / 2⌉ gives the visit no floor gives, bit for bit.
+    #[test]
+    fn a_floor_the_first_half_voters_already_hold_and_no_floor_give_the_visit_the_limit_alone_gives() {
+        for n in [1usize, 2, 3, 5, 10, 21, 40, 99, 2000] {
             let half = n.div_ceil(2);
-            let alone = floored(700, n, 0, |i| i % 3 == 0, |i| i % 7 == 0);
+            let alone = floored(7000, n, 0, |i| i % 3 == 0, |i| i % 3 == 0);
             for fl in [1usize, half / 2, half.saturating_sub(1), half] {
-                assert_eq!(floored(700, n, fl, |i| i % 3 == 0, |i| i % 7 == 0), alone, "n {n} floor {fl}");
+                assert_eq!(floored(7000, n, fl, |i| i % 3 == 0, |i| i % 3 == 0), alone, "n {n} floor {fl}");
             }
             // and the one without the parameter's meaning is the pre-#37 count: block half voters
             let block: Vec<&Kept<usize>> = alone.kept.iter().filter(|k| k.block).collect();
             assert_eq!(block.iter().filter(|b| b.result % 3 == 0).count(), half, "n {n}");
         }
+        // kept fits that are not all voters but still reach the budget inside the first ⌈N / 2⌉ voters: the same
+        let alone = floored(900, 40, 0, |i| i % 3 == 0, |i| i % 2 == 0);
+        assert_eq!(floored(900, 40, 20, |i| i % 3 == 0, |i| i % 2 == 0), alone);
     }
 
     #[test]
@@ -588,7 +618,34 @@ mod tests {
         assert!(!floor.keeps(&f(10.0, 1.0, 0.02)), "elongated");
         assert!(!floor.keeps(&f(3.0, 3.0, 0.5)), "1 / residual 2 is under 10");
         assert!(floor.keeps(&f(3.0, 3.0, 0.0)) && floor.keeps(&f(3.0, 3.0, -1.0)), "a residual of 0 or less passes");
-        assert!(floor.keeps(&f(3.0, 3.0, 0.1)), "1 / residual exactly 10 passes");
+        // 0.125 is exact in f32: a 1 / residual of exactly 8 passes a cut of 8
+        assert!(BlockFloor { min_fit_snr: 8.0, ..floor }.keeps(&f(3.0, 3.0, 0.125)), "1 / residual exactly the cut passes");
+    }
+
+    /// Athenaeum #37, Codex r2 P2-3: the count is at the precision the artifact stores (`f32`). A residual of `0.1_f64` is
+    /// `0.100000001490116…` as an `f32`: its `1 / residual` is just under 10 and registration, reading the file, does not
+    /// keep it; the floor must not count it. Likewise an eccentricity that crosses the cut only after the `f32` rounding.
+    #[test]
+    fn the_block_floor_keeps_a_fit_at_the_precision_a_stored_list_holds() {
+        let f = |fwhm_x: f64, fwhm_y: f64, residual: f64| {
+            let mut s = StarOutcome::blank().fit;
+            s.fwhm_x = fwhm_x;
+            s.fwhm_y = fwhm_y;
+            s.residual = residual;
+            s
+        };
+        let floor = BlockFloor { stars: 10, max_eccentricity: 0.5, min_fit_snr: 10.0 };
+        // in f64 `1 / 0.1` is exactly 10.0 (kept); the stored f32 residual is above 0.1 (1 / r under 10)
+        assert!(1.0 / 0.1f64 >= 10.0 && 1.0 / f64::from(0.1f64 as f32) < 10.0);
+        assert!(!floor.keeps(&f(3.0, 3.0, 0.1)), "the stored residual is over 0.1: its 1 / residual is under 10");
+        assert!(floor.keeps(&f(3.0, 3.0, f64::from(0.1f64 as f32) - 1e-4)));
+        // a width pair whose f64 eccentricity is a hair over the cut and whose stored (f32) one is the cut itself
+        let (x, y) = (3.000_000_1f64, 1.5f64);
+        let cut = eccentricity_of(f64::from(x as f32), f64::from(y as f32));
+        assert!(eccentricity_of(x, y) > cut, "unrounded, the pair is over the cut");
+        let at = BlockFloor { max_eccentricity: cut, ..floor };
+        assert!(at.keeps(&f(x, y, 0.02)), "the stored widths sit exactly on the cut: kept");
+        assert!(!BlockFloor { max_eccentricity: cut - 1e-9, ..floor }.keeps(&f(x, y, 0.02)));
     }
 
     #[test]
