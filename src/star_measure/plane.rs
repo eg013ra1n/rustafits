@@ -2302,7 +2302,9 @@ mod tests {
         let old = measure_plane_by(&cal, W, H, &cal_opts(), None, true, tie_rule);
         assert!(old.sat_level.is_infinite() && old.sat_evidence == 0);
         assert!(new.sat_level.is_finite() && new.sat_evidence >= 1, "level {} evidence {}", new.sat_level, new.sat_evidence);
-        assert!(new.sat_level >= lo && new.sat_level <= hi, "the level {} is a clipped value ({lo} to {hi})", new.sat_level);
+        // the lowest floor is a clipped value less the clip's own scatter (Athenaeum #35, `sat::FLOOR_SCATTER`)
+        let lo_floor = lo - sat::FLOOR_SCATTER * lo;
+        assert!(new.sat_level >= lo_floor && new.sat_level <= hi, "the level {} is a clip ({lo_floor} to {hi})", new.sat_level);
         // the reported floor keeps its definition: here the plane's own range is the anchored one, the same floor
         assert_eq!(new.clip_floor.map(f64::to_bits), old.clip_floor.map(f64::to_bits));
         assert_eq!(new.clip_evidence, old.clip_evidence);

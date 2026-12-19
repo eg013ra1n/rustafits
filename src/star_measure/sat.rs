@@ -19,12 +19,16 @@
 //! 2. **The certified cores.** The released evidence ([`photometry::derive_clip_floor`]): the seeds whose `pixel0` lies
 //!    within the clip band of that range (`pixel0 − bg ≥ 0.9·range`) are judged on it, and a core is certified when its
 //!    verdict is flagged both by clause 1 (the fitted amplitude beyond the range) and by clause 2 (a plateau whose
-//!    `pixel0` lies in the band). Its `pixel0` is a clip the plane shows at that place.
+//!    `pixel0` lies in the band). Its **clip sample**, a clip the plane shows at that place, is the median of its 3 × 3
+//!    pixels at or above its plateau's level, not its `pixel0` alone: a plateau passes with an edge pixel as `pixel0`,
+//!    up to 0.1 of the range under the clip (#35 A3: on set 174 such cores lowered the local clip under 30 unclipped
+//!    voters at radius 0.66 and beyond, raw peaks 0.94 to 0.98 of the clip). The median of the plateau's pixels is
+//!    the clip while at most half of them stand off it.
 //! 3. **The local clip** `L` at a seed. **An exact clip:** when the plane ties and a certified core's 3 × 3 holds a pixel
 //!    at the tie, the tie is the clip everywhere, `L = tie` for every seed (production's first evidence: a core whose
 //!    `pixel0` lies under the tie is a clipped core seen off its centre, its `pixel0` an edge pixel beside tied ones, or a
 //!    flat top under the clip, never a lower clip). Otherwise (no tie, or a tie no certified core touches: hot pixels
-//!    above a full-well clip) `L` is the least of the tie level (when the plane ties) and the `pixel0` of the
+//!    above a full-well clip) `L` is the least of the tie level (when the plane ties) and the clip samples of the
 //!    [`LOCAL_CORES`] certified cores nearest the seed; none when the plane has neither. Flat division spreads a clip `C`
 //!    over `C / flat(x, y)`, so one frame-wide level (the lowest core) flags unclipped stars where the flat is low (the
 //!    vignetted corners, whose clip is higher) and misses clips where the flat is higher than at every core. The
@@ -34,7 +38,10 @@
 //!    enough: (1) the censored fit's amplitude `> R`, counted only when a pixel of the star's own 3 × 3 about its seed
 //!    pixel was left out of the fit (its 3 × 3 maximum at or above the verdict's exclusion level: a fit whose excluded
 //!    pixels are a neighbour's clipped core reads the neighbour); (2) a plateau and `pixel0 − bg ≥ 0.9·R`; (3) no plateau
-//!    and the 3 × 3 maximum `≥ F`. A core with too few pixels under its level is refused `MostlySaturated`, as the released path
+//!    and the 3 × 3 maximum `≥ F`. The verdict's fit leaves out the pixels at or above the plateau's level, and without
+//!    a plateau those at or above `F` when the star has a local clip (the level its refit reads), full scale without
+//!    one: full scale censored a star the flat had lifted above it under its own floor, and clause 1 flagged it (#35
+//!    A3, set 174 frame 80021). A core with too few pixels under its level is refused `MostlySaturated`, as the released path
 //!    refused it. The verdict runs only where a clause can fire: clauses 2 and 3 need the 3 × 3 maximum at
 //!    `0.9·R` or more above the sky, so the seeds whose 3 × 3 maximum stands under [`PREFILTER`] `· R` are not judged
 //!    (clause 1 alone could fire there, from a fit four times its own peak; the measured runs show none).
@@ -55,7 +62,9 @@
 //!
 //! Failure modes: a clipped star whose local clip no nearby core shows (a flat bump above every core near it by more
 //! than [`FLOOR_SCATTER`], clipped on too few pixels for a plateau and with a fit amplitude under `R`) is missed; an
-//! unclipped star within [`FLOOR_SCATTER`] of its local clip and without a plateau is flagged; a plane whose clipped
+//! unclipped star within [`FLOOR_SCATTER`] of its local clip and without a plateau is flagged (on set 174's raw truth 4
+//! to 11 peaks a frame, all but one at a raw peak of 0.98 of the ADC clip or more); a core more than half of whose
+//! plateau pixels stand off the clip gives a clip sample under it; a plane whose clipped
 //! stars are all one-pixel clips and that has no tie shows no core, so only clause 1 flags there. **The exact clip's
 //! limit:** a flat-divided file that ties (an integer file read as raw, or a calibrated file a writer truncated at full
 //! scale) whose maximum ties inside a core where the flat is low (a vignetted corner, whose clip is the highest) takes
@@ -65,7 +74,10 @@
 //! # References
 //!
 //! - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics
-//!   Supplement Series*, 117, 393. (A saturation flag per object, against a level in the image's units.)
+//!   Supplement Series*, 117, 393. (A saturation flag per object, against a level in the image's units: here one
+//!   level per star, which its verdict, its censored fit and its refit all read.)
+//! - Huber, P. J. (1981). *Robust Statistics*. Wiley. (The median as a location estimate whose breakdown point is one
+//!   half: a core's clip sample, the median of its plateau's pixels, which an edge pixel does not move.)
 //! - Moffat, A. F. J. (1969). A theoretical investigation of focal stellar images in the photographic emulsion and
 //!   application to photographic photometry. *Astronomy and Astrophysics*, 3, 455. (The profile the censored fit
 //!   reads: clause 1's amplitude.)
@@ -83,13 +95,15 @@ use crate::analysis::fitting::PixelSample;
 use super::diagnostics::RefusalReason;
 use super::fit::{self, FitParams, Seed};
 use super::photometry::{self, plateau_test, SaturationPlane, PLATEAU_RANGE};
+use super::robust;
 
-/// The certified cores nearest a seed whose least `pixel0` is its local clip.
+/// The certified cores nearest a seed whose least clip sample is its local clip.
 pub(crate) const LOCAL_CORES: usize = 6;
 /// The floor's margin under a local clip that is not a tie, as a share of the clip above the sky: the scatter of a
-/// clip's pixels after the flat (set 174's raw truth: 2 to 7 of 366 to 510 small clipped cores lie under it, 4 to 8
-/// unclipped peaks per frame over it, all within 0.5 % of their local clip).
-pub(crate) const FLOOR_SCATTER: f64 = 0.005;
+/// clip's pixels after the flat. Set 174's raw truth (#35 A3, cores' median samples, [`LOCAL_CORES`] of them): at 1 %
+/// 0 to 1 of 366 to 510 small clipped cores a frame lie under it, and 4 to 11 unclipped peaks a frame over it, all but
+/// one at a raw peak of 0.98 of the clip or more; at 0.5 % (#35 A) one-pixel clips 0.06 % to 0.16 % under it voted.
+pub(crate) const FLOOR_SCATTER: f64 = 0.01;
 /// The seeds judged: those whose 3 × 3 maximum stands at least this share of the star's range above the sky.
 pub(crate) const PREFILTER: f64 = 0.25;
 
@@ -225,7 +239,7 @@ impl<'a> CoreGrid<'a> {
         (c(x, nx), c(y, ny))
     }
 
-    /// The least `pixel0` of the `k` cores nearest `(x, y)` (ties by distance broken by core order); `None` without
+    /// The least clip sample of the `k` cores nearest `(x, y)` (ties by distance broken by core order); `None` without
     /// cores.
     fn least_of_nearest(&self, x: f64, y: f64, k: usize, found: &mut Vec<(f64, usize)>) -> Option<f64> {
         if self.cores.is_empty() || k == 0 {
@@ -311,7 +325,7 @@ pub(crate) fn star_saturation(
         .collect();
     let pass1 = if fw_ok && !high.is_empty() {
         let hs: Vec<Seed> = high.iter().map(|&i| seeds[i]).collect();
-        fit::verdict_pass_each(data, w, h, &hs, &params, mask, field_fwhm, &vec![plane; hs.len()], pool)
+        fit::verdict_pass_each(data, w, h, &hs, &params, mask, field_fwhm, &vec![(plane, plane.norm); hs.len()], pool)
     } else {
         Vec::new()
     };
@@ -321,12 +335,20 @@ pub(crate) fn star_saturation(
             _ => None,
         })
     };
-    // the certified cores, each a seed index and its pixel0
+    // the certified cores, each a seed index and its clip sample: the median of its 3 × 3 pixels at or above its
+    // plateau's level (a certified core has a plateau), not its `pixel0` alone, which may be an edge pixel of the
+    // plateau up to 0.1 of the range under the clip (#35 A3: set 174's unclipped voters lost under such a core)
+    let mut sample = Vec::with_capacity(9);
     let certified: Vec<(usize, f64)> = high
         .iter()
         .zip(pass1.iter())
         .filter_map(|(&i, p)| match &p.verdict {
-            Some(Ok(v)) if v.by_amplitude && v.by_plateau_clip && v.pixel0.is_finite() => Some((i, v.pixel0)),
+            Some(Ok(v)) if v.by_amplitude && v.by_plateau_clip && v.pixel0.is_finite() => {
+                stamp3(data, mask, w, h, &seeds[i], &mut stamp);
+                sample.clear();
+                sample.extend(stamp.iter().map(|q| q.value).filter(|&q| q >= v.level));
+                Some((i, robust::median_f64(&mut sample)))
+            }
             _ => None,
         })
         .collect();
@@ -361,12 +383,13 @@ pub(crate) fn star_saturation(
         (0..n).filter(|&i| !prefilter || tops[i] - sat.bg >= PREFILTER * ranges[i]).collect();
     if fw_ok && !judged.is_empty() {
         let js: Vec<Seed> = judged.iter().map(|&i| seeds[i]).collect();
-        let planes: Vec<SaturationPlane> = judged
+        // a star with a local clip is censored at its own floor where it has no plateau, the level its refit reads
+        // (#35 A3: full scale censored a star the flat lifted above it under its floor, and clause 1 flagged it)
+        let planes: Vec<(SaturationPlane, f64)> = judged
             .iter()
-            .map(|&i| SaturationPlane {
-                range: ranges[i],
-                clip_floor: out[i].floor.is_finite().then_some(out[i].floor),
-                ..*sat
+            .map(|&i| {
+                let floor = out[i].floor.is_finite().then_some(out[i].floor);
+                (SaturationPlane { range: ranges[i], clip_floor: floor, ..*sat }, floor.unwrap_or(sat.norm))
             })
             .collect();
         let pass2 = fit::verdict_pass_each(data, w, h, &js, &params, mask, field_fwhm, &planes, pool);
@@ -453,7 +476,7 @@ mod tests {
 
     #[test]
     fn the_core_grid_finds_the_k_nearest() {
-        // 50 cores on a line, pixel0 = their index; the 6 nearest of x = 20.2 are 18..=23, least 18
+        // 50 cores on a line, clip sample = their index; the 6 nearest of x = 205 are 18..=23, least 18
         let cores: Vec<(f64, f64, f64)> = (0..50).map(|k| (10.0 * k as f64 + 3.0, 40.0, k as f64)).collect();
         let grid = CoreGrid::new(&cores, 600, 80);
         let mut found = Vec::new();

@@ -412,6 +412,11 @@ pub struct SaturationVerdict {
 /// non-finite or non-positive amplitude or width, is `fit = false` (no refusal; Q4; no amplitude flag, but the plateau-clip clause still applies); a β at a bound is a fit.
 /// A successful fit is `centred` when it passes the fit's centre and region tests on the region of radius `r` about
 /// the stamp origin (Task 10b ruling A4).
+///
+/// `censor` is the level where the seed has no plateau, `plane.norm` in the released verdict: the level is the
+/// plateau's when the test passes, else `censor`. Athenaeum #35 A3: the per-star test passes a star's
+/// own floor where it has a local clip, the level its refit reads (`super::sat`), so a star the flat lifted above full
+/// scale under that floor is judged on all its pixels; every other caller passes `plane.norm`, the same bits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn saturation_verdict(
     region: &[PixelSample],
@@ -421,12 +426,13 @@ pub(crate) fn saturation_verdict(
     f_start: f64,
     r: f64,
     plane: &SaturationPlane,
+    censor: f64,
     params: &FitParams,
     scratch: &mut FitScratch,
 ) -> Result<SaturationVerdict, RefusalReason> {
     let test = plateau_test(region, seed_x, seed_y, plane);
     let plateau = test.map(|(level, _)| level);
-    let level = plateau.unwrap_or(plane.norm);
+    let level = plateau.unwrap_or(censor);
     // plateau-clip clause: pixel0 within the plateau test's own band (0.1·range) of the clip
     let by_plateau_clip =
         test.is_some_and(|(_, pixel0)| pixel0 - plane.bg >= (1.0 - PLATEAU_RANGE) * plane.range);
@@ -2251,6 +2257,7 @@ mod tests {
             2.6,
             f64::INFINITY,
             &plane,
+            plane.norm,
             &FitParams::default(),
             &mut s,
         );
@@ -2263,6 +2270,7 @@ mod tests {
             2.6,
             f64::INFINITY,
             &plane,
+            plane.norm,
             &FitParams::default(),
             &mut s,
         );
@@ -2322,6 +2330,7 @@ mod tests {
             2.5,
             f64::INFINITY,
             &plane,
+            plane.norm,
             &params,
             &mut s,
         )
@@ -2353,6 +2362,7 @@ mod tests {
             2.5,
             f64::INFINITY,
             &plane,
+            plane.norm,
             &params,
             &mut s,
         )
@@ -2423,6 +2433,7 @@ mod tests {
             1.8,
             f64::INFINITY,
             plane,
+            plane.norm,
             &FitParams::default(),
             &mut s,
         )

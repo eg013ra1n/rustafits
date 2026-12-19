@@ -4608,6 +4608,7 @@ mod tests {
                     1.8,
                     f64::INFINITY,
                     p,
+                    p.norm,
                     &FitParams::default(),
                     &mut FitScratch::default(),
                 )

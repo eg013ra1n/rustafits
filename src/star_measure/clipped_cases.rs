@@ -315,3 +315,125 @@ fn the_brightest_star_of_a_clip_free_plane_votes() {
         assert!(!pm.stars.iter().any(|o| o.fit.flags.saturated()), "{what}: a clip-free plane flags a star");
     }
 }
+
+/// Nine clipped cores (FWHM 4, 200 000) at integer centres on a 50 px grid about the plane's centre: each a plateau
+/// whose 3 x 3 is clipped.
+fn nine_cores() -> Vec<MoffatStar> {
+    (0..9).map(|k| star(120.0 + 50.0 * (k % 3) as f64, 100.0 + 50.0 * (k / 3) as f64, 200_000.0, 4.0)).collect()
+}
+
+/// Eighteen unclipped field stars on two rows, clear of the cores.
+fn field_rows() -> Vec<MoffatStar> {
+    (0..18).map(|k| star(30.3 + 40.0 * (k % 9) as f64, if k < 9 { 30.6 } else { 270.4 }, 3_000.0 + 900.0 * k as f64, 4.0)).collect()
+}
+
+/// The median of the calibrated values of the raw-clipped pixels, in working units.
+fn clipped_median(cal: &[f32], clipped: &[bool]) -> f64 {
+    let mut v: Vec<f64> = (0..cal.len()).filter(|&i| clipped[i]).map(|i| f64::from(cal[i]) * FS).collect();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// A certified core whose seed pixel stands under its clip does not lower the local clip (#35 A3: set 174's unclipped
+/// voters lost at radius 0.66 and beyond, raw peaks 0.94 to 0.98 of the clip, under a core whose `pixel0` was an edge
+/// pixel of its plateau): a core's clip sample is the median of its 3 x 3 pixels at or above its plateau level. The
+/// nine cores of a flat plane (calibrated clip near 65 135), the seed pixel of the one nearest an unclipped star
+/// lowered to 0.95 of its value; the star peaks at 0.975 of the clip. a3def30 took that core's `pixel0` as the star's
+/// local clip and flagged the star by its 3 x 3 maximum (clause 3); the core's sample is now its clip.
+#[test]
+fn a_cores_clip_sample_is_its_plateaus_median_not_its_seed_pixel() {
+    let mut stars = nine_cores();
+    stars.extend(field_rows());
+    let clip_raw = FS - DARK;
+    let probe = star(170.0, 172.0, 0.975 * clip_raw - SKY, 4.0);
+    stars.push(probe);
+    let flat = vignetting(W, H, 1.0, 0.0);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 71);
+    let mut cal = calibrate(&raw, &flat, 0.0005, 71);
+    let c = clipped_median(&cal, &clipped);
+    // the core at (170, 150), nearest the probe: its seed pixel 5 % under its clip, its plateau otherwise intact
+    let j = 150 * W + 170;
+    assert!(clipped[j] && clipped[j - 1] && clipped[j + W], "the premise: the core's 3 x 3 is clipped");
+    cal[j] *= 0.95;
+    assert!(!raw_clipped(&probe, &clipped, W), "the premise: the probe is unclipped");
+    let peak = f64::from(cal[172 * W + 170]) * FS;
+    assert!(peak > f64::from(cal[j]) * FS && peak < 0.98 * c, "the premise: the probe's peak {peak} lies between the core's seed pixel and its clip {c}");
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    assert_clipped_flagged(&pm, &stars[..9], &clipped, W, "the cores");
+    let near = seeds_near(&pm, probe.x, probe.y, 2.0);
+    let what = near.iter().map(|&i| (pm.stars[i].reason, pm.stars[i].fit.flags, pm.stars[i].sat_clip, pm.stars[i].sat_floor)).collect::<Vec<_>>();
+    assert!(near.iter().any(|&i| pm.stars[i].voter()), "the probe does not vote: {what:?}");
+    assert!(near.iter().all(|&i| pm.stars[i].sat_clip >= 0.998 * c), "the probe's local clip is not the clip {c}: {what:?}");
+}
+
+/// A core clipped on one pixel where the flat stands 0.75 % above the flat at the cores around it is flagged (#35 A3,
+/// Codex r1 P1-1: set 174 frame 79964's one-pixel clips at (2250, 2901) and (2994, 1643) read 0.16 % and 0.06 % of the
+/// clip under their floors and voted). No plateau and no censored pixel of its own: only its 3 x 3 maximum at its
+/// floor (clause 3) flags it, and the floor stands [`super::sat::FLOOR_SCATTER`] of the clip under the local clip, 1 %
+/// (the clip's scatter after the flat on set 174's raw truth); at a3def30's 0.5 % the clipped pixel lay under it.
+#[test]
+fn a_core_clipped_on_one_pixel_where_the_flat_is_high_is_flagged() {
+    let mut stars = nine_cores();
+    stars.extend(field_rows());
+    let clip_raw = FS - DARK;
+    let small: Vec<(f64, f64)> = vec![(145.0, 125.0), (195.0, 125.0), (145.0, 175.0), (195.0, 175.0), (95.0, 150.0), (245.0, 150.0)];
+    let first = stars.len();
+    for &(x, y) in &small {
+        stars.push(star(x, y, 1.4 * clip_raw, 2.0));
+    }
+    let bumps = small.clone();
+    let flat = move |i: usize| {
+        let (x, y) = ((i % W) as f64, (i / W) as f64);
+        1.0 + 0.0075 * bumps.iter().map(|&(sx, sy)| (-((x - sx).powi(2) + (y - sy).powi(2)) / 18.0).exp()).sum::<f64>()
+    };
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 72);
+    let cal = calibrate(&raw, &flat, 0.0005, 72);
+    for s in &stars[first..] {
+        let (cx, cy) = (s.x as usize, s.y as usize);
+        let n = (cy - 2..=cy + 2).flat_map(|y| (cx - 2..=cx + 2).map(move |x| (x, y))).filter(|&(x, y)| clipped[y * W + x]).count();
+        assert_eq!(n, 1, "the premise: one clipped pixel at ({}, {})", s.x, s.y);
+    }
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    let n = assert_clipped_flagged(&pm, &stars[first..], &clipped, W, "one-pixel clips");
+    assert_eq!(n, small.len());
+    assert_clipped_flagged(&pm, &stars[..9], &clipped, W, "the cores");
+    assert!(pm.frame.voters >= 10, "the unclipped stars vote: {}", pm.frame.voters);
+}
+
+/// An unclipped undersampled star whose pixels flat division lifted above full scale votes (#35 A3, Codex r1 P2: set
+/// 174 frame 80021's off-green seed (5354.55, 973.29) peaks at 65 735, under its floor 66 276.5). A star of FWHM 2
+/// centred on a pixel corner, its four central pixels near 67 000, where a vignetting flat puts the local clip near
+/// 73 000: a3def30's verdict censored it at full scale (65 535), left those four pixels out, and the censored fit's
+/// amplitude (above the star's range) flagged it by clause 1. The verdict now censors at the star's own floor, the
+/// level its refit reads, and leaves no pixel of it out.
+#[test]
+fn an_unclipped_star_above_full_scale_and_under_its_floor_votes() {
+    let (px, py) = (50.5, 50.5);
+    let mut stars: Vec<MoffatStar> = (0..6)
+        .map(|k| {
+            let a = std::f64::consts::PI / 3.0 * k as f64 + 0.1;
+            star(px + 22.0 * a.cos(), py + 22.0 * a.sin(), 220_000.0, 4.0)
+        })
+        .collect();
+    stars.extend(nine_cores());
+    for k in 0..12 {
+        stars.push(star(100.3 + 40.0 * (k % 6) as f64, if k < 6 { 30.6 } else { 270.4 }, 3_000.0 + 900.0 * k as f64, 4.0));
+    }
+    let fwhm = 2.0;
+    let alpha = fwhm / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+    let corner = (1.0 + 0.5 / (alpha * alpha)).powf(-4.0);
+    let probe = star(px, py, (67_000.0 - SKY) / corner, fwhm);
+    stars.push(probe);
+    let flat = vignetting(W, H, 1.0, 0.25);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 73);
+    let cal = calibrate(&raw, &flat, 0.0005, 73);
+    assert!(!raw_clipped(&probe, &clipped, W), "the premise: the probe is unclipped");
+    let four: Vec<f64> = [(50, 50), (51, 50), (50, 51), (51, 51)].iter().map(|&(x, y)| f64::from(cal[y * W + x]) * FS).collect();
+    assert!(four.iter().all(|&v| v > FS), "the premise: the four central pixels stand above full scale: {four:?}");
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    assert_clipped_flagged(&pm, &stars[..15], &clipped, W, "the cores");
+    let near = seeds_near(&pm, px, py, 2.0);
+    let what = near.iter().map(|&i| (pm.stars[i].reason, pm.stars[i].fit.flags, pm.stars[i].sat_clip, pm.stars[i].sat_floor)).collect::<Vec<_>>();
+    assert!(near.iter().all(|&i| four.iter().all(|&v| v < pm.stars[i].sat_floor)), "the premise: the pixels lie under the floor: {what:?}");
+    assert!(near.iter().any(|&i| pm.stars[i].voter()), "the probe does not vote: {what:?}");
+}

@@ -1130,8 +1130,10 @@ pub(crate) struct SeedPass {
 }
 
 /// One seed's saturation verdict (spec §2.1, PA-23): [`fit_one`]'s steps 1–4 ([`region_steps`]) on the same field
-/// width, then [`saturation_verdict`] on the unnormalised region in stamp coordinates, from the region's rim median
-/// `b0` and the star's own `F_start`; kept with the steps' outcome ([`SeedPass`]).
+/// width, then [`super::photometry::saturation_verdict`] on the unnormalised region in stamp coordinates, from the region's rim median
+/// `b0` and the star's own `F_start`; kept with the steps' outcome ([`SeedPass`]). `censor` is the verdict's level
+/// where the seed has no plateau ([`super::photometry::saturation_verdict`]; `plane.norm` but on the
+/// per-star test's own pass).
 #[allow(clippy::too_many_arguments)]
 fn seed_pass(
     data: &[f32],
@@ -1141,6 +1143,7 @@ fn seed_pass(
     seed: &Seed,
     field_width: f64,
     plane: &SaturationPlane,
+    censor: f64,
     p: &FitParams,
     scratch: &mut FitScratch,
 ) -> SeedPass {
@@ -1164,6 +1167,7 @@ fn seed_pass(
         reg.start.fwhm,
         reg.r as f64,
         plane,
+        censor,
         p,
         scratch,
     );
@@ -1195,7 +1199,7 @@ pub(super) fn seed_passes(
         seeds
             .par_iter()
             .map_init(FitScratch::default, |scratch, s| {
-                seed_pass(data, mask, w, h, s, field_width, plane, p, scratch)
+                seed_pass(data, mask, w, h, s, field_width, plane, plane.norm, p, scratch)
             })
             .collect()
     };
@@ -1477,10 +1481,11 @@ pub(super) fn verdict_pass(
     (field, passes)
 }
 
-/// [`verdict_pass`] with each seed's own saturation inputs: seed `k` is judged on `planes[k]` (Athenaeum #35: a star's
-/// range and floor are read at its own local clip, `super::sat`). The field width is `field_width`, which must be a
-/// positive number (the caller's guard). Every verdict is [`seed_pass`]'s, so a seed judged on the plane the old pass
-/// would hand it gives the same record, bit for bit.
+/// [`verdict_pass`] with each seed's own saturation inputs: seed `k` is judged on `planes[k].0`, censored at
+/// `planes[k].1` where it has no plateau (Athenaeum #35: a star's range, floor and censoring level are read at its own
+/// local clip, `super::sat`). The field width is `field_width`, which must be a positive number (the caller's guard).
+/// Every verdict is [`seed_pass`]'s, so a seed judged on the plane the old pass would hand it, censored at that plane's
+/// `norm`, gives the same record, bit for bit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verdict_pass_each(
     data: &[f32],
@@ -1490,7 +1495,7 @@ pub(super) fn verdict_pass_each(
     p: &FitParams,
     mask: Option<&[bool]>,
     field_width: f64,
-    planes: &[SaturationPlane],
+    planes: &[(SaturationPlane, f64)],
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> Vec<SeedPass> {
     debug_assert_eq!(seeds.len(), planes.len(), "one saturation plane per seed");
@@ -1498,8 +1503,8 @@ pub(super) fn verdict_pass_each(
         seeds
             .par_iter()
             .zip(planes.par_iter())
-            .map_init(FitScratch::default, |scratch, (s, plane)| {
-                seed_pass(data, mask, w, h, s, field_width, plane, p, scratch)
+            .map_init(FitScratch::default, |scratch, (s, (plane, censor))| {
+                seed_pass(data, mask, w, h, s, field_width, plane, *censor, p, scratch)
             })
             .collect()
     };
@@ -2323,6 +2328,7 @@ mod tests {
             s,
             field,
             &SaturationPlane::UNTESTED,
+            SaturationPlane::UNTESTED.norm,
             &FitParams::default(),
             &mut FitScratch::default(),
         )
