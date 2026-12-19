@@ -8,6 +8,26 @@
 //! holds one, flagged and not fitted when its start window does, the pixel left out and the fit flagged when its grown
 //! window does.
 //!
+//! **The full scale** `norm` comes with the plane's statistics (`saturation_plane` in the module root): a raw plane's
+//! stated integer full scale; a calibrated plane's read from its own data: one unit (`ADU_SCALE`) in the unit range,
+//! 65535 file units (`ADU_SCALE × 65535`) beyond one unit, and no cap beyond that too (`norm` infinite: the tie rule
+//! alone, [`StarSat::tie_only`]). A plane is beyond a full scale `fs` when more than 1 in 1000 of its present pixels
+//! stand above `2·fs` (its 99.9th percentile above twice full scale), counted exactly in the plane-maximum scan: two
+//! comparisons a pixel, no sort and no sample. The reason (#35 A6, Codex r4): `raw::read_measurement_frame` reads a
+//! float FITS as calibrated with its samples as written, some programs write float in ADU (0 to 65535), and its working
+//! copy then stands at ADU × 65535: with one unit as full scale and no certified floor the verdict censored every pixel
+//! and refused every star `MostlySaturated`, where the tie rule before #35 let them vote. The rule mirrors the raw
+//! reader's float rule (`raw::read_raw_frame`: a float plane whose maximum is at most one is in the unit range, else in
+//! ADU at 65535, else at its maximum), not its test: a maximum is one pixel, and a cold flat pixel reads 1e6 on a
+//! unit-range plane, so the test reads an upper share that no lone pixel moves, nor clipped cores the flat lifted above
+//! one unit (under two units while the flat is 0.5 or more; above it, on fewer than 1 in 1000 pixels). The sky median
+//! cannot tell (a calibrated plane's sky statistic reads only its samples inside the unit range, so a plane in ADU has
+//! a sky of 0 to 1 unit). Its limits: a unit-range plane with more than 1 in 1000 pixels above two units reads as ADU,
+//! and a plane in ADU with no more than 1 in 1000 pixels above 2 ADU (its sky at 0, a near-empty field with under 1 ADU
+//! of noise) reads as unit range. The reader and every other figure are as they were: such a file's sky statistic still
+//! reads only its samples under one unit, and its stated gain is still its `EGAIN` × 65535 e- per unit, as for a
+//! unit-range file.
+//!
 //! The steps, per plane, all before the fits:
 //!
 //! 1. **The plane's range.** `range = min(plane max, norm) − bg` when the plane shows clip evidence before any fit: a
@@ -113,22 +133,22 @@
 //! # References
 //!
 //! - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics
-//!   Supplement Series*, 117, 393. (A saturation flag per object, against a level in the image's units: here one
-//!   level per star, which its verdict, its censored fit and its refit all read.)
-//! - Huber, P. J. (1981). *Robust Statistics*. Wiley. (The median as a location estimate whose breakdown point is one
-//!   half: a core's clip sample, the median of its plateau's pixels, which an edge pixel does not move.)
-//! - Moffat, A. F. J. (1969). A theoretical investigation of focal stellar images in the photographic emulsion and
-//!   application to photographic photometry. *Astronomy and Astrophysics*, 3, 455. (The profile the censored fit
-//!   reads: clause 1's amplitude.)
-//! - Janesick, J. R. (2001). *Scientific Charge-Coupled Devices*. SPIE Press. (Full-well and ADC saturation, and the
-//!   flat field's pixel response non-uniformity that spreads a clip after the flat.)
-//! - Stetson, P. B. (1987). DAOPHOT: A computer program for crowded-field stellar photometry. *Publications of the
-//!   Astronomical Society of the Pacific*, 99, 191. (A saturation level in the image's own units, its "high good datum",
-//!   above which a pixel is not used: the third evidence reads that level from a supported top of the plane where the
-//!   plane's own cores show it, not from the file's full scale nor from one unsupported pixel.)
-//! - Pence, W. D., Chiappetti, L., Page, C. G., Shaw, R. A., & Stobie, E. (2010). Definition of the Flexible Image
-//!   Transport System (FITS), version 3.0. *Astronomy and Astrophysics*, 524, A42. (`DATAMAX`, the largest valid value,
-//!   which a file need not state: a float file's full scale says nothing of the camera's bit depth.)
+//! Supplement Series*, 117, 393. (A saturation flag per object, against a level in the image's units: here one level
+//! per star, which its verdict, its censored fit and its refit all read.) - Huber, P. J. (1981). *Robust Statistics*.
+//! Wiley. (The median as a location estimate whose breakdown point is one half: a core's clip sample, the median of its
+//! plateau's pixels, which an edge pixel does not move.) - Moffat, A. F. J. (1969). A theoretical investigation of
+//! focal stellar images in the photographic emulsion and application to photographic photometry. *Astronomy and
+//! Astrophysics*, 3, 455. (The profile the censored fit reads: clause 1's amplitude.) - Janesick, J. R. (2001).
+//! *Scientific Charge-Coupled Devices*. SPIE Press. (Full-well and ADC saturation, and the flat field's pixel response
+//! non-uniformity that spreads a clip after the flat.) - Stetson, P. B. (1987). DAOPHOT: A computer program for
+//! crowded-field stellar photometry. *Publications of the Astronomical Society of the Pacific*, 99, 191. (A saturation
+//! level in the image's own units, its "high good datum", above which a pixel is not used: the third evidence reads
+//! that level from a supported top of the plane where the plane's own cores show it, not from the file's full scale nor
+//! from one unsupported pixel.) - Pence, W. D., Chiappetti, L., Page, C. G., Shaw, R. A., & Stobie, E. (2010).
+//! Definition of the Flexible Image Transport System (FITS), version 3.0. *Astronomy and Astrophysics*, 524, A42.
+//! (`DATAMAX`, the largest valid value, which a file need not state: a float file's full scale says nothing of the
+//! camera's bit depth; and a floating-point sample is the physical value as written, in whatever unit its writer chose,
+//! so a float file implies no unit range and its full scale is read from its data.)
 //!
 //! Programs read (no code taken; Siril is GPL and was read only): Siril `src/algos/star_finder.c` at 2a724774d (a
 //! plateau of near-equal pixels at the top of a star, and a fitted amplitude beyond the image's range, each flag a star
@@ -651,6 +671,14 @@ mod tests {
             ..MeasureOptions::with_limit(1_000_000)
         };
         let pm = green::measure_green_sites_by(&scaled, frame.w, frame.h, *pattern, &opts, None, true);
+        let bad = clipped_components_bad(&pm);
+        (pm, bad, max)
+    }
+
+    /// The record's eight clipped components of the committed crop that `pm` does not flag or that vote (a seed within
+    /// 3 px of the component's centroid).
+    fn clipped_components_bad(pm: &plane::PlaneMeasurement) -> Vec<String> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path");
         let text = std::fs::read_to_string(dir.join("osc_clipped_s174_352-clipped.tsv")).expect("the clipped list");
         let mut bad = Vec::new();
         let mut n = 0usize;
@@ -665,7 +693,7 @@ mod tests {
             }
         }
         assert_eq!(n, 8, "the record's clipped components");
-        (pm, bad, max)
+        bad
     }
 
     /// An isolated high pixel does not lift a low clip's band (#35 A5, Codex r3 P1-2): the crop at half its values (its
@@ -702,6 +730,135 @@ mod tests {
         assert!(bad.is_empty(), "clipped components not flagged or voting beside a 1.0 pixel:\n{}", bad.join("\n"));
         assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
     }
+
+    /// The committed clipped crop with each sample `f(v)` (the committed header kept), written as BITPIX −32 into a
+    /// temp dir, read back by [`read_measurement_frame`] (a float FITS: `Domain::Calibrated`, its samples as written)
+    /// and measured as [`clipped_crop`] measures it: the measurement and the eight clipped components not flagged or
+    /// voting.
+    fn rewritten_crop(f: impl Fn(f32) -> f32, egain_factor: f64) -> (plane::PlaneMeasurement, Vec<String>) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path");
+        let src = dir.join("osc_clipped_s174_352.fits");
+        let bytes = std::fs::read(&src).expect("the committed crop");
+        let end = (0..bytes.len() / 80).find(|&c| bytes[c * 80..c * 80 + 8] == *b"END     ").expect("an END card");
+        let data_at = ((end + 1) * 80).div_ceil(2880) * 2880;
+        let n = 352 * 352;
+        let mut out = bytes[..data_at].to_vec();
+        if egain_factor != 1.0 {
+            let c = (0..end).find(|&c| out[c * 80..c * 80 + 8] == *b"EGAIN   ").expect("an EGAIN card");
+            let text = std::str::from_utf8(&out[c * 80 + 10..c * 80 + 80]).expect("an ASCII card").trim().to_string();
+            let g: f64 = text.split('/').next().unwrap().trim().parse().expect("a number");
+            let card = format!("{:<80}", format!("EGAIN   = {:>20}", format!("{:.12E}", g * egain_factor)));
+            out[c * 80..c * 80 + 80].copy_from_slice(card.as_bytes());
+        }
+        for k in 0..n {
+            let at = data_at + 4 * k;
+            let v = f32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+            out.extend_from_slice(&f(v).to_be_bytes());
+        }
+        out.resize(out.len().div_ceil(2880) * 2880, 0);
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("osc_clipped_rewritten.fits");
+        std::fs::write(&path, out).expect("the rewritten crop");
+        let frame = read_measurement_frame(&path).expect("a readable frame");
+        assert!(matches!(frame.domain, Domain::Calibrated { .. }), "the premise: a float FITS reads as calibrated");
+        let RawPlanes::Cfa { mosaic, pattern } = &frame.planes else { panic!("the crop is a mosaic") };
+        let opts = MeasureOptions {
+            domain: frame.domain,
+            pixel_noise: PixelNoise::White,
+            ring_census: true,
+            ..MeasureOptions::with_limit(1_000_000)
+        };
+        let pm = green::measure_green_sites_by(mosaic, frame.w, frame.h, *pattern, &opts, None, true);
+        let bad = clipped_components_bad(&pm);
+        (pm, bad)
+    }
+
+    /// Every star's seed (to 0.01 px), whether it is flagged SATURATED and whether it votes, one line each.
+    fn clips_and_votes(pm: &plane::PlaneMeasurement) -> Vec<String> {
+        pm.stars
+            .iter()
+            .map(|o| {
+                let votes = o.voter() || o.fit.flags.voter();
+                format!("{:.2} {:.2} saturated {} votes {votes}", o.seed.x, o.seed.y, o.fit.flags.saturated())
+            })
+            .collect()
+    }
+
+    /// The lines of `a` and `b` that differ, at most 10, and the star counts when they differ.
+    fn differing(a: &[String], b: &[String]) -> Vec<String> {
+        let mut d: Vec<String> =
+            a.iter().zip(b).filter(|(x, y)| x != y).map(|(x, y)| format!("{x} | {y}")).take(10).collect();
+        if a.len() != b.len() {
+            d.push(format!("{} stars against {}", a.len(), b.len()));
+        }
+        d
+    }
+
+    /// The ADU crop `adu` against the unit-range crop `unit`: the eight clipped components flagged and not voting, the
+    /// same SATURATED flag and vote on every star (other bits may move: a free β at its bound on a non-voter flips with
+    /// the plane's rounding, 3 of 176 stars), the same refusals and voters.
+    fn assert_same_stars(unit: &plane::PlaneMeasurement, adu: &plane::PlaneMeasurement, bad: &[String], what: &str) {
+        assert!(bad.is_empty(), "{what}: clipped components not flagged or voting:\n{}", bad.join("\n"));
+        let d = differing(&clips_and_votes(unit), &clips_and_votes(adu));
+        assert!(d.is_empty(), "{what}: the stars against the unit crop's:\n{}", d.join("\n"));
+        assert_eq!(format!("{:?}", adu.refused), format!("{:?}", unit.refused), "{what}: the refusals");
+        assert_eq!(adu.frame.voters, unit.frame.voters, "{what}: the voters");
+        assert!(adu.frame.voters >= 10, "{what}: the crop is measured: {} voters", adu.frame.voters);
+    }
+
+    /// A calibrated float FITS written in 16-bit ADU keeps its stars (#35 A6, Codex r4 P1-2): the committed crop ×
+    /// 65535 as BITPIX −32. The reader takes a FITS float as is, so its working copy is ADU × 65535 and its sky stands
+    /// far above one unit of full scale; 5331b3f's verdict, with no certified floor, censored at one unit, left no
+    /// pixel and refused every star `MostlySaturated`. The plane's full scale is read from its data (65535 file units):
+    /// the stars of the unit-range crop. The file's `EGAIN` is written in the reader's units (the reader takes a FITS
+    /// float's `EGAIN` × 65535 e- per unit, as for a unit-range file, and this card leaves it so): with the committed
+    /// `EGAIN` the shot term is 65535 times too small and more stars vote (36 against 29), every clipped one still
+    /// flagged.
+    #[test]
+    fn a_float_fits_in_adu_keeps_the_unit_crops_stars() {
+        let (unit, unit_bad) = rewritten_crop(|v| v, 1.0);
+        assert!(unit_bad.is_empty(), "the unit-range crop:\n{}", unit_bad.join("\n"));
+        let (adu, bad) = rewritten_crop(|v| v * 65535.0, 1.0 / 65535.0);
+        assert_same_stars(&unit, &adu, &bad, "ADU");
+        let (as_is, bad) = rewritten_crop(|v| v * 65535.0, 1.0);
+        let what = "ADU, EGAIN as committed";
+        assert!(bad.is_empty(), "{what}: clipped components not flagged or voting:\n{}", bad.join("\n"));
+        let sat = |pm: &plane::PlaneMeasurement| pm.stars.iter().map(|o| o.fit.flags.saturated()).collect::<Vec<_>>();
+        assert_eq!(sat(&as_is), sat(&unit), "ADU, EGAIN as committed: the SATURATED flags");
+        assert!(as_is.frame.voters >= unit.frame.voters, "ADU, EGAIN as committed: {} voters", as_is.frame.voters);
+    }
+
+    /// The same with the sky subtracted to about 0 ADU (no pedestal): the plane's upper share still stands above twice
+    /// one unit.
+    #[test]
+    fn a_float_fits_in_adu_without_a_pedestal_keeps_its_stars() {
+        let (unit, _) = rewritten_crop(|v| v, 1.0);
+        let sky = unit.sky.median as f32;
+        let (adu, bad) = rewritten_crop(|v| (v - sky) * 65535.0, 1.0 / 65535.0);
+        assert!(adu.sky.median.abs() < 5.0, "the premise: the sky at about 0 ADU, {}", adu.sky.median);
+        assert_same_stars(&unit, &adu, &bad, "ADU at sky 0");
+    }
+
+    /// The guard: one pixel at 1e6 on the unit-range crop does not move its full scale (one unit): every star's
+    /// SATURATED flag and vote are those without it, but for the seeds within 3 px of the pixel, and so is the plane's
+    /// lowest floor (to its sky's rounding).
+    #[test]
+    fn a_lone_pixel_at_1e6_keeps_a_unit_planes_full_scale() {
+        let (base, _, _) = clipped_crop(1.0, None);
+        let (poked, bad, _) = clipped_crop(1.0, Some(1.0e6));
+        assert!(bad.is_empty(), "clipped components not flagged or voting beside a 1e6 pixel:\n{}", bad.join("\n"));
+        let far = |pm: &plane::PlaneMeasurement| -> Vec<String> {
+            let keep: Vec<_> = pm.stars.iter().filter(|o| (o.seed.x - 1.0).hypot(o.seed.y) > 3.0).cloned().collect();
+            clips_and_votes(&plane::PlaneMeasurement { stars: keep, ..pm.clone() })
+        };
+        let d = differing(&far(&base), &far(&poked));
+        assert!(d.is_empty(), "a 1e6 pixel moved the crop's flags:\n{}", d.join("\n"));
+        // the floor reads the sky, which the pixel moves in its 7th digit
+        let rel = (poked.sat_level - base.sat_level).abs() / base.sat_level;
+        assert!(rel < 1e-6, "the plane's lowest floor: {} against {}", poked.sat_level, base.sat_level);
+        assert_eq!(poked.frame.voters, base.frame.voters, "the voters");
+    }
+
 
     #[test]
     fn the_core_grid_finds_the_k_nearest() {

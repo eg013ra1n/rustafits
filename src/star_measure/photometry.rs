@@ -155,7 +155,8 @@ pub struct SaturationPlane {
     pub bg: f64,
     /// `bg + 5·σ`, σ the noise model's.
     pub threshold: f64,
-    /// The plane's full scale: `ADU_SCALE` for a calibrated plane, the stored integer type's for raw ADU.
+    /// The plane's full scale: a calibrated plane's own (`ADU_SCALE` in the unit range, × 65535 for a float file in
+    /// ADU, infinite beyond that; `saturation_plane`, #35 A6), the stored integer type's for raw ADU.
     pub norm: f64,
     /// `min(plane max, norm) − bg`.
     pub range: f64,
