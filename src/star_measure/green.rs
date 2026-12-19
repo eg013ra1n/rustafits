@@ -121,6 +121,7 @@ pub(crate) fn measure_green_sites_by(
         sat_level,
         sat: Some(&star_sat),
         max_stars: opts.max_stars,
+        block_min: opts.block_min,
     };
     let ctx = figures::Context {
         sat: &saturation,
@@ -990,6 +991,7 @@ mod tests {
             sat_level,
             sat: Some(&star_sat),
             max_stars: opts.max_stars,
+            block_min: opts.block_min,
         };
         let ctx = figures::Context {
             sat: &saturation,
@@ -1096,6 +1098,26 @@ mod tests {
         assert!((fw - 4.0).abs() < 0.6, "frame width {fw}");
         // a seed sits at its native pixels: every voter lies on a green site's neighbourhood of its seed
         assert!(pm.voters().all(|v| (v.fit.x - v.seed.x).abs() < 3.0 && (v.fit.y - v.seed.y).abs() < 3.0));
+    }
+
+    /// Athenaeum #37: the block's floor reads on a mosaic's green sites too: a limit under twice the floor still gives
+    /// the block `block_min` voters, the rest its own `N − ⌈N / 2⌉`.
+    #[test]
+    fn a_mosaics_block_holds_block_min_voters_when_n_is_under_twice_it() {
+        let stars = field_stars((100.3, 80.7), 256, 256, 11);
+        let m = mosaic(BayerPattern::Rggb, 256, 256, &stars, 21);
+        let at = |n: usize, floor: usize| {
+            let o = MeasureOptions { block_min: floor, domain: base().domain, ..MeasureOptions::with_limit(n) };
+            measure_green_sites(&m, 256, 256, BayerPattern::Rggb, &o, None)
+        };
+        let total = at(1_000_000, 0).frame.voters;
+        assert!(total >= 18, "voters {total}");
+        let block_voters = |pm: &PlaneMeasurement| pm.voters().filter(|s| s.fit.flags.block()).count();
+        let none = at(8, 0);
+        assert_eq!((block_voters(&none), none.voters().count()), (4, 8));
+        let floored = at(8, 12);
+        assert!(!floored.whole);
+        assert_eq!((block_voters(&floored), floored.voters().count()), (12, 16));
     }
 
     /// A calibrated mosaic whose clip flat division spread on every channel (Athenaeum #35): the green sites' clip over

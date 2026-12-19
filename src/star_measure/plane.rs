@@ -90,6 +90,12 @@ pub struct MeasureOptions {
     /// still carries SATURATED (with its clip and floor). That test's verdict fits (`sat::star_saturation`) still run at
     /// 0: they are the evidence the flags and floors are read from, not outcomes (Athenaeum #35 A5).
     pub max_stars: usize,
+    /// The least voters the block holds: a host's registration budget (Athenaeum #37). Rule D's block is the brightest
+    /// `max(⌈N / 2⌉, block_min)` voters (`limit`), so a limit N under twice the budget still hands a reader of the block
+    /// the budget's worth of stars; the rest keeps its own `N − ⌈N / 2⌉`. 0 (what [`MeasureOptions::with_limit`] sets)
+    /// and anything up to ⌈N / 2⌉ leave every bit as the limit alone gives it. A host that reads no block passes 0:
+    /// the Analysis does, so none of its figures moves.
+    pub block_min: usize,
     /// The scale estimator the plane's sky statistic uses.
     pub scale_estimator: ScaleEstimator,
     /// The plane's pixel mask (`false` = absent); `None` = every pixel present. A mosaic's is its green sites, set by
@@ -121,6 +127,7 @@ impl MeasureOptions {
             domain: Domain::Calibrated { gain_e_per_unit: None },
             detection_threshold: DEFAULT_THRESHOLD,
             max_stars,
+            block_min: 0,
             scale_estimator: ScaleEstimator::Bwmv,
             mask: None,
             colour: false,
@@ -339,6 +346,8 @@ pub(crate) struct Inputs<'a> {
     pub sat: Option<&'a StarSat>,
     /// The star limit N, counted in voters.
     pub max_stars: usize,
+    /// The least voters the block holds ([`MeasureOptions::block_min`]).
+    pub block_min: usize,
 }
 
 impl Inputs<'_> {
@@ -700,6 +709,7 @@ pub(crate) fn fit_at(
         sat_level: stats.sat_level,
         sat: None,
         max_stars: usize::MAX,
+        block_min: 0,
     };
     let grid = SeedGrid::new(seeds, w, h);
     let stars: Vec<SeedOutcome> = install_in_span(pool, || {
@@ -771,8 +781,9 @@ pub(crate) struct Fitted {
 
 /// The limit's visit (rule D, `limit`): the candidates in chunks, each chunk's windows, screens and fits in parallel
 /// (each seed reads only the seed list, so the order of the work moves no bit), the scan in visit order cutting at the
-/// N-th voter; the block's fits at weight 1 with BLOCK, the rest's at R / visited; then the frame figures. The list is
-/// never cut: an unvisited seed and a non-candidate stay `Unfitted`.
+/// N-th voter; the block's fits (`max(⌈N / 2⌉, block_min)` voters, [`MeasureOptions::block_min`]) at weight 1 with BLOCK,
+/// the rest's (its own `N − ⌈N / 2⌉`) at R / visited; then the frame figures. The list is never cut: an unvisited seed
+/// and a non-candidate stay `Unfitted`.
 pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> Fitted {
     let n = inp.seeds.len();
     debug_assert!(inp.seeds.windows(2).all(|p| p[0].flux >= p[1].flux), "rule D's block is the brightest: the list is in flux order");
@@ -791,6 +802,7 @@ pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> 
     let visits = limit::run_limit(
         &cand,
         inp.max_stars,
+        inp.block_min,
         |idx: &[usize]| {
             install_in_span(pool, || {
                 idx.par_iter().map_init(RingScratch::default, |sc, &i| outcome_of(inp, &grid, i, sc)).collect()
@@ -1119,6 +1131,7 @@ pub(crate) fn measure_plane_by(
         sat_level,
         sat: Some(&star_sat),
         max_stars: opts.max_stars,
+        block_min: opts.block_min,
     };
     let ctx = figures::Context {
         sat: &saturation,
@@ -1304,6 +1317,7 @@ mod tests {
             sat_level: f64::INFINITY,
             sat: None,
             max_stars: 9000,
+            block_min: 0,
         };
         let ctx = figures::Context {
             sat: &crate::star_measure::SaturationPlane::UNTESTED,
@@ -1563,7 +1577,7 @@ mod tests {
     }
 
     fn quiet_inputs<'a>(d: &'a [f32], seeds: &'a [Seed], extended: &'a [bool], noise: &'a NoiseModel) -> Inputs<'a> {
-        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, gain: 1.0, sat_level: f64::INFINITY, sat: None, max_stars: 9000 }
+        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, gain: 1.0, sat_level: f64::INFINITY, sat: None, max_stars: 9000, block_min: 0 }
     }
 
     fn noise_of(sigma: f64) -> NoiseModel {
@@ -1657,6 +1671,7 @@ mod tests {
             sat_level: f64::INFINITY,
             sat: None,
             max_stars: 9000,
+            block_min: 0,
         };
         let again = fit_seeds(&inp, None);
         assert!(again.stars[first].fit.flags.extended());
@@ -1813,6 +1828,28 @@ mod tests {
         assert!(uncapped.frame.voters >= 20 && uncapped.frame.voters < 1000);
         assert!(capped.stars.iter().filter(|s| s.visited).all(|s| s.fit.weight == 1.0));
         assert_eq!(bits_of(&capped), bits_of(&uncapped));
+    }
+
+    /// Athenaeum #37: a floor on the block (`block_min`) over ⌈N / 2⌉ makes the block that many voters; the rest keeps
+    /// its own N − ⌈N / 2⌉; a floor at or under ⌈N / 2⌉ moves no bit.
+    #[test]
+    fn the_block_holds_block_min_voters_when_n_is_under_twice_it() {
+        let d = scene(48, |k| 900.0 + 40.0 * k as f64, 22);
+        let at = |n: usize, floor: usize| measure_plane(&d, W, H, &MeasureOptions { block_min: floor, ..limited(n) }, None);
+        let block_voters = |pm: &PlaneMeasurement| pm.voters().filter(|s| s.fit.flags.block()).count();
+        // N 20 under twice a floor of 30: 30 block voters and the rest's own 10
+        let pm = at(20, 30);
+        assert!(!pm.whole);
+        assert_eq!((block_voters(&pm), pm.voters().count()), (30, 40));
+        assert!(pm.voters().filter(|s| s.fit.flags.block()).all(|s| s.fit.weight == 1.0));
+        assert!(pm.voters().filter(|s| !s.fit.flags.block()).all(|s| s.fit.weight > 1.0));
+        // no floor: the block is ⌈N / 2⌉ voters, as it was
+        let none = at(20, 0);
+        assert_eq!((block_voters(&none), none.voters().count()), (10, 20));
+        // a floor up to ⌈N / 2⌉ moves nothing
+        for floor in [1usize, 5, 10] {
+            assert_eq!(bits_of(&at(20, floor)), bits_of(&none), "floor {floor}");
+        }
     }
 
     /// The block's rule at limit `n` on the 48-star scene: the first ⌈n / 2⌉ voters in list order and every candidate in

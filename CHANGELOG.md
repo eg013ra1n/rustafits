@@ -82,6 +82,11 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Added
 
+- **`MeasureOptions::block_min`**, the least voters rule D's block holds (Athenaeum #37). The block is the brightest
+  `max(⌈N / 2⌉, block_min)` voters; the rest keeps its own `N − ⌈N / 2⌉`, in the same van der Corput order over what is
+  left. A host that reads the block (a registration with a budget above ⌈N / 2⌉) passes its budget so a star limit under
+  twice the budget does not starve it. `with_limit` sets 0, and 0 or any floor up to ⌈N / 2⌉ leaves every bit as the
+  limit alone gives it (`MEASURE_VERSION` stays 11).
 - **The measurement's list fits carry their ring-pass fields.** Each accepted `PlaneMeasurement::stars[i].fit` now has
   `signal` (the model's flux inside the FWTM ellipse times the plane's applied `c`), `area`, `sky_ring`,
   `sky_ring_sigma`, `sky_ring_n`, `ap_sum` and `hfr`, the values the voter figures' ring pass already computed and
