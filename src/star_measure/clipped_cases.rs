@@ -1,0 +1,317 @@
+//! The clipped-star cases one saturation level per plane missed (Athenaeum #35, Done when item 3; `plane.rs:940-985`
+//! at rustafits ae3a8a1 and the review's L1), each a synthetic sensor frame measured by the public entries
+//! (`measure_plane`, `green::measure_green_sites`) and judged against the raw frame's own clip. Every test here but
+//! [`the_brightest_star_of_a_clip_free_plane_votes`] fails on ae3a8a1 (recorded in the #35 phase A return); that one
+//! guards the released verdict's clip-free false positive, which the per-star test does not repeat.
+//!
+//! The sensor: the sky and the stars times the flat, plus a dark and read noise, clipped at the ADC code (a tie) or at
+//! each pixel's full well (no tie); a calibrated frame is the dark subtracted and divided by the master flat (the flat
+//! times a pixel noise), in `[0, 1]` units.
+
+use super::green::measure_green_sites;
+use super::plane::{measure_plane, MeasureOptions, PlaneMeasurement};
+use super::Domain;
+use crate::test_support::{add_noise, moffat_field, MoffatStar};
+use crate::BayerPattern;
+
+const W: usize = 360;
+const H: usize = 300;
+const SKY: f64 = 1000.0;
+const DARK: f64 = 400.0;
+const FS: f64 = 65535.0;
+const READ: f32 = 6.0;
+
+/// A Moffat of β 4 at `(x, y)`, amplitude `amp`, FWHM `fwhm`.
+fn star(x: f64, y: f64, amp: f64, fwhm: f64) -> MoffatStar {
+    let alpha = fwhm / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+    MoffatStar { x, y, amp, alpha_x: alpha, alpha_y: alpha, theta: 0.0 }
+}
+
+/// How the sensor clips.
+#[derive(Clone, Copy)]
+enum Clip {
+    /// Every pixel at the ADC code: a tie.
+    Adc,
+    /// Each pixel at its own full well, `well · (1 + 0.003 n)`: no tie.
+    FullWell(f64),
+}
+
+/// The vignetting flat `centre` at the plane's centre, `centre - vig` at its corners.
+fn vignetting(w: usize, h: usize, centre: f64, vig: f64) -> impl Fn(usize) -> f64 {
+    move |i: usize| {
+        let (x, y) = ((i % w) as f64 - w as f64 / 2.0, (i / w) as f64 - h as f64 / 2.0);
+        centre - vig * (x * x + y * y) / ((w * w + h * h) as f64 / 4.0)
+    }
+}
+
+/// The raw frame of `stars` (in sky-signal units) through `flat`, and which pixels clipped.
+fn raw_frame(w: usize, h: usize, stars: &[MoffatStar], flat: &dyn Fn(usize) -> f64, clip: Clip, seed: u64) -> (Vec<f64>, Vec<bool>) {
+    let signal = moffat_field(w, h, stars, 4.0, SKY as f32);
+    let mut raw: Vec<f32> = signal.iter().enumerate().map(|(i, &v)| (f64::from(v) * flat(i) + DARK) as f32).collect();
+    add_noise(&mut raw, READ, seed);
+    let mut well = vec![0.0f32; w * h];
+    add_noise(&mut well, 0.003, seed ^ 0x51);
+    let mut clipped = vec![false; w * h];
+    let raw = raw
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let top = match clip {
+                Clip::Adc => FS,
+                Clip::FullWell(c) => c * (1.0 + f64::from(well[i])),
+            };
+            clipped[i] = f64::from(v) >= top;
+            f64::from(v).min(top).round()
+        })
+        .collect();
+    (raw, clipped)
+}
+
+/// The calibrated frame: the dark subtracted and divided by the master flat (`flat` times a pixel noise `flat_noise`),
+/// in `[0, 1]` units.
+fn calibrate(raw: &[f64], flat: &dyn Fn(usize) -> f64, flat_noise: f32, seed: u64) -> Vec<f32> {
+    let mut n = vec![0.0f32; raw.len()];
+    add_noise(&mut n, flat_noise, seed ^ 0x9e37_79b9);
+    raw.iter().enumerate().map(|(i, &v)| ((v - DARK) / (flat(i) * (1.0 + f64::from(n[i]))) / FS) as f32).collect()
+}
+
+fn cal_opts() -> MeasureOptions {
+    MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS) }, ..MeasureOptions::with_limit(9000) }
+}
+
+fn raw_opts() -> MeasureOptions {
+    MeasureOptions {
+        domain: Domain::RawAdu { clip: FS, full_scale: FS, gain_e_per_adu: Some(1.0) },
+        ..MeasureOptions::with_limit(9000)
+    }
+}
+
+/// The seeds within `r` px of `(x, y)`.
+fn seeds_near(pm: &PlaneMeasurement, x: f64, y: f64, r: f64) -> Vec<usize> {
+    (0..pm.stars.len()).filter(|&i| (pm.stars[i].seed.x - x).hypot(pm.stars[i].seed.y - y) <= r).collect()
+}
+
+/// A star is clipped on the raw frame when a pixel of its 3 x 3 clipped.
+fn raw_clipped(s: &MoffatStar, clipped: &[bool], w: usize) -> bool {
+    let (cx, cy) = (s.x.round() as usize, s.y.round() as usize);
+    (cy - 1..=cy + 1).any(|y| (cx - 1..=cx + 1).any(|x| clipped[y * w + x]))
+}
+
+/// Every raw-clipped star of `stars` is flagged (a seed within 2 px carries SATURATED) and no seed within 2 px votes;
+/// returns how many clipped stars there were.
+fn assert_clipped_flagged(pm: &PlaneMeasurement, stars: &[MoffatStar], clipped: &[bool], w: usize, what: &str) -> usize {
+    let mut n = 0usize;
+    let mut bad = Vec::new();
+    for s in stars.iter().filter(|s| raw_clipped(s, clipped, w)) {
+        n += 1;
+        let near = seeds_near(pm, s.x, s.y, 2.0);
+        let flagged = near.iter().any(|&i| pm.stars[i].fit.flags.saturated());
+        let votes = near.iter().any(|&i| pm.stars[i].voter());
+        if near.is_empty() || !flagged || votes {
+            bad.push(format!("({:.1}, {:.1}) amp {:.0}: seeds {} flagged {flagged} votes {votes}", s.x, s.y, s.amp, near.len()));
+        }
+    }
+    assert!(bad.is_empty(), "{what}: {} of {n} clipped stars not flagged or voting:\n{}", bad.len(), bad.join("\n"));
+    n
+}
+
+/// 56 stars on a 40 px grid: every third clipped on the raw (150 000 to 250 000), the rest 2 000 to 40 500 (unclipped).
+fn grid(fwhm: f64) -> Vec<MoffatStar> {
+    (0..56)
+        .map(|k| {
+            let amp = if k % 3 == 0 { 150_000.0 + 25_000.0 * (k % 5) as f64 } else { 2_000.0 + 700.0 * k as f64 };
+            star(30.3 + 40.0 * (k % 8) as f64, 30.6 + 40.0 * (k / 8) as f64, amp, fwhm)
+        })
+        .collect()
+}
+
+/// A clip under 0.9 of full scale: a flat of 1.18 at the centre and 1.12 at the corners (a mean-normalised flat whose
+/// centre stands high) puts every calibrated clip at 0.84 to 0.89 of full scale, where ae3a8a1's band (anchored at full
+/// scale) certified no core, so the plane took no level and flagged none of its clipped stars. The per-star test reads the
+/// plane's own range (it shows plateau evidence) and flags each one.
+#[test]
+fn a_clip_under_090_of_full_scale_is_flagged() {
+    let stars = grid(4.0);
+    let flat = vignetting(W, H, 1.18, 0.06);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 61);
+    let cal = calibrate(&raw, &flat, 0.003, 61);
+    let cal_max = (0..W * H).filter(|&i| clipped[i]).map(|i| f64::from(cal[i]) * FS).fold(f64::NEG_INFINITY, f64::max);
+    assert!(cal_max < 0.9 * FS, "the premise: every clip under 0.9 of full scale ({cal_max})");
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    let n = assert_clipped_flagged(&pm, &stars, &clipped, W, "clip under 0.9");
+    assert!(n >= 15 && pm.frame.voters >= 10, "{n} clipped, {} voters", pm.frame.voters);
+}
+
+/// A raw plane with no tie at its clip: a full-well clip at 52 000 ADU (each pixel's well 0.3 % apart), under the ADC
+/// maximum, and two hot pixels tied at 65 535 in empty sky. ae3a8a1 took the tie as the level, above every burnt star,
+/// and flagged none of them; the per-star test flags them by the censored fit's amplitude beyond the range.
+#[test]
+fn a_full_well_clip_under_the_adc_maximum_is_flagged_on_a_raw_plane() {
+    let stars = grid(4.0);
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (mut raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::FullWell(52_000.0), 62);
+    for (x, y) in [(50usize, 50usize), (210, 130)] {
+        raw[y * W + x] = FS;
+    }
+    let plane: Vec<f32> = raw.iter().map(|&v| v as f32).collect();
+    assert_eq!(plane.iter().filter(|&&v| f64::from(v) == FS).count(), 2, "the premise: the two hot pixels tie");
+    let pm = measure_plane(&plane, W, H, &raw_opts(), None);
+    let n = assert_clipped_flagged(&pm, &stars, &clipped, W, "full well");
+    assert!(n >= 15 && pm.frame.voters >= 10, "{n} clipped, {} voters", pm.frame.voters);
+}
+
+/// Small stars (FWHM 2.2 px, 1.6 times the clip) clipped where the flat is 0.4 % higher than at the cores around them:
+/// their clipped pixels lie under every certified core's `pixel0`, so under ae3a8a1's one level (the plane's lowest
+/// core), and they were not flagged (5 of 6 voted). The per-star floor sits the clip's own scatter under the local
+/// clip and flags them.
+#[test]
+fn a_star_clipped_where_the_flat_is_high_is_flagged_under_the_planes_lowest_floor() {
+    let mut stars = grid(4.0);
+    let base = vignetting(W, H, 1.0, 0.08);
+    // the small stars between the grid's, near the centre, where the flat is highest
+    let small: Vec<(f64, f64)> = vec![(150.4, 130.7), (190.6, 130.2), (150.2, 170.5), (190.3, 170.8), (110.5, 150.6), (230.7, 150.3)];
+    let bumps = small.clone();
+    let flat = move |i: usize| {
+        let (x, y) = ((i % W) as f64, (i / W) as f64);
+        let bump: f64 = bumps.iter().map(|&(sx, sy)| (-((x - sx).powi(2) + (y - sy).powi(2)) / 18.0).exp()).sum();
+        base(i) * (1.0 + 0.004 * bump)
+    };
+    let clip_raw = FS - DARK;
+    for &(x, y) in &small {
+        stars.push(star(x, y, 1.6 * clip_raw, 2.2));
+    }
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 63);
+    let cal = calibrate(&raw, &flat, 0.0005, 63);
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    let small_stars: Vec<MoffatStar> = stars[56..].to_vec();
+    let n = assert_clipped_flagged(&pm, &small_stars, &clipped, W, "flat high");
+    assert_eq!(n, small.len(), "every small star is clipped on the raw");
+    assert_clipped_flagged(&pm, &stars[..56], &clipped, W, "the grid");
+}
+
+/// Cores clipped on 1 to 4 pixels (FWHM 2.0 px, 1.5 to 2.1 times the clip) on a vignetted plane whose flat carries a
+/// 0.3 % pixel noise: no plateau, so no core of theirs is certified, and the 3 x 3 maximum of some lies under the
+/// plane's lowest certified `pixel0` (one sample of a noisy plateau), where ae3a8a1 did not flag them.
+#[test]
+fn a_core_clipped_on_one_to_four_pixels_is_flagged() {
+    let mut stars = grid(4.0);
+    let clip_raw = FS - DARK;
+    let mut small = Vec::new();
+    for k in 0..24 {
+        let (x, y) = (50.45 + 40.0 * (k % 7) as f64, 50.35 + 40.0 * (k / 7) as f64);
+        small.push(star(x, y, (1.5 + 0.6 * (k % 4) as f64 / 3.0) * clip_raw, 2.0));
+    }
+    stars.extend(small.iter().copied());
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 64);
+    let cal = calibrate(&raw, &flat, 0.003, 64);
+    let sizes: Vec<usize> = small
+        .iter()
+        .map(|s| {
+            let (cx, cy) = (s.x.round() as usize, s.y.round() as usize);
+            (cy - 2..=cy + 2).flat_map(|y| (cx - 2..=cx + 2).map(move |x| (x, y))).filter(|&(x, y)| clipped[y * W + x]).count()
+        })
+        .collect();
+    assert!(sizes.iter().all(|&n| (1..=4).contains(&n)), "the premise: 1 to 4 clipped pixels each, {sizes:?}");
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    let n = assert_clipped_flagged(&pm, &small, &clipped, W, "small cores");
+    assert_eq!(n, small.len());
+}
+
+/// An unclipped corner star above the centre's clip votes: a flat of 1 at the centre and 0.75 at the corners puts the
+/// centre's calibrated clip near 65 100 and the corner cores' near 74 000 to 79 000. A FWHM-4 corner star peaking at 1.06
+/// times the centre's clip is unclipped (raw about 57 500); ae3a8a1's one level (the centre's lowest core) made it no
+/// candidate. Its local clip is its corner's, so it votes.
+#[test]
+fn an_unclipped_corner_star_above_the_centres_clip_votes() {
+    let clip_raw = FS - DARK;
+    let mut stars: Vec<MoffatStar> = Vec::new();
+    // clipped cores at the centre and around each corner, unclipped field stars between
+    for k in 0..9 {
+        stars.push(star(140.3 + 40.0 * (k % 3) as f64, 110.6 + 40.0 * (k / 3) as f64, 200_000.0, 4.0));
+    }
+    let corners = [(28.0, 28.0), (332.0, 28.0), (28.0, 272.0), (332.0, 272.0)];
+    for &(cx, cy) in &corners {
+        let (sx, sy) = (if cx < 180.0 { 1.0 } else { -1.0 }, if cy < 150.0 { 1.0 } else { -1.0 });
+        for (dx, dy) in [(16.3, 0.4), (0.6, 16.2), (16.4, 16.7), (32.2, 0.3), (0.5, 32.6), (32.7, 16.1)] {
+            stars.push(star(cx + sx * dx, cy + sy * dy, 220_000.0, 4.0));
+        }
+    }
+    for k in 0..20 {
+        stars.push(star(100.2 + 40.0 * (k % 5) as f64 + 7.0, 40.4 + 55.0 * (k / 5) as f64 + 9.0, 3_000.0 + 800.0 * k as f64, 4.0));
+    }
+    let first_corner = stars.len();
+    for &(cx, cy) in &corners {
+        stars.push(star(cx, cy, 1.06 * clip_raw - SKY, 4.0));
+    }
+    let flat = vignetting(W, H, 1.0, 0.25);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 65);
+    let cal = calibrate(&raw, &flat, 0.0005, 65);
+    let pm = measure_plane(&cal, W, H, &cal_opts(), None);
+    for s in &stars[first_corner..] {
+        assert!(!raw_clipped(s, &clipped, W), "the premise: the corner star is unclipped");
+        let (cx, cy) = (s.x.round() as usize, s.y.round() as usize);
+        let peak = f64::from(cal[cy * W + cx]) * FS;
+        assert!(peak > clip_raw, "the premise: its peak {peak} stands above the centre's clip");
+        let near = seeds_near(&pm, s.x, s.y, 2.0);
+        assert!(near.iter().any(|&i| pm.stars[i].voter()), "the corner star at ({}, {}) does not vote: {:?}", s.x, s.y,
+            near.iter().map(|&i| (pm.stars[i].reason, pm.stars[i].fit.flags)).collect::<Vec<_>>());
+    }
+    assert_clipped_flagged(&pm, &stars[..first_corner], &clipped, W, "the clipped cores");
+}
+
+/// A mosaic seed not centred on a green site: an RGGB calibrated mosaic whose clip a flat of 1.18 puts under 0.9 of
+/// full scale (ae3a8a1 took no level), seven of its clipped stars centred on red sites and six on green sites (whose
+/// cores give the local clip). A seed whose rounded centre is a red or blue site has no `pixel0` (no plateau, no
+/// clause 2); the amplitude and near-clip clauses flag it.
+#[test]
+fn a_mosaic_seed_not_centred_on_a_green_site_is_flagged() {
+    const N: usize = 240;
+    let p = BayerPattern::Rggb;
+    let mut stars = Vec::new();
+    for k in 0..25 {
+        // RGGB: a green site has x + y odd; every fourth star is centred on one, the other clipped ones on a red site
+        let x = 24.0 + 46.0 * (k % 5) as f64 + if k % 4 == 2 { 1.0 } else { 0.0 };
+        let y = 24.0 + 46.0 * (k / 5) as f64;
+        let amp = if k % 2 == 0 { 180_000.0 } else { 3_000.0 + 1_500.0 * k as f64 };
+        stars.push(star(x, y, amp, 5.0));
+    }
+    let flat = vignetting(N, N, 1.18, 0.06);
+    let (raw, clipped) = raw_frame(N, N, &stars, &flat, Clip::Adc, 66);
+    let cal = calibrate(&raw, &flat, 0.003, 66);
+    let pm = measure_green_sites(&cal, N, N, p, &cal_opts(), None);
+    let green = |x: usize, y: usize| (x + y) % 2 == 1;
+    let off_green = stars
+        .iter()
+        .filter(|s| raw_clipped(s, &clipped, N))
+        .flat_map(|s| seeds_near(&pm, s.x, s.y, 2.0))
+        .filter(|&i| {
+            let s = &pm.stars[i].seed;
+            !green((s.x + 0.5).floor() as usize, (s.y + 0.5).floor() as usize)
+        })
+        .count();
+    assert!(off_green >= 1, "the premise: a clipped star's seed rounds to a red or blue site");
+    let n = assert_clipped_flagged(&pm, &stars, &clipped, N, "mosaic");
+    assert!(n >= 10, "{n} clipped");
+}
+
+/// The brightest star of a clip-free plane votes, raw and calibrated: with no clip evidence the range is full scale's,
+/// so its own peak does not set it. The released verdict read the plane's own range and flagged it
+/// (`a_planes_brightest_unclipped_star_is_flagged_because_its_own_peak_sets_the_range`); ae3a8a1 let it vote too, so
+/// this test guards the new rule rather than failing on the old one.
+#[test]
+fn the_brightest_star_of_a_clip_free_plane_votes() {
+    let mut stars: Vec<MoffatStar> =
+        (0..30).map(|k| star(30.3 + 50.0 * (k % 6) as f64, 30.6 + 50.0 * (k / 6) as f64, 2_000.0 + 400.0 * k as f64, 3.5)).collect();
+    stars.push(star(185.4, 155.7, 0.6 * FS, 3.5));
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 67);
+    assert!(!clipped.contains(&true));
+    let plane: Vec<f32> = raw.iter().map(|&v| v as f32).collect();
+    let cal = calibrate(&raw, &flat, 0.003, 67);
+    for (pm, what) in [(measure_plane(&plane, W, H, &raw_opts(), None), "raw"), (measure_plane(&cal, W, H, &cal_opts(), None), "calibrated")] {
+        let near = seeds_near(&pm, 185.4, 155.7, 2.0);
+        assert!(near.iter().any(|&i| pm.stars[i].voter()), "{what}: the brightest star does not vote");
+        assert!(!pm.stars.iter().any(|o| o.fit.flags.saturated()), "{what}: a clip-free plane flags a star");
+    }
+}

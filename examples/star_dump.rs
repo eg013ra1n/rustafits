@@ -54,9 +54,11 @@ use astroimage::star_measure::gain::GainSource;
 use astroimage::star_measure::{measure_plane, Domain, MeasureOptions, PixelNoise, PlaneMeasurement};
 
 /// The refusal reasons the probe's table counts, in its column order (`r_<name>`).
-const REASONS: [&str; 18] = [
+/// The probe's reasons, then `MostlySaturated` (Athenaeum #35: a clipped core the per-star test refused; the record has no
+/// column for it).
+const REASONS: [&str; 19] = [
     "Border", "NoFlux", "TooFewPixels", "NoConverge", "Amp", "NarrowerThanPixel", "Line", "CentreAtRim", "CentreMoved", "RegionTooSmall",
-    "Quality", "Clipped", "SkyNotFlat", "Blend", "BetaBound", "Runaway", "WideFaint", "Unfitted",
+    "Quality", "Clipped", "SkyNotFlat", "Blend", "BetaBound", "Runaway", "WideFaint", "Unfitted", "MostlySaturated",
 ];
 
 /// The probe's reason name: `ok` for an accepted fit, else the reason's name with its first letter in capitals.
@@ -74,7 +76,7 @@ fn reason_name(r: Option<astroimage::star_measure::RefusalReason>) -> String {
 /// The dump of one measurement, in the probe's format.
 fn dump(pm: &PlaneMeasurement) -> String {
     let mut s = String::from(
-        "x\ty\tseed_x\tseed_y\tfwhm_maj\tfwhm_min\ttheta\tbeta\tamp\tbg\tsnr\ts_half\thalf\tn_pix\tn_clipped\titers\tchi2\tflags\treason\tfeff\tchi2n\tdchi\tpre_snr\tweight\tcand\tfmaj_x\tfmin_x\tbeta_x\tfeff_x\tsig_cov\tblock\n",
+        "x\ty\tseed_x\tseed_y\tfwhm_maj\tfwhm_min\ttheta\tbeta\tamp\tbg\tsnr\ts_half\thalf\tn_pix\tn_clipped\titers\tchi2\tflags\treason\tfeff\tchi2n\tdchi\tpre_snr\tweight\tcand\tfmaj_x\tfmin_x\tbeta_x\tfeff_x\tsig_cov\tblock\tsat_clip\tsat_floor\n",
     );
     for q in &pm.stars {
         let f = &q.fit;
@@ -92,10 +94,11 @@ fn dump(pm: &PlaneMeasurement) -> String {
         let pre = f.pre_snr.unwrap_or(f64::NAN);
         let weight = f.weight;
         s.push_str(&format!(
-            "{:.3}\t{:.3}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{:.4}\t{:.3}\t{:.5e}\t{:.5e}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:.3}\t{:.3}\t{:.4}\t{}\t{:e}\t{:e}\t{:e}\t{:e}\t{:e}\t{}\n",
+            "{:.3}\t{:.3}\t{:.2}\t{:.2}\t{:.4}\t{:.4}\t{:.4}\t{:.3}\t{:.5e}\t{:.5e}\t{:.2}\t{:.3}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}\t{:.4}\t{:.3}\t{:.3}\t{:.3}\t{:.4}\t{}\t{:e}\t{:e}\t{:e}\t{:e}\t{:e}\t{}\t{:.1}\t{:.1}\n",
             f.x, f.y, q.seed.x, q.seed.y, f.fwhm_x, f.fwhm_y, q.theta_solved, f.beta, f.amplitude, f.background, f.snr,
             q.s_half, q.half, q.n_pix, q.n_clipped, q.lm_iters, q.chi2, flags, reason_name(q.reason), feff,
-            q.chi2_pearson, q.dchi2, pre, weight, u8::from(q.visited), f.fwhm_x, f.fwhm_y, f.beta, feff, f.sigma_d.unwrap_or(f64::NAN), u8::from(f.flags.block())
+            q.chi2_pearson, q.dchi2, pre, weight, u8::from(q.visited), f.fwhm_x, f.fwhm_y, f.beta, feff, f.sigma_d.unwrap_or(f64::NAN), u8::from(f.flags.block()),
+            q.sat_clip, q.sat_floor
         ));
     }
     s
@@ -467,14 +470,16 @@ fn main() -> Result<()> {
         table.push_str(&format!("{}\t{}\t{}\n", run.row, count(run.pm.ring_tested), count(run.pm.rings)));
         let pm = &run.pm;
         eprintln!(
-            "ok\t{label}\t{}\tvoters {}\tvisited {}\twhole {}\tfwhm_px {}\tsat_level {}\tsat_evidence {}",
+            "ok\t{label}\t{}\tvoters {}\tvisited {}\twhole {}\tfwhm_px {}\tsat_level {}\tsat_evidence {}\tflagged {}\tflagged_listed {}",
             pm.seeds,
             pm.frame.voters,
             pm.visited,
             pm.whole,
             pm.frame.fwhm_px.map_or("NaN".to_string(), |f| format!("{f:.5}")),
             pm.sat_level,
-            pm.sat_evidence
+            pm.sat_evidence,
+            pm.stars.iter().filter(|q| q.fit.flags.saturated()).count(),
+            pm.stars.iter().filter(|q| q.fit.flags.saturated() && q.accepted()).count()
         );
         written += 1;
     }

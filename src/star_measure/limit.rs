@@ -1,10 +1,10 @@
 //! The star limit (spec §4.6, rule D): which seeds the detection's own data leave a chance to vote (the candidates), and
 //! in what order and how far the limit visits them.
 //!
-//! A seed is a *candidate* when its centre is at least [`MIN_HALF_PX`] from every edge of the plane and no pixel of its
-//! 3 × 3 block is at or above the saturation level. Both tests read the detection's data only (a seed's position and
-//! the plane), so the answer is the same in every frame of a field whatever the limit, which is what lets registration
-//! and the frame-common star set meet one list. A non-candidate stays in the detection list, `Unfitted`, and is never
+//! A seed is a *candidate* when the per-star clipped-star test did not flag it (Athenaeum #35, `super::sat`), its centre
+//! is at least [`MIN_HALF_PX`] from every edge of the plane and no pixel of its 3 × 3 block is at or above its floor.
+//! The tests read the detection's data only (a seed's position and the plane), so the answer is the same in every frame
+//! of a field whatever the limit, which is what lets registration and the frame-common star set meet one list. A non-candidate stays in the detection list, `Unfitted`, and is never
 //! visited: no window, no screen, no fit. On the record no uncapped voter fails this gate (S2 gate (i), ledger 1673).
 //!
 //! The limit N counts VOTERS (a voter is a fit that is accepted and votes). [`run_limit`] visits the candidates:
@@ -68,7 +68,9 @@ pub(crate) fn is_candidate(
     true
 }
 
-/// The candidates' indices, in list (flux-rank) order.
+/// The candidates' indices, in list (flux-rank) order, at one level for every seed (the driver reads each seed's own
+/// floor and verdict, `plane::fit_seeds`).
+#[cfg(test)]
 pub(crate) fn candidates(
     data: &[f32],
     mask: Option<&[bool]>,

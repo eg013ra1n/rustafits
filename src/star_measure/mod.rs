@@ -56,6 +56,9 @@ pub mod plane;
 pub mod photometry;
 pub mod raw;
 mod ring;
+mod sat;
+#[cfg(test)]
+mod clipped_cases;
 pub mod robust;
 mod shape;
 mod signals;
@@ -245,6 +248,10 @@ impl SnrNoise {
 /// Δχ² is measured and it can vote.
 /// Issue #34: the Analysis entry also counts the plane's ring stars ([`PlaneMeasurement::rings`] of [`PlaneMeasurement::ring_tested`], the
 /// radial-profile test of [`ring`]) beside the fit; no measured number moves, and the stacking Measure does not count.
+/// Issue #35: the saturation verdict is per star ([`sat`]: the local clip of the nearest certified cores), a flagged
+/// star is fitted apart and listed; on a raw frame a clip that is not the ADC tie (a full well under it) now flags its
+/// stars out of every frame figure, and a tied raw plane's flagged stars join the list (the accepted count and
+/// `stars_refused` move; its voters and frame figures do not, on the fixtures). The version stays this plan's 10.
 ///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),

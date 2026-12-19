@@ -367,7 +367,32 @@ pub(crate) fn fit_one(
     sc: &mut RingScratch,
 ) -> StarOutcome {
     let mut nb = std::mem::take(&mut sc.nb);
-    let out = fit_in(plane, mask, w, h, seeds, grid, i, win, noise, gain, sat_level, &mut nb);
+    let out = fit_in(plane, mask, w, h, seeds, grid, i, win, noise, gain, sat_level, false, &mut nb);
+    sc.nb = nb;
+    out
+}
+
+/// [`fit_one`] for a star the per-star saturation test flagged (Athenaeum #35, `super::super::sat`): its pixels at or
+/// above `level` (its own level: the plateau's, else the local floor, else full scale) are left out, it is flagged
+/// SATURATED from the start whether or not a pixel of its window reaches `level`, so β is held at 4 as for any censored
+/// fit, and it never votes. Everything else is [`fit_one`]'s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_one_flagged(
+    plane: &[f32],
+    mask: Option<&[bool]>,
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    grid: &SeedGrid,
+    i: usize,
+    win: &Window,
+    noise: &NoiseModel,
+    gain: f64,
+    level: f64,
+    sc: &mut RingScratch,
+) -> StarOutcome {
+    let mut nb = std::mem::take(&mut sc.nb);
+    let out = fit_in(plane, mask, w, h, seeds, grid, i, win, noise, gain, level, true, &mut nb);
     sc.nb = nb;
     out
 }
@@ -385,6 +410,7 @@ fn fit_in(
     noise: &NoiseModel,
     gain: f64,
     sat_level: f64,
+    flagged: bool,
     nb: &mut Vec<(f64, f64, f64)>,
 ) -> StarOutcome {
     let sd = &seeds[i];
@@ -428,6 +454,8 @@ fn fit_in(
         let (mut pos, mut d) = (Vec::new(), Vec::new());
         let mut saturated = false;
         let mut top = Top5::new();
+        // the 3 x 3 about the seed pixel over every present pixel, those left out included (a flagged star's start)
+        let (mut c3_sum, mut c3_n) = (0.0f64, 0usize);
         n_ring = 0usize;
         for dy in -half..=half {
             let y = (cy + dy) as usize;
@@ -442,6 +470,10 @@ fn fit_in(
                 }
                 let v = plane[idx] as f64;
                 top.push(v);
+                if dx.abs() <= 1 && dy.abs() <= 1 {
+                    c3_sum += v;
+                    c3_n += 1;
+                }
                 if v >= sat_level {
                     saturated = true;
                     continue;
@@ -462,7 +494,7 @@ fn fit_in(
         let n = d.len();
         out.n_pix = n;
         out.half = half as usize;
-        if saturated {
+        if saturated || flagged {
             notes.saturated = true;
             out.fit.flags |= StarFlags::SATURATED;
             if kind == Kind::MoffatFree {
@@ -494,6 +526,10 @@ fn fit_in(
                     a_sum += d[j];
                     a_n += 1;
                 }
+            }
+            if a_n == 0 && flagged && c3_n > 0 {
+                // a flagged star whose whole 3 x 3 is left out starts from its clipped pixels (a lower bound)
+                (a_sum, a_n) = (c3_sum, c3_n);
             }
             let mut a0 = if a_n > 0 { a_sum / a_n as f64 - b0 } else { 0.0 };
             if !(a0 > 0.0) {

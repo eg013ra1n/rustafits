@@ -167,6 +167,7 @@ impl Scratch {
 /// The ring census of a plane: `seeds` are its detection seeds (every one, in any order), `sigma` its pixel noise and `sat_level` its saturation
 /// level (infinite when it has none). The first [`TESTED_WANTED`] testable stars by decreasing seed flux are counted; a plane with none counts
 /// `(0, 0)`.
+#[cfg(test)]
 pub(crate) fn census(
     data: &[f32],
     mask: Option<&[bool]>,
@@ -176,7 +177,22 @@ pub(crate) fn census(
     sigma: f64,
     sat_level: f64,
 ) -> Census {
-    let plane = Plane { data, mask, w, h, sigma, sat_level };
+    census_by(data, mask, w, h, seeds, sigma, |_| sat_level)
+}
+
+/// [`census`] with each seed's own saturation level, `level_of(i)` for seed `i` (Athenaeum #35: its floor, negative
+/// infinity for a star the per-star test flagged, which is built, so its footprint is not read again, and is never
+/// testable).
+pub(crate) fn census_by(
+    data: &[f32],
+    mask: Option<&[bool]>,
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    sigma: f64,
+    level_of: impl Fn(usize) -> f64,
+) -> Census {
+    let mut plane = Plane { data, mask, w, h, sigma, sat_level: f64::INFINITY };
     let mut order: Vec<usize> = (0..seeds.len()).filter(|&i| seeds[i].x.is_finite() && seeds[i].y.is_finite()).collect();
     order.sort_by(|a, b| seeds[*b].flux.total_cmp(&seeds[*a].flux).then(a.cmp(b)));
     let mut scratch = Scratch::new();
@@ -190,6 +206,7 @@ pub(crate) fn census(
         if built.iter().any(|&(cx, cy, e)| (s.x - cx).hypot(s.y - cy) <= e + MERGE_PAD) {
             continue;
         }
+        plane.sat_level = level_of(si);
         let Some(star) = read_star(&plane, &mut scratch, s) else { continue };
         built.push((star.cx, star.cy, star.extent));
         if let Reading::Testable { ring } = star.reading {

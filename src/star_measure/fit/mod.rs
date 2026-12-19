@@ -1477,6 +1477,35 @@ pub(super) fn verdict_pass(
     (field, passes)
 }
 
+/// [`verdict_pass`] with each seed's own saturation inputs: seed `k` is judged on `planes[k]` (Athenaeum #35: a star's
+/// range and floor are read at its own local clip, `super::sat`). The field width is `field_width`, which must be a
+/// positive number (the caller's guard). Every verdict is [`seed_pass`]'s, so a seed judged on the plane the old pass
+/// would hand it gives the same record, bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verdict_pass_each(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    p: &FitParams,
+    mask: Option<&[bool]>,
+    field_width: f64,
+    planes: &[SaturationPlane],
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Vec<SeedPass> {
+    debug_assert_eq!(seeds.len(), planes.len(), "one saturation plane per seed");
+    let body = || {
+        seeds
+            .par_iter()
+            .zip(planes.par_iter())
+            .map_init(FitScratch::default, |scratch, (s, plane)| {
+                seed_pass(data, mask, w, h, s, field_width, plane, p, scratch)
+            })
+            .collect()
+    };
+    super::install_in_span(pool, body)
+}
+
 /// Every kept fit's ring sky (Task 10b, F-10, ruling B2: [`super::photometry::ring_skies`] at `correction.ring_fwhm`,
 /// else the plane's own frame FWHM), then the aperture correction from the stored B_i (F-5,
 /// [`super::photometry::aperture_correction`] at the same ring width) or the caller's (`correction.flux`). Every fit's

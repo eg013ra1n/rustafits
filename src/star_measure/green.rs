@@ -13,10 +13,11 @@
 //! Positions are in FILE row order (the pattern addresses that order, see `raw::RawPlanes`): the caller flips them
 //! for display.
 //!
-//! The mosaic's saturation level (Athenaeum #35) is `plane::saturation_level` on the green sites: a tie at the green
-//! sites' maximum, or on a calibrated mosaic with no tie the clip floor certified on green-site cores only (the mask),
-//! so the green clip is read alone and the red and blue sites' clips (another flat scale, often another clip level)
-//! never mix with it. The gain, read on the green phase plane, takes no level (as before).
+//! The mosaic's clipped stars (Athenaeum #35) are judged by the per-star test (`sat`) on the green sites: the tie at the
+//! green sites' maximum and the clipped cores certified on green-site pixels only (the mask), so the green clip is read
+//! alone and the red and blue sites' clips (another flat scale, often another clip level) never mix with it. A seed
+//! whose rounded centre is not a green site has no `pixel0`, so no plateau; the amplitude and near-clip clauses still
+//! judge it. The gain, read on the green phase plane, takes no level (as before).
 //!
 //! # References
 //!
@@ -40,6 +41,7 @@ use tracing::error;
 use crate::star_measure::gain::{frame_gain};
 use crate::star_measure::figures;
 use crate::star_measure::plane::{self, Inputs, MeasureOptions, PlaneMeasurement};
+use crate::star_measure::sat;
 use crate::star_measure::{domain, install_in_span, seeds, NoiseSource, PixelNoise};
 
 /// Native-pixel offset of a super-pixel seed. The module's pixel-centre convention puts a pixel's centre at its integer
@@ -66,6 +68,20 @@ pub fn measure_green_sites(
     opts: &MeasureOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> PlaneMeasurement {
+    measure_green_sites_by(mosaic, w, h, pattern, opts, pool, true)
+}
+
+/// [`measure_green_sites`] with the per-star test's prefilter on or off (`prefilter` false judges every seed: the test
+/// that the prefilter moves no flag).
+pub(crate) fn measure_green_sites_by(
+    mosaic: &[f32],
+    w: usize,
+    h: usize,
+    pattern: BayerPattern,
+    opts: &MeasureOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    prefilter: bool,
+) -> PlaneMeasurement {
     assert_eq!(mosaic.len(), w * h, "mosaic does not match its geometry");
     let (phase, pw, ph) = green_phase(mosaic, w, h, pattern);
     let sky = install_in_span(pool, || domain::sky_level(&phase, pw, ph, &opts.domain, opts.scale_estimator));
@@ -89,10 +105,10 @@ pub fn measure_green_sites(
     // the detection's width is in super-pixel units: doubled to native pixels, as the released path hands it (record
     // 3aaab3a `seeds/e5f.rs` 295 `2.0 * width.fwhm_px`)
     let field_fwhm = 2.0 * width.fwhm_px;
-    // the plane's saturation level (Athenaeum #35), certified on the green sites' cores only (the mask): one channel's
-    // clip, never mixed with the red and blue sites' levels
-    let level = plane::saturation_level(&working, Some(&gmask), w, h, &native, &saturation, field_fwhm, &opts.domain, pool);
-    let sat_level = level.level;
+    // the per-star clipped-star test (Athenaeum #35) on the green sites (the mask): one channel's clip, never mixed with
+    // the red and blue sites' levels
+    let star_sat = sat::star_saturation(&working, Some(&gmask), w, h, &native, &saturation, field_fwhm, pool, prefilter);
+    let sat_level = star_sat.lowest;
     let inp = Inputs {
         data: &working,
         mask: Some(&gmask),
@@ -103,6 +119,7 @@ pub fn measure_green_sites(
         noise: &noise,
         gain,
         sat_level,
+        sat: Some(&star_sat),
         max_stars: opts.max_stars,
     };
     let ctx = figures::Context {
@@ -115,7 +132,7 @@ pub fn measure_green_sites(
         cfa_site_share: None,
         ring_census: opts.ring_census,
     };
-    plane::assemble(&inp, &ctx, gain_source, sky, Some(report), level, pool)
+    plane::assemble(&inp, &ctx, gain_source, sky, Some(report), pool)
 }
 
 #[cfg(test)]
@@ -958,9 +975,9 @@ mod tests {
         let saturation = crate::star_measure::saturation_plane(&working, Some(&gmask), &noise, &sky, &opts.domain, false);
         let (native, width, report) = seeds::detect_osc(&working, w, h, opts.detection_threshold, usize::MAX, None);
         let extended = report.extended.clone();
-        let level =
-            plane::saturation_level(&working, Some(&gmask), w, h, &native, &saturation, 2.0 * width.fwhm_px, &opts.domain, None);
-        let sat_level = level.level;
+        let star_sat =
+            sat::star_saturation(&working, Some(&gmask), w, h, &native, &saturation, 2.0 * width.fwhm_px, None, true);
+        let sat_level = star_sat.lowest;
         let inp = Inputs {
             data: &working,
             mask: Some(&gmask),
@@ -971,6 +988,7 @@ mod tests {
             noise: &noise,
             gain,
             sat_level,
+            sat: Some(&star_sat),
             max_stars: opts.max_stars,
         };
         let ctx = figures::Context {
@@ -982,7 +1000,7 @@ mod tests {
             cfa_site_share: None,
             ring_census: false,
         };
-        plane::assemble(&inp, &ctx, gain_source, sky, Some(report), level, None)
+        plane::assemble(&inp, &ctx, gain_source, sky, Some(report), None)
     }
 
     fn assert_same_but_the_report(a: &PlaneMeasurement, b: &PlaneMeasurement, what: &str) {
@@ -1124,7 +1142,9 @@ mod tests {
         let opts = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS) }, ..MeasureOptions::with_limit(9000) };
         let pm = measure_green_sites(&cal, N, N, p, &opts, None);
         assert!(pm.sat_level.is_finite() && pm.sat_evidence >= 1, "level {} evidence {}", pm.sat_level, pm.sat_evidence);
-        assert!(pm.sat_level >= g_lo && pm.sat_level <= g_hi, "the level {} is a green clip ({g_lo} to {g_hi})", pm.sat_level);
+        // the lowest floor is a green clip less the clip's own scatter (Athenaeum #35, `sat::FLOOR_SCATTER`)
+        let lo = g_lo - sat::FLOOR_SCATTER * g_lo;
+        assert!(pm.sat_level >= lo && pm.sat_level <= g_hi, "the level {} is a green clip ({lo} to {g_hi})", pm.sat_level);
         let mut n_clipped = 0usize;
         for s in &stars {
             let (cx, cy) = (s.x.round() as usize, s.y.round() as usize);

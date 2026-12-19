@@ -27,7 +27,7 @@ mod star_dump;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use astroimage::star_measure::{FrameAggregates, NoiseModel, PlaneMeasurement, Seed, SeedOutcome, SkyLevel, StarFit};
+use astroimage::star_measure::{FrameAggregates, NoiseModel, PlaneMeasurement, RefusalReason, Seed, SeedOutcome, SkyLevel, StarFit};
 
 const LIMITS: [usize; 2] = [1_000_000, 20];
 const SETS: [&str; 3] = ["mono_lab_512", "osc_lab_512", "mono_raw_lab_512"];
@@ -56,6 +56,66 @@ fn col(head: &[String], name: &str) -> usize {
 }
 
 /// The probe's columns the port does not write (the timings and the production path's, trail R^2 and the finite-HFR count).
+/// A seed the per-star clipped-star test flagged and the driver fitted apart for the list (Athenaeum #35): flagged,
+/// never a candidate, never visited. The record was made before #35, when every such seed of the fixtures (each sits on
+/// a tie) was an unvisited non-candidate.
+fn apart(o: &SeedOutcome) -> bool {
+    o.fit.flags.saturated() && !o.candidate && !o.visited
+}
+
+/// `pm` as the record saw it (before Athenaeum #35): each seed fitted apart is the unvisited non-candidate it was, and
+/// the refusal and solver counts are without its fit. Nothing else is touched, so a digest of it equal to the pin says
+/// that the voters, the frame figures and every other fit did not move.
+fn before_35(pm: &PlaneMeasurement) -> PlaneMeasurement {
+    let mut out = pm.clone();
+    let Some(template) =
+        pm.stars.iter().find(|o| o.reason == Some(RefusalReason::Unfitted) && !o.candidate && !o.visited && !apart(o))
+    else {
+        assert!(!pm.stars.iter().any(apart), "a seed fitted apart and no unvisited non-candidate to stand for it");
+        return out;
+    };
+    for (o, src) in out.stars.iter_mut().zip(&pm.stars) {
+        if !apart(src) {
+            continue;
+        }
+        if let Some(r) = src.reason {
+            let n = out.refused.by_reason.get_mut(&r).expect("the refusal is counted");
+            *n -= 1;
+            if *n == 0 {
+                out.refused.by_reason.remove(&r);
+            }
+        }
+        *out.refused.by_reason.entry(RefusalReason::Unfitted).or_insert(0) += 1;
+        out.lm_iters -= src.lm_iters;
+        out.lm_evals -= src.lm_evals;
+        *o = SeedOutcome { seed: src.seed, ..template.clone() };
+    }
+    out
+}
+
+/// The summary columns the seeds fitted apart move (Athenaeum #35), with what they add to each, from `pm`.
+fn apart_deltas(pm: &PlaneMeasurement) -> HashMap<String, i64> {
+    let mut d: HashMap<String, i64> = HashMap::new();
+    for o in pm.stars.iter().filter(|o| apart(o)) {
+        *d.entry("oy_accepted".into()).or_default() += i64::from(o.accepted());
+        *d.entry("oy_fitted".into()).or_default() += i64::from(o.fitted);
+        *d.entry("lm_iters".into()).or_default() += o.lm_iters as i64;
+        *d.entry("lm_evals".into()).or_default() += o.lm_evals as i64;
+        *d.entry("r_Unfitted".into()).or_default() -= 1;
+        if let Some(r) = o.reason {
+            let n = r.name();
+            let name = n[..1].to_uppercase() + &n[1..];
+            *d.entry(format!("r_{name}")).or_default() += 1;
+        }
+    }
+    d
+}
+
+/// The port's columns the record cannot have (Athenaeum #35's refusal of a clipped core).
+fn new_since_record(c: &str) -> bool {
+    c == "r_MostlySaturated"
+}
+
 fn not_written(c: &str) -> bool {
     c.starts_with("prod_") || c.starts_with("ms_") || matches!(c, "oy_ms" | "ratio" | "oy_trail_r2w" | "oy_s6_hfr_n")
 }
@@ -107,7 +167,18 @@ fn contract_diffs(reference: &str, ours: &str, n: usize) -> Vec<String> {
     let blocks = ref_blocks(&ha, &ra, n);
     let block_b = hb.iter().position(|c| c == "block");
     let (fa, fb, rsa) = (col(&ha, "flags"), col(&hb, "flags"), col(&ha, "reason"));
+    let cand_b = col(&hb, "cand");
     for (i, (x, y)) in ra.iter().zip(&rb).enumerate() {
+        // a seed fitted apart (Athenaeum #35) is the record's unvisited non-candidate
+        let flags_y = y[fb].parse::<u32>().unwrap();
+        if flags_y & F_SAT != 0 && y[cand_b] == "0" && x[rsa] == "Unfitted" && x[col(&ha, "cand")] == "0" {
+            for c in ["seed_x", "seed_y"] {
+                if x[col(&ha, c)] != y[col(&hb, c)] {
+                    out.push(format!("row {i}: {c}: {} -> {}", x[col(&ha, c)], y[col(&hb, c)]));
+                }
+            }
+            continue;
+        }
         let mut diff: Vec<String> = Vec::new();
         let same = |diff: &mut Vec<String>, c: &str| {
             let (a, b) = (&x[col(&ha, c)], &y[col(&hb, c)]);
@@ -151,7 +222,7 @@ fn the_one_path_reproduces_the_record_on_the_fixtures() {
         let (ehead, erows) = parse_tsv(&expected);
         let ours_head = star_dump::table_header(false);
         let ours_head: Vec<String> = ours_head.trim_end().split('\t').map(String::from).collect();
-        for c in &ours_head {
+        for c in ours_head.iter().filter(|c| !new_since_record(c)) {
             assert!(ehead.contains(c), "N {n}: the port writes column {c}, the probe's table has none");
         }
         for c in ehead.iter().filter(|c| !not_written(c)) {
@@ -162,9 +233,18 @@ fn the_one_path_reproduces_the_record_on_the_fixtures() {
             let cells: Vec<&str> = run.row.split('\t').collect();
             assert_eq!(cells.len(), ours_head.len(), "{set} N {n}: one cell per column");
             let want = erows.iter().find(|r| r[col(&ehead, "label")] == set).unwrap_or_else(|| panic!("{set}: no row in expected-N{n}.tsv"));
+            let deltas = apart_deltas(&run.pm);
             for (ci, c) in ours_head.iter().enumerate() {
+                if new_since_record(c) {
+                    continue;
+                }
                 let w = &want[col(&ehead, c)];
-                if cells[ci] != w {
+                // the seeds fitted apart (Athenaeum #35) taken back out of the count
+                let ours = match deltas.get(c.as_str()) {
+                    Some(&d) => (cells[ci].parse::<i64>().expect("a count") - d).to_string(),
+                    None => cells[ci].to_string(),
+                };
+                if ours != *w {
                     failures.push(format!("{set} N {n} column {c}: {w} -> {}", cells[ci]));
                 }
             }
@@ -281,6 +361,9 @@ fn outcome_bits_of(o: &SeedOutcome, view: View) -> Vec<String> {
         chi2,
         chi2_pearson,
         dchi2,
+        // the per-star saturation's clip and floor (Athenaeum #35) are inputs of the fits, not measured numbers
+        sat_clip: _,
+        sat_floor: _,
     } = o;
     let Seed { x, y, peak, flux } = *seed;
     let mut out: Vec<String> = [x, y, peak, flux, *s_half, *theta_solved, *chi2, *chi2_pearson, *dchi2].into_iter().map(bits).collect();
@@ -404,17 +487,17 @@ fn fnv1a(parts: &[String]) -> u64 {
 
 /// The digests of the fixtures at both N, in the order of `SETS` at N 1000000, then at N 20.
 fn digests() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of(&measure(s, n).pm)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of(&before_35(&measure(s, n).pm))))).collect()
 }
 
 /// The same digests over every field but the seven the ring pass fills ([`without_ring_fields`]).
 fn digests_but_ring() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&measure(s, n).pm, without_ring_fields)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&before_35(&measure(s, n).pm), without_ring_fields)))).collect()
 }
 
 /// The same digests over every field but `peak5` ([`without_peak5`]).
 fn digests_but_peak5() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&measure(s, n).pm, without_peak5)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&before_35(&measure(s, n).pm), without_peak5)))).collect()
 }
 
 /// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9). The aarch64-macos row was
@@ -568,4 +651,43 @@ fn the_timed_table_puts_oy_ms_after_oy_ecc() {
     assert_eq!(cells.len(), head.len(), "one cell per column");
     assert!(cells[ms].parse::<f64>().is_ok(), "a wall time in ms: {}", cells[ms]);
     assert_eq!(cells[col(&head, "oy_ecc")], run.row.split('\t').nth(col(&plain, "oy_ecc")).unwrap());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A real clipped star (Athenaeum #35)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// `osc_clipped_s174_352.fits` is a 352 x 352 crop of a calibrated OSC light (ASI2600MC Duo, 180 s, RGGB, BITPIX -32,
+/// values x 65535 = ADU; set 174 of the #35 lab run), header cut to what the reader reads. Its raw frame clipped eight
+/// green-site components of 2 to 12 pixels inside it (`osc_clipped_s174_352-clipped.tsv`: centroid in the crop's file
+/// coordinates and the clipped green pixels, from the raw light's ADC ties). The calibrated crop does not tie: the flat
+/// spread each clip. Every one of them is flagged (a seed within 3 px of its centroid carries SATURATED and none votes),
+/// and the crop's frame is still measured.
+#[test]
+fn a_real_clipped_star_is_flagged_and_never_votes() {
+    let fits = dir().join("osc_clipped_s174_352.fits");
+    let run = match star_dump::measure_file("osc_clipped", fits.to_str().unwrap(), "cli", 1_000_000, false, None)
+        .expect("the table has a column for every refusal")
+    {
+        star_dump::Measured::Run(r) => *r,
+        _ => panic!("the clipped crop was skipped"),
+    };
+    let pm = &run.pm;
+    let text = std::fs::read_to_string(dir().join("osc_clipped_s174_352-clipped.tsv")).unwrap();
+    let (head, rows) = parse_tsv(&text);
+    assert_eq!(rows.len(), 8, "the record's clipped components");
+    let (cx, cy) = (col(&head, "x"), col(&head, "y"));
+    let mut bad = Vec::new();
+    for r in &rows {
+        let (x, y): (f64, f64) = (r[cx].parse().unwrap(), r[cy].parse().unwrap());
+        let near: Vec<&SeedOutcome> = pm.stars.iter().filter(|o| (o.seed.x - x).hypot(o.seed.y - y) <= 3.0).collect();
+        let flagged = near.iter().any(|o| o.fit.flags.saturated());
+        let votes = near.iter().any(|o| o.voter());
+        if near.is_empty() || !flagged || votes {
+            bad.push(format!("({x}, {y}): seeds {} flagged {flagged} votes {votes}", near.len()));
+        }
+    }
+    assert!(bad.is_empty(), "clipped components not flagged or voting:\n{}", bad.join("\n"));
+    assert!(pm.sat_level.is_finite() && pm.sat_level < 65535.0 * 1.2, "a floor read from the crop's cores: {}", pm.sat_level);
+    assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
 }
