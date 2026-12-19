@@ -11,9 +11,15 @@
 //! **The full scale** `norm` comes with the plane's statistics (`saturation_plane` in the module root): a raw plane's
 //! stated integer full scale; a calibrated plane's read from its own data: one unit (`ADU_SCALE`) in the unit range,
 //! 65535 file units (`ADU_SCALE × 65535`) beyond one unit, and no cap beyond that too (`norm` infinite: the tie rule
-//! alone, [`StarSat::tie_only`]). A plane is beyond a full scale `fs` when more than 1 in 1000 of its present pixels
-//! stand above `2·fs` (its 99.9th percentile above twice full scale), counted exactly in the plane-maximum scan: two
-//! comparisons a pixel, no sort and no sample. The reason (#35 A6, Codex r4): `raw::read_measurement_frame` reads a
+//! alone, [`StarSat::tie_only`]). A level is kept only when neither of two tests rejects it, both counted exactly in
+//! the plane-maximum scan (four comparisons a pixel, no sort and no sample). The plane is beyond a full scale `fs`
+//! when more than 1 in 1000 of its present pixels stand above `2·fs` (its 99.9th percentile above twice full scale).
+//! And the sky cannot stand above full scale (#35 A7, Codex r5 P2): a level is also rejected when half or more of the
+//! present pixels stand above `fs` itself. A unit-range plane with a constant pedestal of one unit (every pixel above
+//! one unit, a few above two) passed the first test alone, kept one unit, and every verdict region was censored, every
+//! star `MostlySaturated`; it now reads 65535 file units, and the same plane at 65535 units reads no cap. Such a
+//! plane's sky and gain are still read wrongly by the reader (`domain::sky_level` clamps to the unit range; issue #48),
+//! so only the verdict is mended here. The reason (#35 A6, Codex r4): `raw::read_measurement_frame` reads a
 //! float FITS as calibrated with its samples as written, some programs write float in ADU (0 to 65535), and its working
 //! copy then stands at ADU × 65535: with one unit as full scale and no certified floor the verdict censored every pixel
 //! and refused every star `MostlySaturated`, where the tie rule before #35 let them vote. The rule mirrors the raw
@@ -837,6 +843,57 @@ mod tests {
         let (adu, bad) = rewritten_crop(|v| (v - sky) * 65535.0, 1.0 / 65535.0);
         assert!(adu.sky.median.abs() < 5.0, "the premise: the sky at about 0 ADU, {}", adu.sky.median);
         assert_same_stars(&unit, &adu, &bad, "ADU at sky 0");
+    }
+
+    /// The `MostlySaturated` refusals of a measurement.
+    fn mostly_saturated(pm: &plane::PlaneMeasurement) -> usize {
+        pm.refused.by_name().get("mostlySaturated").copied().unwrap_or(0)
+    }
+
+    /// A constant pedestal does not erase the frame's voters (#35 A7, Codex r5 P2): the crop plus one unit is a plane
+    /// of which every green sample stands above one unit and 19 above two, so b3bdb76 kept one unit as full scale, the
+    /// verdict censored every region and every star was `MostlySaturated`. The plane now reads 65535 file units; its
+    /// sky and gain are still the reader's (issue #48), so the voters may move a little from the unit crop's: not under
+    /// 80 % of them, the eight clipped components flagged and no more `MostlySaturated` refusals than the unit crop's.
+    #[test]
+    fn a_float_fits_with_a_pedestal_of_one_unit_keeps_its_voters() {
+        let (unit, _) = rewritten_crop(|v| v, 1.0);
+        let (pm, bad) = rewritten_crop(|v| v + 1.0, 1.0);
+        assert!(bad.is_empty(), "clipped components not flagged or voting:\n{}", bad.join("\n"));
+        assert!(
+            pm.frame.voters * 5 >= unit.frame.voters * 4,
+            "{} voters against the unit crop's {}",
+            pm.frame.voters,
+            unit.frame.voters
+        );
+        assert!(mostly_saturated(&pm) <= mostly_saturated(&unit), "{} MostlySaturated", mostly_saturated(&pm));
+    }
+
+    /// The same at 65535 file units: the crop in ADU with a pedestal of 65535 ADU stands above the full scale of a file
+    /// in ADU, so the plane has no cap (the tie rule alone, as any plane beyond 65535 file units): its voters stay and
+    /// no star is refused `MostlySaturated`. Its clipped components are not flagged then (a clip under the plane
+    /// maximum is no tie), as on every plane beyond 65535 file units.
+    #[test]
+    fn a_float_fits_with_a_pedestal_of_65535_units_keeps_its_voters() {
+        let (unit, _) = rewritten_crop(|v| v, 1.0);
+        let (pm, _) = rewritten_crop(|v| v * 65535.0 + 65535.0, 1.0 / 65535.0);
+        assert!(
+            pm.frame.voters * 5 >= unit.frame.voters * 4,
+            "{} voters against the unit crop's {}",
+            pm.frame.voters,
+            unit.frame.voters
+        );
+        assert!(mostly_saturated(&pm) <= mostly_saturated(&unit), "{} MostlySaturated", mostly_saturated(&pm));
+    }
+
+    /// A bright sky under one unit keeps one unit (#35 A7 guard): the crop squeezed to `0.4 v + 0.6` (its sky at about
+    /// 0.6, its clip at 1.0, under one unit) is measured, the eight clipped components flagged, and voters stay.
+    #[test]
+    fn a_unit_plane_with_a_sky_of_0_6_keeps_one_unit() {
+        let (pm, bad) = rewritten_crop(|v| 0.4 * v + 0.6, 1.0);
+        assert!((0.55..0.7).contains(&pm.sky.median), "the premise: the sky near 0.6, {}", pm.sky.median);
+        assert!(bad.is_empty(), "clipped components not flagged or voting:\n{}", bad.join("\n"));
+        assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
     }
 
     /// The guard: one pixel at 1e6 on the unit-range crop does not move its full scale (one unit): every star's
