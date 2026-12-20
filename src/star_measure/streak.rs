@@ -19,9 +19,12 @@
 //!   satellite, a comet's tail or a tree edge sits on a line and streaks the cells it crosses. A straight line enters
 //!   a new cell only by crossing one of the `k - 1` interior grid lines of a direction, so it crosses at most
 //!   `2k - 1` = 15 cells of the 8 × 8 grid, and one line reads at most 15 / 64 = 0.234 whatever the field's density.
-//!   A bar on the cover is therefore sane from 0.25 up (below 15 / 64 one line can fire it) to 0.8. The denominator is
-//!   the whole grid, never the cells that hold stars: a sparse field (few cells with 5 judged seeds) cannot read as
-//!   grossly trailed, which is left to the label and the user, the safe side.
+//!   A bar on the cover is therefore sane from 0.25 up (below 15 / 64 one line can fire it) to 0.8. The bound is per
+//!   straight line: two parallel trails streak the cells of both and can read up to about 30 / 64 (0.47; two
+//!   diagonals 15 px either side read 26 / 64 on an 80 px plane, pinned in the tests), so a sparse field crossed by two
+//!   satellites can read as grossly trailed. That is a residual, not a case the data showed (satellites read 0.17 at
+//!   most). The denominator is the whole grid, never the cells that hold stars: a sparse field (few cells with 5
+//!   judged seeds) cannot read as grossly trailed by one line, which is left to the label and the user, the safe side.
 //!
 //! # References
 //!
@@ -269,6 +272,36 @@ mod tests {
         assert_eq!(f.share, Some(1.0));
         assert_eq!(f.cover, 15.0 / 64.0);
         assert!(f.cover < 0.25);
+    }
+
+    /// Seeds along the line `y = x + d` over an 80 x 80 plane, every 0.05 px, all refused as `Runaway` streaks.
+    fn line_of_streaks(d: f64) -> Vec<SeedOutcome> {
+        let mut stars = Vec::new();
+        for k in 0..1600 {
+            let x = 0.05 * k as f64 + 0.01;
+            let y = x + d;
+            if (0.0..80.0).contains(&y) {
+                stars.push(at(x, y, Some(RefusalReason::Runaway), 1.0));
+            }
+        }
+        stars
+    }
+
+    /// The bound of 15 / 64 is per straight line: two parallel trails streak the cells of both. The diagonals
+    /// `y = x + 15` and `y = x - 15` of an 80 x 80 plane cross 13 cells each, no cell in common, and read 26 / 64
+    /// (0.406): past the bar's 0.30 default cover, though one line of them reads 13 / 64. The crude bound for two lines
+    /// is 30 / 64 (0.47). So a sparse field crossed by two satellites can read as grossly trailed: a residual the bar
+    /// accepts (no research frame came near; satellites read 0.17 at most), pinned here so a change to the cover shows.
+    #[test]
+    fn two_parallel_lines_read_twice_one_line() {
+        let one = facts(&line_of_streaks(15.0), 80, 80);
+        assert_eq!(one.cover, 13.0 / 64.0);
+        let mut stars = line_of_streaks(15.0);
+        stars.extend(line_of_streaks(-15.0));
+        let two = facts(&stars, 80, 80);
+        assert_eq!(two.share, Some(1.0));
+        assert_eq!(two.cover, 26.0 / 64.0);
+        assert!(two.cover <= 30.0 / 64.0);
     }
 
     #[test]

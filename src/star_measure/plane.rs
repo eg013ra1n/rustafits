@@ -327,8 +327,9 @@ pub struct PlaneMeasurement {
     pub streak_share: Option<f64>,
     /// The streak cover ([`super::streak`]): the streaked cells (at least 5 judged seeds, weighted streak share over one
     /// half) as a share of all 64 cells of the plane (8 × 8 equal cells), the share of the field's area where streaks
-    /// are the majority. One straight line crosses at most 15 cells, so it reads at most 15 / 64 = 0.234; a sparse field
-    /// cannot read as grossly trailed. Reported only.
+    /// are the majority. One straight line crosses at most 15 cells, so it reads at most 15 / 64 = 0.234 (the bound is per
+    /// line: two parallel trails can read up to about 30 / 64); a sparse field cannot read as grossly trailed by one
+    /// line. Reported only.
     pub streak_cover: f64,
 }
 
