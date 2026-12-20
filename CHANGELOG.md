@@ -51,6 +51,8 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 - **CLI 2.0**: 23 columns (`possibly_trailed` and `psf_model` are gone); `--psf-model` is hidden and ignored with a
   warning; `--max-stars` defaults to 1000 and accepts 10 to 1 000 000; a frame under 10 voters prints `no_stars` with
   empty figures.
+- **`star_measure::verdict::Verdict::withholds`** is true for Not measured only (Athenaeum issue #29: verdicts are
+  labels). A Trailed frame keeps its figures, as a Defocused one already did; `makes_unusable` is unchanged.
 - **Integer XISF** (UInt8, UInt32) is read in the file's ADU by the measurement readers (the display reader is
   unchanged), so `EGAIN` and `DATAMAX`, which are in file units, apply to it.
 - **A BITPIX 32 file** whose header the catalog's parser rejects is now refused by the measurement reader (it was read

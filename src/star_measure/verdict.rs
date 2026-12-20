@@ -25,8 +25,8 @@
 //!    testable. A soft filled disc (a defocus short of the ring, or a telescope with no obstruction) is not caught: no fixed bar on the frame alone
 //!    tells it from a soft sky, and the stacking weights such a frame down instead.
 //!
-//! [`Verdict::withholds`] decides which figures a frame loses (the union over its verdicts); [`Verdict::makes_unusable`] decides the frame's
-//! verdict column.
+//! [`Verdict::withholds`] decides whether a frame loses its figures (Not measured only: verdicts are labels, Athenaeum issue #29);
+//! [`Verdict::makes_unusable`] decides the frame's verdict column.
 //!
 //! References:
 //! - Bernstein G.M., Jarvis M. (2002), "Shapes and Shears, Stars and Smears: Optimal Measurements for Weak Lensing", AJ 123:583-618 (the complex
@@ -90,10 +90,11 @@ impl Verdict {
         }
     }
 
-    /// The verdict takes the frame's star figures away (FWHM, β, eccentricity, every voter figure): Not measured and Trailed (owner, 2026-12-12).
-    /// Defocused keeps them.
+    /// The verdict takes the frame's star figures away (FWHM, β, eccentricity, every voter figure): Not measured only, a frame with fewer than
+    /// ten voters has none to show. Verdicts are labels (owner, 2026-12-19, Athenaeum issue #29): a Trailed or Defocused frame keeps its
+    /// figures, and the user judges it by them.
     pub fn withholds(self) -> bool {
-        matches!(self, Verdict::NotMeasured | Verdict::Trailed)
+        matches!(self, Verdict::NotMeasured)
     }
 
     /// The verdict makes the frame unusable (its `frame_verdict`): every verdict does. A Defocused frame is unusable and keeps its figures.
@@ -296,9 +297,9 @@ mod tests {
     }
 
     #[test]
-    fn only_not_measured_and_trailed_withhold() {
-        assert!(Verdict::NotMeasured.withholds() && Verdict::Trailed.withholds());
-        assert!(!Verdict::Defocused.withholds());
+    fn only_not_measured_withholds() {
+        assert!(Verdict::NotMeasured.withholds());
+        assert!(!Verdict::Trailed.withholds() && !Verdict::Defocused.withholds());
     }
 
     #[test]
