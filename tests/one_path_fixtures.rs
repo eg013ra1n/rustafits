@@ -525,13 +525,22 @@ fn digests_but_elongation() -> Vec<u64> {
 /// re-pinned in Task 8y (the list's fits carry the ring pass's seven fields; `pinned_but_ring` holds the row before it) and
 /// again in Task 8z (the one fit fills `peak5`; `pinned_but_peak5` holds the row before it) and for `elongation_px`
 /// (Athenaeum #29 part 2; `pinned_but_elongation` holds the row before it). The Linux and Windows rows of the elongation re-pin are
-/// owed from CI (Athenaeum #29): until then those platforms run the determinism check here and the "but elongation" proof.
+/// from Athenaeum pipeline 566 (Athenaeum #29).
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
     // aarch64-macos re-pinned for the frame's `elongation_px` (Athenaeum #29 part 2), copied from the test's printed row; `pinned_but_elongation` holds the row before it.
-    // The x86_64-linux and x86_64-windows rows are owed from CI (Athenaeum #29): their rows before the field are in `pinned_but_elongation`, and until the new rows are recorded those platforms check determinism only.
     HashMap::from([(
         "aarch64-macos",
         [0xd646622490d92993, 0x4840eac4092f00f8, 0x30237c8daf8c3844, 0xa46607b7fd04ae4a, 0x05b6883da928b866, 0xc064372f71374411],
+    ),
+    // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick e9286e6 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 566 (job 2430, this test run with --nocapture), never computed by hand; its row but elongation there equals `pinned_but_elongation`'s.
+    (
+        "x86_64-linux",
+        [0x36150d1fdfbd3c1a, 0x2a772b4bc1593c69, 0xe2cb0c3f40fd2971, 0xa6e1eb1c1edecc1a, 0x33e086749444d2a2, 0xcc7147d29fc57c0f],
+    ),
+    // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick e9286e6 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 566 (job 2431, this test run with --nocapture), never computed by hand; its row but elongation there equals `pinned_but_elongation`'s.
+    (
+        "x86_64-windows",
+        [0xa01eaff99b13ce32, 0xacb96809eb42f14b, 0x9948ba6e569530ae, 0xdf415f07ec38867b, 0xacedece9ba154ed5, 0xec77dc49ced40257],
     )])
 }
 
@@ -576,8 +585,8 @@ fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
 }
 
 /// The pinned rows of the digests over every field but the frame's `elongation_px` (Athenaeum #29 part 2): the `pinned` rows
-/// recorded before the field existed (rustafits 7c6cd06), the same after it. Linux and Windows keep their rows here, so this
-/// is the proof that holds on every platform; their `pinned` rows are owed from CI.
+/// recorded before the field existed (rustafits 7c6cd06), the same after it on every platform (Linux and Windows: Athenaeum
+/// pipeline 566, where their `pinned` rows were recorded).
 fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([(
         "aarch64-macos",
