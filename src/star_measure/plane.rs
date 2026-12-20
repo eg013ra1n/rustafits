@@ -325,8 +325,9 @@ pub struct PlaneMeasurement {
     /// `CentreAtRim`, `CentreMoved`), as a share of the judged ones, each weighted by its design weight (the star
     /// limit's; Horvitz & Thompson 1952). `None` when no seed was judged. Reported only.
     pub streak_share: Option<f64>,
-    /// The streak cover ([`super::streak`]): the share of the field's occupied cells (8 × 8 equal cells, at least 5
-    /// judged seeds) whose weighted streak share is over one half; 0 when no cell is occupied. Reported only.
+    /// The streak cover ([`super::streak`]): the share of the field's held cells (8 × 8 equal cells holding at least
+    /// one judged seed) that are streaked (at least 5 judged seeds, weighted streak share over one half); 0 when no cell
+    /// is held. Reported only.
     pub streak_cover: f64,
 }
 
