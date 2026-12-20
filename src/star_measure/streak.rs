@@ -13,11 +13,15 @@
 //!   limit's: 1 in the block and on a whole list, R / visited in the rest; Horvitz & Thompson 1952), so a binding limit
 //!   reads the share of the whole list. `None` when no seed was judged.
 //! - **Streak cover** `c`: the plane split into [`COVER_CELLS`] × [`COVER_CELLS`] equal cells by seed position; a cell
-//!   holding at least one judged seed is **held**, and one holding at least [`COVER_MIN_SEEDS`] judged seeds whose
-//!   weighted streak share is over one half is **streaked**; `c` = streaked / held (0 when no cell is held). So the
-//!   cover is a share of the field that holds stars, and a few streak-crowded cells of a sparse field cannot make the
-//!   whole field. A trail moves every star of the frame, so its streaks are the majority all over the field; a
-//!   satellite, a comet's tail or a tree edge sits on a line or in a region and streaks a few cells.
+//!   holding at least [`COVER_MIN_SEEDS`] judged seeds whose weighted streak share is over one half is **streaked**;
+//!   `c` = streaked cells / all 64 cells of the plane. So the cover is the share of the field's area where the streaks
+//!   are the majority. A trail moves every star of the frame, so its streaks are the majority all over the field; a
+//!   satellite, a comet's tail or a tree edge sits on a line and streaks the cells it crosses. A straight line enters
+//!   a new cell only by crossing one of the `k - 1` interior grid lines of a direction, so it crosses at most
+//!   `2k - 1` = 15 cells of the 8 × 8 grid, and one line reads at most 15 / 64 = 0.234 whatever the field's density.
+//!   A bar on the cover is therefore sane from 0.25 up (below 15 / 64 one line can fire it) to 0.8. The denominator is
+//!   the whole grid, never the cells that hold stars: a sparse field (few cells with 5 judged seeds) cannot read as
+//!   grossly trailed, which is left to the label and the user, the safe side.
 //!
 //! # References
 //!
@@ -38,7 +42,7 @@ pub const STREAK_REASONS: [RefusalReason; 4] =
 /// The cover's cells per side.
 pub const COVER_CELLS: usize = 8;
 
-/// The fewest judged seeds a cell of the cover needs to be streaked (a cell with fewer is held, never streaked).
+/// The fewest judged seeds a cell of the cover needs to be streaked (a cell with fewer is never streaked).
 pub const COVER_MIN_SEEDS: usize = 5;
 
 /// A plane's streak facts ([`super::PlaneMeasurement::judged`], `streak_share`, `streak_cover`).
@@ -96,12 +100,11 @@ pub(crate) fn facts(stars: &[SeedOutcome], w: usize, h: usize) -> StreakFacts {
             streak_weight[k] += wt;
         }
     }
-    let held = (0..N).filter(|&k| count[k] > 0).count();
     let streak_cells = (0..N).filter(|&k| count[k] >= COVER_MIN_SEEDS && 2.0 * streak_weight[k] > weight[k]).count();
     StreakFacts {
         judged,
         share: (judged > 0 && all > 0.0).then(|| streaked / all),
-        cover: if held == 0 { 0.0 } else { streak_cells as f64 / held as f64 },
+        cover: streak_cells as f64 / N as f64,
     }
 }
 
@@ -157,21 +160,21 @@ mod tests {
         // cell (0, 0) of an 80 x 80 plane is 10 x 10 px: 4 seeds there are held, never streaked
         let four: Vec<SeedOutcome> = (0..4).map(|k| at(1.0 + k as f64, 1.0, Some(RefusalReason::Line), 1.0)).collect();
         assert_eq!(facts(&four, 80, 80).cover, 0.0);
-        // 5 streaks: streaked
+        // 5 streaks: streaked, one cell of 64
         let mut five = four.clone();
         five.push(at(6.0, 6.0, Some(RefusalReason::Line), 1.0));
-        assert_eq!(facts(&five, 80, 80).cover, 1.0);
+        assert_eq!(facts(&five, 80, 80).cover, 1.0 / 64.0);
         // a second cell (1, 0) with 3 streaks of 6: exactly one half is not over it
         let mut two = five.clone();
         for k in 0..6 {
             two.push(at(12.0 + k as f64, 2.0, if k < 3 { Some(RefusalReason::Line) } else { None }, 1.0));
         }
-        assert_eq!(facts(&two, 80, 80).cover, 0.5);
+        assert_eq!(facts(&two, 80, 80).cover, 1.0 / 64.0);
         // the weights decide the cell's share: the 3 accepted seeds weigh 0.5 each, the streaks 1
         let weighted: Vec<SeedOutcome> = (0..6)
             .map(|k| at(12.0 + k as f64, 2.0, if k < 3 { Some(RefusalReason::Line) } else { None }, if k < 3 { 1.0 } else { 0.5 }))
             .collect();
-        assert_eq!(facts(&weighted, 80, 80).cover, 1.0);
+        assert_eq!(facts(&weighted, 80, 80).cover, 1.0 / 64.0);
     }
 
     /// The cover guard: streaks on one line (a satellite, a tail) can be most of the judged seeds and still streak only
@@ -196,9 +199,10 @@ mod tests {
         assert_eq!(f.cover, 8.0 / 64.0);
     }
 
-    /// Athenaeum #29, Codex r1: the cover is a share of the cells that hold a star, so a sparse field (one round star in
-    /// each of 64 cells) crossed by one satellite line (ten streak seeds in each diagonal cell) has a high streak share
-    /// and a low cover, and the cells with fewer than five seeds count in the denominator.
+    /// Athenaeum #29, Codex r1 and r2: the cover is a share of all 64 cells, so a sparse field (one round star in each
+    /// cell) crossed by one satellite line (ten streak seeds in each diagonal cell) has a high streak share and a low
+    /// cover; and so does Codex r2's field (two round stars in each of the 16 off-diagonal cells nearest the line, the
+    /// rest empty): a field of few stars cannot read as grossly trailed by its few held cells.
     #[test]
     fn a_sparse_field_with_one_satellite_line_reads_a_low_cover() {
         let mut stars = Vec::new();
@@ -215,11 +219,56 @@ mod tests {
         assert_eq!(f.judged, 64 + 80);
         assert!(f.share.unwrap() > 0.40, "{:?}", f.share);
         assert_eq!(f.cover, 8.0 / 64.0);
-        // and a field of only the diagonal's cells held reads the whole of what it holds: 8 of 8
+        // a field of only the diagonal's cells holds 8 streaked cells of 64, not 8 of 8
         let only: Vec<SeedOutcome> = stars.iter().filter(|s| s.reason.is_some()).cloned().collect();
-        assert_eq!(facts(&only, 80, 80).cover, 1.0);
-        // a cell with one star is held: one streak seed alone is not a streaked cell
+        assert_eq!(facts(&only, 80, 80).cover, 8.0 / 64.0);
+        // one streak seed alone is not a streaked cell
         assert_eq!(facts(&[at(5.0, 5.0, Some(RefusalReason::Line), 1.0)], 80, 80).cover, 0.0);
+    }
+
+    /// Athenaeum #29, Codex r2: two round stars in each of 16 off-diagonal cells, ten streak seeds in each of the 8
+    /// diagonal cells (streak share 0.714): 8 cells of 64 are streaked, 0.125, under the 0.30 bar.
+    #[test]
+    fn a_field_of_few_stars_and_one_line_is_not_trailed() {
+        let mut stars = Vec::new();
+        for c in 0..COVER_CELLS {
+            for off in [1usize, 7] {
+                let cx = (c + off) % COVER_CELLS;
+                for k in 0..2 {
+                    stars.push(at(10.0 * cx as f64 + 2.0 + k as f64, 10.0 * c as f64 + 2.0, None, 1.0));
+                }
+            }
+            for k in 0..10 {
+                let t = 10.0 * c as f64 + 0.5 + 0.9 * k as f64;
+                stars.push(at(t, t, Some(RefusalReason::Line), 1.0));
+            }
+        }
+        let f = facts(&stars, 80, 80);
+        assert_eq!(f.judged, 32 + 80);
+        assert!((f.share.unwrap() - 80.0 / 112.0).abs() < 1e-12, "{:?}", f.share);
+        assert_eq!(f.cover, 8.0 / 64.0);
+        assert!(f.cover < 0.30);
+    }
+
+    /// The steepest a line can cross the grid: 2k - 1 = 15 cells, the diagonal's 8 and the 7 cells it steps into. Five
+    /// streak seeds in each read 15 / 64 = 0.234, under the 0.25 floor of the bar's range, whatever the density.
+    #[test]
+    fn a_line_crossing_fifteen_cells_reads_fifteen_sixty_fourths() {
+        let mut stars = Vec::new();
+        for c in 0..COVER_CELLS {
+            // the cells (c, c) and (c + 1, c): the staircase of 15 cells the steepest line crosses
+            for cx in [c, c + 1] {
+                if cx < COVER_CELLS {
+                    for k in 0..40 {
+                        stars.push(at(10.0 * cx as f64 + 0.2 * k as f64 + 0.1, 10.0 * c as f64 + 0.2 * k as f64 + 0.1, Some(RefusalReason::Runaway), 1.0));
+                    }
+                }
+            }
+        }
+        let f = facts(&stars, 80, 80);
+        assert_eq!(f.share, Some(1.0));
+        assert_eq!(f.cover, 15.0 / 64.0);
+        assert!(f.cover < 0.25);
     }
 
     #[test]

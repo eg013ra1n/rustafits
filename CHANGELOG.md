@@ -85,8 +85,10 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 - **The plane's streak facts** (Athenaeum #29, module `star_measure::streak`): `PlaneMeasurement` gains `judged` (the
   seeds whose fit window was tried: every outcome but `Unfitted`), `streak_share` (the judged seeds refused `Line`,
   `Runaway`, `CentreAtRim` or `CentreMoved`, as a share weighted by the star limit's design weights; `None` when none was
-  judged) and `streak_cover` (the share of the plane's 8 × 8 cells holding a judged seed that hold 5 or more of them with a
-  weighted streak share over one half: a few streak-crowded cells of a sparse field cannot make the whole field), on every path (a mosaic's on its green sites). `streak::STREAK_REASONS`, `COVER_CELLS`,
+  judged) and `streak_cover` (the cells of the plane's 8 × 8 grid that hold 5 or more judged seeds with a weighted streak share
+  over one half, as a share of all 64 cells, the share of the field's area where streaks are the majority: one straight
+  line crosses at most 15 cells, so a satellite or a tree edge reads at most 15 / 64 = 0.234 whatever the field's
+  density, and a sparse field cannot read as grossly trailed), on every path (a mosaic's on its green sites). `streak::STREAK_REASONS`, `COVER_CELLS`,
   `COVER_MIN_SEEDS` and `is_streak` name the rule. A host reads them for a gross trail bar (starloom's stacking
   selection); no figure reads them, so no number moves and `MEASURE_VERSION` stays 11.
 - **`MeasureOptions::block_floor`** (`BlockFloor`), a host's floor on rule D's block (Athenaeum #37). A host that reads the
