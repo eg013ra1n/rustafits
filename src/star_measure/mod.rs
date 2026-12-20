@@ -62,6 +62,7 @@ mod clipped_cases;
 pub mod robust;
 mod shape;
 mod signals;
+pub mod streak;
 pub mod seeds;
 pub mod substeps;
 pub mod trail;

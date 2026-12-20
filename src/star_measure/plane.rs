@@ -54,6 +54,7 @@ use super::gain::{frame_gain, GainSource};
 use super::seeds::DetectionReport;
 use super::ring;
 use super::shape;
+use super::streak;
 use super::photometry::{self, PLATEAU_RANGE};
 use super::{figures, signals};
 use super::FitParams;
@@ -116,9 +117,9 @@ pub struct MeasureOptions {
     /// `None` (every plane whose pixels are sites) is 1; no figure of the measurement reads it.
     pub cfa_site_share: Option<f64>,
     /// Count the plane's ring stars ([`PlaneMeasurement::rings`] of [`PlaneMeasurement::ring_tested`] testable ones,
-    /// [`super::ring`]): the Defocused verdict's evidence (Athenaeum #34). Off by default: the stacking Measure never asks, so its output
-    /// and its time do not move; the Analysis entry ([`super::analysis_mode::measure_raw_frame`]) asks. No figure of the measurement reads
-    /// the counts.
+    /// [`super::ring`]): the Defocused verdict's evidence (Athenaeum #34) and starloom's gross defocus bar (Athenaeum #29). Off in
+    /// [`MeasureOptions::with_limit`]; the Analysis entry ([`super::analysis_mode::measure_raw_frame`]) and starloom's stacking Measure
+    /// ask. No figure of the measurement reads the counts.
     pub ring_census: bool,
 }
 
@@ -209,7 +210,7 @@ impl SeedOutcome {
         self.fit.flags.saturated() && !self.candidate && !self.visited
     }
 
-    fn unvisited(seed: Seed, candidate: bool) -> SeedOutcome {
+    pub(crate) fn unvisited(seed: Seed, candidate: bool) -> SeedOutcome {
         SeedOutcome {
             seed,
             reason: Some(RefusalReason::Unfitted),
@@ -316,6 +317,17 @@ pub struct PlaneMeasurement {
     /// The ring stars among [`PlaneMeasurement::ring_tested`]: a core darker than the ring around it, a filled annulus (the pupil's image of a
     /// star far out of focus). `None` as `ring_tested` is.
     pub rings: Option<u32>,
+    /// The judged seeds ([`super::streak`], Athenaeum #29): every seed whose fit window was tried, accepted or refused
+    /// (every outcome but [`RefusalReason::Unfitted`]). Counted on every path (a mosaic's on its green sites). Reported
+    /// only: no figure reads it.
+    pub judged: usize,
+    /// The streak share ([`super::streak`]): the judged seeds the fit refused as a streak (`Line`, `Runaway`,
+    /// `CentreAtRim`, `CentreMoved`), as a share of the judged ones, each weighted by its design weight (the star
+    /// limit's; Horvitz & Thompson 1952). `None` when no seed was judged. Reported only.
+    pub streak_share: Option<f64>,
+    /// The streak cover ([`super::streak`]): the share of the field's occupied cells (8 × 8 equal cells, at least 5
+    /// judged seeds) whose weighted streak share is over one half; 0 when no cell is occupied. Reported only.
+    pub streak_cover: f64,
 }
 
 impl PlaneMeasurement {
@@ -952,6 +964,7 @@ pub(crate) fn assemble(
     let census = figures_ctx.ring_census.then(|| {
         ring::census_by(inp.data, inp.mask, inp.w, inp.h, inp.seeds, inp.noise.sigma, |i| inp.floor(i))
     });
+    let streaks = streak::facts(&stars, inp.w, inp.h);
     PlaneMeasurement {
         stars,
         frame,
@@ -984,6 +997,9 @@ pub(crate) fn assemble(
         shot_spread: shot_spread(figures_ctx.cfa_site_share),
         ring_tested: census.map(|c| c.tested),
         rings: census.map(|c| c.rings),
+        judged: streaks.judged,
+        streak_share: streaks.share,
+        streak_cover: streaks.cover,
     }
 }
 

@@ -452,6 +452,11 @@ fn bits_of_with(pm: &PlaneMeasurement, view: View) -> Vec<String> {
         // these two (`the_ring_census_moves_no_measured_number`)
         ring_tested: _,
         rings: _,
+        // the streak facts (Athenaeum #29) are counts over the outcomes' reasons, weights and seeds, all hashed above, and
+        // the pins were recorded before the fields existed, so they are named and not hashed
+        judged: _,
+        streak_share: _,
+        streak_cover: _,
     } = pm;
     let mut out: Vec<String> = stars.iter().flat_map(|o| outcome_bits_of(o, view)).collect();
     out.extend(frame_bits(frame));
