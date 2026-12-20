@@ -372,7 +372,7 @@ fn outcome_bits_of(o: &SeedOutcome, view: View) -> Vec<String> {
     out
 }
 
-fn frame_bits(f: &FrameAggregates) -> Vec<String> {
+fn frame_bits(f: &FrameAggregates, with_elongation: bool) -> Vec<String> {
     let FrameAggregates {
         voters,
         fwhm_px,
@@ -393,6 +393,7 @@ fn frame_bits(f: &FrameAggregates) -> Vec<String> {
         chi_n,
         top_axis,
         top_n,
+        elongation_px,
     } = f;
     let mut out: Vec<String> =
         [fwhm_px, fwhm_prepixel_px, beta, eccentricity, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
@@ -401,6 +402,10 @@ fn frame_bits(f: &FrameAggregates) -> Vec<String> {
             .collect();
     out.push(bits(*extended_share));
     out.push(format!("{voters} {shape_n} {shape_cov} {extended_seeds} {chi_n} {top_n}"));
+    // last, and only when asked: the digest without it is the one recorded before the field existed (Athenaeum #29 part 2)
+    if with_elongation {
+        out.push(opt_bits(*elongation_px));
+    }
     out
 }
 
@@ -416,6 +421,11 @@ fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
 
 /// [`bits_of`], with every list fit read through `view`.
 fn bits_of_with(pm: &PlaneMeasurement, view: View) -> Vec<String> {
+    bits_of_view(pm, view, true)
+}
+
+/// [`bits_of_with`], and the frame's `elongation_px` in the digest only when `with_elongation`.
+fn bits_of_view(pm: &PlaneMeasurement, view: View, with_elongation: bool) -> Vec<String> {
     let PlaneMeasurement {
         stars,
         frame,
@@ -459,7 +469,7 @@ fn bits_of_with(pm: &PlaneMeasurement, view: View) -> Vec<String> {
         streak_cover: _,
     } = pm;
     let mut out: Vec<String> = stars.iter().flat_map(|o| outcome_bits_of(o, view)).collect();
-    out.extend(frame_bits(frame));
+    out.extend(frame_bits(frame, with_elongation));
     let NoiseModel { sigma, source, m_star, n_star } = *noise;
     out.extend([sigma, m_star, n_star].map(bits));
     out.push(format!("{source:?}"));
@@ -495,33 +505,33 @@ fn digests() -> Vec<u64> {
     LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of(&before_35(&measure(s, n).pm))))).collect()
 }
 
-/// The same digests over every field but the seven the ring pass fills ([`without_ring_fields`]).
+/// The same digests over every field but the seven the ring pass fills ([`without_ring_fields`]), and without `elongation_px`
+/// (recorded before it existed).
 fn digests_but_ring() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&before_35(&measure(s, n).pm), without_ring_fields)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_35(&measure(s, n).pm), without_ring_fields, false)))).collect()
 }
 
-/// The same digests over every field but `peak5` ([`without_peak5`]).
+/// The same digests over every field but `peak5` ([`without_peak5`]), and without `elongation_px` (recorded before it existed).
 fn digests_but_peak5() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_with(&before_35(&measure(s, n).pm), without_peak5)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_35(&measure(s, n).pm), without_peak5, false)))).collect()
+}
+
+/// The same digests over every field but the frame's `elongation_px` (Athenaeum #29 part 2).
+fn digests_but_elongation() -> Vec<u64> {
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_35(&measure(s, n).pm), whole, false)))).collect()
 }
 
 /// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9). The aarch64-macos row was
 /// re-pinned in Task 8y (the list's fits carry the ring pass's seven fields; `pinned_but_ring` holds the row before it) and
-/// again in Task 8z (the one fit fills `peak5`; `pinned_but_peak5` holds the row before it).
+/// again in Task 8z (the one fit fills `peak5`; `pinned_but_peak5` holds the row before it) and for `elongation_px`
+/// (Athenaeum #29 part 2; `pinned_but_elongation` holds the row before it). The Linux and Windows rows of the elongation re-pin are
+/// owed from CI (Athenaeum #29): until then those platforms run the determinism check here and the "but elongation" proof.
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
+    // aarch64-macos re-pinned for the frame's `elongation_px` (Athenaeum #29 part 2), copied from the test's printed row; `pinned_but_elongation` holds the row before it.
+    // The x86_64-linux and x86_64-windows rows are owed from CI (Athenaeum #29): their rows before the field are in `pinned_but_elongation`, and until the new rows are recorded those platforms check determinism only.
     HashMap::from([(
         "aarch64-macos",
-        [0xa24ca5e44282ea03, 0x47c7e26ae720ba73, 0x2d975569a92053ba, 0xf7b5dbcadc2fc3da, 0x3556bf4df0b336ea, 0x587da3d80c8f5fdf],
-    ),
-    // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand.
-    (
-        "x86_64-linux",
-        [0xb0e7444f243e7cf4, 0x1eaa291fc65bdc34, 0xd09d49ba9bc78373, 0x2e3a33ea6fb26415, 0x018abacefc2bc39e, 0xcdc23843529ae0d9],
-    ),
-    // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2387; rustafits rows re-printed from its binaries, pipeline 549).
-    (
-        "x86_64-windows",
-        [0x940255d94e2c19e2, 0x67ebe7e7af1f6486, 0x8e81c588dc6dc8fe, 0x590fd75594440fdb, 0xca81cd62afa3efaf, 0x980901377c609569],
+        [0xd646622490d92993, 0x4840eac4092f00f8, 0x30237c8daf8c3844, 0xa46607b7fd04ae4a, 0x05b6883da928b866, 0xc064372f71374411],
     )])
 }
 
@@ -563,6 +573,36 @@ fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
         "x86_64-windows",
         [0x4c866e49341853bc, 0xbf9a37ef9ba81040, 0xeb936d787cfab335, 0x50118df9389af2cb, 0x5b432c014cf2e1df, 0x5c49aaf5e720a18a],
     )])
+}
+
+/// The pinned rows of the digests over every field but the frame's `elongation_px` (Athenaeum #29 part 2): the `pinned` rows
+/// recorded before the field existed (rustafits 7c6cd06), the same after it. Linux and Windows keep their rows here, so this
+/// is the proof that holds on every platform; their `pinned` rows are owed from CI.
+fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
+    HashMap::from([(
+        "aarch64-macos",
+        [0xa24ca5e44282ea03, 0x47c7e26ae720ba73, 0x2d975569a92053ba, 0xf7b5dbcadc2fc3da, 0x3556bf4df0b336ea, 0x587da3d80c8f5fdf],
+    ),
+    (
+        "x86_64-linux",
+        [0xb0e7444f243e7cf4, 0x1eaa291fc65bdc34, 0xd09d49ba9bc78373, 0x2e3a33ea6fb26415, 0x018abacefc2bc39e, 0xcdc23843529ae0d9],
+    ),
+    (
+        "x86_64-windows",
+        [0x940255d94e2c19e2, 0x67ebe7e7af1f6486, 0x8e81c588dc6dc8fe, 0x590fd75594440fdb, 0xca81cd62afa3efaf, 0x980901377c609569],
+    )])
+}
+
+#[test]
+fn the_fixture_bits_but_elongation_did_not_move() {
+    let key = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let got = digests_but_elongation();
+    let row: Vec<String> = got.iter().map(|d| format!("0x{d:016x}")).collect();
+    println!("row but elongation for {key}: [{}]", row.join(", "));
+    match pinned_but_elongation().get(key.as_str()) {
+        Some(want) => assert_eq!(&got[..], &want[..], "a field other than elongation_px moved on {key}; the row it would record: [{}]", row.join(", ")),
+        None => assert_eq!(got, digests_but_elongation(), "two runs on {key} disagree"),
+    }
 }
 
 #[test]
