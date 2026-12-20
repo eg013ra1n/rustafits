@@ -82,6 +82,11 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Added
 
+- **`FrameAggregates::elongation_px`** (Athenaeum issue #29): the frame's smear in pixels, the median over the shape
+  voters of each star's long-axis FWHM less its short-axis FWHM before the pixel's box, the short axis debiased by the
+  star's own debiased eccentricity (b = a * sqrt(1 - e^2)); the same voters and the same plain median as `eccentricity`,
+  and `None` exactly where it is `None`. No existing figure moves; `MEASURE_VERSION` stays 11.
+
 - **The plane's streak facts** (Athenaeum #29, module `star_measure::streak`): `PlaneMeasurement` gains `judged` (the
   seeds whose fit window was tried: every outcome but `Unfitted`), `streak_share` (the judged seeds refused `Line`,
   `Runaway`, `CentreAtRim` or `CentreMoved`, as a share weighted by the star limit's design weights; `None` when none was

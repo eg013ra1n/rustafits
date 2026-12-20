@@ -915,6 +915,7 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
         let shape = shape::figure(&voters);
         f.beta = shape.beta;
         f.eccentricity = shape.eccentricity;
+        f.elongation_px = shape.elongation_px;
         f.shape_n = shape.n;
         f.shape_cov = shape.cov;
     }
@@ -1227,6 +1228,9 @@ mod tests {
         let fig = shape::figure(&voters);
         assert_eq!(pm.frame.beta, fig.beta);
         assert_eq!(pm.frame.eccentricity, fig.eccentricity);
+        assert_eq!(pm.frame.elongation_px, fig.elongation_px);
+        // the scene's stars are round: the smear reads about nothing, where the eccentricity does
+        assert!(pm.frame.elongation_px.is_some_and(|e| (0.0..0.15).contains(&e)), "{:?}", pm.frame.elongation_px);
         assert_eq!((pm.frame.shape_n, pm.frame.shape_cov), (fig.n, fig.cov));
         assert!(fig.n >= shape::MIN_SHAPE && fig.cov > 0 && fig.cov <= fig.n);
         assert!(pm.frame.beta.is_some_and(|b| (1.5..=10.0).contains(&b)));
@@ -1240,11 +1244,13 @@ mod tests {
         }
         let f = frame_of(&heavy, &[]);
         assert_eq!((f.beta, f.eccentricity, f.shape_n, f.shape_cov), (pm.frame.beta, pm.frame.eccentricity, pm.frame.shape_n, pm.frame.shape_cov));
+        assert_eq!(f.elongation_px, pm.frame.elongation_px);
         assert_eq!(f.voters, pm.frame.voters);
         // a frame under MIN_VOTERS has no shape figure at all
         let few: Vec<SeedOutcome> = pm.stars.iter().filter(|s| s.voter()).take(MIN_VOTERS - 1).cloned().collect();
         let f = frame_of(&few, &[]);
         assert_eq!((f.beta, f.eccentricity, f.shape_n, f.shape_cov), (None, None, 0, 0));
+        assert_eq!(f.elongation_px, None);
     }
 
     /// The trail evidence reads the angle as the solver left it (`theta_solved`), never the fit's folded `theta`: folding
@@ -1810,6 +1816,7 @@ mod tests {
             fwhm_prepixel_px,
             beta,
             eccentricity,
+            elongation_px,
             shape_n,
             shape_cov,
             hfr_median,
@@ -1825,7 +1832,7 @@ mod tests {
             top_axis,
             top_n,
         } = f;
-        let mut out: Vec<String> = [fwhm_px, fwhm_prepixel_px, beta, eccentricity, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
+        let mut out: Vec<String> = [fwhm_px, fwhm_prepixel_px, beta, eccentricity, elongation_px, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
             .into_iter()
             .map(|v| opt_bits(*v))
             .collect();

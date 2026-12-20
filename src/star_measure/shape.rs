@@ -16,6 +16,9 @@
 //!   2σ_d² is the mean excess of a squared Rice modulus over the true square, E[d̂²] = d² + 2σ_d². σ_d is the noise of
 //!   one component of χ from the fit's own covariance ([`StarFit::sigma_d`]); where the matrix gave none it is the
 //!   Cramér–Rao constant [`C_D`] / snr. The frame eccentricity is the plain median of the debiased values.
+//! - The frame elongation (`elongation_px`, «smear», px) is the plain median over the same shape voters of each star's
+//!   long-axis FWHM less its short-axis FWHM before the pixel's box, the short axis debiased with the star's own
+//!   debiased eccentricity (b = a·√(1 − e²)); it is `None` exactly where the eccentricity is.
 //! - The eccentricity is a plain median, also under a binding star limit: the thinly sampled rest carries heavy weights, and a
 //!   weighted median over the few of them that reach the shape voters is a noisy estimate. The shape wants the stars
 //!   that fix one, which are the brightest; the frame FWHM keeps the weighted median.
@@ -58,6 +61,9 @@ pub(crate) struct ShapeFigure {
     pub beta: Option<f64>,
     /// The plain median of the shape voters' debiased eccentricities; `None` without a shape voter.
     pub eccentricity: Option<f64>,
+    /// The plain median of the shape voters' debiased elongations, px (the long axis less the short, [`star_elongation_px`]);
+    /// `None` exactly where `eccentricity` is.
+    pub elongation_px: Option<f64>,
     /// The shape voters.
     pub n: usize,
     /// The shape voters whose σ_d came from the covariance.
@@ -82,8 +88,9 @@ pub(crate) fn shape_voters(voters: &[&StarFit]) -> Vec<usize> {
     order
 }
 
-/// One voter's debiased eccentricity, and whether σ_d came from the covariance (else from `C_D / snr`).
-pub(crate) fn star_ecc(f: &StarFit) -> (f64, bool) {
+/// One voter's debiased flattening d' (the square root of d² − 2σ_d², floored at 0 and capped at 1), the long axis, and
+/// whether σ_d came from the covariance (else from `C_D / snr`). Both the eccentricity and the elongation read it.
+fn debiased_flattening(f: &StarFit) -> (f64, f64, bool) {
     let (major, minor) = if f.fwhm_x >= f.fwhm_y { (f.fwhm_x, f.fwhm_y) } else { (f.fwhm_y, f.fwhm_x) };
     let d = 1.0 - minor / major;
     let (sd, cov) = match f.sigma_d {
@@ -91,8 +98,21 @@ pub(crate) fn star_ecc(f: &StarFit) -> (f64, bool) {
         _ => (C_D / f.snr, false),
     };
     let d2 = (d * d - 2.0 * sd * sd).max(0.0);
-    let dd = d2.sqrt().min(1.0);
+    (d2.sqrt().min(1.0), major, cov)
+}
+
+/// One voter's debiased eccentricity, and whether σ_d came from the covariance (else from `C_D / snr`).
+pub(crate) fn star_ecc(f: &StarFit) -> (f64, bool) {
+    let (dd, _, cov) = debiased_flattening(f);
     ((1.0 - (1.0 - dd) * (1.0 - dd)).max(0.0).sqrt(), cov)
+}
+
+/// One voter's debiased elongation, px: the long axis a less the short axis b, both the fit's geometric FWHM before the
+/// pixel's box, in image pixels. The short axis is the debiased one that gives the star's debiased eccentricity,
+/// b = a·√(1 − e²) = a·(1 − d′), so the elongation is a·d′ and a round star reads 0 exactly where its eccentricity does.
+pub(crate) fn star_elongation_px(f: &StarFit) -> f64 {
+    let (dd, major, _) = debiased_flattening(f);
+    major * dd
 }
 
 /// The frame's β and eccentricity from the shape voters of `voters` (the kept voters, list order).
@@ -102,14 +122,20 @@ pub(crate) fn figure(voters: &[&StarFit]) -> ShapeFigure {
         sel.iter().map(|&i| voters[i].beta).filter(|b| b.is_finite()).map(|b| (b, 1.0)).collect();
     let mut cov = 0usize;
     let mut eccs: Vec<(f64, f64)> = Vec::with_capacity(sel.len());
+    let mut elongs: Vec<(f64, f64)> = Vec::with_capacity(sel.len());
     for &i in &sel {
         let (e, from_cov) = star_ecc(voters[i]);
         cov += from_cov as usize;
         eccs.push((e, 1.0));
+        elongs.push((star_elongation_px(voters[i]), 1.0));
     }
+    let eccentricity = weighted_median(&mut eccs);
+    // the elongation exists exactly where the eccentricity does (both are the same plain median over the same voters)
+    let elongation_px = if eccentricity.is_some() { weighted_median(&mut elongs) } else { None };
     ShapeFigure {
         beta: weighted_median(&mut betas),
-        eccentricity: weighted_median(&mut eccs),
+        eccentricity,
+        elongation_px,
         n: sel.len(),
         cov,
     }
@@ -190,6 +216,45 @@ mod tests {
         let fig = figure(&refs(&faint));
         assert_eq!((fig.n, fig.beta), (10, None));
         assert_eq!(figure(&[]), ShapeFigure::default());
+    }
+
+    #[test]
+    fn the_elongation_is_the_long_axis_less_the_debiased_short_axis() {
+        // round stars read 0, exactly where their eccentricity does
+        let round: Vec<StarFit> = (0..12).map(|i| voter(100.0 + i as f64)).collect();
+        let fig = figure(&refs(&round));
+        assert_eq!((fig.eccentricity, fig.elongation_px), (Some(0.0), Some(0.0)));
+        // a faint, nearly round star debiases to 0 in both
+        let mut faint = voter(40.0);
+        faint.fwhm_y = 3.0 * 0.96;
+        assert_eq!(star_elongation_px(&faint), 0.0);
+        // stars of known axes 4.0 x 2.4, a clear covariance sigma_d of 0.01: a - b within the debias (d = 0.4)
+        let mut v: Vec<StarFit> = (0..12).map(|i| voter(200.0 + i as f64)).collect();
+        for f in &mut v {
+            f.fwhm_x = 2.4;
+            f.fwhm_y = 4.0; // the long axis may be either
+            f.sigma_d = Some(0.01);
+        }
+        let fig = figure(&refs(&v));
+        let el = fig.elongation_px.unwrap();
+        assert!((el - 1.6).abs() < 4e-3, "a - b = 1.6, read {el}");
+        assert!(el < 1.6, "the debias only lowers it");
+        // b = a * sqrt(1 - e^2) with the star's own debiased e: the two figures agree
+        let e = fig.eccentricity.unwrap();
+        assert!((4.0 - 4.0 * (1.0 - e * e).sqrt() - el).abs() < 1e-12);
+        // it is the plain median over the shape voters: one wild voter among twelve does not move it
+        v[3].fwhm_x = 1.0;
+        let moved = figure(&refs(&v)).elongation_px.unwrap();
+        assert!((moved - el).abs() < 0.05, "{moved} {el}");
+    }
+
+    #[test]
+    fn the_elongation_is_absent_exactly_where_the_eccentricity_is() {
+        assert_eq!(figure(&[]).elongation_px, None);
+        assert_eq!(figure(&[]).eccentricity, None);
+        let one = [voter(150.0)];
+        let fig = figure(&refs(&one));
+        assert_eq!(fig.eccentricity.is_some(), fig.elongation_px.is_some());
     }
 
     #[test]

@@ -98,6 +98,12 @@ pub struct FrameAggregates {
     pub beta: Option<f64>,
     /// The median debiased eccentricity of the shape voters (Task 7s).
     pub eccentricity: Option<f64>,
+    /// The elongation, px: the median over the shape voters of each star's long-axis FWHM less its short-axis FWHM, the
+    /// geometric FWHM before the pixel's box, in image pixels. It is read from the same paired axes, the same shape
+    /// voters and the same plain median (never weighted, as the eccentricity's) as [`Self::eccentricity`], and the short
+    /// axis is debiased by the star's own debiased eccentricity (b = a·√(1 − e²)), so a round star reads 0 exactly where
+    /// its eccentricity does. `None` exactly where `eccentricity` is `None`.
+    pub elongation_px: Option<f64>,
     /// The shape voters, and how many of them took the covariance's σ_d (Task 7s).
     pub shape_n: usize,
     pub shape_cov: usize,
