@@ -259,11 +259,16 @@ impl SnrNoise {
 /// `MostlySaturated`), and `FrameSummary::stars_refused`, which an Analysis row stores, rises on a raw frame with clipped
 /// stars (the stars the tie rule left `Unfitted`, uncounted, are now listed or refused). Every Analysis row and every
 /// stage hash that reads the list recomputes.
+/// 12 = Athenaeum issue #42: the noise a fit reads on a calibrated plane follows the position ([`domain::noise_by_position`]):
+/// a star's window, pre-screen, fit weights, χ² and vote SNR read the plane's noise times the local noise shape at the star
+/// (`domain/noise_shape.rs`), where they read one noise for the plane. Raw-plane figures do not move. Analysis measures an
+/// externally calibrated float file on this path, so its rows recompute, as does every stage hash that reads a calibrated
+/// plane's fits.
 ///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),
 /// Plan D = 8. `AnalysisConfig::config_hash` is Plan D's.
-pub const MEASURE_VERSION: u32 = 11;
+pub const MEASURE_VERSION: u32 = 12;
 
 /// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate); a phase
 /// that was not run reads 0.
@@ -591,7 +596,7 @@ mod tests {
     /// the first, in several, in none; a masked or non-finite pixel is above it).
     #[test]
     fn measure_version_is_11() {
-        assert_eq!(MEASURE_VERSION, 11);
+        assert_eq!(MEASURE_VERSION, 12);
     }
 
     /// A raw plane's `norm` is its `full_scale` up to 65535 and the smallest `2^k - 1` at or above it beyond (#35 A9);

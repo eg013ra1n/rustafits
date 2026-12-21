@@ -320,7 +320,7 @@ pub(super) fn estimate_noise_mrs(
 }
 
 /// The B3-spline kernel `[1, 4, 6, 4, 1] / 16`.
-const B3_K: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
+pub(super) const B3_K: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
 
 /// A reflected tap index (a still-out-of-range reflection wraps through `as usize` and is caught by the caller's
 /// bounds check or `min`).

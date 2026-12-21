@@ -92,6 +92,19 @@ pub(crate) fn measure_green_sites_by(
     }
     let (gain, gain_source) =
         frame_gain(&phase_working, pw, ph, None, f64::INFINITY, &opts.domain, &sky, &noise, pool);
+    // the noise by position, on the green phase plane the noise model was measured on: a native seed reads it at its
+    // super-pixel (`2 s + SUPERPIXEL_CENTRE_OFFSET`)
+    let position_noise = plane::position_noise_of(
+        &phase_working,
+        None,
+        pw,
+        ph,
+        &opts.domain,
+        &noise,
+        2.0,
+        SUPERPIXEL_CENTRE_OFFSET,
+        pool,
+    );
     drop(phase_working);
     drop(phase);
     let gmask = green_mask(w, h, pattern);
@@ -117,6 +130,7 @@ pub(crate) fn measure_green_sites_by(
         seeds: &native,
         extended: &extended,
         noise: &noise,
+        position_noise: position_noise.as_ref(),
         gain,
         sat_level,
         sat: Some(&star_sat),
@@ -972,6 +986,8 @@ mod tests {
         let phase_working = domain::to_working_units(&phase, &opts.domain);
         let (noise, _) = domain::noise_model(&phase_working, pw, ph, None);
         let (gain, gain_source) = frame_gain(&phase_working, pw, ph, None, f64::INFINITY, &opts.domain, &sky, &noise, None);
+        let position_noise =
+            plane::position_noise_of(&phase_working, None, pw, ph, &opts.domain, &noise, 2.0, SUPERPIXEL_CENTRE_OFFSET, None);
         let gmask = green_mask(w, h, pattern);
         let working = domain::to_working_units(m, &opts.domain);
         let saturation = crate::star_measure::saturation_plane(&working, Some(&gmask), &noise, &sky, &opts.domain, false);
@@ -988,6 +1004,7 @@ mod tests {
             seeds: &native,
             extended: &extended,
             noise: &noise,
+            position_noise: position_noise.as_ref(),
             gain,
             sat_level,
             sat: Some(&star_sat),

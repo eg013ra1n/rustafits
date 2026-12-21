@@ -306,6 +306,10 @@ pub struct PlaneMeasurement {
     /// The plane's pixel-noise correlation `rho` (the matched filter's own read) the aperture SNR's `kappa(A)` sums;
     /// `None` on a plane stated white and where the read failed. Reported only.
     pub rho: Option<[[f64; 5]; 5]>,
+    /// The plane's noise by position ([`domain::noise_by_position`], Athenaeum issue #42), what every fit, window and
+    /// screen of the measurement read, and what the list entry's refits at given positions read; `None` on a plane the gate
+    /// leaves out (a raw plane) and where the plane has no shape. A mosaic's is its green phase's.
+    pub(crate) position_noise: Option<Arc<domain::PositionNoise>>,
     /// The aperture shot noise's spreading by a debayered plane's CFA site share, `1 / share` (1 when the pixels are
     /// sites). Reported only.
     pub shot_spread: f64,
@@ -356,6 +360,9 @@ pub(crate) struct Inputs<'a> {
     pub seeds: &'a [Seed],
     pub extended: &'a [bool],
     pub noise: &'a NoiseModel,
+    /// The plane's noise by position ([`domain::noise_by_position`], Athenaeum issue #42): `None` = every seed reads
+    /// `noise` as it is (a raw plane, a plane with no shape).
+    pub position_noise: Option<&'a Arc<domain::PositionNoise>>,
     pub gain: f64,
     /// The level from which a pixel is saturated where no per-star floor is given (given positions), and the plane's
     /// lowest floor otherwise; infinite when the plane has no clipped level.
@@ -370,6 +377,13 @@ pub(crate) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
+    /// The noise seed `i`'s window, screen and fit read: the plane's, times the shape's factor at the seed when the plane
+    /// has one (the plane's own bits otherwise).
+    pub(crate) fn noise_at(&self, i: usize) -> NoiseModel {
+        let s = &self.seeds[i];
+        domain::noise_at(self.noise, self.position_noise.map(|p| &**p), s.x, s.y)
+    }
+
     /// Seed `i`'s floor: the level from which a pixel of its windows is saturated.
     pub(crate) fn floor(&self, i: usize) -> f64 {
         self.sat.map_or(self.sat_level, |s| s.floor(i))
@@ -500,7 +514,8 @@ fn prescreen(
 fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
     let seed = inp.seeds[i];
     let mut out = SeedOutcome::unvisited(seed, true);
-    let sigma = inp.noise.sigma;
+    let noise = inp.noise_at(i);
+    let sigma = noise.sigma;
     let win = window_of(inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, sigma, sc);
     out.visited = true;
     out.s_half = win.s_half;
@@ -526,7 +541,7 @@ fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> 
         return out;
     }
     let mut o = fit_one(
-        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, inp.noise, inp.gain, inp.floor(i), sc,
+        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, inp.floor(i), sc,
     );
     o.fit.pre_snr = Some(pre);
     take_fit(&mut out, o, inp.extended.get(i).copied().unwrap_or(false));
@@ -567,7 +582,8 @@ fn take_fit(out: &mut SeedOutcome, mut o: StarOutcome, extended: bool) {
 pub(crate) fn outcome_given(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
     let mut out = SeedOutcome::unvisited(inp.seeds[i], false);
     out.fit.weight = 1.0;
-    let win = window_of(inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, inp.noise.sigma, sc);
+    let noise = inp.noise_at(i);
+    let win = window_of(inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, noise.sigma, sc);
     out.visited = true;
     out.s_half = win.s_half;
     out.half = win.half;
@@ -583,7 +599,7 @@ pub(crate) fn outcome_given(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut Ri
         WindowStatus::Ok => {}
     }
     let mut o = fit_one(
-        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, inp.noise, inp.gain, inp.sat_level, sc,
+        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, inp.sat_level, sc,
     );
     o.fit.weight = 1.0;
     take_fit(&mut out, o, inp.extended.get(i).copied().unwrap_or(false));
@@ -606,7 +622,8 @@ fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch
         }
         Verdict::Clear => unreachable!("only a flagged seed is fitted apart"),
     };
-    let win = window_of(inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, inp.noise.sigma, sc);
+    let noise = inp.noise_at(i);
+    let win = window_of(inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, noise.sigma, sc);
     out.s_half = win.s_half;
     out.half = win.half;
     match win.status {
@@ -621,7 +638,7 @@ fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch
         WindowStatus::Ok => {}
     }
     let mut o = fit_one_flagged(
-        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, inp.noise, inp.gain, level, sc,
+        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, level, sc,
     );
     o.fit.weight = 1.0;
     o.fit.flags |= StarFlags::SATURATED;
@@ -630,10 +647,32 @@ fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch
     out
 }
 
+/// The plane's noise by position, where [`domain::noise_by_position`] says the domain has one and the plane has a noise
+/// of its own to scale: the shape of `plane` (the plane the noise model was measured on), read at the native position
+/// `step * p + offset` (a mosaic's green phase: 2 and 0.5).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn position_noise_of(
+    plane: &[f32],
+    mask: Option<&[bool]>,
+    w: usize,
+    h: usize,
+    domain: &Domain,
+    noise: &NoiseModel,
+    step: f64,
+    offset: f64,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> Option<Arc<domain::PositionNoise>> {
+    if !domain::noise_by_position(domain) || !(noise.sigma.is_finite() && noise.sigma > 0.0) {
+        return None;
+    }
+    install_in_span(pool, || domain::PositionNoise::build(plane, mask, w, h, step, offset)).map(Arc::new)
+}
+
 /// What a call on given positions reads of its plane, prepared as [`measure_plane`] prepares one: the background mesh's
 /// noise model, the saturation plane, the saturation level and the gain, all in working units.
 struct GivenStats {
     noise: NoiseModel,
+    position_noise: Option<Arc<domain::PositionNoise>>,
     saturation: SaturationPlane,
     gain: f64,
     sat_level: f64,
@@ -666,7 +705,8 @@ fn given_stats(
         Some(g) => g,
         None => frame_gain(working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool).0,
     };
-    GivenStats { noise, saturation, gain, sat_level }
+    let position_noise = position_noise_of(working, mask, w, h, &opts.domain, &noise, 1.0, 0.0, pool);
+    GivenStats { noise, position_noise, saturation, gain, sat_level }
 }
 
 /// The aperture correction's inputs of a given-positions call, in working units: the caller's `full_scale` (native)
@@ -724,6 +764,7 @@ pub(crate) fn fit_at(
         seeds,
         extended: &[],
         noise: &stats.noise,
+        position_noise: stats.position_noise.as_ref(),
         gain: stats.gain,
         sat_level: stats.sat_level,
         sat: None,
@@ -973,6 +1014,7 @@ pub(crate) fn assemble(
         stars,
         frame,
         noise: *inp.noise,
+        position_noise: inp.position_noise.cloned(),
         sky,
         seeds: inp.seeds.len(),
         found: inp.seeds.len(),
@@ -1151,6 +1193,7 @@ pub(crate) fn measure_plane_by(
     );
     let sat_level = star_sat.lowest;
     let (gain, gain_source) = frame_gain(&working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool);
+    let position_noise = position_noise_of(&working, mask, w, h, &opts.domain, &noise, 1.0, 0.0, pool);
     let inp = Inputs {
         data: &working,
         mask,
@@ -1159,6 +1202,7 @@ pub(crate) fn measure_plane_by(
         seeds: &found,
         extended: &extended,
         noise: &noise,
+        position_noise: position_noise.as_ref(),
         gain,
         sat_level,
         sat: Some(&star_sat),
@@ -1350,6 +1394,7 @@ mod tests {
             seeds: &seeds,
             extended: &pm.seed_extended,
             noise: &pm.noise,
+            position_noise: None,
             gain,
             sat_level: f64::INFINITY,
             sat: None,
@@ -1614,7 +1659,7 @@ mod tests {
     }
 
     fn quiet_inputs<'a>(d: &'a [f32], seeds: &'a [Seed], extended: &'a [bool], noise: &'a NoiseModel) -> Inputs<'a> {
-        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, gain: 1.0, sat_level: f64::INFINITY, sat: None, max_stars: 9000, block_floor: BlockFloor::NONE }
+        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, position_noise: None, gain: 1.0, sat_level: f64::INFINITY, sat: None, max_stars: 9000, block_floor: BlockFloor::NONE }
     }
 
     fn noise_of(sigma: f64) -> NoiseModel {
@@ -1704,6 +1749,7 @@ mod tests {
             seeds: &seeds,
             extended: &ext,
             noise: &pm.noise,
+            position_noise: None,
             gain: pm.gain,
             sat_level: f64::INFINITY,
             sat: None,
@@ -2779,5 +2825,107 @@ mod tests {
             assert_eq!(voters(pm), voters(&old), "{what}: the voters");
         }
         eprintln!("donuts: rings {:?} of {:?}, {rim} rim seeds with a tied pixel", old.rings, old.ring_tested);
+    }
+
+    // The noise by position (Athenaeum issue #42).
+
+    const VW: usize = 640;
+    const VH: usize = 512;
+    /// The scene's sky at the centre, in raw ADU at gain 1 e- per ADU (sky-limited: a pixel's raw variance is its level).
+    const VSKY: f64 = 1000.0;
+    /// The flat: 1 at the centre, `1 - 0.45 = 0.55` at the corners, by the squared radius.
+    fn vflat(x: f64, y: f64) -> f64 {
+        let (dx, dy) = (x - VW as f64 / 2.0, y - VH as f64 / 2.0);
+        1.0 - 0.45 * (dx * dx + dy * dy) / ((VW * VW + VH * VH) as f64 / 4.0)
+    }
+    /// The radius over the corner's, 0 at the centre and 1 at the corners.
+    fn vrho(x: f64, y: f64) -> f64 {
+        let (dx, dy) = (x - VW as f64 / 2.0, y - VH as f64 / 2.0);
+        ((dx * dx + dy * dy) / ((VW * VW + VH * VH) as f64 / 4.0)).sqrt()
+    }
+
+    /// A vignetted sky-limited scene and its calibration. 16 x 12 stars on a 40 px grid; their amplitudes, `a`, run over a
+    /// ladder of twelve levels from 120 to 1400 ADU (the vote's SNR threshold, 20, falls in the middle of it), by
+    /// `(ix + 5 iy) % 12`, so every zone holds the same mix. A star is matched in what the calibrated plane's noise gives
+    /// it: its calibrated amplitude is `a / sqrt(flat)`, the sky-limited noise's `1 / sqrt(flat)` rise, so every star has the
+    /// SNR its ladder level says wherever it stands. The raw plane is the scene times the flat plus Gaussian noise of
+    /// variance equal to the raw level; the calibrated plane is the raw one divided by the flat. Returns the raw plane in
+    /// ADU, the calibrated one in `[0, 1]` units, and the stars' positions.
+    fn vignetted_scene(seed: u64) -> (Vec<f32>, Vec<f32>, Vec<(f64, f64, f64)>) {
+        let mut pos = Vec::new();
+        let stars: Vec<MoffatStar> = (0..16 * 12)
+            .map(|k| {
+                let (ix, iy) = (k % 16, k / 16);
+                let (x, y) = (20.3 + 40.0 * ix as f64, 20.6 + 40.0 * iy as f64);
+                let a = 120.0 * (1400.0f64 / 120.0).powf(((ix + 5 * iy) % 12) as f64 / 11.0);
+                pos.push((x, y, a));
+                star(x, y, a / vflat(x, y).sqrt(), 4.0)
+            })
+            .collect();
+        let clean = moffat_field(VW, VH, &stars, 4.0, VSKY as f32);
+        let mut unit = vec![0.0f32; VW * VH];
+        add_noise(&mut unit, 1.0, seed);
+        let raw: Vec<f32> = (0..VW * VH)
+            .map(|i| {
+                let f = vflat((i % VW) as f64, (i / VW) as f64);
+                let level = f64::from(clean[i]) * f;
+                // sky-limited: the noise is the sky's shot noise, VSKY * flat in variance
+                (level + (VSKY * f).sqrt() * f64::from(unit[i])) as f32
+            })
+            .collect();
+        let cal: Vec<f32> = (0..VW * VH)
+            .map(|i| (f64::from(raw[i]) / vflat((i % VW) as f64, (i / VW) as f64) / FS) as f32)
+            .collect();
+        (raw, cal, pos)
+    }
+
+    /// The median vote SNR per unit of the star's ladder amplitude (the ladder's levels are the stars' true SNRs up to one
+    /// constant, so a zone's mix of levels does not enter), the voter share of the detected stars within 2 px of the scene's stars in a zone.
+    fn zone_figures(pm: &PlaneMeasurement, pos: &[(f64, f64, f64)], zone: impl Fn(f64) -> bool) -> (f64, f64, usize) {
+        let mut snrs = Vec::new();
+        let (mut n, mut voters) = (0usize, 0usize);
+        for &(x, y, a) in pos.iter().filter(|&&(x, y, _)| zone(vrho(x, y))) {
+            let Some(k) = near(pm, x, y) else { continue };
+            n += 1;
+            let o = &pm.stars[k];
+            if o.voter() {
+                voters += 1;
+            }
+            if o.accepted() && o.fit.snr.is_finite() {
+                snrs.push(o.fit.snr / a);
+            }
+        }
+        snrs.sort_by(f64::total_cmp);
+        let med = if snrs.is_empty() { f64::NAN } else { snrs[snrs.len() / 2] };
+        (med, voters as f64 / n.max(1) as f64, n)
+    }
+
+    /// On a flat-divided sky-limited plane the noise follows 1 / sqrt(flat): a corner's is 1.35 times the centre's. The
+    /// stars here are matched to it (the same SNR everywhere by construction), so the vote must read the same median SNR
+    /// and the same voter share in the corner as in the centre; with the plane's one noise the corner's stars read their
+    /// own noise 26 % low, their SNR too high and their voters too many.
+    #[test]
+    fn a_flat_divided_plane_votes_alike_at_the_centre_and_in_the_corners() {
+        let (_, cal, pos) = vignetted_scene(71);
+        // a gain of 1000 e- per ADU: the stars' own shot noise is nothing next to the sky's, which the scene's noise is
+        let o = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(1000.0 * FS) }, ..MeasureOptions::with_limit(9000) };
+        let pm = measure_plane(&cal, VW, VH, &o, None);
+        let centre = zone_figures(&pm, &pos, |r| r < 0.4);
+        let corner = zone_figures(&pm, &pos, |r| r > 0.7);
+        assert!(centre.2 >= 15 && corner.2 >= 15, "stars in the zones: {} and {}", centre.2, corner.2);
+        assert!((corner.0 / centre.0 - 1.0).abs() < 0.10, "median SNR corner {} centre {}", corner.0, centre.0);
+        assert!((corner.1 - centre.1).abs() < 0.15, "voter share corner {} centre {}", corner.1, centre.1);
+        assert!(pm.position_noise.is_some(), "a calibrated plane reads its noise by position");
+    }
+
+    /// The same scene measured as a raw plane reads the plane's one noise and the shape never enters ([`domain::noise_by_position`]
+    /// is false for a raw plane): no position noise is built, and the figures stay the plane's own (the raw fixture's digests of
+    /// `tests/one_path_fixtures.rs` are the bit-for-bit proof against the code before issue #42).
+    #[test]
+    fn a_raw_plane_reads_one_noise() {
+        let (raw, _, _) = vignetted_scene(71);
+        let pm = measure_plane(&raw, VW, VH, &opts(), None);
+        assert!(pm.position_noise.is_none());
+        assert!(pm.frame.measured());
     }
 }

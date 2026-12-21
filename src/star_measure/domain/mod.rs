@@ -12,7 +12,10 @@
 
 mod mesh;
 mod mrs;
+mod noise_shape;
 mod sky;
+
+pub(crate) use noise_shape::{noise_at, PositionNoise};
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -74,6 +77,16 @@ impl Default for Domain {
     fn default() -> Self {
         Domain::Calibrated { gain_e_per_unit: None }
     }
+}
+
+
+/// Whether a fit reads the plane's noise by position (Athenaeum issue #42): true for a calibrated plane only. A calibrated
+/// light has been divided by a flat, so its pixel noise follows the flat (`1 / sqrt(flat)` sky-limited) and one noise for
+/// the whole frame reads a corner's too low; a raw plane's noise is the sensor's and its figures stay as they are (issue
+/// #42's Done when: raw-frame figures do not move). This is the ONE place that decides; every fit, window and screen reads
+/// it through the plane's [`PositionNoise`], built only where this is true.
+pub(crate) fn noise_by_position(domain: &Domain) -> bool {
+    matches!(domain, Domain::Calibrated { .. })
 }
 
 impl Domain {

@@ -31,6 +31,8 @@ use astroimage::star_measure::{FrameAggregates, NoiseModel, PlaneMeasurement, Re
 
 const LIMITS: [usize; 2] = [1_000_000, 20];
 const SETS: [&str; 3] = ["mono_lab_512", "osc_lab_512", "mono_raw_lab_512"];
+/// The fixtures that are calibrated planes (float files): their fits read the noise by position (Athenaeum issue #42).
+const CALIBRATED_SETS: [&str; 2] = ["mono_lab_512", "osc_lab_512"];
 
 fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path")
@@ -229,6 +231,12 @@ fn the_one_path_reproduces_the_record_on_the_fixtures() {
             assert!(ours_head.contains(c), "N {n}: the probe's column {c} is not written and not in the list of left-out ones");
         }
         for set in SETS {
+            // the record's calibrated rows read one noise for the plane; since Athenaeum issue #42 a calibrated plane's fits
+            // read it by position, so those two fixtures no longer reproduce it (their bits are pinned below), and the raw
+            // fixture, which does, is the one this test holds to the record
+            if CALIBRATED_SETS.contains(&set) {
+                continue;
+            }
             let run = measure(set, n);
             let cells: Vec<&str> = run.row.split('\t').collect();
             assert_eq!(cells.len(), ours_head.len(), "{set} N {n}: one cell per column");
@@ -467,6 +475,9 @@ fn bits_of_view(pm: &PlaneMeasurement, view: View, with_elongation: bool) -> Vec
         judged: _,
         streak_share: _,
         streak_cover: _,
+        // the plane's noise by position (Athenaeum issue #42) is crate-private, so this pattern cannot name it; what it
+        // does is in the fits' numbers hashed above (a calibrated plane's σ per star)
+        ..
     } = pm;
     let mut out: Vec<String> = stars.iter().flat_map(|o| outcome_bits_of(o, view)).collect();
     out.extend(frame_bits(frame, with_elongation));
@@ -527,6 +538,16 @@ fn digests_but_elongation() -> Vec<u64> {
 /// (Athenaeum #29 part 2; `pinned_but_elongation` holds the row before it). The Linux and Windows rows of the elongation re-pin are
 /// from Athenaeum pipeline 566 (Athenaeum #29).
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
+    // aarch64-macos re-pinned for Athenaeum issue #42 (the noise by position moves the calibrated fixtures, mono_lab_512 and osc_lab_512; mono_raw_lab_512's two entries are the ones before it, held by `the_raw_fixture_did_not_move_for_noise_by_position`), copied from the test's printed row.
+    // The x86_64-linux and x86_64-windows rows are owed from CI (Athenaeum issue #42): until they are recorded those platforms check determinism only; the rows before issue #42 are in `pinned_before_42`.
+    HashMap::from([(
+        "aarch64-macos",
+        [0x5b2766f9628383af, 0x6533a4e3d6871917, 0x30237c8daf8c3844, 0x6dd53dfb09e60b73, 0xd5e2692ebcb2ac18, 0xc064372f71374411],
+    )])
+}
+
+/// The `pinned` rows before Athenaeum issue #42 (the noise by position), every platform: the proof that the raw fixture did not move.
+fn pinned_before_42() -> HashMap<&'static str, [u64; 6]> {
     // aarch64-macos re-pinned for the frame's `elongation_px` (Athenaeum #29 part 2), copied from the test's printed row; `pinned_but_elongation` holds the row before it.
     HashMap::from([(
         "aarch64-macos",
@@ -544,23 +565,30 @@ fn pinned() -> HashMap<&'static str, [u64; 6]> {
     )])
 }
 
+/// The raw fixture (`mono_raw_lab_512`, at both N) reads the plane's one noise: its two digests are the ones recorded before
+/// Athenaeum issue #42 on every platform that has a row (a raw plane's figures do not move; the calibrated fixtures' do).
+#[test]
+fn the_raw_fixture_did_not_move_for_noise_by_position() {
+    let key = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let got = digests();
+    let before = pinned_before_42();
+    let Some(want) = before.get(key.as_str()) else { return };
+    assert_eq!((got[2], got[5]), (want[2], want[5]), "mono_raw_lab_512 moved on {key}");
+    // the calibrated ones are the ones that moved, on the platform whose rows are re-pinned
+    if key == "aarch64-macos" {
+        assert_ne!((got[0], got[1], got[3], got[4]), (want[0], want[1], want[3], want[4]));
+    }
+}
+
 /// The pinned rows of the digests over every field but the ring pass's seven (Task 8y). They were recorded on the tree BEFORE
 /// the list's fits carried those fields (rustafits 506661a) and are the same after it: nothing else of a fit, a frame or a
 /// plane moved.
 fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
+    // aarch64-macos re-pinned for Athenaeum issue #42 (the noise by position moves the calibrated fixtures, mono_lab_512 and osc_lab_512; mono_raw_lab_512's two entries are the ones before it, held by `the_raw_fixture_did_not_move_for_noise_by_position`), copied from the test's printed row.
+    // The x86_64-linux and x86_64-windows rows are owed from CI (Athenaeum issue #42): until they are recorded those platforms check determinism only; the rows before issue #42 are in `pinned_before_42`.
     HashMap::from([(
         "aarch64-macos",
-        [0xe5550d502770fc45, 0xa7586116612b63fd, 0x0779e461fa63d473, 0x2605bf75cec652b9, 0xbd7bc02050ed733d, 0xbb5ef046347e9eb5],
-    ),
-    // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand.
-    (
-        "x86_64-linux",
-        [0x5f2d8ea7d03c7432, 0x4747883e92ead8b6, 0xd37ac4bd59f49fdf, 0x642a818e675a44a9, 0x9783bea9faa217cb, 0x74f0cd44dfde9127],
-    ),
-    // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2387; rustafits rows re-printed from its binaries, pipeline 549).
-    (
-        "x86_64-windows",
-        [0xe497a52f1daf4ec6, 0x7d72f7fd2e3f498d, 0xbc5b40cbb679840e, 0xb5780ecf860bac24, 0xcb2fa6ed6c812a89, 0xf2eb4317167e36b5],
+        [0x493a100cfb65fc3e, 0x60f969b0f9ca5865, 0x0779e461fa63d473, 0x6d95a39bbdd37e8e, 0x4df1990d5ad5924f, 0xbb5ef046347e9eb5],
     )])
 }
 
@@ -568,19 +596,11 @@ fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
 /// on the tree BEFORE the one fit filled `peak5` (rustafits e930056, where `peak5` was NaN in every fit, so the digest over
 /// every field and the one with `peak5` set to NaN are the same number), and are the same after it.
 fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
+    // aarch64-macos re-pinned for Athenaeum issue #42 (the noise by position moves the calibrated fixtures, mono_lab_512 and osc_lab_512; mono_raw_lab_512's two entries are the ones before it, held by `the_raw_fixture_did_not_move_for_noise_by_position`), copied from the test's printed row.
+    // The x86_64-linux and x86_64-windows rows are owed from CI (Athenaeum issue #42): until they are recorded those platforms check determinism only; the rows before issue #42 are in `pinned_before_42`.
     HashMap::from([(
         "aarch64-macos",
-        [0xbab397fa7fa9e4f9, 0xcbfbdf88f2386ef5, 0xd0044b5b27b44b05, 0x9d18dcfb88b80236, 0xbaf4b62ddce471c6, 0x25838f9ceda36b90],
-    ),
-    // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand.
-    (
-        "x86_64-linux",
-        [0x4e469ffd3acd22d6, 0xcf4ddc4209e1d826, 0xa263c1be5962a1bc, 0x3ddf5013e447f9cd, 0x415f783dfa885806, 0x634150422d0c50ea],
-    ),
-    // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2387; rustafits rows re-printed from its binaries, pipeline 549).
-    (
-        "x86_64-windows",
-        [0x4c866e49341853bc, 0xbf9a37ef9ba81040, 0xeb936d787cfab335, 0x50118df9389af2cb, 0x5b432c014cf2e1df, 0x5c49aaf5e720a18a],
+        [0xfce2f80de6eb611b, 0xa97a85fd5adc73a7, 0xd0044b5b27b44b05, 0xa83eb8e4ae965605, 0x39bfd467324a00eb, 0x25838f9ceda36b90],
     )])
 }
 
@@ -588,17 +608,11 @@ fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
 /// recorded before the field existed (rustafits 7c6cd06), the same after it on every platform (Linux and Windows: Athenaeum
 /// pipeline 566, where their `pinned` rows were recorded).
 fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
+    // aarch64-macos re-pinned for Athenaeum issue #42 (the noise by position moves the calibrated fixtures, mono_lab_512 and osc_lab_512; mono_raw_lab_512's two entries are the ones before it, held by `the_raw_fixture_did_not_move_for_noise_by_position`), copied from the test's printed row.
+    // The x86_64-linux and x86_64-windows rows are owed from CI (Athenaeum issue #42): until they are recorded those platforms check determinism only; the rows before issue #42 are in `pinned_before_42`.
     HashMap::from([(
         "aarch64-macos",
-        [0xa24ca5e44282ea03, 0x47c7e26ae720ba73, 0x2d975569a92053ba, 0xf7b5dbcadc2fc3da, 0x3556bf4df0b336ea, 0x587da3d80c8f5fdf],
-    ),
-    (
-        "x86_64-linux",
-        [0xb0e7444f243e7cf4, 0x1eaa291fc65bdc34, 0xd09d49ba9bc78373, 0x2e3a33ea6fb26415, 0x018abacefc2bc39e, 0xcdc23843529ae0d9],
-    ),
-    (
-        "x86_64-windows",
-        [0x940255d94e2c19e2, 0x67ebe7e7af1f6486, 0x8e81c588dc6dc8fe, 0x590fd75594440fdb, 0xca81cd62afa3efaf, 0x980901377c609569],
+        [0x68e97aa1bec10df7, 0xfa53442d76118255, 0x2d975569a92053ba, 0x6e947cc03ecf0679, 0x65b530a4ead122bb, 0x587da3d80c8f5fdf],
     )])
 }
 

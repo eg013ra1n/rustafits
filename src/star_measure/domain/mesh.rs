@@ -222,7 +222,7 @@ fn sigma_clipped_stats(samples: &mut Vec<f32>, rounds: usize, kappa: f32) -> (f3
 
 /// The four weights of the cubic kernel (Catmull-Rom) at fraction `t`.
 #[inline]
-fn cubic_weights(t: f32) -> [f32; 4] {
+pub(super) fn cubic_weights(t: f32) -> [f32; 4] {
     let t2 = t * t;
     let t3 = t2 * t;
     [

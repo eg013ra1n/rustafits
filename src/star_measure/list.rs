@@ -410,7 +410,14 @@ impl<'a> PassContext<'a> {
                 return Ok(production_fit(&pm.stars[j].fit, pm.stars[j].theta_solved));
             }
             let grid = grid.as_ref().expect("a grid for the unmatched positions");
-            let win = window_of(working, mask, w, h, &neighbour_seeds, grid, of_fit[k], pm.noise.sigma, sc);
+            // the noise at the position, by the measurement's shape where it has one (Athenaeum issue #42)
+            let noise = crate::star_measure::domain::noise_at(
+                &pm.noise,
+                pm.position_noise.as_deref(),
+                seeds[k].x,
+                seeds[k].y,
+            );
+            let win = window_of(working, mask, w, h, &neighbour_seeds, grid, of_fit[k], noise.sigma, sc);
             match win.status {
                 WindowStatus::NoFlux => return Err(RefusalReason::NoFlux),
                 WindowStatus::Border => return Err(RefusalReason::Border),
@@ -425,7 +432,7 @@ impl<'a> PassContext<'a> {
                 grid,
                 of_fit[k],
                 &win,
-                &pm.noise,
+                &noise,
                 pm.gain,
                 sat_level,
                 sc,
