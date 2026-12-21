@@ -327,7 +327,7 @@ pub struct FitStarsOptions<'a> {
     /// The aperture correction's footprint (F-5 round 4): a star qualifies only when every pixel centre within `12F` of
     /// it has `footprint[i] == true` — LN passes its `allowed` region (the eroded coverage or overlap), outside which
     /// the plane holds zero fill and stars it never seeded. Read by the correction and (Task 10b) the ring sky B_i, a
-    /// pixel outside it being absent from the ring, never by a fit (that is `mask`'s); borrowed, never copied; `None` =
+    /// pixel outside it being absent from the ring, and by the noise by position's shape (Athenaeum issue #42), a pixel outside it being absent there too, never by a fit (that is `mask`'s); borrowed, never copied; `None` =
     /// the whole plane.
     pub footprint: Option<&'a [bool]>,
     /// The ring width `F` (px) every accepted fit's ring sky B_i is read at (`[10F, 12F]` outside every seed's `3F`

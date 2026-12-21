@@ -94,13 +94,13 @@ fn clipped_sigma(samples: &mut Vec<f32>) -> Option<f32> {
 }
 
 /// The scatter of the finest à-trous coefficient over the cell `[x0, x1) x [y0, y1)`, `None` where the cell has too few
-/// present samples. A pixel counts when it is present (finite, and `mask` true) with its whole 5 x 5 neighbourhood
+/// present samples. A pixel counts when it is present (finite, and `mask` and `footprint` true) with its whole 5 x 5 neighbourhood
 /// present and inside the plane: an absent pixel is NaN in the cell's local copy, which the smoothing carries to every
 /// output that taps it.
 #[allow(clippy::too_many_arguments)]
 fn cell_scatter(
     data: &[f32],
-    mask: Option<&[bool]>,
+    masks: [Option<&[bool]>; 2],
     w: usize,
     h: usize,
     x0: usize,
@@ -127,7 +127,7 @@ fn cell_scatter(
         for (c, v) in dst.iter_mut().enumerate() {
             let i = row + c;
             let x = data[i];
-            *v = if x.is_finite() && mask.is_none_or(|m| m[i]) { x } else { f32::NAN };
+            *v = if x.is_finite() && masks.iter().all(|m| m.is_none_or(|m| m[i])) { x } else { f32::NAN };
         }
     }
     // horizontal pass: the five taps at spacing 1, for the cw output columns of every local row
@@ -166,10 +166,29 @@ fn cell_scatter(
 impl NoiseShape {
     /// The shape of `data` over its present pixels (finite, and `mask` true), `None` when no cell is valid or the valid
     /// cells' median scatter is not positive. `data.len()` and a mask's length are `w * h`.
+    #[cfg(test)]
     pub(crate) fn build(data: &[f32], mask: Option<&[bool]>, w: usize, h: usize) -> Option<Self> {
-        if w == 0 || h == 0 || data.len() != w * h || mask.is_some_and(|m| m.len() != w * h) {
+        Self::build_within(data, mask, None, w, h)
+    }
+
+    /// [`Self::build`] with a second region: a pixel outside `footprint` is absent too (the plane holds zero fill
+    /// there, which is not data), the two masks read per pixel and never combined into a copy.
+    pub(crate) fn build_within(
+        data: &[f32],
+        mask: Option<&[bool]>,
+        footprint: Option<&[bool]>,
+        w: usize,
+        h: usize,
+    ) -> Option<Self> {
+        if w == 0
+            || h == 0
+            || data.len() != w * h
+            || mask.is_some_and(|m| m.len() != w * h)
+            || footprint.is_some_and(|m| m.len() != w * h)
+        {
             return None;
         }
+        let masks = [mask, footprint];
         let cell = BACKGROUND_MODEL_CELL_PX;
         let nx = w.div_ceil(cell);
         let ny = h.div_ceil(cell);
@@ -178,7 +197,7 @@ impl NoiseShape {
             .map(|c| {
                 let (cy, cx) = (c / nx, c % nx);
                 let (x0, y0) = (cx * cell, cy * cell);
-                cell_scatter(data, mask, w, h, x0, (x0 + cell).min(w), y0, (y0 + cell).min(h))
+                cell_scatter(data, masks, w, h, x0, (x0 + cell).min(w), y0, (y0 + cell).min(h))
             })
             .collect();
         let valid: Vec<bool> = cells.iter().map(Option::is_some).collect();
@@ -255,7 +274,9 @@ impl NoiseShape {
         if !(x.is_finite() && y.is_finite()) {
             return 1.0;
         }
-        if self.nx < 2 || self.ny < 2 {
+        // a grid of one cell is constant; a grid one cell wide or tall varies along its other axis, which the clamped
+        // cubic below reads (its weights on the one-cell axis all land on that cell and sum to 1)
+        if self.nx < 2 && self.ny < 2 {
             return f64::from(self.grid[0]).clamp(FACTOR_MIN, FACTOR_MAX);
         }
         let half = self.cell as f32 * 0.5;
@@ -294,10 +315,11 @@ impl PositionNoise {
         mask: Option<&[bool]>,
         w: usize,
         h: usize,
+        footprint: Option<&[bool]>,
         step: f64,
         offset: f64,
     ) -> Option<Self> {
-        NoiseShape::build(plane, mask, w, h).map(|shape| PositionNoise { shape, step, offset })
+        NoiseShape::build_within(plane, mask, footprint, w, h).map(|shape| PositionNoise { shape, step, offset })
     }
 
     /// The factor at the native position `(x, y)`.
@@ -442,8 +464,30 @@ mod tests {
     fn a_mosaic_phase_maps_native_positions() {
         // a phase plane of half the size reads at native 2 p + 0.5
         let d = plane_with(radial, SIGMA0, 7);
-        let p = PositionNoise::build(&d, None, W, H, 2.0, 0.5).unwrap();
+        let p = PositionNoise::build(&d, None, W, H, None, 2.0, 0.5).unwrap();
         let direct = NoiseShape::build(&d, None, W, H).unwrap();
         assert_eq!(p.factor_at(2.0 * 100.0 + 0.5, 2.0 * 70.0 + 0.5).to_bits(), direct.factor_at(100.0, 70.0).to_bits());
+    }
+
+    #[test]
+    fn a_plane_one_cell_tall_is_read_along_its_length() {
+        // 640 x 128: five cells wide, one tall; the noise rises along x
+        let (w, h) = (640usize, 128usize);
+        let g = |x: f64| 1.0 + 0.6 * x / w as f64;
+        let mut unit = vec![0.0f32; w * h];
+        add_noise(&mut unit, 1.0, 8);
+        let d: Vec<f32> = (0..w * h).map(|i| 3000.0 + unit[i] * SIGMA0 * g((i % w) as f64) as f32).collect();
+        let shape = NoiseShape::build(&d, None, w, h).expect("a shape");
+        assert_eq!((shape.nx, shape.ny), (5, 1));
+        let got = shape.factor_at(600.0, 64.0) / shape.factor_at(40.0, 64.0);
+        let want = g(600.0) / g(40.0);
+        assert!((got / want - 1.0).abs() < 0.05, "{got} against {want}");
+        // the same along y for a plane one cell wide
+        let (tw, th) = (128usize, 640usize);
+        let d2: Vec<f32> = (0..tw * th).map(|i| 3000.0 + unit[i % (w * h)] * SIGMA0 * g((i / tw) as f64) as f32).collect();
+        let shape = NoiseShape::build(&d2, None, tw, th).expect("a shape");
+        assert_eq!((shape.nx, shape.ny), (1, 5));
+        let got = shape.factor_at(64.0, 600.0) / shape.factor_at(64.0, 40.0);
+        assert!((got / want - 1.0).abs() < 0.05, "{got} against {want}");
     }
 }

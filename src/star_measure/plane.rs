@@ -60,7 +60,9 @@ use super::{figures, signals};
 use super::FitParams;
 use super::limit::BlockFloor;
 use super::{install_in_span, limit, saturation_plane, seeds, PixelNoise, DEFAULT_THRESHOLD};
+use crate::processing::cfa::green_phase;
 use crate::stats::ScaleEstimator;
+use crate::types::BayerPattern;
 
 /// The screen's multiple of ν₀ (spec §4.6, E4h decision): a seed whose pre-fit SNR is under `SCREEN_M × ν₀` (12) is not
 /// fitted.
@@ -647,13 +649,35 @@ fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch
     out
 }
 
+/// The parity `p` when `mask` is exactly the checkerboard `(x + y) & 1 == p` of a `w x h` plane (a mosaic's green sites:
+/// 1 for RGGB and BGGR, 0 for GRBG and GBRG), read in one pass that stops at the first pixel that is not. `None` for any
+/// other mask and for a plane under 2 x 2.
+fn checkerboard_parity(mask: &[bool], w: usize, h: usize) -> Option<usize> {
+    if w < 2 || h < 2 || mask.len() != w * h {
+        return None;
+    }
+    // mask[0] is (0, 0), parity 0: true there means parity 0
+    let p = usize::from(!mask[0]);
+    mask.chunks_exact(w)
+        .enumerate()
+        .all(|(y, row)| row.iter().enumerate().all(|(x, &m)| m == (((x + y) & 1) == p)))
+        .then_some(p)
+}
+
 /// The plane's noise by position, where [`domain::noise_by_position`] says the domain has one and the plane has a noise
 /// of its own to scale: the shape of `plane` (the plane the noise model was measured on), read at the native position
-/// `step * p + offset` (a mosaic's green phase: 2 and 0.5).
+/// `step * p + offset` (a mosaic's green phase: 2 and 0.5). `footprint` is a second region the shape reads (a pixel
+/// outside it is absent: LN's coverage, outside which the plane holds zero fill).
+///
+/// A mask that is exactly a green-site checkerboard (a mosaic measured on its green sites) leaves every 5 x 5
+/// neighbourhood of the native plane with absent pixels, so no cell would have a sample: the shape is built on the green
+/// phase plane as [`super::green`]'s own measurement builds it (step 2, offset 0.5), the footprint read at the phase's
+/// pixels. Any other mask is used as it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn position_noise_of(
     plane: &[f32],
     mask: Option<&[bool]>,
+    footprint: Option<&[bool]>,
     w: usize,
     h: usize,
     domain: &Domain,
@@ -665,7 +689,29 @@ pub(crate) fn position_noise_of(
     if !domain::noise_by_position(domain) || !(noise.sigma.is_finite() && noise.sigma > 0.0) {
         return None;
     }
-    install_in_span(pool, || domain::PositionNoise::build(plane, mask, w, h, step, offset)).map(Arc::new)
+    let footprint = footprint.filter(|f| f.len() == w * h);
+    let parity = if step == 1.0 && offset == 0.0 { mask.and_then(|m| checkerboard_parity(m, w, h)) } else { None };
+    if let Some(parity) = parity {
+        // the pattern whose green sites have this parity: G1 of the phase is at column `parity` of an even row
+        let pattern = if parity == 1 { BayerPattern::Rggb } else { BayerPattern::Grbg };
+        return install_in_span(pool, || {
+            let (phase, pw, ph) = green_phase(plane, w, h, pattern);
+            let inside: Option<Vec<bool>> = footprint.map(|f| {
+                (0..pw * ph).map(|i| f[(2 * (i / pw)) * w + 2 * (i % pw) + parity]).collect()
+            });
+            domain::PositionNoise::build(
+                &phase,
+                None,
+                pw,
+                ph,
+                inside.as_deref(),
+                2.0,
+                super::green::SUPERPIXEL_CENTRE_OFFSET,
+            )
+        })
+        .map(Arc::new);
+    }
+    install_in_span(pool, || domain::PositionNoise::build(plane, mask, w, h, footprint, step, offset)).map(Arc::new)
 }
 
 /// What a call on given positions reads of its plane, prepared as [`measure_plane`] prepares one: the background mesh's
@@ -705,7 +751,7 @@ fn given_stats(
         Some(g) => g,
         None => frame_gain(working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool).0,
     };
-    let position_noise = position_noise_of(working, mask, w, h, &opts.domain, &noise, 1.0, 0.0, pool);
+    let position_noise = position_noise_of(working, mask, opts.footprint, w, h, &opts.domain, &noise, 1.0, 0.0, pool);
     GivenStats { noise, position_noise, saturation, gain, sat_level }
 }
 
@@ -1193,7 +1239,7 @@ pub(crate) fn measure_plane_by(
     );
     let sat_level = star_sat.lowest;
     let (gain, gain_source) = frame_gain(&working, w, h, mask, sat_level, &opts.domain, &sky, &noise, pool);
-    let position_noise = position_noise_of(&working, mask, w, h, &opts.domain, &noise, 1.0, 0.0, pool);
+    let position_noise = position_noise_of(&working, mask, None, w, h, &opts.domain, &noise, 1.0, 0.0, pool);
     let inp = Inputs {
         data: &working,
         mask,
@@ -2927,5 +2973,88 @@ mod tests {
         let pm = measure_plane(&raw, VW, VH, &opts(), None);
         assert!(pm.position_noise.is_none());
         assert!(pm.frame.measured());
+    }
+
+    /// The calibrated options the given-positions tests share (the gain is the vignetted scene's).
+    fn calibrated_given(mask: Option<Vec<bool>>, footprint: Option<&[bool]>) -> super::super::FitStarsOptions<'_> {
+        super::super::FitStarsOptions {
+            domain: Domain::Calibrated { gain_e_per_unit: Some(1000.0 * FS) },
+            mask,
+            footprint,
+            ..Default::default()
+        }
+    }
+
+    /// A given-positions call whose mask is a green-site checkerboard (a calibrated mosaic fitted on its green sites)
+    /// reads the noise by position as the mosaic's own measurement does: the shape on the green phase plane. With the
+    /// native plane's shape no cell has a sample (every 5 x 5 neighbourhood holds an absent pixel) and every star read
+    /// the plane's one noise. The mosaic is 1280 x 1024 so that its phase plane (a quarter of the pixels) has a grid of
+    /// 5 x 4 cells of 256 native px.
+    #[test]
+    fn a_green_site_mask_reads_the_noise_on_the_green_phase() {
+        use crate::processing::cfa::{green_mask, green_phase};
+        let (mw, mh) = (1280usize, 1024usize);
+        let rc2 = ((mw * mw + mh * mh) as f64) / 4.0;
+        let flat = |x: f64, y: f64| 1.0 - 0.45 * ((x - mw as f64 / 2.0).powi(2) + (y - mh as f64 / 2.0).powi(2)) / rc2;
+        // a sky-limited calibrated plane: a level of 0.1 and a noise of 0.003 / sqrt(flat)
+        let mut unit = vec![0.0f32; mw * mh];
+        add_noise(&mut unit, 1.0, 72);
+        let cal: Vec<f32> = (0..mw * mh)
+            .map(|i| (0.1 + 0.003 * f64::from(unit[i]) / flat((i % mw) as f64, (i / mw) as f64).sqrt()) as f32)
+            .collect();
+        for (pattern, parity) in [(BayerPattern::Rggb, 1usize), (BayerPattern::Grbg, 0)] {
+            let mask = green_mask(mw, mh, pattern);
+            assert_eq!(checkerboard_parity(&mask, mw, mh), Some(parity));
+            let opts = calibrated_given(Some(mask.clone()), None);
+            let working = domain::to_working_units(&cal, &opts.domain);
+            let stats = given_stats(&cal, &working, mw, mh, Some(&mask), &opts, None);
+            let pn = stats.position_noise.as_ref().expect("a shape on the green phase");
+            // the same shape as the mosaic measurement builds on its phase plane
+            let (phase, pw, ph) = green_phase(&working, mw, mh, pattern);
+            let direct = domain::PositionNoise::build(&phase, None, pw, ph, None, 2.0, super::super::green::SUPERPIXEL_CENTRE_OFFSET)
+                .expect("the phase's own shape");
+            for (x, y) in [(100.3, 80.6), (640.0, 512.0), (1140.7, 940.2), (60.0, 950.0)] {
+                assert_eq!(pn.factor_at(x, y).to_bits(), direct.factor_at(x, y).to_bits(), "({x}, {y})");
+            }
+            // and it follows the sky-limited rise: a corner's noise over the centre's is 1 / sqrt(flat) of its position
+            let centre = pn.factor_at(mw as f64 / 2.0, mh as f64 / 2.0);
+            for (x, y) in [(384.5, 384.5), (896.5, 640.5), (128.5, 128.5), (1152.5, 896.5)] {
+                let want = (flat(mw as f64 / 2.0, mh as f64 / 2.0) / flat(x, y)).sqrt();
+                let got = pn.factor_at(x, y) / centre;
+                assert!((got / want - 1.0).abs() < 0.10, "{pattern:?} ({x}, {y}): {got} against {want}");
+            }
+        }
+        // any other mask is used as it is
+        let mut odd = green_mask(mw, mh, BayerPattern::Rggb);
+        odd[5] = !odd[5];
+        assert_eq!(checkerboard_parity(&odd, mw, mh), None);
+        assert_eq!(checkerboard_parity(&vec![true; mw * mh], mw, mh), None);
+    }
+
+    /// A given-positions call with a footprint (LN's `allowed` region) reads the noise of the pixels inside it: the zero
+    /// fill outside is not data. A cell across the edge read the zeros as scatter and its stars a lower noise.
+    #[test]
+    fn a_footprint_leaves_the_zero_fill_out_of_the_noise_shape() {
+        // the coverage ends at 75 % of the width: the cell across the edge (384..512) is three quarters data
+        let edge = VW * 3 / 4;
+        let mut unit = vec![0.0f32; VW * VH];
+        add_noise(&mut unit, 1.0, 91);
+        let plane: Vec<f32> = (0..VW * VH).map(|i| if i % VW < edge { 0.1 + 0.003 * unit[i] } else { 0.0 }).collect();
+        let footprint: Vec<bool> = (0..VW * VH).map(|i| i % VW < edge).collect();
+        let opts = calibrated_given(None, Some(&footprint));
+        let working = domain::to_working_units(&plane, &opts.domain);
+        let stats = given_stats(&plane, &working, VW, VH, None, &opts, None);
+        let pn = stats.position_noise.as_ref().expect("a shape");
+        let y = 256.0;
+        let interior = pn.factor_at(150.0, y);
+        let near = pn.factor_at(edge as f64 - 100.0, y);
+        assert!((near / interior - 1.0).abs() < 0.03, "the factor 100 px inside the edge {near}, the interior's {interior}");
+        // a mask and a footprint together leave out the union
+        let mask: Vec<bool> = (0..VW * VH).map(|i| i / VW >= 100).collect();
+        let both = calibrated_given(Some(mask.clone()), Some(&footprint));
+        let stats = given_stats(&plane, &working, VW, VH, Some(&mask), &both, None);
+        let pn = stats.position_noise.as_ref().expect("a shape");
+        let (a, b) = (pn.factor_at(150.0, y), pn.factor_at(edge as f64 - 100.0, y));
+        assert!((b / a - 1.0).abs() < 0.03, "with a mask too: {b} against {a}");
     }
 }
