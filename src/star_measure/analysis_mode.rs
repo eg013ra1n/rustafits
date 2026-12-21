@@ -2311,6 +2311,39 @@ mod tests {
         assert_eq!(pass.aperture_stars, 0);
     }
 
+    /// Athenaeum issue #46: `a_trailed_field_reads_trailed`. A trailed plane (`test_support::trail_plane_fixture`: 12 round
+    /// stars among 120 trails of 20 px, on a 540 x 480 plane, scaled to ADU) read through the Analysis entry and judged by
+    /// the verdict's `judge` on the signals the summary carries reads Trailed, on the brightest seeds' axis ratio (the trails
+    /// are longer than the fit window, so |<chi>| and the eccentricity read round). It does not assert that the frame keeps
+    /// no star: a Trailed frame keeps its figures (issue #29). The deleted test's own fixture, `trailed_field` (5 round
+    /// stars), has fewer than ten voters at the head and reads Not measured, which `judge` never reads Trailed.
+    #[test]
+    fn a_trailed_field_with_enough_voters_reads_trailed_through_the_analysis_summary_and_the_judge() {
+        use crate::star_measure::verdict::{judge, FrameSignals, Verdict, TRAIL_TOP_AXIS};
+        let (w, h) = (540usize, 480usize);
+        let (plane, _) = crate::test_support::trail_plane_fixture(w, h, 12, 120, 42);
+        let adu: Vec<f32> = plane.iter().map(|v| v * 20_000.0).collect();
+        let s = summary(&mono(adu, w, h), &FrameOptions::default());
+        let signals = FrameSignals {
+            measured: s.measured,
+            chi: s.chi,
+            ecc: s.median_eccentricity,
+            top_axis: s.top_axis,
+            ring_tested: s.ring_tested,
+            rings: s.rings,
+        };
+        let j = judge(&signals);
+        assert!(s.measured, "the 12 round stars are voters: {signals:?}");
+        assert!(
+            j.verdicts.iter().any(|(v, _)| *v == Verdict::Trailed),
+            "chi {:?}, ecc {:?}, top axis {:?} (bar {TRAIL_TOP_AXIS}): {:?}",
+            s.chi,
+            s.median_eccentricity,
+            s.top_axis,
+            j.verdicts
+        );
+    }
+
     /// A donut plane (eight annular stars on a 330 x 100 plane, scaled to ADU) read through the Analysis entry carries the ring census
     /// in its summary, and the judge reads it Defocused; a frame of round stars is counted and clear. A mosaic is counted on its green
     /// sites.

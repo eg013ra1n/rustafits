@@ -1475,6 +1475,64 @@ mod tests {
         }
     }
 
+    /// 70 stars of one integrated Moffat profile (10 x 7, off-grid centres, amplitudes 0.2-0.4 on a 0.05 sky), every pixel
+    /// integrated over 15 x 15 sub-samples, spaced so no star's rendered window reaches another's, with white noise
+    /// `sigma`: the plane and its size.
+    fn integrated_moffat_stars(fwhm: f64, beta: f64, sigma: f32, seed: u64) -> (Vec<f32>, usize, usize) {
+        use crate::test_support::{add_noise, integrated_field, IntegratedProfile};
+        let reach = (6.0 * fwhm).max(6.0) + 2.0;
+        let spacing = (2.0 * reach).ceil() + 2.0;
+        let margin = reach.ceil() + 2.0;
+        let (w, h) = (
+            (2.0 * margin + 9.0 * spacing + 2.0) as usize,
+            (2.0 * margin + 6.0 * spacing + 2.0) as usize,
+        );
+        let stars: Vec<(f64, f64, f64)> = (0..70)
+            .map(|i| {
+                let (fx, fy) = ((i as f64 * 0.618_034) % 1.0, (i as f64 * 0.414_214) % 1.0);
+                (
+                    margin + (i % 10) as f64 * spacing + fx,
+                    margin + (i / 10) as f64 * spacing + fy,
+                    0.2 + 0.05 * (i % 5) as f64,
+                )
+            })
+            .collect();
+        let mut data = integrated_field(w, h, &stars, IntegratedProfile::Moffat { fwhm, beta }, 15, 0.05);
+        add_noise(&mut data, sigma, seed);
+        (data, w, h)
+    }
+
+    /// The frame β of `measure_plane` on pixel-integrated Moffat stars of the truth `beta`, FWHM 1.2, 1.6, 2.0, 2.6, 3.5, 5.0
+    /// and 8.0 px (white noise 0.0001 on a 0.05 sky, a fixed seed per rung: the stars are high-SNR voters, so the figure is
+    /// the model's own and not the noise's): the median of the shape voters' own fitted β reads the truth within 1 %.
+    fn frame_beta_reads_the_truth_on_integrated_moffat_stars(beta: f64) {
+        for (k, fwhm) in [1.2f64, 1.6, 2.0, 2.6, 3.5, 5.0, 8.0].into_iter().enumerate() {
+            let (data, w, h) = integrated_moffat_stars(fwhm, beta, 0.0001, 301 + k as u64);
+            let m = measure_plane(&data, w, h, &mopts(), None);
+            assert!(m.frame.voters >= 10, "m{beta} F {fwhm}: voters {}", m.frame.voters);
+            let got = m.frame.beta.expect("the voters have a β");
+            let err = got / beta - 1.0;
+            assert!(
+                err.abs() < 0.01,
+                "m{beta} F {fwhm}: frame β {got} vs {beta} ({:+.3} %, {} voters)",
+                100.0 * err,
+                m.frame.voters
+            );
+        }
+    }
+
+    /// Athenaeum issue #46: `frame_beta_is_the_truth_on_integrated_moffat_2_5_stars`. Bar: 1 % at every FWHM.
+    #[test]
+    fn frame_beta_is_the_truth_on_integrated_moffat_2_5_stars_through_measure_plane() {
+        frame_beta_reads_the_truth_on_integrated_moffat_stars(2.5);
+    }
+
+    /// Athenaeum issue #46: `frame_beta_is_the_truth_on_integrated_moffat_4_stars`. Bar: 1 % at every FWHM.
+    #[test]
+    fn frame_beta_is_the_truth_on_integrated_moffat_4_stars_through_measure_plane() {
+        frame_beta_reads_the_truth_on_integrated_moffat_stars(4.0);
+    }
+
     /// Elongated stars (eccentricity 0.7, the lab's most elongated `shape` family, and a G 0003-like 0.65 field) are
     /// stars: none refused for their shape, all 120 kept.
     #[test]
@@ -2303,6 +2361,67 @@ mod tests {
                 .collect();
             err.sort_by(f64::total_cmp);
             assert!(err[6] < 0.03, "median |ΔF|/F {}", err[6]);
+        }
+
+        /// Athenaeum issue #46: `an_unflagged_plateau_stars_fit_at_beta_is_the_no_verdict_fit_bit_for_bit_and_a_flagged_ones_is_censored`.
+        /// On the production path (`measure_plane`, its detection's own seeds): a broad star (FWHM 9 at β 4, peak 0.75 on 0.05)
+        /// passes the plateau test but stays under the range the clipped star sets, so the per-star test does not flag it and
+        /// its list fit is the fit `fit_stars_at` gives it with no verdict, bit for bit on the same machine (every field of
+        /// the record but the SNR, which reads the plane's noise correlation the bare call does not); the clipped star
+        /// (peak 3.0 at 0.95) is flagged, its list fit leaves out the pixels at its level and reads its width closer to the
+        /// truth than the uncensored fit of the same pixels.
+        #[test]
+        fn an_unflagged_plateau_stars_list_fit_is_the_no_verdict_fit_bit_for_bit_and_a_flagged_ones_is_censored() {
+            let (w, h) = (240usize, 160usize);
+            let broad = MoffatStar { x: 70.0, y: 80.0, amp: 0.75, alpha_x: 10.35, alpha_y: 10.35, theta: 0.0 };
+            let plateau = MoffatStar { x: 190.0, y: 80.0, amp: 3.0, alpha_x: 3.0, alpha_y: 3.0, theta: 0.0 };
+            let mut data = moffat_field(w, h, &[broad, plateau], 4.0, 0.05);
+            clipped(&mut data, 0.95);
+            add_noise(&mut data, 0.002, 7);
+            let m = measure_plane(&data, w, h, &mopts(), None);
+            assert_eq!(m.seeds, 2, "the detection finds the two stars");
+            let seeds: Vec<Seed> = m.stars.iter().map(|o| o.seed).collect();
+            // the no-verdict fits of the same seeds, the same plane, the same options (the measure path's own domain)
+            let free = fit_stars_at(&data, w, h, &seeds, &FitStarsOptions::default(), None);
+            assert_eq!(free.fits.len(), 2, "{:?}", free.refused);
+            let near = |x: f64| -> usize {
+                (0..seeds.len()).find(|&i| (seeds[i].x - x).abs() < 2.0).expect("the star is detected")
+            };
+            let (ib, ip) = (near(70.0), near(190.0));
+            let (listed_b, listed_p) = (&m.stars[ib], &m.stars[ip]);
+            assert!(listed_b.accepted() && !listed_b.fit.flags.saturated(), "the broad star is not flagged: {:?}", listed_b.fit.flags);
+            assert!(listed_p.accepted() && listed_p.fit.flags.saturated(), "the clipped star is flagged: {:?}", listed_p.fit.flags);
+            // an unflagged star: the fit's own figures are the no-verdict fit's, bit for bit (the measure path adds its
+            // own bookkeeping to the record: the vote's flags, the ring pass's fields, the screen's SNR; the SNR reads the
+            // plane's noise correlation, the bare call's is white; the FWTM is the same width through another expression,
+            // equal to the last bit or two)
+            let (with, without) = (&listed_b.fit, &free.fits[ib]);
+            for (name, a, b) in [
+                ("x", with.x, without.x),
+                ("y", with.y, without.y),
+                ("background", with.background, without.background),
+                ("amplitude", with.amplitude, without.amplitude),
+                ("fwhm_x", with.fwhm_x, without.fwhm_x),
+                ("fwhm_y", with.fwhm_y, without.fwhm_y),
+                ("theta", with.theta, without.theta),
+                ("beta", with.beta, without.beta),
+                ("signal", with.signal, without.signal),
+                ("area", with.area, without.area),
+                ("peak5", with.peak5, without.peak5),
+            ] {
+                assert_eq!(a.to_bits(), b.to_bits(), "unflagged, {name}: {a} vs {b}");
+            }
+            for (a, b) in [(with.fwtm_x, without.fwtm_x), (with.fwtm_y, without.fwtm_y)] {
+                assert!((a / b - 1.0).abs() < 1e-12, "unflagged, fwtm: {a} vs {b}");
+            }
+            // a flagged star: censored at its level, it reads the width the uncensored fit misses
+            let truth = 2.0 * 3.0 * (2f64.powf(0.25) - 1.0).sqrt();
+            let (censored, whole) = (listed_p.fit.fwhm(), free.fits[ip].fwhm());
+            assert!(!free.fits[ip].flags.saturated());
+            assert!(
+                (censored / truth - 1.0).abs() < (whole / truth - 1.0).abs(),
+                "censored {censored} vs uncensored {whole} (truth {truth})"
+            );
         }
 
         #[test]
