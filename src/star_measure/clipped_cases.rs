@@ -830,3 +830,47 @@ fn twelve_full_clipped_plateaus_are_flagged_censored_and_keep_their_width_on_the
     err.sort_by(f64::total_cmp);
     assert!(err[6] < 0.03, "median |dF|/F {} (each {err:?})", err[6]);
 }
+
+/// Athenaeum issue #46: plateau_clip_a_seed_inside_a_large_clipped_area_is_flagged_by_the_plateau_clip_clause. The deleted scene (a
+/// 120 x 120 calibrated plane of sky 0.45 with a faint broad swell, 0.1 exp(-r^2 / 400), and a 6 px disc lifted by 0.5, clipped at
+/// 0.95 with noise 0.002 added after the clip, so nothing ties) through `measure_plane`, which detects its own seeds: two, at (61, 61)
+/// and (59, 59), both inside the clipped area. The measure path flags both SATURATED, fitted apart, and neither votes, and it does so
+/// by the plateau clip alone. What reads that: the plane has no certified core and no tie (`sat_evidence` 0), so the floor is
+/// infinite and clause 3 has nothing to flag by; a verdict does not name its clause, but a plateau's level is the verdict fit's
+/// own, under every pixel of the seed's 3 x 3 (about 58 860 and 58 720 against pixels from about 62 000), where the other levels
+/// are the floor or the full scale, so the level is the plateau clip's. The seeds' pixels (about 0.9487 and 0.9464) lie under the
+/// plane maximum (about 0.9563): a plateau clip that asked for `pixel0 >= plane_max` would lose both, and this test fails under it.
+#[test]
+fn a_seed_inside_a_large_clipped_area_is_flagged_by_the_plateau_clip_on_the_measure_path() {
+    let (w, h) = (120usize, 120usize);
+    let mut data = vec![0.45f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let r2 = (x as f64 - 60.0).powi(2) + (y as f64 - 60.0).powi(2);
+            data[y * w + x] += (0.1 * (-(r2 / 400.0f64)).exp() + if r2 < 36.0 { 0.5 } else { 0.0 }) as f32;
+        }
+    }
+    for v in &mut data {
+        *v = v.min(0.95);
+    }
+    add_noise(&mut data, 0.002, 4);
+    let (pm, ss) = measured_with_star_sat(&data, w, h);
+    assert_eq!(pm.seeds, 2, "the detection finds the two centres of the clipped area");
+    assert_eq!(pm.sat_evidence, 0, "no tie and no certified core: only the plateau clip can flag");
+    assert_eq!(pm.frame.voters, 0);
+    let plane_max = data.iter().copied().map(f64::from).fold(f64::NEG_INFINITY, f64::max);
+    assert!((0.955..0.958).contains(&plane_max), "the plane maximum {plane_max}");
+    for (i, o) in pm.stars.iter().enumerate() {
+        let (cx, cy) = (o.seed.x.round() as usize, o.seed.y.round() as usize);
+        assert!(cx.abs_diff(60) <= 1 && cy.abs_diff(60) <= 1, "seed {i} at ({}, {}) is inside the clipped area", o.seed.x, o.seed.y);
+        let pixel0 = f64::from(data[cy * w + cx]);
+        assert!((0.94..0.95).contains(&pixel0) && pixel0 < plane_max - 0.005, "seed {i}: centre pixel {pixel0} under the plane maximum {plane_max}");
+        assert!(o.clip_flagged() && !o.voter(), "seed {i}: flagged SATURATED and not voting: {:?}", o.fit.flags);
+        assert!(o.sat_floor.is_infinite(), "seed {i}: no floor for clause 3, got {}", o.sat_floor);
+        let (lo, _) = span3(&data, w, o.seed.x, o.seed.y);
+        match ss.verdict(i) {
+            Verdict::Flagged { level } => assert!(level.is_finite() && level <= lo, "seed {i}: the plateau's level {level} leaves out the whole 3 x 3 (from {lo})"),
+            other => panic!("seed {i} is not flagged: {other:?}"),
+        }
+    }
+}
