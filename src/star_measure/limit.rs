@@ -466,7 +466,8 @@ mod tests {
     fn an_absurd_limit_visits_every_candidate_without_overflow() {
         let uncapped = limited(100, 1_000_000, |i| i % 10 == 0);
         let key = |v: &Visited<usize>| v.kept.iter().map(|k| (k.seed, k.weight.to_bits(), k.block)).collect::<Vec<_>>();
-        for n in [usize::MAX, usize::MAX / 2, 1usize << 62] {
+        // `1 << (BITS - 2)` is 2^62 on a 64-bit target and 2^30 on a 32-bit one (a literal 2^62 does not compile there)
+        for n in [usize::MAX, usize::MAX / 2, 1usize << (usize::BITS - 2)] {
             let v = limited(100, n, |i| i % 10 == 0);
             assert!(v.whole && v.visited == 100 && v.kept.len() == 100, "N {n}");
             assert!(v.kept.iter().all(|k| k.block && k.weight == 1.0), "N {n}");

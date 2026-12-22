@@ -1968,7 +1968,8 @@ mod tests {
         let d = scene(30, |k| 900.0 + 40.0 * k as f64, 21);
         let uncapped = measure_plane(&d, W, H, &limited(1_000_000), None);
         assert!(uncapped.whole && uncapped.frame.voters >= 20, "premise: {} voters", uncapped.frame.voters);
-        for n in [usize::MAX, usize::MAX / 2, 1usize << 62] {
+        // `1 << (BITS - 2)` is 2^62 on a 64-bit target and 2^30 on a 32-bit one (a literal 2^62 does not compile there)
+        for n in [usize::MAX, usize::MAX / 2, 1usize << (usize::BITS - 2)] {
             let pm = measure_plane(&d, W, H, &limited(n), None);
             assert!(pm.whole && pm.visited == pm.candidates, "N {n}: {} of {}", pm.visited, pm.candidates);
             assert!(pm.stars.iter().filter(|s| s.visited).all(|s| s.fit.weight == 1.0), "N {n}");
@@ -2006,6 +2007,95 @@ mod tests {
         let refused: Vec<usize> = (0..seeds.len()).filter(|i| !out.fit_seeds.contains(i)).collect();
         assert_eq!(refused, vec![30, 31], "the pair's seeds, and only they, are not fitted: {:?}", out.refused);
         assert_eq!((out.fits.len(), out.refused.total()), (30, 2), "{:?}", out.refused);
+    }
+
+    /// Athenaeum issue #46: budget_mode_counts_a_blended_candidates_refusal, on the limited path. The same scene as
+    /// above (30 isolated stars, a pair of seeds 0.3 F apart on the last), the seeds supplied to [`fit_seeds`], which
+    /// runs the star limit and tallies the refusals of the visited seeds itself (the other tally belongs to
+    /// `fit_stars_at`): both seeds of the pair are `Blend`, the two are counted, they are named by their seeds, no
+    /// isolated star is touched, and accepted plus refused plus unfitted equals the seeds. The limit binds in the
+    /// second arm (`N` 10: the block and the rest's own cut), where the refusals and the identity still hold for the
+    /// seeds visited.
+    #[test]
+    fn a_blended_pairs_refusals_are_counted_and_named_on_the_limited_path() {
+        let mut stars: Vec<MoffatStar> =
+            (0..30).map(|i| star(40.0 + 50.0 * (i % 6) as f64, 40.0 + 50.0 * (i / 6) as f64, 900.0, 4.0)).collect();
+        stars.push(star(115.0, 65.0, 900.0, 4.0));
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut d, NOISE, 9);
+        // the list is in flux order: the pair's seeds are the faintest
+        let mut seeds: Vec<Seed> = stars
+            .iter()
+            .enumerate()
+            .map(|(k, s)| Seed { x: s.x, y: s.y, peak: s.amp, flux: 100.0 - k as f64 })
+            .collect();
+        seeds.push(Seed { x: 115.0 + 0.3 * 4.0, flux: 1.0, ..seeds[30] });
+        let noise = noise_of(NOISE as f64);
+        let at = |max_stars: usize| {
+            let inp = Inputs { w: W, h: H, max_stars, ..quiet_inputs(&d, &seeds, &[], &noise) };
+            fit_seeds(&inp, None)
+        };
+        let fitted = at(9000);
+        assert!(fitted.whole, "premise: the limit does not bind");
+        let blend = |f: &Fitted| f.refused.by_reason.get(&RefusalReason::Blend).copied();
+        assert_eq!(blend(&fitted), Some(2), "{:?}", fitted.refused);
+        let named: Vec<usize> = (0..seeds.len())
+            .filter(|&i| fitted.stars[i].reason == Some(RefusalReason::Blend))
+            .collect();
+        assert_eq!(named, vec![30, 31], "the pair's seeds, and only they: {:?}", fitted.refused);
+        let accepted = fitted.stars.iter().filter(|s| s.accepted()).count();
+        assert_eq!(accepted, 30, "{:?}", fitted.refused);
+        assert_eq!(fitted.refused.accounted(accepted), seeds.len(), "{:?}", fitted.refused);
+        // the limit binding: the pair is among the seeds the limit leaves unvisited or it is counted, never lost
+        let cut = at(10);
+        assert!(!cut.whole && cut.visited < cut.candidates, "premise: {} of {}", cut.visited, cut.candidates);
+        let accepted = cut.stars.iter().filter(|s| s.accepted()).count();
+        assert_eq!(cut.refused.accounted(accepted), seeds.len(), "{:?}", cut.refused);
+        let named = cut.stars.iter().filter(|s| s.reason == Some(RefusalReason::Blend)).count();
+        assert_eq!(blend(&cut).unwrap_or(0), named, "{:?}", cut.refused);
+    }
+
+    /// One returned fit's FWTMs, area and mean flux, each against what its own widths, β and signal give, never
+    /// against [`figures::production_fit`]: the FWTM of a Moffat of width `fwhm` and β is
+    /// `fwhm · sqrt((10^(1/β) − 1) / (2^(1/β) − 1))`, the area `π/4 · fwtm_x · fwtm_y`, the mean flux `signal / area`.
+    fn assert_area_and_mean_flux(f: &StarFit, what: &str) {
+        let close = |a: f64, b: f64, rel: f64| (a - b).abs() <= rel * b.abs();
+        assert!(f.beta.is_finite() && f.beta > 0.0, "{what}: beta {f:?}");
+        assert!(f.fwhm_x > 0.0 && f.fwhm_y > 0.0 && f.signal.is_finite() && f.signal > 0.0, "{what}: {f:?}");
+        let fwtm = |fwhm: f64| fwhm * ((10f64.powf(1.0 / f.beta) - 1.0) / (2f64.powf(1.0 / f.beta) - 1.0)).sqrt();
+        assert!(close(f.fwtm_x, fwtm(f.fwhm_x), 1e-9), "{what}: fwtm_x {} against {}: {f:?}", f.fwtm_x, fwtm(f.fwhm_x));
+        assert!(close(f.fwtm_y, fwtm(f.fwhm_y), 1e-9), "{what}: fwtm_y {} against {}: {f:?}", f.fwtm_y, fwtm(f.fwhm_y));
+        let area = std::f64::consts::FRAC_PI_4 * f.fwtm_x * f.fwtm_y;
+        assert!(area > 0.0 && close(f.area, area, 1e-12), "{what}: area {} against {area}: {f:?}", f.area);
+        assert!(close(f.mean_flux(), f.signal / f.area, 1e-12), "{what}: mean flux {} against {}", f.mean_flux(), f.signal / f.area);
+    }
+
+    /// Athenaeum issue #46: fixed_beta_fit_recovers_centre_width_background_and_aperture_signal (its area and mean flux
+    /// lines). The fits `measure_plane` and `fit_stars_at` return carry an area of `π/4 · fwtm_x · fwtm_y` and a mean
+    /// flux of `signal / area` (starloom's `measure` reads `mean_flux`), the FWTMs those of a Moffat of the fit's own
+    /// width and β; the expected values come from the fit's own fields.
+    #[test]
+    fn a_returned_fits_area_and_mean_flux_follow_from_its_own_fwtms_and_signal() {
+        let d = scene(30, |k| 900.0 + 40.0 * k as f64, 21);
+        let pm = measure_plane(&d, W, H, &limited(1000), None);
+        let accepted: Vec<&SeedOutcome> = pm.accepted().collect();
+        assert!(accepted.len() >= 20, "premise: {} accepted", accepted.len());
+        for s in &accepted {
+            assert_area_and_mean_flux(&s.fit, "measure_plane");
+        }
+        let seeds = seeds_of(&pm);
+        let out = crate::star_measure::fit_stars_at(
+            &d,
+            W,
+            H,
+            &seeds,
+            &crate::star_measure::FitStarsOptions { domain: raw(), ..Default::default() },
+            None,
+        );
+        assert!(out.fits.len() >= 20, "premise: {} fits", out.fits.len());
+        for f in &out.fits {
+            assert_area_and_mean_flux(f, "fit_stars_at");
+        }
     }
 
     /// A floor of `stars` kept fits that keeps every accepted fit (no cut of its own).

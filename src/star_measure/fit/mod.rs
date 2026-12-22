@@ -2793,6 +2793,42 @@ mod tests {
             assert_eq!(at.len(), 2, "both fits are named as refused");
         }
 
+        /// Athenaeum issue #46: a_faint_companion_inside_the_contour_refuses_the_bright_star_blend, on the branch the
+        /// list runs. The list entry hands `refuse_blends` a [`NeighbourSplit`] (the detected seeds, a tree over them, the
+        /// mark of each list star's own detection) and no [`Neighbours`]; the `rule` helper above passes neither, so the
+        /// tests there reach the other branch. The same 0.6 F pair, the split built as `list.rs` builds it (the detected
+        /// seeds are the pair, each the own detection of its list star): nothing of the pair is kept, both seeds are
+        /// refused `Blend`, both fitted centres are named.
+        #[test]
+        fn a_faint_companion_inside_the_contour_leaves_nothing_of_the_pair_on_the_lists_split_branch() {
+            let stars = [star(60.0, 60.0, 0.8), star(60.0 + 0.6 * F, 60.0, 0.16)];
+            let data = plane(120, 120, &stars, 6);
+            let seeds = seeds_from(&stars, 4.0);
+            let mut accepted = fit_each(&data, 120, 120, &seeds);
+            assert_eq!(accepted.len(), 2, "premise: both lone fits are accepted");
+            let centres: Vec<(f64, f64)> = accepted.iter().map(|(_, f)| (f.x, f.y)).collect();
+            let detected = seeds.clone();
+            let points: Vec<(f64, f64)> = detected.iter().map(|s| (s.x, s.y)).collect();
+            let tree = crate::geometry::kdtree::KdTree2::build(&points);
+            let own = vec![true; detected.len()];
+            let mut outcomes = vec![Outcome::Refused(RefusalReason::Unfitted); seeds.len()];
+            let at = refuse_blends(
+                &mut accepted,
+                &mut outcomes,
+                &seeds,
+                None,
+                Some(NeighbourSplit { detected: &detected, tree: &tree, own: &own }),
+                F,
+                true,
+            );
+            assert!(accepted.is_empty(), "{accepted:?}");
+            assert!(outcomes.iter().all(is_blend), "{outcomes:?}");
+            assert_eq!(at.len(), 2, "both fits are named as refused: {at:?}");
+            for c in &centres {
+                assert!(at.contains(c), "{c:?} is named: {at:?}");
+            }
+        }
+
         /// A faint companion (amplitude 0.2 of the bright star's; 0.8 and 0.16, so that no peak tops the calibrated
         /// plane's full scale), each seed fitted alone. At 0.6 F it lies inside the bright fit's contour: the bright star
         /// is refused `Blend`. At 1.0 F the rule as written does not reach it, the bright fit reading FWHM about 4.8 x 4.0
