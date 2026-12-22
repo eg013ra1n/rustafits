@@ -28,10 +28,16 @@ fn green_sites(pattern: BayerPattern) -> Option<[(usize, usize); 2]> {
     }
 }
 
+/// The parity of `x + y` on the green sites of `pattern`'s mosaic (the sites form a checkerboard, G1 on row 0 at column
+/// `g1x`); `None` for [`BayerPattern::None`]. The one place a sequence of green sites is addressed without a mask.
+pub(crate) fn green_parity(pattern: BayerPattern) -> Option<usize> {
+    green_sites(pattern).map(|[(g1x, _), _]| g1x)
+}
+
 /// `true` on the green CFA sites of a `width × height` mosaic, row-major.
 /// Empty for [`BayerPattern::None`].
 pub fn green_mask(width: usize, height: usize, pattern: BayerPattern) -> Vec<bool> {
-    let Some([(g1x, _), _]) = green_sites(pattern) else {
+    let Some(g1x) = green_parity(pattern) else {
         return Vec::new();
     };
     // The green sites form a checkerboard: green where (x + y) has the parity

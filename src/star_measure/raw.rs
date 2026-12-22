@@ -25,6 +25,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use crate::header::{fits_header, read_header_key_map};
+use crate::processing::cfa::green_parity;
 use crate::star_measure::Domain;
 use crate::{BayerPattern, FileFormat, ImageConverter, PixelData};
 
@@ -110,9 +111,14 @@ fn candidate_rejected(present: usize, above: usize, beyond: usize) -> bool {
 ///
 /// Rung 0 of both families is counted in one pass; a further rung (a pedestal, rare) takes its own.
 ///
+/// The values counted are the samples the measurement reads, not the whole frame (Codex r1): a mono plane all of it, a
+/// mosaic its green sites, a three-plane file its G plane ([`measured_float_scale`]); a red or blue site on a pedestal
+/// of its own does not move the scale of the green sites that are measured. The rung found divides the whole frame.
+///
 /// What the rule cannot tell, kept as limits: a unit-range plane with more than 1 in 1000 pixels above two units reads
 /// as ADU; a plane in ADU with no more than 1 in 1000 pixels above 2 ADU (a sky at 0, under 1 ADU of noise) reads as unit
 /// range.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn float_scale(stored: &[f32]) -> FloatScale {
     float_scale_of(stored.iter().copied())
 }
@@ -158,6 +164,36 @@ fn float_scale_of<I: Iterator<Item = f32> + Clone>(values: I) -> FloatScale {
         }
     }
     unreachable!("the ladder returns at its last rung")
+}
+
+/// The float scale of the samples a measurement reads, counted without copying the plane (Athenaeum #48, Codex r1): a
+/// mono plane all of it, a mosaic its green sites (the sites `green` measures, by the pattern as the reader folded it,
+/// in file row order), a three-plane file its G plane. `stored` is the plane as the reader holds it and `unit` what
+/// divides a sample back to its stored value (1 for a FITS float, 65535 for an XISF float). The scale found is the
+/// frame's: the caller divides the WHOLE frame by it, whatever sites it was counted on.
+fn measured_float_scale(
+    stored: &[f32],
+    unit: f32,
+    w: usize,
+    h: usize,
+    channels: usize,
+    pattern: BayerPattern,
+) -> FloatScale {
+    let plane = w * h;
+    if channels == 3 {
+        return float_scale_of(stored[plane..2 * plane].iter().map(move |x| x / unit));
+    }
+    match green_parity(pattern) {
+        Some(g1x) => float_scale_of(
+            stored
+                .chunks(w.max(1))
+                .enumerate()
+                // the green sites of row `y` stand at the columns `x` with `(x + y) & 1 == g1x`
+                .flat_map(move |(y, row)| row.iter().skip((g1x + y) & 1).step_by(2))
+                .map(move |x| x / unit),
+        ),
+        None => float_scale_of(stored.iter().map(move |x| x / unit)),
+    }
 }
 
 /// One log line for the scale a float plane was read at: a debug line for the usual 65535 ADU (the plane is divided by
@@ -310,8 +346,8 @@ fn raw_frame_from(
     let (w, h, channels) = (meta.width, meta.height, meta.channels);
     let n = w * h * channels;
 
-    // (samples, full scale, whether the plane was scaled by 65535 from a unit range)
-    let (mut samples, full_scale, scaled): (Vec<f32>, f64, bool) = match pixels {
+    // (samples, full scale, the unit rung `S` when the plane was scaled by 65535 from a unit range)
+    let (mut samples, full_scale, scaled): (Vec<f32>, f64, Option<f64>) = match pixels {
         PixelData::Uint16(v) => {
             if v.len() != n {
                 bail!(
@@ -323,17 +359,17 @@ fn raw_frame_from(
             match (facts.bitpix, facts.bzero == 0.0 && facts.bscale == 1.0) {
                 (Some(16), true) => {
                     let (s, full) = read_bitpix16_bzero0(path, &v);
-                    (s, full, false)
+                    (s, full, None)
                 }
                 // The reader scales 8-bit samples by 256 into the u16 plane: undo it, the plane is in file ADU (R-PC-2).
                 (Some(8), _) => (
                     v.iter().map(|&x| f32::from(x) / 256.0).collect(),
                     255.0,
-                    false,
+                    None,
                 ),
                 // BITPIX 16 with BSCALE != 1 or BZERO not in {0, 32768} arrives clamped to [0, 65535] by the reader:
                 // negatives are lost and the 1 % rule cannot run.
-                _ => (v.iter().map(|&x| f32::from(x)).collect(), 65535.0, false),
+                _ => (v.iter().map(|&x| f32::from(x)).collect(), 65535.0, None),
             }
         }
         PixelData::Float32(mut v) => {
@@ -347,24 +383,28 @@ fn raw_frame_from(
             if xisf && sample_type == "u8" {
                 // An XISF integer sample is in the file's ADU ([`read_measurement_pixels`]): UInt8 is a 255 full scale,
                 // as a BITPIX 8 FITS file is, and DATAMAX is in the same unit.
-                (v, 255.0, false)
+                (v, 255.0, None)
             } else if xisf && sample_type == "u32" {
                 // UInt32 takes the integer-FITS rule wider than 16 bits (BITPIX 32): the file's values, 65535 or the
                 // width its finite maximum needs.
                 let max = finite_max(&v);
-                (v, finite_max_full_scale(path, max), false)
+                (v, finite_max_full_scale(path, max), None)
             } else if facts.bitpix == Some(32) && !xisf {
                 // Integer FITS wider than 16 bits takes the float rule without the unit range (R-PC-2).
                 let max = finite_max(&v);
-                (v, finite_max_full_scale(path, max), false)
+                (v, finite_max_full_scale(path, max), None)
             } else {
-                // A float plane states its own full scale (`float_scale`, #48). The reader's XISF float is x65535 (its
-                // stored values are the plane divided by 65535); a FITS float is read as written.
-                let scale = if xisf {
-                    float_scale_of(v.iter().map(|x| x / UNIT_SCALE))
-                } else {
-                    float_scale(&v)
-                };
+                // A float plane states its own full scale (`float_scale`, #48), counted on the samples the measurement
+                // reads and applied to the whole frame. The reader's XISF float is x65535 (its stored values are the
+                // plane divided by 65535); a FITS float is read as written.
+                let scale = measured_float_scale(
+                    &v,
+                    if xisf { UNIT_SCALE } else { 1.0 },
+                    w,
+                    h,
+                    channels,
+                    meta.bayer_pattern,
+                );
                 report_float_scale(path, scale);
                 match scale.family {
                     FloatFamily::Unit => {
@@ -373,7 +413,11 @@ fn raw_frame_from(
                                 *x *= UNIT_SCALE;
                             }
                         }
-                        (v, super::raw_full_scale_norm(f64::from(UNIT_SCALE) * scale.full_scale), true)
+                        (
+                            v,
+                            super::raw_full_scale_norm(f64::from(UNIT_SCALE) * scale.full_scale),
+                            Some(scale.full_scale),
+                        )
                     }
                     FloatFamily::Adu => {
                         if xisf {
@@ -381,16 +425,17 @@ fn raw_frame_from(
                                 *x /= UNIT_SCALE;
                             }
                         }
-                        (v, scale.full_scale, false)
+                        (v, scale.full_scale, None)
                     }
                 }
             }
         }
     };
 
-    // DATAMAX is in the unit of the file: x65535 only when the plane was scaled from a unit range and DATAMAX is one.
-    let factor = match facts.datamax {
-        Some(d) if scaled && d > 0.0 && d <= 1.0 => f64::from(UNIT_SCALE),
+    // DATAMAX is in the unit of the file: x65535 only when the plane was scaled from a unit range read at `S` units and
+    // DATAMAX is within them (`d <= S`); a larger one is a header already in ADU (Athenaeum #48, Codex r1 P2).
+    let factor = match (facts.datamax, scaled) {
+        (Some(d), Some(unit_rung)) if d > 0.0 && d <= unit_rung => f64::from(UNIT_SCALE),
         _ => 1.0,
     };
     let clip = match facts.datamax {
@@ -458,6 +503,11 @@ fn raw_frame_from(
 /// BITPIX 32 and every XISF as `Calibrated`: an integer-sample file is the camera's own counts, and the sky ratio on
 /// them counts the bias pedestal as signal (a N.I.N.A. `UInt16` raw light came out at 2.1 e-/ADU instead of about 0.25).
 ///
+/// The scale is counted on the samples the measurement reads: a mono plane all of it, a mosaic its green sites (by the
+/// pattern as the reader folded it), a three-plane file its G plane; the whole frame is divided by the rung found
+/// (Athenaeum #48, Codex r1). `read_raw_frame` counts the same samples, and its `DATAMAX` is read in the file's own
+/// units: x65535 when the plane is a unit-range one read at `S` units and `DATAMAX <= S`, as written above that.
+///
 /// A file of three planes (an RGB master, an externally debayered file) takes the same rule by its sample format and
 /// comes back as [`RawPlanes::Rgb`]; whatever measures it measures the G plane (spec 4.7). Any other channel count is an
 /// error, as is a Bayer pattern on a debayered file; a Bayer mosaic of either kind comes back as [`RawPlanes::Cfa`].
@@ -497,7 +547,9 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
             let mut v: Vec<f32> = if xisf { v.iter().map(|x| x / UNIT_SCALE).collect() } else { v };
             // The plane states its own full scale (#48, `float_scale`) and is read in units of it: a file in 16-bit ADU
             // is divided by 65535, a unit-range file is left as it is (no division, the same bits).
-            let scale = float_scale(&v);
+            // The scale is counted on the samples the measurement reads (a mosaic's green sites, a three-plane file's G
+            // plane) and divides the whole frame.
+            let scale = measured_float_scale(&v, 1.0, w, h, meta.channels, meta.bayer_pattern);
             report_float_scale(path, scale);
             if !(scale.family == FloatFamily::Unit && scale.full_scale == 1.0) {
                 let divisor = scale.full_scale as f32;
@@ -1129,6 +1181,97 @@ mod tests {
         );
         let (clip, full, _) = raw(&read_raw_frame(&p).unwrap());
         assert_eq!((clip, full), (65535.0, 65535.0));
+    }
+
+    /// Codex r1 P2 (Athenaeum #48): `DATAMAX` is read in the unit of the file, and the unit-range plane read at `S` units
+    /// is 65535 x `S` ADU. A plane of 1.1 to 1.5 is read at two units: `DATAMAX` 1.5 is within them and is x65535 (a
+    /// clip at 98 302.5 ADU, in the plane's range), where it was left as 1.5 ADU and every sample stood above the clip. A
+    /// `DATAMAX` above the rung is a header already in ADU and stays as written; at one unit nothing moves.
+    #[test]
+    fn datamax_is_scaled_in_the_inferred_unit_rung() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.fits");
+        let plane: Vec<f32> = (0..16).map(|k| 1.1 + 0.4 * k as f32 / 15.0).collect();
+        let datamax = |d: &str| {
+            write_fits(&p, -32, &[4, 4], &[("DATAMAX", d.into())], &bef32(&plane));
+            raw(&read_raw_frame(&p).unwrap())
+        };
+        assert_eq!(datamax("1.5"), (98_302.5, 131_071.0, None), "DATAMAX within the two units");
+        assert_eq!(datamax("2.0"), (131_070.0, 131_071.0, None), "DATAMAX at the two units");
+        assert_eq!(datamax("100000"), (100_000.0, 131_071.0, None), "a header already in ADU stays");
+        // one unit: as before
+        let unit: Vec<f32> = (0..16).map(|k| 0.9 * k as f32 / 15.0).collect();
+        write_fits(&p, -32, &[4, 4], &[("DATAMAX", "0.9".into())], &bef32(&unit));
+        assert_eq!(raw(&read_raw_frame(&p).unwrap()), (0.9 * 65535.0, 65535.0, None), "one unit");
+    }
+
+    /// Codex r1 P1 (Athenaeum #48): the scale is counted on the samples the measurement reads. A mosaic's green sites
+    /// are those of `green_mask` for every pattern, on even and odd sizes, and a mask-free iterator of them is the same
+    /// sites; a plane whose green sites stand above one unit and whose red and blue do not is at two units, one whose
+    /// red and blue stand above one unit and whose green sites do not is at one; a three-plane file's G plane decides.
+    #[test]
+    fn the_float_scale_is_counted_on_the_samples_the_measurement_reads() {
+        use crate::processing::cfa::green_mask;
+        let unit = |s: f64| FloatScale { family: FloatFamily::Unit, full_scale: s };
+        for pattern in [BayerPattern::Rggb, BayerPattern::Bggr, BayerPattern::Grbg, BayerPattern::Gbrg] {
+            for (w, h) in [(6, 4), (5, 3), (7, 6)] {
+                let mask = green_mask(w, h, pattern);
+                let plane = |on_green: f32, off_green: f32| -> Vec<f32> {
+                    mask.iter().map(|&g| if g { on_green } else { off_green }).collect()
+                };
+                let what = format!("{pattern:?} {w}x{h}");
+                let high_green = plane(1.5, 0.2);
+                let high_off = plane(0.2, 1.5);
+                if (w * h) % 2 == 0 {
+                    assert_eq!(float_scale(&high_off), unit(2.0), "{what}: the whole plane has half above one unit");
+                }
+                let at = |v: &[f32]| measured_float_scale(v, 1.0, w, h, 1, pattern);
+                assert_eq!(at(&high_green), unit(2.0), "{what}: the green sites are all above one unit");
+                assert_eq!(at(&high_off), unit(1.0), "{what}: the red and blue sites on a pedestal");
+                // the same through an XISF-style plane (x65535, divided back on the fly)
+                let xisf: Vec<f32> = high_green.iter().map(|x| x * UNIT_SCALE).collect();
+                assert_eq!(measured_float_scale(&xisf, UNIT_SCALE, w, h, 1, pattern), unit(2.0), "{what}: XISF");
+                // no pattern: the whole plane
+                assert_eq!(
+                    measured_float_scale(&high_green, 1.0, w, h, 1, BayerPattern::None),
+                    float_scale(&high_green),
+                    "{what}: no pattern"
+                );
+            }
+        }
+        // three planes: the G plane (the second) decides
+        let (w, h) = (4, 4);
+        let mut rgb = vec![0.2f32; 3 * w * h];
+        rgb[w * h..2 * w * h].fill(1.5);
+        assert_eq!(measured_float_scale(&rgb, 1.0, w, h, 3, BayerPattern::None), unit(2.0), "G on a pedestal");
+        let mut rgb = vec![1.5f32; 3 * w * h];
+        rgb[w * h..2 * w * h].fill(0.2);
+        assert_eq!(measured_float_scale(&rgb, 1.0, w, h, 3, BayerPattern::None), unit(1.0), "R and B on a pedestal");
+    }
+
+    /// The same through the reader: a three-plane float FITS whose G plane sits on a pedestal (1.1 to 1.5) and whose R
+    /// and B do not is read at two units by its G plane, every sample of the three planes divided by two; the gain is
+    /// `EGAIN x 65535 x 2`.
+    #[test]
+    fn a_three_plane_float_file_reads_by_its_g_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rgb.fits");
+        let n = 16;
+        let mut v: Vec<f32> = (0..n).map(|k| 0.1 + 0.5 * k as f32 / 15.0).collect();
+        v.extend((0..n).map(|k| 1.1 + 0.4 * k as f32 / 15.0));
+        v.extend((0..n).map(|k| 0.2 + 0.5 * k as f32 / 15.0));
+        write_fits(&p, -32, &[4, 4, 3], &[("EGAIN", "0.5".into())], &bef32(&v));
+        let f = read_measurement_frame(&p).unwrap();
+        let RawPlanes::Rgb(planes) = &f.planes else { panic!("expected Rgb, got {:?}", f.planes) };
+        for (c, plane) in planes.iter().enumerate() {
+            for (k, &got) in plane.iter().enumerate() {
+                assert_eq!(got.to_bits(), (v[c * n + k] / 2.0).to_bits(), "plane {c} sample {k}");
+            }
+        }
+        match f.domain {
+            Domain::Calibrated { gain_e_per_unit } => assert_eq!(gain_e_per_unit, Some(0.5 * 65535.0 * 2.0)),
+            d => panic!("expected Calibrated, got {d:?}"),
+        }
     }
 
     #[test]

@@ -922,9 +922,9 @@ mod tests {
         let (unit, _) = rewritten_crop(|v| v, 1.0);
         let unit_gain = stated_gain(&rewritten_frame(|_, v| v, 1.0));
         let frame = rewritten_frame(|_, v| v + 1.0, 1.0);
+        let crop = crop_samples();
         for (k, &got) in crop_mosaic(&frame).iter().enumerate() {
-            let written = f32::from_be_bytes(crop_sample(k, |v| v + 1.0).to_be_bytes());
-            assert_eq!(got.to_bits(), (written / 2.0).to_bits(), "sample {k}");
+            assert_eq!(got.to_bits(), ((crop[k] + 1.0) / 2.0).to_bits(), "sample {k}");
         }
         assert_eq!(stated_gain(&frame), unit_gain * 2.0, "the gain at two units");
         let (pm, bad) = measure_crop(&frame);
@@ -953,8 +953,9 @@ mod tests {
         let (unit, _) = rewritten_crop(|v| v, 1.0);
         let unit_gain = stated_gain(&rewritten_frame(|_, v| v, 1.0));
         let frame = rewritten_frame(|_, v| v * 65535.0 + 65535.0, 1.0);
+        let crop = crop_samples();
         for (k, &got) in crop_mosaic(&frame).iter().enumerate() {
-            let written = crop_sample(k, |v| v * 65535.0 + 65535.0);
+            let written = crop[k] * 65535.0 + 65535.0;
             assert_eq!(got.to_bits(), (written / 131071.0).to_bits(), "sample {k}");
         }
         assert_eq!(stated_gain(&frame), unit_gain / 65535.0 * 131071.0, "the gain at 131071 ADU");
@@ -969,13 +970,50 @@ mod tests {
         assert!(mostly_saturated(&pm) <= mostly_saturated(&unit), "{} MostlySaturated", mostly_saturated(&pm));
     }
 
-    /// Sample `k` of the committed crop, mapped by `f` (the value `rewritten_frame` writes there).
-    fn crop_sample(k: usize, f: impl Fn(f32) -> f32) -> f32 {
+    /// The samples of the committed crop, decoded once (a test indexes them and maps them by the same `f` as
+    /// [`rewritten_frame`] writes).
+    fn crop_samples() -> Vec<f32> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path");
         let bytes = std::fs::read(dir.join("osc_clipped_s174_352.fits")).expect("the committed crop");
         let end = (0..bytes.len() / 80).find(|&c| bytes[c * 80..c * 80 + 8] == *b"END     ").expect("an END card");
-        let at = ((end + 1) * 80).div_ceil(2880) * 2880 + 4 * k;
-        f(f32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()))
+        let at = ((end + 1) * 80).div_ceil(2880) * 2880;
+        (0..352 * 352).map(|k| f32::from_be_bytes(bytes[at + 4 * k..at + 4 * k + 4].try_into().unwrap())).collect()
+    }
+
+    /// A pedestal under the mosaic's red and blue sites is no pedestal of the green sites the measurement reads (Codex
+    /// r1 P1, Athenaeum #48): the crop written `v x 65535 + 65050` has 58 025 of its 61 952 green sites above 65535 but
+    /// only 59 824 of its 123 904 samples, so the whole frame counts 65535 as its full scale and leaves nearly every
+    /// green site above it. The reader counts the green sites, reads 131071, and the frame is as the unit crop's: the
+    /// eight clipped components flagged and none votes, the voters not under 80 % of the unit crop's.
+    #[test]
+    fn a_float_fits_on_a_pedestal_of_65050_reads_by_its_green_sites() {
+        let crop = crop_samples();
+        let (unit, _) = rewritten_crop(|v| v, 1.0);
+        let unit_gain = stated_gain(&rewritten_frame(|_, v| v, 1.0));
+        let frame = rewritten_frame(|_, v| v * 65535.0 + 65050.0, 1.0);
+        let RawPlanes::Cfa { pattern, .. } = &frame.planes else { panic!("the crop is a mosaic") };
+        let mask = crate::processing::cfa::green_mask(frame.w, frame.h, *pattern);
+        let above = |on_green: Option<bool>| {
+            crop.iter()
+                .zip(&mask)
+                .filter(|(_, &g)| on_green.map_or(true, |want| want == g))
+                .filter(|(&v, _)| v * 65535.0 + 65050.0 > 65535.0)
+                .count()
+        };
+        assert_eq!((above(Some(true)), above(None)), (58_025, 59_824), "the premise: the pedestal's counts");
+        for (k, &got) in crop_mosaic(&frame).iter().enumerate() {
+            let written = crop[k] * 65535.0 + 65050.0;
+            assert_eq!(got.to_bits(), (written / 131071.0).to_bits(), "sample {k}");
+        }
+        assert_eq!(stated_gain(&frame), unit_gain / 65535.0 * 131071.0, "the gain at 131071 ADU");
+        let (pm, bad) = measure_crop(&frame);
+        assert!(bad.is_empty(), "clipped components not flagged or voting:\n{}", bad.join("\n"));
+        assert!(
+            pm.frame.voters * 5 >= unit.frame.voters * 4,
+            "{} voters against the unit crop's {}",
+            pm.frame.voters,
+            unit.frame.voters
+        );
     }
 
     /// A bright sky under one unit keeps one unit (#35 A7 guard): the crop squeezed to `0.4 v + 0.6` (its sky at about
@@ -984,8 +1022,9 @@ mod tests {
     #[test]
     fn a_unit_plane_with_a_sky_of_0_6_keeps_one_unit() {
         let frame = rewritten_frame(|_, v| 0.4 * v + 0.6, 1.0);
+        let crop = crop_samples();
         for (k, &got) in crop_mosaic(&frame).iter().enumerate() {
-            assert_eq!(got.to_bits(), crop_sample(k, |v| 0.4 * v + 0.6).to_bits(), "sample {k}");
+            assert_eq!(got.to_bits(), (0.4 * crop[k] + 0.6).to_bits(), "sample {k}");
         }
         let (pm, bad) = measure_crop(&frame);
         assert!((0.55..0.7).contains(&pm.sky.median), "the premise: the sky near 0.6, {}", pm.sky.median);

@@ -75,7 +75,10 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   the plane's maximum (a unit-range plane with a pixel at 1.5 reads as unit range), and an integer plane wider than 16
   bits (BITPIX 32, XISF UInt32) takes the smallest `2^k - 1` at or above its maximum as full scale. The saturation test
   of a `Domain::Calibrated` plane no longer guesses its full scale: `norm` is one unit (a host that states a plane
-  calibrated states its unit range).
+  calibrated states its unit range). The scale is counted on the samples the measurement reads (a mosaic's green sites,
+  a three-plane file's G plane, a mono plane all of it) and divides the whole frame, so a pedestal under the red and
+  blue sites does not move the green sites' scale; `read_raw_frame`'s `DATAMAX` is read in the file's units (x65535 when
+  it is within the `S` units the unit-range plane was read at).
 - **A clipped star is judged on its own region and listed flagged, never a voter** (`MEASURE_VERSION` 11, issue #35).
   The one saturation level per plane is replaced by the released verdict's three clauses run per star at the local clip
   of the nearest certified cores (`star_measure::sat`): a clip under 0.9 of full scale, a full-well clip under the ADC
