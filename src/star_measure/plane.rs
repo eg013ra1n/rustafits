@@ -2867,15 +2867,9 @@ mod tests {
         assert!((beta - 4.0).abs() < 0.05, "the pixel-integrated scene's frame beta: {beta}");
     }
 
-    /// Athenaeum issue #46: `the_sample_skips_near_clip_stars`. The deleted scene (264 pixel-integrated Moffat stars of FWHM 1.8 and
-    /// beta 2.5 on a 528 x 288 plane, 24 px apart; the 64 brightest, at 1.6 times the clip, undersampled and clipped on about one pixel
-    /// inside a quarter-pixel cell ahead of the 200 clean ones at 0.3 to 0.5 of it, a sky of 0.05 and noise 0.0005 added before the clip so
-    /// that the clipped pixels tie, scaled to a 65535 ADC) read through `measure_plane`, which detects its own seeds: all 64 clipped
-    /// stars are flagged SATURATED and none votes, the 200 clean stars vote, and the frame beta is the clean stars' 2.4915, 0.34 % under
-    /// the truth (the deleted test held it within 2 %). The scene is pixel-integrated as the deleted one was: the same scene point-sampled
-    /// (`moffat_field`) reads beta 2.135, 14.6 % under, the fit's model being the pixel-integrated one, so that arm is not pinned.
-    #[test]
-    fn the_deleted_tests_near_clip_stars_do_not_vote_beside_the_frame_beta() {
+    /// The near-clip scene of the deleted `the_sample_skips_near_clip_stars` (see the test that reads it): its plane in ADU, its size
+    /// and its stars, the 64 clipped ones first (the list sorted by amplitude, descending).
+    fn near_clip_scene() -> (Vec<f32>, usize, usize, Vec<(f64, f64, f64)>) {
         use crate::test_support::{integrated_field, IntegratedProfile};
         let (cols, rows, spacing) = (22usize, 12usize, 24.0f64);
         let (w, h) = ((spacing * cols as f64) as usize, (spacing * rows as f64) as usize);
@@ -2895,6 +2889,19 @@ mod tests {
             *v = v.min(1.0);
         }
         let adu: Vec<f32> = d.iter().map(|&v| (f64::from(v) * FS) as f32).collect();
+        (adu, w, h, stars)
+    }
+
+    /// Athenaeum issue #46: `the_sample_skips_near_clip_stars`. The deleted scene (264 pixel-integrated Moffat stars of FWHM 1.8 and
+    /// beta 2.5 on a 528 x 288 plane, 24 px apart; the 64 brightest, at 1.6 times the clip, undersampled and clipped on about one pixel
+    /// inside a quarter-pixel cell ahead of the 200 clean ones at 0.3 to 0.5 of it, a sky of 0.05 and noise 0.0005 added before the clip so
+    /// that the clipped pixels tie, scaled to a 65535 ADC) read through `measure_plane`, which detects its own seeds: all 64 clipped
+    /// stars are flagged SATURATED and none votes, the 200 clean stars vote, and the frame beta is the clean stars' 2.4915, 0.34 % under
+    /// the truth (the deleted test held it within 2 %). The scene is pixel-integrated as the deleted one was: the same scene point-sampled
+    /// (`moffat_field`) reads beta 2.135, 14.6 % under, the fit's model being the pixel-integrated one, so that arm is not pinned.
+    #[test]
+    fn the_deleted_tests_near_clip_stars_do_not_vote_beside_the_frame_beta() {
+        let (adu, w, h, stars) = near_clip_scene();
         let pm = measure_plane(&adu, w, h, &opts(), None);
         assert_eq!(pm.seeds, 264, "the detection finds every star");
         for (i, &(x, y, _)) in stars.iter().enumerate() {
@@ -2909,6 +2916,57 @@ mod tests {
         assert_eq!(pm.frame.voters, 200);
         let beta = pm.frame.beta.expect("a frame beta");
         assert!((beta / 2.5 - 1.0).abs() < 0.02, "the frame beta is the clean stars': {beta}");
+    }
+
+    /// Athenaeum issue #46: `the_sample_skips_near_clip_stars`, its clause assertion. The deleted test read, for each of the 64 clipped
+    /// stars, the verdict's own `by_near_clip` (clause 3), because the star's point-model amplitude also overshoots the range and the
+    /// frame beta alone cannot tell the clauses apart. At the head the plane's saturation and per-star floors are those `measure_plane`
+    /// hands the verdict (captured at the `level_of` seam), and each of the 64 clipped seeds is judged exactly as `sat::star_saturation`'s
+    /// step 4 judges it (its own range and floor, censored at the floor): all 64 are flagged by clause 3 (no plateau, the 3 x 3 top at or
+    /// above the floor) and by the plane's `Flagged` verdict, each one's floor finite; the 200 clean stars are clear. The saturation
+    /// plane's own verdicts agree with the re-run, so the re-run's field width (the frame's FWHM) is the production one in effect.
+    #[test]
+    fn the_deleted_tests_near_clip_stars_are_each_flagged_by_the_near_clip_clause() {
+        use crate::star_measure::fit::FitParams;
+        use std::cell::RefCell;
+        let (adu, w, h, stars) = near_clip_scene();
+        let o = opts();
+        let captured: RefCell<Option<(SaturationPlane, StarSat)>> = RefCell::new(None);
+        let pm = measure_plane_by(&adu, w, h, &o, None, true, |sat, ss| {
+            *captured.borrow_mut() = Some((*sat, ss.clone()));
+            ss
+        });
+        let (sat, ss) = captured.into_inner().expect("the seam ran");
+        assert_eq!(pm.seeds, 264, "the detection finds every star");
+        let working = domain::to_working_units(&adu, &o.domain);
+        let fwhm = pm.frame.fwhm_px.expect("a frame fwhm");
+        let mut by_amplitude_too = 0usize;
+        for (i, &(x, y, _)) in stars.iter().enumerate() {
+            let k = near(&pm, x, y).expect("a seed");
+            let seed = pm.stars[k].seed;
+            if i >= 64 {
+                assert_eq!(ss.verdict(k), Verdict::Clear, "clean star {i}");
+                continue;
+            }
+            let floor = ss.floor(k);
+            let clip = ss.seeds[k].clip;
+            assert!(floor.is_finite() && clip.is_finite(), "clipped star {i} has a clip and a floor: {clip} {floor}");
+            let range = clip - sat.bg;
+            assert!(range > 0.0, "clipped star {i}: range {range}");
+            let own = SaturationPlane { range, clip_floor: Some(floor), ..sat };
+            let pass = fit::verdict_pass_each(&working, w, h, &[seed], &FitParams::default(), None, fwhm, &[(own, floor)], None);
+            let v = match &pass[0].verdict {
+                Some(Ok(v)) => *v,
+                other => panic!("clipped star {i}: no verdict: {other:?}"),
+            };
+            assert!(!v.plateau, "clipped star {i} has no plateau: {v:?}");
+            assert!(v.by_near_clip && v.saturated, "clipped star {i} is flagged by clause 3: {v:?}");
+            assert!(v.top3x3 >= floor, "clipped star {i}: the 3 x 3 top {} reaches the floor {floor}", v.top3x3);
+            assert!(matches!(ss.verdict(k), Verdict::Flagged { .. }), "clipped star {i}: the plane's verdict flags it");
+            by_amplitude_too += usize::from(v.by_amplitude);
+        }
+        // the amplitude clause fires on every one too, so only this clause's own field tells them apart
+        assert_eq!(by_amplitude_too, 64);
     }
 
     /// Athenaeum issue #46: `one_full_scale_plateau_core_without_a_tie_screens_exactly_as_before`. The deleted scene's rule, an untied

@@ -967,6 +967,85 @@ mod tests {
         }
     }
 
+    /// Athenaeum issue #46: `one_full_scale_plateau_core_without_a_tie_screens_exactly_as_before`, its three seeds. The deleted scene (a
+    /// 64 x 64 plane at 0.1 with a peaked 3 x 3 star, centre 0.8 and its eight neighbours at 0.38, at (20, 20), a dimmer one, centre 0.5,
+    /// at (44, 44), and a flat 3 x 3 plateau at 0.9, a core with no profile, at (32, 32), 0.889 of the anchored range above the sky; the
+    /// saturation plane's maximum stated as 0.8 with one pixel there, so no tie) read `[true, false, true]` by the old pre-fit band
+    /// test. At the head, through `star_saturation`, it reads `[Clear, Clear, Flagged]`, per seed: seed 2, the flat plateau, is flagged at
+    /// its plateau's level 0.83 (0.9 less 0.1 of the plane's own range 0.7) by clause 2 alone, the plateau clip (the verdict fit names
+    /// by_plateau_clip, not clause 1: the profile fitted on the plateau's rim has no amplitude, and not clause 3: no floor); seed 1, the
+    /// dim star, is clear; seed 0, the peaked star at the plane's range, is CLEAR where the deleted rule said true: its fit censored at
+    /// full scale excludes no pixel and its amplitude 0.663 is under the plane's own range 0.7, so no clause fires, and the pre-fit
+    /// band test that flagged it is gone. #35's ruling that the brightest star of a plane with no clip evidence votes does not apply
+    /// as stated: the plane has evidence (the plateau, which sets its own range 0.7), and the star still votes because no clause reads it
+    /// flagged. The plateau is no certified core (clause 1 does not fire on it), so the plane's evidence is nil, every clip and floor
+    /// infinite and the judgment runs on the plane's own range with no floor: this is the arm a skipped judgment under an infinite
+    /// floor would lose.
+    #[test]
+    fn one_untied_plateau_core_without_a_certified_profile_is_flagged_by_clause_2_alone() {
+        let (w, h) = (64usize, 64usize);
+        let bg = 0.1f32;
+        let mut plane = vec![bg; w * h];
+        for (cx, cy, v) in [(20usize, 20usize, 0.8f32), (44, 44, 0.5)] {
+            for y in cy - 1..=cy + 1 {
+                for x in cx - 1..=cx + 1 {
+                    plane[y * w + x] = if (x, y) == (cx, cy) { v } else { bg + 0.4 * (v - bg) };
+                }
+            }
+        }
+        for y in 31..=33 {
+            for x in 31..=33 {
+                plane[y * w + x] = 0.9;
+            }
+        }
+        let seeds = [
+            Seed { x: 20.0, y: 20.0, peak: 1.0, flux: 1.0 },
+            Seed { x: 44.0, y: 44.0, peak: 1.0, flux: 1.0 },
+            Seed { x: 32.0, y: 32.0, peak: 1.0, flux: 1.0 },
+        ];
+        let sat = SaturationPlane::new(f64::from(bg), 0.002, 0.8, 1.0, false).with_max_count(1);
+        assert_eq!(tie_level(&sat), f64::INFINITY, "no tie");
+        let domain = Domain::RawAdu { clip: 1.0, full_scale: 1.0, gain_e_per_adu: Some(1.0) };
+        for field_fwhm in [1.5, 2.0, 3.0] {
+            let ss = star_saturation(&plane, None, w, h, &seeds, &sat, field_fwhm, &domain, None, true);
+            // the plateau's level: 0.9 less 0.1 of the own range 0.7
+            let level = match ss.verdict(2) {
+                Verdict::Flagged { level } => level,
+                other => panic!("fwhm {field_fwhm}: the flat plateau is flagged, got {other:?}"),
+            };
+            assert!((level - 0.83).abs() < 1e-6, "fwhm {field_fwhm}: the plateau's level {level}");
+            assert_eq!(ss.verdict(1), Verdict::Clear, "fwhm {field_fwhm}: the dim star is clear");
+            assert_eq!(ss.verdict(0), Verdict::Clear, "fwhm {field_fwhm}: the peaked star at the range is clear at the head");
+            assert_eq!(ss.flagged(), 1, "fwhm {field_fwhm}");
+            assert_eq!(ss.evidence, 0, "fwhm {field_fwhm}: no tie, no certified core");
+            assert_eq!(ss.lowest, f64::INFINITY, "fwhm {field_fwhm}");
+            for i in 0..3 {
+                assert_eq!((ss.seeds[i].clip, ss.seeds[i].floor), (f64::INFINITY, f64::INFINITY), "fwhm {field_fwhm}: seed {i}");
+            }
+            // which clause: the verdict of `star_saturation`'s step 4 for a seed with no local clip (the plane's own range, no
+            // floor, censored at full scale)
+            let planes = vec![(SaturationPlane { clip_floor: None, ..sat }, sat.norm); 3];
+            let pass = fit::verdict_pass_each(&plane, w, h, &seeds, &FitParams::default(), None, field_fwhm, &planes, None);
+            let v = |i: usize| match &pass[i].verdict {
+                Some(Ok(v)) => *v,
+                other => panic!("fwhm {field_fwhm}: seed {i}: no verdict: {other:?}"),
+            };
+            let flat = v(2);
+            assert!(
+                flat.plateau && flat.by_plateau_clip && !flat.by_amplitude && !flat.by_near_clip && flat.saturated,
+                "fwhm {field_fwhm}: the plateau is flagged by clause 2 alone: {flat:?}"
+            );
+            for i in [0, 1] {
+                let s = v(i);
+                assert!(
+                    !s.plateau && !s.by_plateau_clip && !s.by_near_clip && !s.by_amplitude && !s.saturated && s.excluded == 0,
+                    "fwhm {field_fwhm}: seed {i} reads no clause: {s:?}"
+                );
+            }
+            assert!(v(0).amplitude < sat.range, "fwhm {field_fwhm}: the peaked star's amplitude {} is under the range {}", v(0).amplitude, sat.range);
+        }
+    }
+
     #[test]
     fn the_core_grid_finds_the_k_nearest() {
         // 50 cores on a line, clip sample = their index; the 6 nearest of x = 205 are 18..=23, least 18
