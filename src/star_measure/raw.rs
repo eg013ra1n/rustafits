@@ -346,8 +346,9 @@ fn raw_frame_from(
     let (w, h, channels) = (meta.width, meta.height, meta.channels);
     let n = w * h * channels;
 
-    // (samples, full scale, the unit rung `S` when the plane was scaled by 65535 from a unit range)
-    let (mut samples, full_scale, scaled): (Vec<f32>, f64, Option<f64>) = match pixels {
+    // (samples, full scale, when the plane was scaled by 65535 from a unit range: its unit rung `S` and its maximum in
+    // units)
+    let (mut samples, full_scale, unit_range): (Vec<f32>, f64, Option<(f64, f64)>) = match pixels {
         PixelData::Uint16(v) => {
             if v.len() != n {
                 bail!(
@@ -413,10 +414,11 @@ fn raw_frame_from(
                                 *x *= UNIT_SCALE;
                             }
                         }
+                        let max_units = f64::from(finite_max(&v)) / f64::from(UNIT_SCALE);
                         (
                             v,
                             super::raw_full_scale_norm(f64::from(UNIT_SCALE) * scale.full_scale),
-                            Some(scale.full_scale),
+                            Some((scale.full_scale, max_units)),
                         )
                     }
                     FloatFamily::Adu => {
@@ -432,10 +434,15 @@ fn raw_frame_from(
         }
     };
 
-    // DATAMAX is in the unit of the file: x65535 only when the plane was scaled from a unit range read at `S` units and
-    // DATAMAX is within them (`d <= S`); a larger one is a header already in ADU (Athenaeum #48, Codex r1 P2).
-    let factor = match (facts.datamax, scaled) {
-        (Some(d), Some(unit_rung)) if d > 0.0 && d <= unit_rung => f64::from(UNIT_SCALE),
+    // DATAMAX is in the unit of the file. A plane scaled from a unit range read at `S` units holds samples up to
+    // `BEYOND_FACTOR x S` and 1 in 1000 beyond it, so its DATAMAX is in units, x65535, when it is at most twice `S` or at
+    // most the plane's own maximum (a hot pixel beyond; 1e-6 for the maximum read back through the x65535 in f32 and a
+    // header printing it to fewer digits); the clip is capped at full scale below. Above both it is a header already
+    // in ADU (Athenaeum #48, Codex r1 P2, r2 P2).
+    let factor = match (facts.datamax, unit_range) {
+        (Some(d), Some((rung, max))) if d > 0.0 && (d <= BEYOND_FACTOR * rung || d <= max * (1.0 + 1e-6)) => {
+            f64::from(UNIT_SCALE)
+        }
         _ => 1.0,
     };
     let clip = match facts.datamax {
@@ -506,7 +513,8 @@ fn raw_frame_from(
 /// The scale is counted on the samples the measurement reads: a mono plane all of it, a mosaic its green sites (by the
 /// pattern as the reader folded it), a three-plane file its G plane; the whole frame is divided by the rung found
 /// (Athenaeum #48, Codex r1). `read_raw_frame` counts the same samples, and its `DATAMAX` is read in the file's own
-/// units: x65535 when the plane is a unit-range one read at `S` units and `DATAMAX <= S`, as written above that.
+/// units: x65535 when the plane is a unit-range one read at `S` units and `DATAMAX` is at most twice `S` or at most the
+/// plane's maximum (capped at full scale), as written above both.
 ///
 /// A file of three planes (an RGB master, an externally debayered file) takes the same rule by its sample format and
 /// comes back as [`RawPlanes::Rgb`]; whatever measures it measures the G plane (spec 4.7). Any other channel count is an
@@ -1186,7 +1194,8 @@ mod tests {
     /// Codex r1 P2 (Athenaeum #48): `DATAMAX` is read in the unit of the file, and the unit-range plane read at `S` units
     /// is 65535 x `S` ADU. A plane of 1.1 to 1.5 is read at two units: `DATAMAX` 1.5 is within them and is x65535 (a
     /// clip at 98 302.5 ADU, in the plane's range), where it was left as 1.5 ADU and every sample stood above the clip. A
-    /// `DATAMAX` above the rung is a header already in ADU and stays as written; at one unit nothing moves.
+    /// `DATAMAX` above twice the rung and the plane's maximum is a header already in ADU and stays as written; at one
+    /// unit nothing moves.
     #[test]
     fn datamax_is_scaled_in_the_inferred_unit_rung() {
         let dir = tempfile::tempdir().unwrap();
@@ -1203,6 +1212,47 @@ mod tests {
         let unit: Vec<f32> = (0..16).map(|k| 0.9 * k as f32 / 15.0).collect();
         write_fits(&p, -32, &[4, 4], &[("DATAMAX", "0.9".into())], &bef32(&unit));
         assert_eq!(raw(&read_raw_frame(&p).unwrap()), (0.9 * 65535.0, 65535.0, None), "one unit");
+    }
+
+    /// Codex r2 P2 (Athenaeum #48): a rung holds samples up to twice itself, and 1 in 1000 beyond, so a `DATAMAX` in the
+    /// file's units may stand above the rung. The committed crop (maximum 1.00763023) is read at one unit: its maximum
+    /// as `DATAMAX` is in units and caps the clip at full scale, where it was read as 1.008 ADU and the sky statistic
+    /// (`[1, clip - 1]`) kept no sample. The crop plus one unit is read at two, with its maximum likewise. A pixel beyond
+    /// twice the rung that is the plane's maximum and its `DATAMAX` is in units too. A `DATAMAX` above both twice the
+    /// rung and the plane's maximum is a header already in ADU, as written.
+    #[test]
+    fn a_datamax_in_the_files_units_above_the_rung_is_read_in_them() {
+        let bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/one_path/osc_clipped_s174_352.fits"),
+        )
+        .expect("the committed crop");
+        let end = (0..bytes.len() / 80).find(|&c| bytes[c * 80..c * 80 + 8] == *b"END     ").expect("an END card");
+        let at = ((end + 1) * 80).div_ceil(2880) * 2880;
+        let crop: Vec<f32> =
+            (0..352 * 352).map(|k| f32::from_be_bytes(bytes[at + 4 * k..at + 4 * k + 4].try_into().unwrap())).collect();
+        let max = finite_max(&crop);
+        assert_eq!(format!("{max:.8}"), "1.00763023", "the premise: the crop's maximum");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("crop.fits");
+        let read = |plane: &[f32], datamax: String| {
+            write_fits(&p, -32, &[352, 352], &[("DATAMAX", datamax)], &bef32(plane));
+            let f = read_raw_frame(&p).unwrap();
+            let (clip, full, _) = raw(&f);
+            let under = mono(&f).iter().filter(|&&x| f64::from(x) < clip - 1.0).count();
+            (clip, full, under as f64 / plane.len() as f64)
+        };
+        let (clip, full, kept) = read(&crop, format!("{max:.8}"));
+        assert_eq!((clip, full), (65535.0, 65535.0), "the crop's maximum as DATAMAX, at one unit");
+        assert!(kept > 0.99, "{kept} of the samples under the sky statistic's bound");
+        let lifted: Vec<f32> = crop.iter().map(|x| x + 1.0).collect();
+        let (clip, full, kept) = read(&lifted, format!("{:.8}", finite_max(&lifted)));
+        assert_eq!((clip, full), (131_071.0, 131_071.0), "the crop plus one unit, at two units");
+        assert!(kept > 0.99, "{kept} of the lifted samples under the sky statistic's bound");
+        let mut hot = crop.clone();
+        hot[1000] = 3.5;
+        assert_eq!(read(&hot, "3.5".into()).0, 65535.0, "a hot pixel beyond twice the rung, its DATAMAX in units");
+        assert_eq!(read(&crop, "4095".into()).0, 4095.0, "a header in ADU above twice the rung and the maximum");
+        assert_eq!(read(&hot, "4095".into()).0, 4095.0, "the same with the hot pixel");
     }
 
     /// Codex r1 P1 (Athenaeum #48): the scale is counted on the samples the measurement reads. A mosaic's green sites
