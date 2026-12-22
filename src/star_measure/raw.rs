@@ -898,6 +898,147 @@ mod tests {
         assert_eq!((raw(&f).1, n), (131071.0, 1));
     }
 
+    /// A 64 x 64 plane in the unit range, NaN-free: a sky near 0.05 with noise, a few stars up to 0.9 (a fixed
+    /// pseudo-random sequence, no clock, so the same on every machine).
+    fn unit_plane_64() -> Vec<f32> {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        let mut v: Vec<f32> = (0..64 * 64).map(|_| 0.05 + 0.01 * (next() - 0.5)).collect();
+        for (i, peak) in [(5 * 64 + 7, 0.9f32), (20 * 64 + 40, 0.6), (50 * 64 + 12, 0.35), (33 * 64 + 33, 0.8)] {
+            v[i] = peak;
+            v[i + 1] = peak * 0.4;
+            v[i + 64] = peak * 0.4;
+        }
+        v
+    }
+
+    fn write_f32_fits(path: &Path, v: &[f32]) {
+        write_fits(path, -32, &[64, 64], &[("EGAIN", "0.8".to_string())], &bef32(v));
+    }
+    fn write_f64_fits(path: &Path, v: &[f64]) {
+        write_fits(path, -64, &[64, 64], &[("EGAIN", "0.8".to_string())], &bef64(v));
+    }
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Athenaeum #48 (I2): a BITPIX -64 file whose values are a float32 file's, widened, reads through
+    /// `read_measurement_frame` bit for bit as the BITPIX -32 file does, unit range: the plane as written (no division),
+    /// the same domain and gain (`EGAIN x 65535`).
+    #[test]
+    fn a_float64_fits_in_the_unit_range_reads_bit_for_bit_as_its_float32_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p32, p64) = (dir.path().join("f32.fits"), dir.path().join("f64.fits"));
+        let u = unit_plane_64();
+        write_f32_fits(&p32, &u);
+        write_f64_fits(&p64, &u.iter().map(|&x| f64::from(x)).collect::<Vec<_>>());
+        let (a, b) = (read_measurement_frame(&p32).unwrap(), read_measurement_frame(&p64).unwrap());
+        assert_eq!(bits(mono(&b)), bits(mono(&a)), "the -64 plane is the -32 plane, bit for bit");
+        assert_eq!(bits(mono(&b)), bits(&u), "and both are the plane as written");
+        assert_eq!(b.domain, a.domain);
+        assert_eq!(b.domain, Domain::Calibrated { gain_e_per_unit: Some(0.8 * 65535.0) });
+        assert_eq!((b.w, b.h, b.channels), (64, 64, 1));
+    }
+
+    /// Athenaeum #48 (I2): a BITPIX -64 file in 16-bit ADU (`f64::from(u) x 65535`, exact in f64) and its -32 twin
+    /// (`u x 65535` in f32, the same rounded value) read bit for bit alike, each as `(u x 65535) / 65535` in f32, with
+    /// `EGAIN x 65535` per unit.
+    #[test]
+    fn a_float64_fits_in_adu_reads_bit_for_bit_as_its_float32_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p32, p64) = (dir.path().join("f32.fits"), dir.path().join("f64.fits"));
+        let u = unit_plane_64();
+        let adu32: Vec<f32> = u.iter().map(|&x| x * 65535.0f32).collect();
+        write_f32_fits(&p32, &adu32);
+        write_f64_fits(&p64, &u.iter().map(|&x| f64::from(x) * 65535.0).collect::<Vec<_>>());
+        let (a, b) = (read_measurement_frame(&p32).unwrap(), read_measurement_frame(&p64).unwrap());
+        let want: Vec<f32> = adu32.iter().map(|&x| x / 65535.0f32).collect();
+        assert_eq!(bits(mono(&a)), bits(&want), "the -32 file: every sample / 65535");
+        assert_eq!(bits(mono(&b)), bits(&want), "the -64 file: the same bits");
+        assert_eq!(b.domain, a.domain);
+        assert_eq!(b.domain, Domain::Calibrated { gain_e_per_unit: Some(0.8 * 65535.0) });
+    }
+
+    /// An XISF `<Image>` geometry with the default `bounds="0:1"` written out (the helper's geometry is an attribute value).
+    const XISF_GEOMETRY_64: &str = "64:64:1\" bounds=\"0:1";
+
+    fn lef64_of(v: &[f32], scale: f64) -> Vec<u8> {
+        lef64(&v.iter().map(|&x| f64::from(x) * scale).collect::<Vec<_>>())
+    }
+
+    /// Athenaeum #48 (I2): an XISF `Float64` in the unit range (`bounds="0:1"`) reads as it did before #48 (the display
+    /// reader's values divided by 65535, no further division: full scale 1). A Float64 XISF is bit for bit its Float32
+    /// twin when the values are the f32 ones widened: the display reader forms `f64(x) x 65535` (a 24 x 16 bit product,
+    /// exact in f64) and casts it to f32 once, which is the single rounding of the f32 product `x x 65535`.
+    #[test]
+    fn an_xisf_float64_in_the_unit_range_reads_as_its_float32_twin_and_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p32, p64) = (dir.path().join("f32.xisf"), dir.path().join("f64.xisf"));
+        let u = unit_plane_64();
+        let egain = keyword("EGAIN", "1.5");
+        write_xisf(&p32, XISF_GEOMETRY_64, "Float32", &egain, &lef32(&u));
+        write_xisf(&p64, XISF_GEOMETRY_64, "Float64", &egain, &lef64_of(&u, 1.0));
+        let (a, b) = (read_measurement_frame(&p32).unwrap(), read_measurement_frame(&p64).unwrap());
+        // before #48: the display reader's values / 65535
+        for (p, f) in [(&p32, &a), (&p64, &b)] {
+            let (_, pixels) = ImageConverter::read_raw(p).unwrap();
+            let PixelData::Float32(display) = pixels else { panic!("the XISF reader returns float") };
+            let before: Vec<f32> = display.iter().map(|x| x / 65535.0).collect();
+            assert_eq!(bits(mono(f)), bits(&before), "{}: the display values / 65535, full scale 1", p.display());
+            assert_eq!(f.domain, Domain::Calibrated { gain_e_per_unit: Some(1.5 * 65535.0) });
+        }
+        assert_eq!(bits(mono(&b)), bits(mono(&a)), "a Float64 XISF is bit for bit its Float32 twin");
+    }
+
+    /// Athenaeum #48 (I2): a non-conformant writer stores ADU in a `bounds="0:1"` Float32 or Float64 XISF (values x 65535):
+    /// the plane is in the family ADU (the rule divides the display values back by 65535 and then by the rung 65535), within
+    /// 1 ulp per sample of the unit plane, with `EGAIN x 65535` per unit. A Float64 file holding the Float32 file's values
+    /// widened is bit for bit the Float32 one; a Float64 file holding the unrounded `f64(u) x 65535` has one rounding fewer
+    /// and is within 1 ulp of the unit plane too (not bit for bit the Float32 plane: its stored value is not rounded to f32).
+    #[test]
+    fn an_xisf_float_in_adu_under_unit_bounds_reads_within_one_ulp_of_the_unit_plane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p32, p64, p64x) = (dir.path().join("f32.xisf"), dir.path().join("f64.xisf"), dir.path().join("f64x.xisf"));
+        let u = unit_plane_64();
+        let adu32: Vec<f32> = u.iter().map(|&x| x * 65535.0f32).collect();
+        let egain = keyword("EGAIN", "1.5");
+        write_xisf(&p32, XISF_GEOMETRY_64, "Float32", &egain, &lef32(&adu32));
+        write_xisf(&p64, XISF_GEOMETRY_64, "Float64", &egain, &lef64_of(&adu32, 1.0));
+        write_xisf(&p64x, XISF_GEOMETRY_64, "Float64", &egain, &lef64_of(&u, 65535.0));
+        let (a, b, x) = (
+            read_measurement_frame(&p32).unwrap(),
+            read_measurement_frame(&p64).unwrap(),
+            read_measurement_frame(&p64x).unwrap(),
+        );
+        assert_eq!(bits(mono(&b)), bits(mono(&a)), "a Float64 XISF of the same stored values is bit for bit its Float32 twin");
+        for f in [&a, &b, &x] {
+            assert_eq!(f.domain, Domain::Calibrated { gain_e_per_unit: Some(1.5 * 65535.0) }, "family ADU, EGAIN x 65535");
+            let worst = mono(f).iter().zip(&u).map(|(x, y)| x.to_bits().abs_diff(y.to_bits())).max().unwrap();
+            assert!(worst <= 1, "{worst} ulp from the unit plane");
+        }
+    }
+
+    /// Athenaeum #48 (I2): `read_raw_frame` on a -64 unit-range file reads as on the -32 file: planes bit for bit
+    /// (`x x 65535`), the same domain, full scale 65535.
+    #[test]
+    fn read_raw_frame_reads_a_float64_fits_as_its_float32_twin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p32, p64) = (dir.path().join("f32.fits"), dir.path().join("f64.fits"));
+        let u = unit_plane_64();
+        write_f32_fits(&p32, &u);
+        write_f64_fits(&p64, &u.iter().map(|&x| f64::from(x)).collect::<Vec<_>>());
+        let (a, n32) = warns(|| read_raw_frame(&p32).unwrap());
+        let (b, n64) = warns(|| read_raw_frame(&p64).unwrap());
+        let want: Vec<f32> = u.iter().map(|&x| x * 65535.0f32).collect();
+        assert_eq!(bits(mono(&a)), bits(&want), "the -32 file: x 65535");
+        assert_eq!(bits(mono(&b)), bits(mono(&a)), "the -64 file: the same bits");
+        assert_eq!(b.domain, a.domain);
+        assert_eq!((raw(&b).1, n64), (65535.0, n32), "full scale 65535, the same warnings");
+    }
+
     #[test]
     fn datamax_sets_clip_and_egain_sets_gain() {
         let dir = tempfile::tempdir().unwrap();
