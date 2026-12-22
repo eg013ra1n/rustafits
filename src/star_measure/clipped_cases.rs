@@ -874,3 +874,41 @@ fn a_seed_inside_a_large_clipped_area_is_flagged_by_the_plateau_clip_on_the_meas
         }
     }
 }
+
+/// Athenaeum issue #46: `a_clipped_star_without_a_full_3x3_plateau_is_fitted_uncensored_and_still_flagged`. The deleted scene (a
+/// 60 x 60 calibrated plane of sky 0.05 with one small-core star of FWHM 2.60 at beta 4, amplitude 2.85, at (30.3, 30.7), clipped
+/// at 0.95 with noise 0.002 added after the clip, so nothing ties) through `measure_plane`, which detects its one seed. The deleted
+/// test flagged the star by its amplitude on a fit that excluded no pixel; on the measure path it reads Clear, by #35's rule that
+/// clause 1 counts only a fit censored on the star's own 3 x 3 (`docs/stacking/history.md`, #35 close). The plane has no tie and no
+/// certified core (`sat_evidence` 0; the star's 3 x 3 is no plateau), so there is no floor and the star is judged at full scale:
+/// its 3 x 3 maximum (about 0.954) lies under full scale, so the verdict's fit leaves no pixel out, and its amplitude, about 1.36 x
+/// the full-scale range, would pass clause 1 only on that uncensored fit. Unflagged, it is fitted on all its pixels: the fit of
+/// record goes to the Gaussian limit and reads FWHM about 3.62 against 2.60 (the deleted test's known limit, spec section 2.1),
+/// is accepted and in the block, and does not vote, so the frame has no figure. The test fails when clause 1 counts an uncensored
+/// fit (`sat.rs:574`).
+#[test]
+fn a_lone_clipped_star_without_a_full_plateau_reads_clear_uncensored_and_does_not_vote_on_the_measure_path() {
+    let (w, h) = (60usize, 60usize);
+    let mut data = moffat_field(w, h, &[MoffatStar { x: 30.3, y: 30.7, amp: 2.85, alpha_x: 2.99, alpha_y: 2.99, theta: 0.0 }], 4.0, 0.05);
+    for v in &mut data {
+        *v = v.min(0.95);
+    }
+    add_noise(&mut data, 0.002, 1);
+    let (pm, ss) = measured_with_star_sat(&data, w, h);
+    assert_eq!(pm.seeds, 1, "the detection finds the one star");
+    assert_eq!(pm.sat_evidence, 0, "no tie and no certified core: no clip evidence");
+    let o = &pm.stars[0];
+    assert!((o.seed.x - 30.3).abs() < 1.0 && (o.seed.y - 30.7).abs() < 1.0, "the seed at ({}, {})", o.seed.x, o.seed.y);
+    let (_, hi) = span3(&data, w, o.seed.x, o.seed.y);
+    assert!(hi > 0.94 * FS && hi < FS, "the 3 x 3 reaches the clip ({hi}) and stays under full scale, so nothing is censored");
+    assert!(o.sat_floor.is_infinite(), "no floor, got {}", o.sat_floor);
+    assert_eq!(ss.verdict(0), Verdict::Clear, "clause 1 does not count the uncensored fit");
+    assert!(!o.clip_flagged() && o.reason.is_none(), "an accepted fit, not flagged: {:?} {:?}", o.reason, o.fit.flags);
+    let range = FS - 0.05 * FS;
+    assert!(o.fit.amplitude > 1.3 * range, "the uncensored fit's amplitude {} over the full-scale range {range}", o.fit.amplitude);
+    assert!(o.fit.flags.gaussian() && o.fit.flags.block(), "fitted at the Gaussian limit, in the block: {:?}", o.fit.flags);
+    assert!((3.4..3.8).contains(&o.fit.fwhm()), "the uncensored fit's FWHM {} against 2.60", o.fit.fwhm());
+    assert!(!o.voter(), "the star does not vote");
+    assert_eq!(pm.frame.voters, 0);
+    assert!(pm.frame.fwhm_px.is_none(), "no frame figure: {:?}", pm.frame.fwhm_px);
+}
