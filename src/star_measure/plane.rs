@@ -2009,13 +2009,14 @@ mod tests {
         assert_eq!((out.fits.len(), out.refused.total()), (30, 2), "{:?}", out.refused);
     }
 
-    /// Athenaeum issue #46: budget_mode_counts_a_blended_candidates_refusal, on the limited path. The same scene as
-    /// above (30 isolated stars, a pair of seeds 0.3 F apart on the last), the seeds supplied to [`fit_seeds`], which
-    /// runs the star limit and tallies the refusals of the visited seeds itself (the other tally belongs to
-    /// `fit_stars_at`): both seeds of the pair are `Blend`, the two are counted, they are named by their seeds, no
-    /// isolated star is touched, and accepted plus refused plus unfitted equals the seeds. The limit binds in the
-    /// second arm (`N` 10: the block and the rest's own cut), where the refusals and the identity still hold for the
-    /// seeds visited.
+    /// Athenaeum issue #46: budget_mode_counts_a_blended_candidates_refusal, on the limited path. 30 isolated stars and
+    /// one more with two seeds on it (0.3 F apart), the seeds supplied to [`fit_seeds`], which runs the star limit and
+    /// tallies the refusals of the visited seeds itself (the other tally belongs to `fit_stars_at`). The pair's seeds
+    /// are the two brightest of the list (indices 0 and 1), so the block, which visits the candidates in flux order,
+    /// reaches them first whatever `N`: both are `Blend`, the two are counted, they are named by their seeds, no
+    /// isolated star is touched, and accepted plus refused plus unfitted equals the seeds. The limit binds in the second
+    /// arm (`N` 10: a block of 5 voters, and the rest's own 5 of the vdc order), and the pair is visited there, in the
+    /// block, so the arm cannot pass on a limit that left the pair unvisited: the same two refusals, counted and named.
     #[test]
     fn a_blended_pairs_refusals_are_counted_and_named_on_the_limited_path() {
         let mut stars: Vec<MoffatStar> =
@@ -2023,36 +2024,35 @@ mod tests {
         stars.push(star(115.0, 65.0, 900.0, 4.0));
         let mut d = moffat_field(W, H, &stars, 4.0, SKY);
         add_noise(&mut d, NOISE, 9);
-        // the list is in flux order: the pair's seeds are the faintest
-        let mut seeds: Vec<Seed> = stars
-            .iter()
-            .enumerate()
-            .map(|(k, s)| Seed { x: s.x, y: s.y, peak: s.amp, flux: 100.0 - k as f64 })
-            .collect();
-        seeds.push(Seed { x: 115.0 + 0.3 * 4.0, flux: 1.0, ..seeds[30] });
+        // the list is in flux order: the pair's two seeds (the star's centre, then 0.3 F along it) are the brightest, then
+        // the isolated stars
+        let pair = Seed { x: stars[30].x, y: stars[30].y, peak: stars[30].amp, flux: 100.0 };
+        let mut seeds: Vec<Seed> = vec![pair, Seed { x: pair.x + 0.3 * 4.0, flux: 99.0, ..pair }];
+        seeds.extend(stars[..30].iter().enumerate().map(|(k, s)| Seed { x: s.x, y: s.y, peak: s.amp, flux: 98.0 - k as f64 }));
         let noise = noise_of(NOISE as f64);
         let at = |max_stars: usize| {
             let inp = Inputs { w: W, h: H, max_stars, ..quiet_inputs(&d, &seeds, &[], &noise) };
             fit_seeds(&inp, None)
         };
+        let blend = |f: &Fitted| f.refused.by_reason.get(&RefusalReason::Blend).copied();
+        let named = |f: &Fitted| -> Vec<usize> {
+            (0..seeds.len()).filter(|&i| f.stars[i].reason == Some(RefusalReason::Blend)).collect()
+        };
         let fitted = at(9000);
         assert!(fitted.whole, "premise: the limit does not bind");
-        let blend = |f: &Fitted| f.refused.by_reason.get(&RefusalReason::Blend).copied();
         assert_eq!(blend(&fitted), Some(2), "{:?}", fitted.refused);
-        let named: Vec<usize> = (0..seeds.len())
-            .filter(|&i| fitted.stars[i].reason == Some(RefusalReason::Blend))
-            .collect();
-        assert_eq!(named, vec![30, 31], "the pair's seeds, and only they: {:?}", fitted.refused);
+        assert_eq!(named(&fitted), vec![0, 1], "the pair's seeds, and only they: {:?}", fitted.refused);
         let accepted = fitted.stars.iter().filter(|s| s.accepted()).count();
         assert_eq!(accepted, 30, "{:?}", fitted.refused);
         assert_eq!(fitted.refused.accounted(accepted), seeds.len(), "{:?}", fitted.refused);
-        // the limit binding: the pair is among the seeds the limit leaves unvisited or it is counted, never lost
+        // the limit binding: the block reaches the pair first, so both seeds are visited, refused and named
         let cut = at(10);
         assert!(!cut.whole && cut.visited < cut.candidates, "premise: {} of {}", cut.visited, cut.candidates);
+        assert!(cut.stars[0].visited && cut.stars[1].visited, "premise: the pair's seeds are visited under the limit");
+        assert_eq!(blend(&cut), Some(2), "{:?}", cut.refused);
+        assert_eq!(named(&cut), vec![0, 1], "the pair's seeds, and only they: {:?}", cut.refused);
         let accepted = cut.stars.iter().filter(|s| s.accepted()).count();
         assert_eq!(cut.refused.accounted(accepted), seeds.len(), "{:?}", cut.refused);
-        let named = cut.stars.iter().filter(|s| s.reason == Some(RefusalReason::Blend)).count();
-        assert_eq!(blend(&cut).unwrap_or(0), named, "{:?}", cut.refused);
     }
 
     /// One returned fit's FWTMs, area and mean flux, each against what its own widths, β and signal give, never
@@ -2071,17 +2071,22 @@ mod tests {
     }
 
     /// Athenaeum issue #46: fixed_beta_fit_recovers_centre_width_background_and_aperture_signal (its area and mean flux
-    /// lines). The fits `measure_plane` and `fit_stars_at` return carry an area of `π/4 · fwtm_x · fwtm_y` and a mean
-    /// flux of `signal / area` (starloom's `measure` reads `mean_flux`), the FWTMs those of a Moffat of the fit's own
-    /// width and β; the expected values come from the fit's own fields.
+    /// lines, and its `f.eccentricity() < 0.15` line). The fits `measure_plane` and `fit_stars_at` return carry an area
+    /// of `π/4 · fwtm_x · fwtm_y` and a mean flux of `signal / area` (starloom's `measure` reads `mean_flux`), the FWTMs
+    /// those of a Moffat of the fit's own width and β; the expected values come from the fit's own fields. The scene's
+    /// stars are round (one alpha on both axes, no angle), so every returned fit of either path also reads an
+    /// eccentricity under 0.15, as the deleted test required of its round Moffat stars (the amplitudes run 4000 to 8350
+    /// over a noise of 6: the deleted test's stars were noise-free, and at 900 a faint star's fitted widths scatter
+    /// enough to read 0.15).
     #[test]
-    fn a_returned_fits_area_and_mean_flux_follow_from_its_own_fwtms_and_signal() {
-        let d = scene(30, |k| 900.0 + 40.0 * k as f64, 21);
+    fn a_returned_fits_area_and_mean_flux_follow_from_its_own_fwtms_and_signal_and_a_round_star_reads_round() {
+        let d = scene(30, |k| 4000.0 + 150.0 * k as f64, 21);
         let pm = measure_plane(&d, W, H, &limited(1000), None);
         let accepted: Vec<&SeedOutcome> = pm.accepted().collect();
         assert!(accepted.len() >= 20, "premise: {} accepted", accepted.len());
         for s in &accepted {
             assert_area_and_mean_flux(&s.fit, "measure_plane");
+            assert!(s.fit.eccentricity() < 0.15, "measure_plane: a round star's eccentricity {}: {:?}", s.fit.eccentricity(), s.fit);
         }
         let seeds = seeds_of(&pm);
         let out = crate::star_measure::fit_stars_at(
@@ -2095,6 +2100,7 @@ mod tests {
         assert!(out.fits.len() >= 20, "premise: {} fits", out.fits.len());
         for f in &out.fits {
             assert_area_and_mean_flux(f, "fit_stars_at");
+            assert!(f.eccentricity() < 0.15, "fit_stars_at: a round star's eccentricity {}: {f:?}", f.eccentricity());
         }
     }
 
