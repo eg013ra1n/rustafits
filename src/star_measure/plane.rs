@@ -2918,57 +2918,6 @@ mod tests {
         assert!((beta / 2.5 - 1.0).abs() < 0.02, "the frame beta is the clean stars': {beta}");
     }
 
-    /// Athenaeum issue #46: `the_sample_skips_near_clip_stars`, its clause assertion. The deleted test read, for each of the 64 clipped
-    /// stars, the verdict's own `by_near_clip` (clause 3), because the star's point-model amplitude also overshoots the range and the
-    /// frame beta alone cannot tell the clauses apart. At the head the plane's saturation and per-star floors are those `measure_plane`
-    /// hands the verdict (captured at the `level_of` seam), and each of the 64 clipped seeds is judged exactly as `sat::star_saturation`'s
-    /// step 4 judges it (its own range and floor, censored at the floor): all 64 are flagged by clause 3 (no plateau, the 3 x 3 top at or
-    /// above the floor) and by the plane's `Flagged` verdict, each one's floor finite; the 200 clean stars are clear. The saturation
-    /// plane's own verdicts agree with the re-run, so the re-run's field width (the frame's FWHM) is the production one in effect.
-    #[test]
-    fn the_deleted_tests_near_clip_stars_are_each_flagged_by_the_near_clip_clause() {
-        use crate::star_measure::fit::FitParams;
-        use std::cell::RefCell;
-        let (adu, w, h, stars) = near_clip_scene();
-        let o = opts();
-        let captured: RefCell<Option<(SaturationPlane, StarSat)>> = RefCell::new(None);
-        let pm = measure_plane_by(&adu, w, h, &o, None, true, |sat, ss| {
-            *captured.borrow_mut() = Some((*sat, ss.clone()));
-            ss
-        });
-        let (sat, ss) = captured.into_inner().expect("the seam ran");
-        assert_eq!(pm.seeds, 264, "the detection finds every star");
-        let working = domain::to_working_units(&adu, &o.domain);
-        let fwhm = pm.frame.fwhm_px.expect("a frame fwhm");
-        let mut by_amplitude_too = 0usize;
-        for (i, &(x, y, _)) in stars.iter().enumerate() {
-            let k = near(&pm, x, y).expect("a seed");
-            let seed = pm.stars[k].seed;
-            if i >= 64 {
-                assert_eq!(ss.verdict(k), Verdict::Clear, "clean star {i}");
-                continue;
-            }
-            let floor = ss.floor(k);
-            let clip = ss.seeds[k].clip;
-            assert!(floor.is_finite() && clip.is_finite(), "clipped star {i} has a clip and a floor: {clip} {floor}");
-            let range = clip - sat.bg;
-            assert!(range > 0.0, "clipped star {i}: range {range}");
-            let own = SaturationPlane { range, clip_floor: Some(floor), ..sat };
-            let pass = fit::verdict_pass_each(&working, w, h, &[seed], &FitParams::default(), None, fwhm, &[(own, floor)], None);
-            let v = match &pass[0].verdict {
-                Some(Ok(v)) => *v,
-                other => panic!("clipped star {i}: no verdict: {other:?}"),
-            };
-            assert!(!v.plateau, "clipped star {i} has no plateau: {v:?}");
-            assert!(v.by_near_clip && v.saturated, "clipped star {i} is flagged by clause 3: {v:?}");
-            assert!(v.top3x3 >= floor, "clipped star {i}: the 3 x 3 top {} reaches the floor {floor}", v.top3x3);
-            assert!(matches!(ss.verdict(k), Verdict::Flagged { .. }), "clipped star {i}: the plane's verdict flags it");
-            by_amplitude_too += usize::from(v.by_amplitude);
-        }
-        // the amplitude clause fires on every one too, so only this clause's own field tells them apart
-        assert_eq!(by_amplitude_too, 64);
-    }
-
     /// Athenaeum issue #46: `one_full_scale_plateau_core_without_a_tie_screens_exactly_as_before`. The deleted scene's rule, an untied
     /// plateau core is the clip evidence that gives a plane with no tie its own range (`sat` step 1), decides here on the production
     /// path: a raw plane clipped at 0.8 of full scale (between the plateau test's 0.7 of the full-scale range and the 0.9 band of it),

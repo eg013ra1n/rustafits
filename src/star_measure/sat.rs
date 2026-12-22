@@ -974,13 +974,13 @@ mod tests {
     /// test. At the head, through `star_saturation`, it reads `[Clear, Clear, Flagged]`, per seed: seed 2, the flat plateau, is flagged at
     /// its plateau's level 0.83 (0.9 less 0.1 of the plane's own range 0.7) by clause 2 alone, the plateau clip (the verdict fit names
     /// by_plateau_clip, not clause 1: the profile fitted on the plateau's rim has no amplitude, and not clause 3: no floor); seed 1, the
-    /// dim star, is clear; seed 0, the peaked star at the plane's range, is CLEAR where the deleted rule said true: its fit censored at
-    /// full scale excludes no pixel and its amplitude 0.663 is under the plane's own range 0.7, so no clause fires, and the pre-fit
-    /// band test that flagged it is gone. #35's ruling that the brightest star of a plane with no clip evidence votes does not apply
-    /// as stated: the plane has evidence (the plateau, which sets its own range 0.7), and the star still votes because no clause reads it
-    /// flagged. The plateau is no certified core (clause 1 does not fire on it), so the plane's evidence is nil, every clip and floor
-    /// infinite and the judgment runs on the plane's own range with no floor: this is the arm a skipped judgment under an infinite
-    /// floor would lose.
+    /// dim star, is clear; seed 0, the peaked star at the plane's range, is clear of the saturation screen where the deleted rule
+    /// screened it: its fit censored at full scale excludes no pixel and its amplitude 0.663 is under the plane's own range 0.7, so no
+    /// clause fires, and the pre-fit band test that screened it is gone (#35: each seed is judged on its own pixels, and an unclipped
+    /// star is not screened by its plane's range). Whether a clear seed then votes is the limit's, the screen's and the fit's
+    /// (`plane.rs`), not this test's. The plateau is no certified core, so the plane's evidence is nil, every clip and floor infinite
+    /// and the judgment runs on the plane's own range with no floor: this is the arm a skipped judgment under an infinite floor
+    /// would lose.
     #[test]
     fn one_untied_plateau_core_without_a_certified_profile_is_flagged_by_clause_2_alone() {
         let (w, h) = (64usize, 64usize);
