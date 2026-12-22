@@ -925,6 +925,48 @@ mod tests {
     }
 
 
+    /// Athenaeum issue #46: `a_plane_with_a_tie_at_the_max_screens_exactly_as_before`. The deleted scene (a 64 x 64 plane at 0.1 with a
+    /// peaked 3 x 3 star, centre 0.8 and its eight neighbours at 0.38, at (20, 20), a dimmer one, centre 0.5, at (44, 44), and the plane's
+    /// maximum tied) judged by the plane's per-star saturation, where the tie rule's one level is the tie fallback of a plane with no
+    /// certified core (an empty core grid): the star holding the tie, its centre and the pixel beside it both at the maximum 0.8, is
+    /// flagged at the tie, the dimmer star is clear, and every seed's clip and floor are the tie. The plane's only clip evidence is the
+    /// tie (no core is certified), the plane's lowest floor is the tie, and its own floor is the tie's (one pixel count beyond the first).
+    #[test]
+    fn a_peaked_star_holding_a_tie_with_no_certified_core_is_flagged_at_the_tie() {
+        let (w, h) = (64usize, 64usize);
+        let bg = 0.1f32;
+        let mut plane = vec![bg; w * h];
+        for (cx, cy, v) in [(20usize, 20usize, 0.8f32), (44, 44, 0.5)] {
+            for y in cy - 1..=cy + 1 {
+                for x in cx - 1..=cx + 1 {
+                    plane[y * w + x] = if (x, y) == (cx, cy) { v } else { bg + 0.4 * (v - bg) };
+                }
+            }
+        }
+        // the tie: the peaked star's centre and its right neighbour at the plane's maximum
+        plane[20 * w + 21] = 0.8;
+        let max = plane.iter().copied().fold(f32::MIN, f32::max);
+        let count = plane.iter().filter(|&&v| v == max).count();
+        assert_eq!(count, 2, "the plane's maximum is tied at two pixels");
+        let sat = SaturationPlane::new(f64::from(bg), 0.002, f64::from(max), 1.0, false).with_max_count(count);
+        let tie = tie_level(&sat);
+        assert_eq!(tie, f64::from(max));
+        let seeds = [Seed { x: 20.0, y: 20.0, peak: 1.0, flux: 1.0 }, Seed { x: 44.0, y: 44.0, peak: 1.0, flux: 1.0 }];
+        let domain = Domain::RawAdu { clip: 1.0, full_scale: 1.0, gain_e_per_adu: Some(1.0) };
+        for field_fwhm in [1.5, 2.0, 3.0] {
+            let ss = star_saturation(&plane, None, w, h, &seeds, &sat, field_fwhm, &domain, None, true);
+            assert_eq!(ss.evidence, 1, "fwhm {field_fwhm}: the tie alone, no core is certified");
+            assert_eq!(ss.verdict(0), Verdict::Flagged { level: tie }, "fwhm {field_fwhm}: the star holding the tie is flagged at the tie");
+            assert_eq!(ss.verdict(1), Verdict::Clear, "fwhm {field_fwhm}: the dimmer star is clear");
+            for i in 0..2 {
+                assert_eq!((ss.seeds[i].clip, ss.seeds[i].floor), (tie, tie), "fwhm {field_fwhm}: seed {i} reads the tie");
+            }
+            assert_eq!(ss.lowest, tie);
+            assert_eq!(ss.flagged(), 1);
+            assert_eq!(ss.own_floor, Some(Some((tie, 1))), "fwhm {field_fwhm}");
+        }
+    }
+
     #[test]
     fn the_core_grid_finds_the_k_nearest() {
         // 50 cores on a line, clip sample = their index; the 6 nearest of x = 205 are 18..=23, least 18

@@ -13,7 +13,9 @@
 //! times a pixel noise), in `[0, 1]` units.
 
 use super::green::measure_green_sites;
+use super::fit::Seed;
 use super::plane::{measure_plane, MeasureOptions, PlaneMeasurement};
+use super::{fit_stars_at, FitStarsOptions};
 use super::Domain;
 use crate::test_support::{add_noise, moffat_field, MoffatStar};
 use crate::BayerPattern;
@@ -649,5 +651,64 @@ fn all_saturated_sample_leaves_the_frame_statistic_empty_not_wrong() {
         assert!(accepted >= flagged_near, "{what}: {accepted} accepted flagged fits");
         assert_eq!(pm.frame.voters, 0, "{what}: a clipped star votes");
         assert!(pm.frame.fwhm_px.is_none() && pm.frame.fwhm_prepixel_px.is_none() && pm.frame.beta.is_none(), "{what}: a frame figure from clipped stars: {:?}", pm.frame);
+    }
+}
+
+/// Athenaeum issue #46: `all_saturated_sample_leaves_the_frame_statistic_empty_not_wrong`. The deleted scene (12 Moffat stars of
+/// alpha 3 and beta 4, FWHM 2.6, at 3.3 times the range, clipped at 0.95 of full scale on a 220 x 170 plane of sky 0.05, noise 0.002
+/// added after the clip so that nothing ties, scaled to a 65535 ADC) read through `measure_plane`, which detects its own seeds, lists
+/// all 12 as accepted fits (no refusal, fitted apart) flagged SATURATED and none a voter, so the frame has no voter, no FWHM and no
+/// beta. The deleted test gave seeds: `fit_stars_at` on the 12 given positions with the plane's clip stated (`sat_level`) fits all 12,
+/// flags all 12, and none votes. The call reads no level of its own beyond the plane's tie: with no `sat_level` the same 12 come back
+/// fitted and unflagged, and with the noise added before the clip (a tie) at 0.95 of full scale they are refused for their amplitude
+/// (`Amp`, 12 of 12), so the clip is the caller's to state. The 42-star scene of the test above has every one of its 42 stars an
+/// accepted flagged fit in both domains, a stricter count than that test's three quarters.
+#[test]
+fn an_all_clipped_field_lists_every_star_as_an_accepted_flagged_fit() {
+    let stars: Vec<MoffatStar> = (0..12)
+        .map(|i| MoffatStar { x: 30.0 + (i % 4) as f64 * 50.0, y: 30.0 + (i / 4) as f64 * 50.0, amp: 3.0, alpha_x: 3.0, alpha_y: 3.0, theta: 0.0 })
+        .collect();
+    let (w, h) = (220usize, 170usize);
+    let mut d = moffat_field(w, h, &stars, 4.0, 0.05);
+    for v in &mut d {
+        *v = v.min(0.95);
+    }
+    add_noise(&mut d, 0.002, 5);
+    let adu: Vec<f32> = d.iter().map(|&v| (f64::from(v) * FS) as f32).collect();
+    let pm = measure_plane(&adu, w, h, &raw_opts(), None);
+    assert_eq!(pm.seeds, 12, "the detection finds every star");
+    assert_eq!(pm.stars.len(), 12);
+    for s in &stars {
+        let near = seeds_near(&pm, s.x, s.y, 2.0);
+        assert_eq!(near.len(), 1, "one seed at ({}, {})", s.x, s.y);
+        let o = &pm.stars[near[0]];
+        assert!(o.reason.is_none() && o.fitted, "an accepted fit at ({}, {}): {:?}", s.x, s.y, o.reason);
+        assert!(o.fit.flags.saturated() && !o.voter(), "flagged and no voter at ({}, {}): {o:?}", s.x, s.y);
+    }
+    assert_eq!(pm.refused.total(), 0, "{:?}", pm.refused);
+    assert_eq!(pm.frame.voters, 0);
+    assert!(pm.frame.fwhm_px.is_none() && pm.frame.fwhm_prepixel_px.is_none() && pm.frame.beta.is_none(), "{:?}", pm.frame);
+
+    // the deleted test's given seeds, the plane's clip stated
+    let seeds: Vec<Seed> = stars.iter().map(|s| Seed { x: s.x, y: s.y, peak: 0.9 * FS, flux: s.amp * FS }).collect();
+    let given = FitStarsOptions { domain: Domain::RawAdu { clip: FS, full_scale: FS, gain_e_per_adu: Some(1.0) }, sat_level: Some(0.95 * FS), ..Default::default() };
+    let out = fit_stars_at(&adu, w, h, &seeds, &given, None);
+    assert_eq!(out.fits.len(), 12, "{:?}", out.refused);
+    assert_eq!(out.refused.total(), 0);
+    assert!(out.fits.iter().all(|f| f.flags.saturated() && !f.flags.voter()), "every given clipped star is flagged and votes for nothing");
+
+    // the 42-star scene: every star an accepted flagged fit, in both domains
+    let stars: Vec<MoffatStar> = (0..42)
+        .map(|k| star(30.3 + 50.0 * (k % 7) as f64, 30.6 + 45.0 * (k / 7) as f64, 150_000.0 + 20_000.0 * (k % 6) as f64, 4.0))
+        .collect();
+    let flat = vignetting(W, H, 1.0, 0.08);
+    let (raw, clipped) = raw_frame(W, H, &stars, &flat, Clip::Adc, 84);
+    let cal = calibrate(&raw, &flat, 0.003, 84);
+    let plane: Vec<f32> = raw.iter().map(|&v| v as f32).collect();
+    for (pm, what) in [(measure_plane(&plane, W, H, &raw_opts(), None), "raw"), (measure_plane(&cal, W, H, &cal_opts(), None), "calibrated")] {
+        assert_eq!(assert_clipped_flagged(&pm, &stars, &clipped, W, what), 42, "{what}");
+        assert_eq!(pm.stars.len(), 42, "{what}");
+        let accepted = pm.stars.iter().filter(|o| o.fit.flags.saturated() && o.reason.is_none() && o.fitted && !o.voter()).count();
+        assert_eq!(accepted, 42, "{what}: accepted flagged fits, refused {:?}", pm.refused);
     }
 }

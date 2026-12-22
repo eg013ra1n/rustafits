@@ -2867,6 +2867,50 @@ mod tests {
         assert!((beta - 4.0).abs() < 0.05, "the pixel-integrated scene's frame beta: {beta}");
     }
 
+    /// Athenaeum issue #46: `the_sample_skips_near_clip_stars`. The deleted scene (264 pixel-integrated Moffat stars of FWHM 1.8 and
+    /// beta 2.5 on a 528 x 288 plane, 24 px apart; the 64 brightest, at 1.6 times the clip, undersampled and clipped on about one pixel
+    /// inside a quarter-pixel cell ahead of the 200 clean ones at 0.3 to 0.5 of it, a sky of 0.05 and noise 0.0005 added before the clip so
+    /// that the clipped pixels tie, scaled to a 65535 ADC) read through `measure_plane`, which detects its own seeds: all 64 clipped
+    /// stars are flagged SATURATED and none votes, the 200 clean stars vote, and the frame beta is the clean stars' 2.4915, 0.34 % under
+    /// the truth (the deleted test held it within 2 %). The scene is pixel-integrated as the deleted one was: the same scene point-sampled
+    /// (`moffat_field`) reads beta 2.135, 14.6 % under, the fit's model being the pixel-integrated one, so that arm is not pinned.
+    #[test]
+    fn the_deleted_tests_near_clip_stars_do_not_vote_beside_the_frame_beta() {
+        use crate::test_support::{integrated_field, IntegratedProfile};
+        let (cols, rows, spacing) = (22usize, 12usize, 24.0f64);
+        let (w, h) = ((spacing * cols as f64) as usize, (spacing * rows as f64) as usize);
+        let mut stars: Vec<(f64, f64, f64)> = (0..264)
+            .map(|i| {
+                let (fx, fy) = ((i as f64 * 0.618_034) % 1.0, (i as f64 * 0.414_214) % 1.0);
+                let (fx, fy) = if i < 64 { (0.25 * fx, 0.25 * fy) } else { (fx, fy) };
+                let amp = if i < 64 { 1.6 } else { 0.3 + 0.05 * (i % 5) as f64 };
+                (12.0 + (i % cols) as f64 * spacing + fx, 12.0 + (i / cols) as f64 * spacing + fy, amp)
+            })
+            .collect();
+        stars.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let mut d = integrated_field(w, h, &stars, IntegratedProfile::Moffat { fwhm: 1.8, beta: 2.5 }, 15, 0.05);
+        // the noise first, then the clip, as a sensor does: the clipped pixels are exactly equal
+        add_noise(&mut d, 0.0005, 11);
+        for v in &mut d {
+            *v = v.min(1.0);
+        }
+        let adu: Vec<f32> = d.iter().map(|&v| (f64::from(v) * FS) as f32).collect();
+        let pm = measure_plane(&adu, w, h, &opts(), None);
+        assert_eq!(pm.seeds, 264, "the detection finds every star");
+        for (i, &(x, y, _)) in stars.iter().enumerate() {
+            let o = &pm.stars[near(&pm, x, y).expect("a seed")];
+            if i < 64 {
+                assert!(o.fit.flags.saturated() && !o.voter(), "clipped star {i} is flagged and does not vote: {o:?}");
+            } else {
+                assert!(!o.fit.flags.saturated() && o.voter(), "clean star {i} votes unflagged: {o:?}");
+            }
+        }
+        assert_eq!(pm.stars.iter().filter(|o| o.fit.flags.saturated()).count(), 64);
+        assert_eq!(pm.frame.voters, 200);
+        let beta = pm.frame.beta.expect("a frame beta");
+        assert!((beta / 2.5 - 1.0).abs() < 0.02, "the frame beta is the clean stars': {beta}");
+    }
+
     /// Athenaeum issue #46: `one_full_scale_plateau_core_without_a_tie_screens_exactly_as_before`. The deleted scene's rule, an untied
     /// plateau core is the clip evidence that gives a plane with no tie its own range (`sat` step 1), decides here on the production
     /// path: a raw plane clipped at 0.8 of full scale (between the plateau test's 0.7 of the full-scale range and the 0.9 band of it),
@@ -2915,6 +2959,66 @@ mod tests {
         let max = low.iter().copied().fold(f32::MIN, f32::max);
         assert_eq!(low.iter().filter(|&&v| v == max).count(), 1, "no tie at the maximum {max}");
         assert_eq!(measure_plane(&low, W, H, &opts(), None).sat_evidence, 0);
+    }
+
+    /// Athenaeum issue #46: `one_full_scale_plateau_core_without_a_tie_screens_exactly_as_before`, the one-core arm of the test above. The
+    /// deleted scene supplied exactly ONE plateau core on a plane with no tie and held that it suffices as clip evidence. Here the same
+    /// plane as above (a raw plane clipped at 0.8 of full scale, the noise after the clip so that no two pixels tie) holds exactly one
+    /// plateau core, star 0, with the 14 stars clipped on two to four pixels and the unclipped ones: the plane reads one piece of
+    /// evidence and a level under its maximum, the 15 clipped stars (the core and the 14 on two to four pixels) are flagged SATURATED
+    /// and do not vote, and the 41 unclipped stars vote. The same plane with that star left unclipped (its peak 20 000 ADU) reads no
+    /// evidence and no level, and its 14 stars clipped on two to four pixels vote: the one core is what gave the plane its range.
+    #[test]
+    fn one_untied_plateau_core_alone_gives_a_raw_plane_under_nine_tenths_of_full_scale_its_own_range() {
+        const CLIP: f64 = 0.8 * FS;
+        let top = CLIP - f64::from(SKY);
+        // k = 0 the one plateau core (or, unclipped, a star of 20 000 ADU); k % 4 == 2 a clip on two to four pixels; the rest
+        // unclipped (peaks 2 600 to 35 000 ADU)
+        let plane_with = |core: bool| {
+            let amp_of = |k: usize| match k {
+                0 if core => 100_000.0,
+                0 => 20_000.0,
+                _ if k % 4 == 2 => top * (1.1 + 0.05 * (k % 6) as f64),
+                _ => 2_000.0 + 600.0 * k as f64,
+            };
+            let stars = grid_stars(amp_of, 4.0);
+            let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+            for v in &mut d {
+                *v = v.min(CLIP as f32);
+            }
+            add_noise(&mut d, NOISE, 51);
+            (stars, d)
+        };
+        let (stars, d) = plane_with(true);
+        let max = d.iter().copied().fold(f32::MIN, f32::max);
+        assert_eq!(d.iter().filter(|&&v| v == max).count(), 1, "no tie at the maximum {max}");
+        assert!(f64::from(max) < 0.9 * FS && f64::from(max) > 0.7 * FS, "{max}");
+        let with = measure_plane(&d, W, H, &opts(), None);
+        assert_eq!(with.sat_evidence, 1, "one core, no tie");
+        assert!(with.sat_level.is_finite() && with.sat_level < f64::from(max), "level {}", with.sat_level);
+        let mut flagged = 0usize;
+        for (k, s) in stars.iter().enumerate() {
+            let o = &with.stars[near(&with, s.x, s.y).expect("a seed")];
+            if k == 0 || k % 4 == 2 {
+                flagged += 1;
+                assert!(o.fit.flags.saturated() && !o.voter(), "clipped star {k} is flagged and does not vote: {o:?}");
+            } else {
+                assert!(!o.fit.flags.saturated() && o.voter(), "unclipped star {k} votes unflagged: {o:?}");
+            }
+        }
+        assert_eq!(flagged, 15);
+        assert_eq!(with.frame.voters, 41);
+        // the core left unclipped: no evidence, no level, the range is the full scale's and the two-to-four-pixel clips vote
+        let (stars, d) = plane_with(false);
+        let without = measure_plane(&d, W, H, &opts(), None);
+        assert_eq!(without.sat_evidence, 0);
+        assert!(without.sat_level.is_infinite(), "level {}", without.sat_level);
+        let voting = (0..stars.len())
+            .filter(|&k| k % 4 == 2)
+            .filter(|&k| without.stars[near(&without, stars[k].x, stars[k].y).expect("a seed")].voter())
+            .count();
+        assert_eq!(voting, 14, "the stars clipped on two to four pixels vote without the core's evidence");
+        assert!(without.frame.voters > with.frame.voters, "{} voters with the core, {} without", with.frame.voters, without.frame.voters);
     }
 
     /// A tie keeps the tie rule: a raw plane clipped at the ADC code, and a calibrated plane truncated at full scale (a
