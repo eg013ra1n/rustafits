@@ -1046,6 +1046,89 @@ mod tests {
         }
     }
 
+    /// Athenaeum issue #46: `a_flat_divided_clip_spans_its_certified_cores`, its class B at a floor read from certified cores, on the
+    /// production pass. A raw plane of full scale 1 and sky 0.05 with no tie (a full-well clip): eight clipped cores (Moffat, alpha 3
+    /// and beta 4, amplitude 3.0, clipped at 0.95, noise 0.0005 after the clip) around two probes, peaked unclipped stars of FWHM 4 at
+    /// beta 4 centred on a pixel, so their 3 x 3 is no plateau (the diagonal neighbours stand at 0.7 of the peak). The cores are
+    /// certified (clause 1 and clause 2), so each probe's local clip is the least clip sample of its six nearest cores, about 0.950,
+    /// and its floor is 1 % of the clip under it, about 0.941 (`star_saturation`'s step 3 off a tie). The first probe peaks at about
+    /// 0.9455, between its floor and its clip: its verdict, censored at the floor, has no plateau (no clause 2) and an amplitude of
+    /// about 0.8955 under its range of about 0.8998 (no clause 1), and its 3 x 3 maximum stands at or above the floor, so clause 3
+    /// alone flags it, at its floor. The second probe peaks at about 0.936, under its floor, and is clear. The tie test
+    /// (`a_peaked_star_holding_a_tie_with_no_certified_core_is_flagged_at_the_tie`) holds clause 3 at a tie floor; this one holds it
+    /// at a floor derived from the cores, which a floor passed only when it is the tie would lose.
+    #[test]
+    fn a_no_plateau_star_between_its_floor_from_certified_cores_and_its_clip_is_flagged_by_clause_3_alone() {
+        use crate::test_support::{add_noise, moffat_field, MoffatStar};
+        let (w, h) = (200usize, 160usize);
+        let bg = 0.05f64;
+        let mut stars: Vec<MoffatStar> = [(30.0, 30.0), (100.0, 30.0), (170.0, 30.0), (30.0, 80.0), (170.0, 80.0), (30.0, 130.0), (100.0, 130.0), (170.0, 130.0)]
+            .iter()
+            .map(|&(x, y)| MoffatStar { x, y, amp: 3.0, alpha_x: 3.0, alpha_y: 3.0, theta: 0.0 })
+            .collect();
+        let cores = stars.len();
+        let mut plane = moffat_field(w, h, &stars, 4.0, bg as f32);
+        for v in &mut plane {
+            *v = v.min(0.95);
+        }
+        let alpha = 4.0 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+        let probes = [MoffatStar { x: 80.0, y: 80.0, amp: 0.8955, alpha_x: alpha, alpha_y: alpha, theta: 0.0 }, MoffatStar { x: 120.0, y: 80.0, amp: 0.886, alpha_x: alpha, alpha_y: alpha, theta: 0.0 }];
+        stars.extend(probes);
+        let probe_plane = moffat_field(w, h, &probes, 4.0, 0.0);
+        for (v, p) in plane.iter_mut().zip(probe_plane.iter()) {
+            *v += *p;
+        }
+        add_noise(&mut plane, 0.0005, 11);
+        let max = plane.iter().copied().fold(f32::MIN, f32::max);
+        let count = plane.iter().filter(|&&v| v == max).count();
+        assert_eq!(count, 1, "the premise: no tie");
+        let sat = SaturationPlane::new(bg, 0.0005, f64::from(max), 1.0, false).with_max_count(count);
+        assert_eq!(tie_level(&sat), f64::INFINITY);
+        let seeds: Vec<Seed> = stars.iter().map(|s| Seed { x: s.x, y: s.y, peak: 1.0, flux: 1.0 }).collect();
+        let domain = Domain::RawAdu { clip: 1.0, full_scale: 1.0, gain_e_per_adu: Some(1.0) };
+        let top3 = |i: usize| -> f64 {
+            let (cx, cy) = (seeds[i].x as usize, seeds[i].y as usize);
+            let mut top = f64::NEG_INFINITY;
+            for y in cy - 1..=cy + 1 {
+                for x in cx - 1..=cx + 1 {
+                    top = top.max(f64::from(plane[y * w + x]));
+                }
+            }
+            top
+        };
+        let (inside, under) = (cores, cores + 1);
+        for field_fwhm in [2.5, 3.0, 4.0] {
+            let ss = star_saturation(&plane, None, w, h, &seeds, &sat, field_fwhm, &domain, None, true);
+            assert_eq!(ss.evidence, cores, "fwhm {field_fwhm}: every core is certified, no tie");
+            for i in 0..cores {
+                assert!(matches!(ss.verdict(i), Verdict::Flagged { .. }), "fwhm {field_fwhm}: core {i} is flagged: {:?}", ss.verdict(i));
+            }
+            for p in [inside, under] {
+                let s = ss.seeds[p];
+                assert!(s.clip.is_finite() && s.clip < 1.0, "fwhm {field_fwhm}: probe {p}'s clip {} is the cores'", s.clip);
+                assert_eq!(s.floor.to_bits(), (s.clip - FLOOR_SCATTER * (s.clip - bg)).to_bits(), "fwhm {field_fwhm}: probe {p}'s floor is 1 % under its clip");
+            }
+            let s = ss.seeds[inside];
+            assert!(top3(inside) >= s.floor && top3(inside) < s.clip, "fwhm {field_fwhm}: the premise: the probe's top {} between its floor {} and its clip {}", top3(inside), s.floor, s.clip);
+            assert_eq!(s.verdict, Verdict::Flagged { level: s.floor }, "fwhm {field_fwhm}: the probe between floor and clip is flagged at its floor");
+            assert!(top3(under) < ss.seeds[under].floor, "fwhm {field_fwhm}: the premise: the second probe's top under its floor");
+            assert_eq!(ss.verdict(under), Verdict::Clear, "fwhm {field_fwhm}: the probe under its floor is clear");
+            // which clause: the probe's verdict as `star_saturation`'s step 4 makes it (its own range, its floor as the clip floor
+            // and the censor level)
+            let range = s.clip - bg;
+            let planes = vec![(SaturationPlane { range, clip_floor: Some(s.floor), ..sat }, s.floor)];
+            let pass = fit::verdict_pass_each(&plane, w, h, &seeds[inside..=inside], &FitParams::default(), None, field_fwhm, &planes, None);
+            let v = match &pass[0].verdict {
+                Some(Ok(v)) => *v,
+                other => panic!("fwhm {field_fwhm}: no verdict: {other:?}"),
+            };
+            assert!(
+                !v.plateau && !v.by_plateau_clip && !v.by_amplitude && v.by_near_clip && v.amplitude < range,
+                "fwhm {field_fwhm}: clause 3 alone: {v:?} (range {range})"
+            );
+        }
+    }
+
     #[test]
     fn the_core_grid_finds_the_k_nearest() {
         // 50 cores on a line, clip sample = their index; the 6 nearest of x = 205 are 18..=23, least 18

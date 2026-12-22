@@ -14,7 +14,8 @@
 
 use super::green::measure_green_sites;
 use super::fit::Seed;
-use super::plane::{measure_plane, MeasureOptions, PlaneMeasurement};
+use super::plane::{measure_plane, measure_plane_by, MeasureOptions, PlaneMeasurement};
+use super::sat::{StarSat, Verdict};
 use super::{fit_stars_at, FitStarsOptions};
 use super::Domain;
 use crate::test_support::{add_noise, moffat_field, MoffatStar};
@@ -711,4 +712,121 @@ fn an_all_clipped_field_lists_every_star_as_an_accepted_flagged_fit() {
         let accepted = pm.stars.iter().filter(|o| o.fit.flags.saturated() && o.reason.is_none() && o.fitted && !o.voter()).count();
         assert_eq!(accepted, 42, "{what}: accepted flagged fits, refused {:?}", pm.refused);
     }
+}
+
+/// The scenes of the deleted `star_measure/mod.rs` saturation tests (calibrated planes in `[0, 1]` units, the deleted helper's
+/// default domain), measured through `measure_plane_by` with the production pass's own per-star saturation passed through
+/// unchanged and kept for the test to read: the verdict that sets each flagged star's level.
+fn measured_with_star_sat(data: &[f32], w: usize, h: usize) -> (PlaneMeasurement, StarSat) {
+    let opts = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: None }, ..MeasureOptions::with_limit(1_000_000) };
+    let mut kept = None;
+    let pm = measure_plane_by(data, w, h, &opts, None, true, |_, s| {
+        kept = Some(s.clone());
+        s
+    });
+    (pm, kept.expect("the per-star test ran"))
+}
+
+/// The least and the greatest pixel of the 3 x 3 about `(x, y)` rounded, in working units.
+fn span3(data: &[f32], w: usize, x: f64, y: f64) -> (f64, f64) {
+    let (cx, cy) = (x.round() as usize, y.round() as usize);
+    let v: Vec<f64> = (cy - 1..=cy + 1).flat_map(|yy| (cx - 1..=cx + 1).map(move |xx| f64::from(data[yy * w + xx]) * FS)).collect();
+    (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+}
+
+/// Athenaeum issue #46: `the_capped_range_flags_a_small_core_star_beside_a_plateau_lifted_above_full_scale`. The deleted scene (a
+/// 240 x 160 calibrated plane of sky 0.05: a small-core star of FWHM 2.6 at beta 4, amplitude 2.85, at (40.3, 40.7), and a full
+/// plateau of alpha 3, amplitude 3.0, at (190, 120), both clipped at 0.95, then a vignetting flat 1 + 0.3 d^2 / 28900 about
+/// (40, 40) that lifts the plateau to about 1.24, above full scale, and noise 0.002) through `measure_plane`, which detects its own
+/// two seeds. Both are flagged SATURATED, fitted apart, and neither votes. The lifted plateau is the plane's one certified core, so
+/// its clip sample (about 1.235) is the local clip of both seeds, above full scale, and their floor stands 1 % of the clip under it
+/// (about 1.223), above the small-core star's 3 x 3 maximum (0.95): clause 3 cannot flag that star. Clause 1 does, on the star's own
+/// range, the local clip less the sky (about 1.18), not the deleted test's range capped at full scale (`#35`: each star at the clip
+/// read where it is): its 3 x 3 passes the plateau test on that range and its fit censored at the plateau's level reads about 2.9.
+/// Each is flagged at a level under its own clipped pixels, so its list fit leaves them out: the small-core star's top, and every
+/// pixel of the lifted plateau's 3 x 3 (the deleted test's `excluded >= 9`).
+#[test]
+fn a_small_core_star_beside_a_plateau_lifted_above_full_scale_is_flagged_on_the_measure_path() {
+    let (w, h) = (240usize, 160usize);
+    let small = MoffatStar { x: 40.3, y: 40.7, amp: 2.85, alpha_x: 2.99, alpha_y: 2.99, theta: 0.0 };
+    let lifted = MoffatStar { x: 190.0, y: 120.0, amp: 3.0, alpha_x: 3.0, alpha_y: 3.0, theta: 0.0 };
+    let mut data = moffat_field(w, h, &[small, lifted], 4.0, 0.05);
+    for v in &mut data {
+        *v = v.min(0.95);
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let d2 = (x as f64 - 40.0).powi(2) + (y as f64 - 40.0).powi(2);
+            data[y * w + x] *= (1.0 + 0.3 * d2 / 28900.0) as f32;
+        }
+    }
+    add_noise(&mut data, 0.002, 3);
+    let (pm, ss) = measured_with_star_sat(&data, w, h);
+    assert_eq!(pm.seeds, 2, "the detection finds the two stars");
+    assert_eq!(pm.sat_evidence, 1, "the lifted plateau is the one certified core");
+    assert_eq!(pm.frame.voters, 0);
+    let one = |s: &MoffatStar| -> usize {
+        let near = seeds_near(&pm, s.x, s.y, 2.0);
+        assert_eq!(near.len(), 1, "one seed at ({}, {})", s.x, s.y);
+        near[0]
+    };
+    let (is, il) = (one(&small), one(&lifted));
+    for (i, what) in [(is, "the small-core star"), (il, "the lifted plateau")] {
+        let o = &pm.stars[i];
+        assert!(o.reason.is_none() && o.clip_flagged() && !o.voter(), "{what}: flagged, fitted apart, no voter: {:?} {:?}", o.reason, o.fit.flags);
+        assert!(o.sat_clip > FS && o.sat_floor < o.sat_clip, "{what}: the local clip {} above full scale, the floor {} under it", o.sat_clip, o.sat_floor);
+    }
+    assert_eq!(pm.stars[is].sat_clip.to_bits(), pm.stars[il].sat_clip.to_bits(), "the lifted core's clip is the small-core star's");
+    let (small_lo, small_hi) = span3(&data, w, small.x, small.y);
+    let (lifted_lo, _) = span3(&data, w, lifted.x, lifted.y);
+    assert!(small_hi < pm.stars[is].sat_floor, "the premise: the small-core star's top {small_hi} lies under its floor {}", pm.stars[is].sat_floor);
+    let level = |i: usize| match ss.verdict(i) {
+        Verdict::Flagged { level } => level,
+        other => panic!("seed {i} is not flagged: {other:?}"),
+    };
+    assert!(level(is) <= small_hi, "the small-core star's level {} leaves out its top {small_hi} (3 x 3 from {small_lo})", level(is));
+    assert!(level(il) <= lifted_lo, "the lifted plateau's level {} leaves out its whole 3 x 3 (from {lifted_lo})", level(il));
+}
+
+/// Athenaeum issue #46: `a_full_clipped_plateau_is_censored_flagged_and_keeps_its_width`. The deleted scene (twelve Moffat stars of
+/// alpha 3 and beta 4, FWHM 2.61, amplitude 3.0, on a 220 x 170 calibrated plane of sky 0.05, clipped at 0.95 with noise 0.002 added
+/// after the clip, so nothing ties) through `measure_plane`, which detects its own seeds: all twelve are certified cores, each flagged
+/// SATURATED at a level under every pixel of its 3 x 3 (the deleted test's `excluded >= 9`), fitted apart and not voting, and their
+/// list fits, which leave those pixels out, read the width: the median |dF| / F under 3 %, the deleted test's bar on its verdict
+/// fits (the head reads about 1.5 %). The scene's flags are held on the same stars in ADU too
+/// (`an_all_clipped_field_lists_every_star_as_an_accepted_flagged_fit`); this test holds their width.
+#[test]
+fn twelve_full_clipped_plateaus_are_flagged_censored_and_keep_their_width_on_the_measure_path() {
+    let (w, h) = (220usize, 170usize);
+    let stars: Vec<MoffatStar> = (0..12)
+        .map(|i| MoffatStar { x: 30.0 + (i % 4) as f64 * 50.0, y: 30.0 + (i / 4) as f64 * 50.0, amp: 3.0, alpha_x: 3.0, alpha_y: 3.0, theta: 0.0 })
+        .collect();
+    let mut data = moffat_field(w, h, &stars, 4.0, 0.05);
+    for v in &mut data {
+        *v = v.min(0.95);
+    }
+    add_noise(&mut data, 0.002, 5);
+    let (pm, ss) = measured_with_star_sat(&data, w, h);
+    assert_eq!(pm.seeds, 12, "the detection finds every star");
+    assert_eq!(pm.sat_evidence, 12, "every star is a certified core");
+    assert_eq!(pm.frame.voters, 0);
+    let truth = 2.0 * 3.0 * (2f64.powf(0.25) - 1.0).sqrt();
+    let mut err: Vec<f64> = stars
+        .iter()
+        .map(|s| {
+            let near = seeds_near(&pm, s.x, s.y, 2.0);
+            assert_eq!(near.len(), 1, "one seed at ({}, {})", s.x, s.y);
+            let i = near[0];
+            let o = &pm.stars[i];
+            assert!(o.reason.is_none() && o.clip_flagged() && !o.voter(), "({}, {}): flagged, fitted apart, no voter: {:?}", s.x, s.y, o.reason);
+            let (lo, _) = span3(&data, w, s.x, s.y);
+            match ss.verdict(i) {
+                Verdict::Flagged { level } => assert!(level <= lo, "({}, {}): the level {level} leaves out the whole 3 x 3 (from {lo})", s.x, s.y),
+                other => panic!("({}, {}) is not flagged: {other:?}", s.x, s.y),
+            }
+            (o.fit.fwhm() / truth - 1.0).abs()
+        })
+        .collect();
+    err.sort_by(f64::total_cmp);
+    assert!(err[6] < 0.03, "median |dF|/F {} (each {err:?})", err[6]);
 }
