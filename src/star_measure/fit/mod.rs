@@ -2778,6 +2778,21 @@ mod tests {
             assert_eq!(kept.len(), 2);
         }
 
+        /// Athenaeum issue #46: a_faint_companion_inside_the_contour_refuses_the_bright_star_blend, the arm the port
+        /// left: at 0.6 F the pair keeps neither star (the bright star is refused `Blend`, and the companion's own fit
+        /// with it), through the same helpers.
+        #[test]
+        fn a_faint_companion_inside_the_contour_leaves_nothing_of_the_pair() {
+            let stars = [star(60.0, 60.0, 0.8), star(60.0 + 0.6 * F, 60.0, 0.16)];
+            let data = plane(120, 120, &stars, 6);
+            let seeds = seeds_from(&stars, 4.0);
+            let accepted = fit_each(&data, 120, 120, &seeds);
+            let (kept, outcomes, at) = rule(accepted, &seeds, None, true);
+            assert!(kept.is_empty(), "{kept:?}");
+            assert!(outcomes.iter().all(is_blend), "{outcomes:?}");
+            assert_eq!(at.len(), 2, "both fits are named as refused");
+        }
+
         /// A faint companion (amplitude 0.2 of the bright star's; 0.8 and 0.16, so that no peak tops the calibrated
         /// plane's full scale), each seed fitted alone. At 0.6 F it lies inside the bright fit's contour: the bright star
         /// is refused `Blend`. At 1.0 F the rule as written does not reach it, the bright fit reading FWHM about 4.8 x 4.0

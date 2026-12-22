@@ -459,6 +459,21 @@ mod tests {
                    v.kept.iter().map(|k| (k.seed, k.weight.to_bits(), k.block)).collect::<Vec<_>>());
     }
 
+    /// Athenaeum issue #46: an_absurd_budget_selects_every_seed_without_overflow. A limit at the top of `usize` visits
+    /// every candidate, the uncapped visit's seeds and weights, and `⌈N / 2⌉` and `N - ⌈N / 2⌉` do not overflow
+    /// (`(n + 1) / 2` panics at `usize::MAX` in a debug build and wraps to 0 in a release one).
+    #[test]
+    fn an_absurd_limit_visits_every_candidate_without_overflow() {
+        let uncapped = limited(100, 1_000_000, |i| i % 10 == 0);
+        let key = |v: &Visited<usize>| v.kept.iter().map(|k| (k.seed, k.weight.to_bits(), k.block)).collect::<Vec<_>>();
+        for n in [usize::MAX, usize::MAX / 2, 1usize << 62] {
+            let v = limited(100, n, |i| i % 10 == 0);
+            assert!(v.whole && v.visited == 100 && v.kept.len() == 100, "N {n}");
+            assert!(v.kept.iter().all(|k| k.block && k.weight == 1.0), "N {n}");
+            assert_eq!(key(&v), key(&uncapped), "N {n}");
+        }
+    }
+
     #[test]
     fn exactly_n_voters_with_candidates_left_is_not_whole() {
         // 10 voters at seeds 0, 10, ..., 90 of 100 candidates, N 10: the 10th voter is not the last candidate

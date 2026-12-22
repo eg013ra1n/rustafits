@@ -1960,6 +1960,54 @@ mod tests {
         assert_eq!(bits_of(&capped), bits_of(&uncapped));
     }
 
+    /// Athenaeum issue #46: an_absurd_budget_selects_every_seed_without_overflow. A star limit near the top of `usize`
+    /// measures the frame whole, the bits of the uncapped one, and the limit's `⌈N / 2⌉` does not overflow
+    /// (`(n + 1) / 2` panics at `usize::MAX` in a debug build and wraps to 0 in a release one).
+    #[test]
+    fn an_absurd_star_limit_measures_the_frame_whole_without_overflow() {
+        let d = scene(30, |k| 900.0 + 40.0 * k as f64, 21);
+        let uncapped = measure_plane(&d, W, H, &limited(1_000_000), None);
+        assert!(uncapped.whole && uncapped.frame.voters >= 20, "premise: {} voters", uncapped.frame.voters);
+        for n in [usize::MAX, usize::MAX / 2, 1usize << 62] {
+            let pm = measure_plane(&d, W, H, &limited(n), None);
+            assert!(pm.whole && pm.visited == pm.candidates, "N {n}: {} of {}", pm.visited, pm.candidates);
+            assert!(pm.stars.iter().filter(|s| s.visited).all(|s| s.fit.weight == 1.0), "N {n}");
+            assert_eq!(bits_of(&pm), bits_of(&uncapped), "N {n}");
+        }
+    }
+
+    /// Athenaeum issue #46: budget_mode_counts_a_blended_candidates_refusal. 30 isolated stars and one more with two
+    /// seeds on it (0.3 F apart: each seed lies inside the other's half-maximum ellipse), the pair's seeds last: the
+    /// measurement path (`fit_stars_at`, the one fit's own `Blend` refusal) refuses both seeds of the pair `Blend`,
+    /// counts the two, leaves exactly their seeds out of the fits, and refused plus accepted equals the seeds. (The
+    /// detection of [`measure_plane`] merges two stars that close into one seed and fits a pair it keeps as two apart,
+    /// so no detected list of such a scene reaches `Blend`.)
+    #[test]
+    fn a_blended_pairs_refusals_are_counted_and_named_on_the_measurement_path() {
+        let mut stars: Vec<MoffatStar> =
+            (0..30).map(|i| star(40.0 + 50.0 * (i % 6) as f64, 40.0 + 50.0 * (i / 6) as f64, 900.0, 4.0)).collect();
+        stars.push(star(115.0, 65.0, 900.0, 4.0));
+        let mut d = moffat_field(W, H, &stars, 4.0, SKY);
+        add_noise(&mut d, NOISE, 9);
+        // given positions: every star's centre, then a second seed 0.3 F along the last star
+        let mut seeds: Vec<Seed> =
+            stars.iter().map(|s| Seed { x: s.x, y: s.y, peak: s.amp, flux: 1.0 }).collect();
+        seeds.push(Seed { x: 115.0 + 0.3 * 4.0, ..seeds[30] });
+        let out = crate::star_measure::fit_stars_at(
+            &d,
+            W,
+            H,
+            &seeds,
+            &crate::star_measure::FitStarsOptions { domain: raw(), ..Default::default() },
+            None,
+        );
+        assert_eq!(out.refused.by_reason.get(&RefusalReason::Blend).copied(), Some(2), "{:?}", out.refused);
+        assert_eq!(out.refused.accounted(out.fits.len()), out.seeds, "{:?}", out.refused);
+        let refused: Vec<usize> = (0..seeds.len()).filter(|i| !out.fit_seeds.contains(i)).collect();
+        assert_eq!(refused, vec![30, 31], "the pair's seeds, and only they, are not fitted: {:?}", out.refused);
+        assert_eq!((out.fits.len(), out.refused.total()), (30, 2), "{:?}", out.refused);
+    }
+
     /// A floor of `stars` kept fits that keeps every accepted fit (no cut of its own).
     fn floor_of(stars: usize) -> BlockFloor {
         BlockFloor { stars, max_eccentricity: 1.0, min_fit_snr: 0.0 }
