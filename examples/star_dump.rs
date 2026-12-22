@@ -55,7 +55,8 @@ use astroimage::star_measure::{measure_plane, Domain, MeasureOptions, PixelNoise
 
 /// The refusal reasons the probe's table counts, in its column order (`r_<name>`).
 /// The probe's reasons, then `MostlySaturated` (Athenaeum #35: a clipped core the per-star test refused; the record has no
-/// column for it).
+/// column for it; it is no fit attempt, the verdict refuses the core before the fit: `oy_fitted` leaves it out, as the
+/// star's `fitted` field and `apart_deltas` in `tests/one_path_fixtures.rs` do).
 const REASONS: [&str; 19] = [
     "Border", "NoFlux", "TooFewPixels", "NoConverge", "Amp", "NarrowerThanPixel", "Line", "CentreAtRim", "CentreMoved", "RegionTooSmall",
     "Quality", "Clipped", "SkyNotFlat", "Blend", "BetaBound", "Runaway", "WideFaint", "Unfitted", "MostlySaturated",
@@ -253,8 +254,13 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
     if known != refused {
         bail!("{label}: {} seeds refused for a reason the probe's table has no column for", refused - known);
     }
-    // the probe's count: every seed a fit was attempted on (not Border, NoFlux or Unfitted)
-    let fitted = pm.stars.iter().filter(|q| !matches!(reason_name(q.reason).as_str(), "Border" | "NoFlux" | "Unfitted")).count();
+    // the probe's count: every seed a fit was attempted on (not Border, NoFlux, Unfitted or MostlySaturated: the last is
+    // refused by the clipped-star verdict before any fit, Athenaeum #35 Codex r9 P3)
+    let fitted = pm
+        .stars
+        .iter()
+        .filter(|q| !matches!(reason_name(q.reason).as_str(), "Border" | "NoFlux" | "Unfitted" | "MostlySaturated"))
+        .count();
     // the probe's figures of a frame that is not measured are absent, and its voter counts with them (0)
     let (voters, ext_voters) = if fr.measured() {
         pm.stars.iter().enumerate().filter(|(_, q)| q.voter()).fold((0usize, 0usize), |(v, e), (i, _)| {
