@@ -385,6 +385,10 @@ fn raw_frame_from(
                 // An XISF integer sample is in the file's ADU ([`read_measurement_pixels`]): UInt8 is a 255 full scale,
                 // as a BITPIX 8 FITS file is, and DATAMAX is in the same unit.
                 (v, 255.0, None)
+            } else if xisf && sample_type == "u16" {
+                // UInt16 is in the file's ADU too, a 65535 full scale and DATAMAX as written: an integer plane, not a
+                // float one (Codex r3 P3: the float rule read a DATAMAX of 2 on it as two units).
+                (v, 65535.0, None)
             } else if xisf && sample_type == "u32" {
                 // UInt32 takes the integer-FITS rule wider than 16 bits (BITPIX 32): the file's values, 65535 or the
                 // width its finite maximum needs.
@@ -435,12 +439,13 @@ fn raw_frame_from(
     };
 
     // DATAMAX is in the unit of the file. A plane scaled from a unit range read at `S` units holds samples up to
-    // `BEYOND_FACTOR x S` and 1 in 1000 beyond it, so its DATAMAX is in units, x65535, when it is at most twice `S` or at
-    // most the plane's own maximum (a hot pixel beyond; 1e-6 for the maximum read back through the x65535 in f32 and a
-    // header printing it to fewer digits); the clip is capped at full scale below. Above both it is a header already
-    // in ADU (Athenaeum #48, Codex r1 P2, r2 P2).
+    // `BEYOND_FACTOR x S` and 1 in 1000 beyond it, so its DATAMAX is in units, x65535, when it is at most twice `S` or is
+    // the plane's own maximum (a hot pixel beyond, reported as the maximum; within 1e-6 of it, for the maximum read
+    // back through the x65535 in f32 and a header printing it to fewer digits). A value under the maximum is not: one
+    // outlier must not turn an ADU header into units (Codex r3 P2). The clip is capped at full scale below; any other
+    // DATAMAX is a header already in ADU (Athenaeum #48, Codex r1 P2, r2 P2).
     let factor = match (facts.datamax, unit_range) {
-        (Some(d), Some((rung, max))) if d > 0.0 && (d <= BEYOND_FACTOR * rung || d <= max * (1.0 + 1e-6)) => {
+        (Some(d), Some((rung, max))) if d > 0.0 && (d <= BEYOND_FACTOR * rung || (d - max).abs() <= 1e-6 * max) => {
             f64::from(UNIT_SCALE)
         }
         _ => 1.0,
@@ -513,8 +518,8 @@ fn raw_frame_from(
 /// The scale is counted on the samples the measurement reads: a mono plane all of it, a mosaic its green sites (by the
 /// pattern as the reader folded it), a three-plane file its G plane; the whole frame is divided by the rung found
 /// (Athenaeum #48, Codex r1). `read_raw_frame` counts the same samples, and its `DATAMAX` is read in the file's own
-/// units: x65535 when the plane is a unit-range one read at `S` units and `DATAMAX` is at most twice `S` or at most the
-/// plane's maximum (capped at full scale), as written above both.
+/// units: x65535 when the plane is a unit-range one read at `S` units and `DATAMAX` is at most twice `S` or is the
+/// plane's maximum (capped at full scale), as written otherwise.
 ///
 /// A file of three planes (an RGB master, an externally debayered file) takes the same rule by its sample format and
 /// comes back as [`RawPlanes::Rgb`]; whatever measures it measures the G plane (spec 4.7). Any other channel count is an
@@ -1218,8 +1223,9 @@ mod tests {
     /// file's units may stand above the rung. The committed crop (maximum 1.00763023) is read at one unit: its maximum
     /// as `DATAMAX` is in units and caps the clip at full scale, where it was read as 1.008 ADU and the sky statistic
     /// (`[1, clip - 1]`) kept no sample. The crop plus one unit is read at two, with its maximum likewise. A pixel beyond
-    /// twice the rung that is the plane's maximum and its `DATAMAX` is in units too. A `DATAMAX` above both twice the
-    /// rung and the plane's maximum is a header already in ADU, as written.
+    /// twice the rung that is the plane's maximum and its `DATAMAX` is in units too. Any other `DATAMAX` above twice the
+    /// rung is a header already in ADU, as written, also one under a lone outlier (Codex r3 P2: a pixel at 1e6 and
+    /// `DATAMAX` 4095 read 65535).
     #[test]
     fn a_datamax_in_the_files_units_above_the_rung_is_read_in_them() {
         let bytes = std::fs::read(
@@ -1253,6 +1259,10 @@ mod tests {
         assert_eq!(read(&hot, "3.5".into()).0, 65535.0, "a hot pixel beyond twice the rung, its DATAMAX in units");
         assert_eq!(read(&crop, "4095".into()).0, 4095.0, "a header in ADU above twice the rung and the maximum");
         assert_eq!(read(&hot, "4095".into()).0, 4095.0, "the same with the hot pixel");
+        let mut outlier = crop.clone();
+        outlier[1000] = 1e6;
+        assert_eq!(read(&outlier, "4095".into()).0, 4095.0, "an ADU header under a lone outlier");
+        assert_eq!(read(&outlier, "1000000".into()).0, 65535.0, "the outlier reported as the maximum");
     }
 
     /// Codex r1 P1 (Athenaeum #48): the scale is counted on the samples the measurement reads. A mosaic's green sites
@@ -1901,6 +1911,13 @@ mod tests {
         let p16 = dir.path().join("u16.xisf");
         write_xisf(&p16, "2:2:1", "UInt16", &keys("60000"), &le16(&[0, 1000, 40000, 65535]));
         assert_eq!(raw(&read_measurement_frame(&p16).unwrap()), (60000.0, 65535.0, Some(0.8)));
+        // UInt16 is no float plane: a DATAMAX of 2 or 1 is 2 or 1 ADU, through both readers (Codex r3 P3)
+        for (datamax, clip) in [("2", 2.0), ("1", 1.0)] {
+            write_xisf(&p16, "2:2:1", "UInt16", &keys(datamax), &le16(&[0, 1, 2, 2]));
+            assert_eq!(mono(&read_raw_frame(&p16).unwrap()), &[0.0, 1.0, 2.0, 2.0]);
+            assert_eq!(raw(&read_raw_frame(&p16).unwrap()), (clip, 65535.0, Some(0.8)), "DATAMAX {datamax}");
+            assert_eq!(raw(&read_measurement_frame(&p16).unwrap()), (clip, 65535.0, Some(0.8)), "DATAMAX {datamax}");
+        }
         // UInt32 with small values is not zero (>> 16 made it so), and DATAMAX is read in the file's units
         let p32 = dir.path().join("u32.xisf");
         write_xisf(&p32, "2:2:1", "UInt32", &keys("50000"), &le32(&[0, 1000, 40000, 65535]));
