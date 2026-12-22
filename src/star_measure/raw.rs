@@ -4,6 +4,10 @@
 //! planes as `f32` in the file's own ADU, and the [`super::Domain::RawAdu`] the module's saturation test and
 //! SNR shot term read (`clip`, `full_scale`, `gain_e_per_adu`). Rulings PC-2 / PC-3 (amended by R-PC-1).
 //!
+//! A float file states its full scale by the plane's own pixels ([`float_scale`], Athenaeum #48): a unit-range file or
+//! one in ADU, on its ladder of rungs. The integer rule is the file's type; an integer wider than 16 bits takes the width
+//! its maximum needs (`finite_max_full_scale`), counts being bounded by the ADC.
+//!
 //! BITPIX 16 / BZERO 0 (R-PC-1): the rule lives in the rustafits 1.6 reader. More than 1 % negative samples means an
 //! offset-written unsigned file and the reader returns `stored + 32768`; otherwise negatives clamp to 0. This module
 //! only picks the full scale of the plane it is handed.
@@ -26,6 +30,152 @@ use crate::{BayerPattern, FileFormat, ImageConverter, PixelData};
 
 /// ADU scale of a unit-range float file and of the XISF reader's float contract.
 const UNIT_SCALE: f32 = 65535.0;
+
+/// A float plane is in ADU when more than this share of its present (finite) values stands above [`BEYOND_FACTOR`] units,
+/// and a full-scale candidate `S` is beyond the plane when more than this share stands above `BEYOND_FACTOR × S`: a lone
+/// pixel, or a few clipped cores a flat lifted above full scale, move neither (#35 A6, moved to the reader by #48).
+const BEYOND_SHARE: f64 = 1e-3;
+/// See [`BEYOND_SHARE`].
+const BEYOND_FACTOR: f64 = 2.0;
+/// A full-scale candidate `S` is also not the plane's when this share or more of its present values stands above `S`
+/// itself (#35 A7): the sky cannot stand above full scale, so a plane on a pedestal is not at the scale it sits above.
+const ABOVE_SHARE: f64 = 0.5;
+
+/// What a float plane's stored values are in (Athenaeum #48).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FloatFamily {
+    /// The values are in units, the plane's full scale `S` units (1, 2, 4, ...): one unit is 65535 ADU of the camera.
+    Unit,
+    /// The values are in the camera's own ADU, the plane's full scale `S` ADU (65535, 131071, 262143, ...).
+    Adu,
+}
+
+impl FloatFamily {
+    fn name(self) -> &'static str {
+        match self {
+            FloatFamily::Unit => "unit",
+            FloatFamily::Adu => "adu",
+        }
+    }
+}
+
+/// The family and full scale a float plane's stored values state ([`float_scale`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FloatScale {
+    pub family: FloatFamily,
+    /// In the family's own units: `Unit` 1, 2, 4, ...; `Adu` 65535, 131071, ...
+    pub full_scale: f64,
+}
+
+impl FloatScale {
+    /// The plane as the reader's usual float: one unit, or 65535 ADU.
+    fn is_usual(self) -> bool {
+        match self.family {
+            FloatFamily::Unit => self.full_scale == 1.0,
+            FloatFamily::Adu => self.full_scale == f64::from(UNIT_SCALE),
+        }
+    }
+}
+
+/// The present (finite) values of a float plane, those above `s` and those above `BEYOND_FACTOR × s`.
+fn level_counts<I: Iterator<Item = f32>>(values: I, s: f64) -> (usize, usize, usize) {
+    let twice = BEYOND_FACTOR * s;
+    let (mut present, mut above, mut beyond) = (0usize, 0usize, 0usize);
+    for v in values.filter(|v| v.is_finite()) {
+        let v = f64::from(v);
+        present += 1;
+        above += usize::from(v > s);
+        beyond += usize::from(v > twice);
+    }
+    (present, above, beyond)
+}
+
+/// Whether a full-scale candidate is not the plane's: more than [`BEYOND_SHARE`] of the present values stand above
+/// `BEYOND_FACTOR ×` it (the plane is beyond it), or [`ABOVE_SHARE`] or more stand above it (a pedestal).
+fn candidate_rejected(present: usize, above: usize, beyond: usize) -> bool {
+    let p = present as f64;
+    beyond as f64 > BEYOND_SHARE * p || (present > 0 && above as f64 >= ABOVE_SHARE * p)
+}
+
+/// The full scale a float plane's STORED values state, and the family they are in (Athenaeum #48; #35 A6-A7, moved from
+/// the saturation test to the reader). A FITS float is read as written; an XISF float as the display reader gives it
+/// divided by 65535 (after its `bounds` normalization). Counts are exact, over the finite values.
+///
+/// - **Family.** `Adu` when more than [`BEYOND_SHARE`] of the present values stand above [`BEYOND_FACTOR`] units; else
+///   `Unit`. No lone pixel moves it.
+/// - **Scale.** The first rung `S` of the family's ladder at which the plane is neither beyond `2 S` (more than
+///   [`BEYOND_SHARE`] of the present values above it) nor under its sky ([`ABOVE_SHARE`] or more above `S`). `Unit`
+///   ladder: 1, 2, 4, ... `Adu` ladder: 65535, 131071, 262143, ... (`2^k - 1` as `f32` values, as
+///   `raw_full_scale_norm` reads them). No present value: `Unit`, 1.
+///
+/// Rung 0 of both families is counted in one pass; a further rung (a pedestal, rare) takes its own.
+///
+/// What the rule cannot tell, kept as limits: a unit-range plane with more than 1 in 1000 pixels above two units reads
+/// as ADU; a plane in ADU with no more than 1 in 1000 pixels above 2 ADU (a sky at 0, under 1 ADU of noise) reads as unit
+/// range.
+pub(crate) fn float_scale(stored: &[f32]) -> FloatScale {
+    float_scale_of(stored.iter().copied())
+}
+
+/// [`float_scale`] over any restartable sequence of values (an XISF plane's, divided by 65535 on the fly).
+fn float_scale_of<I: Iterator<Item = f32> + Clone>(values: I) -> FloatScale {
+    let adu0 = f64::from(UNIT_SCALE);
+    // rung 0 of both families in one pass
+    let (mut present, mut u_above, mut u_beyond, mut a_above, mut a_beyond) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (u_twice, a_twice) = (BEYOND_FACTOR, BEYOND_FACTOR * adu0);
+    for v in values.clone().filter(|v| v.is_finite()) {
+        let v = f64::from(v);
+        present += 1;
+        u_above += usize::from(v > 1.0);
+        u_beyond += usize::from(v > u_twice);
+        a_above += usize::from(v > adu0);
+        a_beyond += usize::from(v > a_twice);
+    }
+    if present == 0 {
+        return FloatScale { family: FloatFamily::Unit, full_scale: 1.0 };
+    }
+    if u_beyond as f64 > BEYOND_SHARE * present as f64 {
+        if !candidate_rejected(present, a_above, a_beyond) {
+            return FloatScale { family: FloatFamily::Adu, full_scale: adu0 };
+        }
+        for k in 17..=127i32 {
+            let s = f64::from((2f64.powi(k) - 1.0) as f32);
+            let (p, above, beyond) = level_counts(values.clone(), s);
+            if !candidate_rejected(p, above, beyond) || k == 127 {
+                return FloatScale { family: FloatFamily::Adu, full_scale: s };
+            }
+        }
+        unreachable!("the ladder returns at its last rung")
+    }
+    if !candidate_rejected(present, u_above, u_beyond) {
+        return FloatScale { family: FloatFamily::Unit, full_scale: 1.0 };
+    }
+    for m in 1..=126i32 {
+        let s = 2f64.powi(m);
+        let (p, above, beyond) = level_counts(values.clone(), s);
+        if !candidate_rejected(p, above, beyond) || m == 126 {
+            return FloatScale { family: FloatFamily::Unit, full_scale: s };
+        }
+    }
+    unreachable!("the ladder returns at its last rung")
+}
+
+/// One log line for the scale a float plane was read at: a debug line for the usual 65535 ADU (the plane is divided by
+/// it), a warning for a rung that is neither one unit nor 65535 ADU (a pedestal, or a plane beyond twice 65535 ADU).
+fn report_float_scale(path: &Path, scale: FloatScale) {
+    if scale.is_usual() {
+        if scale.family == FloatFamily::Adu {
+            tracing::debug!(path = %path.display(), full_scale = scale.full_scale, "float plane in ADU read at 65535");
+        }
+    } else {
+        tracing::warn!(
+            path = %path.display(),
+            family = scale.family.name(),
+            full_scale = scale.full_scale,
+            "float plane read at a full scale other than one unit or 65535 ADU"
+        );
+    }
+}
 
 /// The pixel planes of a raw frame, in the file's ADU, in FILE row order: `flip_vertical` is NOT applied. The reader
 /// never adjusts `bayer_pattern` for ROWORDER or a flip, so a CFA `pattern` addresses the file's row order, with the
@@ -194,32 +344,46 @@ fn raw_frame_from(
                     v.len()
                 );
             }
-            let max = v
-                .iter()
-                .copied()
-                .filter(|x| x.is_finite())
-                .fold(f32::NEG_INFINITY, f32::max);
             if xisf && sample_type == "u8" {
                 // An XISF integer sample is in the file's ADU ([`read_measurement_pixels`]): UInt8 is a 255 full scale,
                 // as a BITPIX 8 FITS file is, and DATAMAX is in the same unit.
                 (v, 255.0, false)
             } else if xisf && sample_type == "u32" {
                 // UInt32 takes the integer-FITS rule wider than 16 bits (BITPIX 32): the file's values, 65535 or the
-                // finite maximum when that is larger.
+                // width its finite maximum needs.
+                let max = finite_max(&v);
                 (v, finite_max_full_scale(path, max), false)
-            } else if xisf {
-                // The reader's contract: a Float32 XISF (and UInt16, as is) is already x65535.
-                (v, finite_max_full_scale(path, max), true)
-            } else if facts.bitpix == Some(32) {
+            } else if facts.bitpix == Some(32) && !xisf {
                 // Integer FITS wider than 16 bits takes the float rule without the unit range (R-PC-2).
+                let max = finite_max(&v);
                 (v, finite_max_full_scale(path, max), false)
-            } else if max <= 1.0 {
-                for x in v.iter_mut() {
-                    *x *= UNIT_SCALE;
-                }
-                (v, 65535.0, true)
             } else {
-                (v, finite_max_full_scale(path, max), false)
+                // A float plane states its own full scale (`float_scale`, #48). The reader's XISF float is x65535 (its
+                // stored values are the plane divided by 65535); a FITS float is read as written.
+                let scale = if xisf {
+                    float_scale_of(v.iter().map(|x| x / UNIT_SCALE))
+                } else {
+                    float_scale(&v)
+                };
+                report_float_scale(path, scale);
+                match scale.family {
+                    FloatFamily::Unit => {
+                        if !xisf {
+                            for x in v.iter_mut() {
+                                *x *= UNIT_SCALE;
+                            }
+                        }
+                        (v, super::raw_full_scale_norm(f64::from(UNIT_SCALE) * scale.full_scale), true)
+                    }
+                    FloatFamily::Adu => {
+                        if xisf {
+                            for x in v.iter_mut() {
+                                *x /= UNIT_SCALE;
+                            }
+                        }
+                        (v, scale.full_scale, false)
+                    }
+                }
             }
         }
     };
@@ -275,10 +439,20 @@ fn raw_frame_from(
 ///   planes, the clip, the full scale and the header's `EGAIN` (e- per ADU, as the file says it) are
 ///   [`read_raw_frame`]'s. The XISF reader returns every format as float in the 16-bit ADU range, so the XISF integer
 ///   formats are told apart by the header, not by the pixels.
-/// - **A float format is [`Domain::Calibrated`]**: FITS `BITPIX` -32 and -64, XISF `Float32` and `Float64`. An XISF
-///   float is divided back by 65535 into the unit range. The stated gain is the header's `EGAIN` in the data's units:
-///   e- per ADU of the 16-bit camera times 65535 e- per unit, `None` when the header has none or it is not a positive
-///   number.
+/// - **A float format is [`Domain::Calibrated`]**: FITS `BITPIX` -32 and -64, XISF `Float32` and `Float64`. The plane
+///   states its own full scale (Athenaeum #48; [`float_scale`], #35 A6-A7 moved to the reader) and is read in units of
+///   it. A float plane is in the unit range unless more than 1 in 1000 of its finite pixels stand above two units; then
+///   it is in ADU. The scale is the first rung of the family's ladder (unit 1, 2; ADU 65535, 131071, 262143, ...) the
+///   plane is neither beyond (more than 1 in 1000 above twice the rung) nor under (half or more of it above the rung,
+///   which the sky cannot be). A unit-range file at one unit is left bit for bit; any other is divided by the rung in
+///   `f32` (a file in 16-bit ADU by 65535, `x / 65535`). An XISF float is first divided back by 65535 (the display
+///   reader's contract). The stated gain is the header's `EGAIN` in the plane's units: `EGAIN` (e- per ADU of the file)
+///   x 65535 x S for a unit-range file (its ADU is 1/65535 of its unit) and `EGAIN` x S for a file in ADU; `None` when
+///   the header has none or it is not a positive number. A `debug!` records a division at 65535 ADU; any other rung
+///   (a pedestal, or a plane beyond twice 65535 ADU) is a `warn!`. Limits: a unit-range plane with more than 1 in 1000
+///   pixels above two units reads as ADU, and a plane in ADU with no more than 1 in 1000 pixels above 2 ADU (a sky at 0
+///   and under 1 ADU of noise) reads as unit range. A plane a HOST states as calibrated is taken as the unit range, not
+///   read by this rule.
 ///
 /// This departs from the lab probe (`oy_probe-3aaab3a`), which decided by its pixel reader's output kind and so read
 /// BITPIX 32 and every XISF as `Calibrated`: an integer-sample file is the camera's own counts, and the sky ratio on
@@ -319,8 +493,20 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
                     meta.channels
                 );
             }
-            // an XISF float arrives in the u16-like ADU range: back to the unit range the calibrated domain states
-            let v: Vec<f32> = if xisf { v.iter().map(|x| x / UNIT_SCALE).collect() } else { v };
+            // an XISF float arrives in the u16-like ADU range: back to its stored values
+            let mut v: Vec<f32> = if xisf { v.iter().map(|x| x / UNIT_SCALE).collect() } else { v };
+            // The plane states its own full scale (#48, `float_scale`) and is read in units of it: a file in 16-bit ADU
+            // is divided by 65535, a unit-range file is left as it is (no division, the same bits).
+            let scale = float_scale(&v);
+            report_float_scale(path, scale);
+            if !(scale.family == FloatFamily::Unit && scale.full_scale == 1.0) {
+                let divisor = scale.full_scale as f32;
+                for x in v.iter_mut() {
+                    *x /= divisor;
+                }
+            }
+            // EGAIN is e- per ADU of the file; one unit of the plane read is 65535 ADU x S for a unit-range file (its
+            // ADU is 1/65535 of its unit) and S ADU for a file in ADU.
             let gain_e_per_unit = read_header_key_map(path)
                 .map_err(|e| {
                     tracing::warn!(
@@ -332,7 +518,10 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
                 .ok()
                 .and_then(|m| m.number("EGAIN"))
                 .filter(|g| g.is_finite() && *g > 0.0)
-                .map(|g| g * f64::from(UNIT_SCALE));
+                .map(|g| match scale.family {
+                    FloatFamily::Unit => g * f64::from(UNIT_SCALE) * scale.full_scale,
+                    FloatFamily::Adu => g * scale.full_scale,
+                });
             let planes = if meta.channels == 3 {
                 // a debayered file: planar R, G, B, measured on G (spec 4.7)
                 let mut v = v;
@@ -361,11 +550,25 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
     }
 }
 
-/// Full scale of a float-valued plane: 65535 when its finite maximum fits, else that maximum with one `warn!`.
+/// The finite maximum of a plane (`-inf` when it has none).
+fn finite_max(v: &[f32]) -> f32 {
+    v.iter().copied().filter(|x| x.is_finite()).fold(f32::NEG_INFINITY, f32::max)
+}
+
+/// Full scale of an integer plane wider than 16 bits (BITPIX 32, XISF UInt32): 65535 when its finite maximum fits, else
+/// the smallest `2^k - 1` at or above the maximum ([`super::raw_full_scale_norm`]), with one `warn!` naming both. Integer
+/// samples are counts bounded by the ADC, so the maximum stays their evidence; a float plane's is not (a cold flat pixel
+/// reads 1e6), hence [`float_scale`]'s share rule.
 fn finite_max_full_scale(path: &Path, max: f32) -> f64 {
     if f64::from(max) > 65535.0 {
-        tracing::warn!(path = %path.display(), finite_max = f64::from(max), "float file above 65535 ADU, full scale follows its maximum");
-        f64::from(max)
+        let full_scale = super::raw_full_scale_norm(f64::from(max));
+        tracing::warn!(
+            path = %path.display(),
+            finite_max = f64::from(max),
+            full_scale,
+            "integer file above 65535 ADU, full scale is the width its maximum needs"
+        );
+        full_scale
     } else {
         65535.0
     }
@@ -557,9 +760,142 @@ mod tests {
         write_fits(&p, -32, &[2, 2], &[], &bef32(&[0.0, 10.0, 500.0, 42000.0]));
         let (f, n) = warns(|| read_raw_frame(&p).unwrap());
         assert_eq!((mono(&f)[3], raw(&f).1, n), (42000.0, 65535.0, 0));
-        write_fits(&p, -32, &[2, 2], &[], &bef32(&[0.0, 10.0, 500.0, 70000.0]));
+        // Athenaeum #48: the full scale is the first rung the plane is neither beyond nor under (`float_scale`), not its
+        // maximum. This test's premise was the maximum of a four-pixel plane (one pixel at 70000, 1 in 4 above 65535,
+        // which is no lone pixel and no half): two pixels at 70000 are half of it, so the plane is under 65535 and
+        // reads at the next rung, 131071, with a warning.
+        write_fits(&p, -32, &[2, 2], &[], &bef32(&[0.0, 10.0, 70000.0, 70000.0]));
         let (f, n) = warns(|| read_raw_frame(&p).unwrap());
-        assert_eq!((mono(&f)[3], raw(&f).1, n), (70000.0, 70000.0, 1));
+        assert_eq!((mono(&f)[3], raw(&f).1, n), (70000.0, 131071.0, 1));
+    }
+
+    /// A float plane of `n` samples: `base` everywhere, then `tail` samples at `top` from the start.
+    fn plane_of(n: usize, base: f32, tail: usize, top: f32) -> Vec<f32> {
+        let mut v = vec![base; n];
+        for x in v.iter_mut().take(tail) {
+            *x = top;
+        }
+        v
+    }
+
+    /// Athenaeum #48: the share rule and the two ladders of `float_scale`, counted exactly.
+    #[test]
+    fn float_scale_reads_the_family_and_the_rung_from_exact_counts() {
+        let unit = |s: f64| FloatScale { family: FloatFamily::Unit, full_scale: s };
+        let adu = |s: f64| FloatScale { family: FloatFamily::Adu, full_scale: s };
+        // exactly 1 in 1000 above two units: unit range; one more: ADU
+        assert_eq!(float_scale(&plane_of(1000, 0.1, 1, 3.0)), unit(1.0));
+        assert_eq!(float_scale(&plane_of(1000, 0.1, 2, 3.0)), adu(65535.0));
+        // a lone pixel, whatever its height
+        assert_eq!(float_scale(&plane_of(100_000, 0.1, 1, 1.0e6)), unit(1.0));
+        // a plane at one unit and a little, none above two: the Unit ladder's second rung. A plane at three is above two
+        // units everywhere: ADU. (The ladder's next rung, 4, is unreachable by the rule: the family needs 1 in 1000 or
+        // fewer above two units, and a plane with half of it above two is not in that family.)
+        assert_eq!(float_scale(&plane_of(5000, 1.5, 0, 0.0)), unit(2.0));
+        assert_eq!(float_scale(&plane_of(5000, 2.0, 0, 0.0)), unit(2.0));
+        assert_eq!(float_scale(&plane_of(5000, 3.0, 0, 0.0)), adu(65535.0));
+        // a bright sky under one unit and a third of the plane above it keep one unit; half of it above does not
+        assert_eq!(float_scale(&plane_of(3000, 0.6, 1000, 1.5)), unit(1.0));
+        assert_eq!(float_scale(&plane_of(3000, 0.6, 1501, 1.5)), unit(2.0));
+        // the Adu ladder: a pedestal of 65535 ADU, and a plane beyond twice 65535 on more than 1 in 1000
+        assert_eq!(float_scale(&plane_of(5000, 40_000.0, 0, 0.0)), adu(65535.0));
+        assert_eq!(float_scale(&plane_of(5000, 65_600.0, 0, 0.0)), adu(131_071.0));
+        assert_eq!(float_scale(&plane_of(1000, 500.0, 2, 140_000.0)), adu(131_071.0));
+        assert_eq!(float_scale(&plane_of(1000, 500.0, 1, 140_000.0)), adu(65535.0), "one pixel beyond twice 65535 is no share");
+        assert_eq!(float_scale(&plane_of(5000, 140_000.0, 0, 0.0)), adu(262_143.0));
+        // above 2^24 the rung is the f32 of 2^k - 1
+        assert_eq!(float_scale(&plane_of(5000, 2.0e7, 0, 0.0)), adu(f64::from((2f64.powi(25) - 1.0) as f32)));
+        // not-a-number and infinities are no pixels
+        let mut v = plane_of(2000, 0.3, 0, 0.0);
+        v[0] = f32::NAN;
+        v[1] = f32::INFINITY;
+        v[2] = f32::NEG_INFINITY;
+        assert_eq!(float_scale(&v), unit(1.0));
+        let mut v = plane_of(2000, 40_000.0, 0, 0.0);
+        v[0] = f32::NAN;
+        v[1] = f32::INFINITY;
+        assert_eq!(float_scale(&v), adu(65535.0));
+        // no present value
+        assert_eq!(float_scale(&[]), unit(1.0));
+        assert_eq!(float_scale(&[f32::NAN, f32::INFINITY]), unit(1.0));
+    }
+
+    /// The calibrated frame `read_measurement_frame` reads from a written float FITS: (plane, stated gain).
+    fn measured_float_fits(path: &Path, values: &[f32], extra: &[(&str, String)]) -> (Vec<f32>, Option<f64>) {
+        let n = values.len();
+        write_fits(path, -32, &[n, 1], extra, &bef32(values));
+        let f = read_measurement_frame(path).unwrap();
+        let Domain::Calibrated { gain_e_per_unit } = f.domain else { panic!("a float file is calibrated") };
+        (mono(&f).to_vec(), gain_e_per_unit)
+    }
+
+    /// Athenaeum #48: a float FITS in ADU reads divided by 65535 with `EGAIN x 65535` per unit; a unit-range one is
+    /// left bit for bit; a pedestal reads at two units and states `EGAIN x 65535 x 2`; an XISF Float32 in the unit
+    /// range reads as it did.
+    #[test]
+    fn a_float_file_is_read_in_units_of_its_stated_full_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.fits");
+        let egain = [("EGAIN", "0.8".to_string())];
+        // in ADU: exactly np.float32(x) / np.float32(65535)
+        let mut adu: Vec<f32> = (0..4000).map(|i| (i % 977) as f32 * 3.0).collect();
+        adu[7] = 65535.0;
+        adu[8] = 70000.0;
+        let (plane, gain) = measured_float_fits(&p, &adu, &egain);
+        assert!(plane.iter().zip(&adu).all(|(a, x)| a.to_bits() == (x / 65535.0f32).to_bits()), "every sample / 65535");
+        assert_eq!(gain, Some(0.8 * 65535.0));
+        // in the unit range: bit for bit, the gain as before
+        let unit: Vec<f32> = (0..4000).map(|i| (i % 977) as f32 / 1000.0).collect();
+        let (plane, gain) = measured_float_fits(&p, &unit, &egain);
+        assert!(plane.iter().zip(&unit).all(|(a, x)| a.to_bits() == x.to_bits()), "the plane as written");
+        assert_eq!(gain, Some(0.8 * f64::from(UNIT_SCALE)));
+        // a lone pixel at 1e6 does not make it ADU
+        let mut poked = unit.clone();
+        poked[5] = 1.0e6;
+        let (plane, gain) = measured_float_fits(&p, &poked, &egain);
+        assert!(plane.iter().zip(&poked).all(|(a, x)| a.to_bits() == x.to_bits()), "the plane as written");
+        assert_eq!(gain, Some(0.8 * f64::from(UNIT_SCALE)));
+        // a pedestal of one unit: read at two units
+        let pedestal: Vec<f32> = unit.iter().map(|x| x + 1.0).collect();
+        let (plane, gain) = measured_float_fits(&p, &pedestal, &egain);
+        assert!(plane.iter().zip(&pedestal).all(|(a, x)| a.to_bits() == (x / 2.0f32).to_bits()), "every sample / 2");
+        assert_eq!(gain, Some(0.8 * f64::from(UNIT_SCALE) * 2.0));
+        // an ADU file on a pedestal of 65535: read at 131071
+        let high: Vec<f32> = adu.iter().map(|x| x + 65535.0).collect();
+        let (plane, gain) = measured_float_fits(&p, &high, &egain);
+        assert!(plane.iter().zip(&high).all(|(a, x)| a.to_bits() == (x / 131071.0f32).to_bits()), "every sample / 131071");
+        assert_eq!(gain, Some(0.8 * 131071.0));
+        // an XISF Float32 in the unit range: the reader's x65535 undone, the gain as before
+        let px = dir.path().join("a.xisf");
+        let children = keyword("EGAIN", "1.5");
+        write_xisf(&px, "2:2:1", "Float32", &children, &lef32(&[0.0, 0.25, 0.5, 1.0]));
+        let f = read_measurement_frame(&px).unwrap();
+        for (a, b) in mono(&f).iter().zip([0.0f32, 0.25, 0.5, 1.0]) {
+            assert!((a - b).abs() < 1e-6, "{a} against {b}");
+        }
+        assert_eq!(f.domain, Domain::Calibrated { gain_e_per_unit: Some(1.5 * f64::from(UNIT_SCALE)) });
+    }
+
+    /// Athenaeum #48: the raw reader takes a float FITS by the same rule, not by its maximum: a unit-range plane with
+    /// one pixel at 1.5 reads as unit range (x 65535, full scale 65535), where its maximum made it ADU.
+    #[test]
+    fn a_unit_float_fits_with_one_pixel_above_one_still_reads_as_unit_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.fits");
+        let mut v: Vec<f32> = (0..2000).map(|i| (i % 500) as f32 / 1000.0).collect();
+        v[3] = 1.5;
+        write_fits(&p, -32, &[v.len(), 1], &[("DATAMAX", "0.9".into())], &bef32(&v));
+        let (f, n) = warns(|| read_raw_frame(&p).unwrap());
+        assert!(mono(&f).iter().zip(&v).all(|(a, x)| a.to_bits() == (x * 65535.0f32).to_bits()), "x 65535");
+        let (clip, full, _) = raw(&f);
+        assert_eq!((full, n), (65535.0, 0));
+        assert_eq!(clip, 0.9 * 65535.0);
+        // a plane on a pedestal of one unit reads at two units: x 65535, full scale 131071 (the width of 131070)
+        let ped: Vec<f32> = v.iter().map(|x| x + 1.0).collect();
+        write_fits(&p, -32, &[ped.len(), 1], &[], &bef32(&ped));
+        let (f, n) = warns(|| read_raw_frame(&p).unwrap());
+        assert!(mono(&f).iter().zip(&ped).all(|(a, x)| a.to_bits() == (x * 65535.0f32).to_bits()), "x 65535");
+        assert_eq!((raw(&f).1, n), (131071.0, 1));
     }
 
     #[test]
@@ -616,10 +952,16 @@ mod tests {
         assert_eq!(mono(&f), &[-100.0, 1000.0, 30000.0, 64535.0]);
         let (clip, full, _) = raw(&f);
         assert_eq!((clip, full, n), (65535.0, 65535.0, 0));
+        // above 65535 the full scale is the width its maximum needs (the smallest 2^k - 1 at or above it), the clip the
+        // same without a DATAMAX (Athenaeum #48)
         write_fits(&p, 32, &[2, 2], &[], &be32(&[-100, 1000, 30000, 70000]));
         let (f, n) = warns(|| read_raw_frame(&p).unwrap());
         let (clip, full, _) = raw(&f);
-        assert_eq!((clip, full, n), (70000.0, 70000.0, 1));
+        assert_eq!((clip, full, n), (131071.0, 131071.0, 1));
+        // a DATAMAX above the maximum but within the width is kept
+        write_fits(&p, 32, &[2, 2], &[("DATAMAX", "100000".into())], &be32(&[-100, 1000, 30000, 70000]));
+        let (clip, full, _) = raw(&read_raw_frame(&p).unwrap());
+        assert_eq!((clip, full), (100000.0, 131071.0));
     }
 
     #[test]
@@ -1231,11 +1573,12 @@ mod tests {
         let f = read_measurement_frame(&p32).unwrap();
         assert_eq!(mono(&f), &[0.0, 1000.0, 40000.0, 65535.0]);
         assert_eq!(raw(&f), (50000.0, 65535.0, Some(0.8)));
-        // UInt32 values above 16 bits are kept, the full scale follows the maximum as an integer FITS file's does
+        // UInt32 values above 16 bits are kept, the full scale is the width the maximum needs (2^22 - 1 holds 4000000, the
+        // DATAMAX, kept as the clip), as an integer FITS file's is (Athenaeum #48)
         write_xisf(&p32, "2:2:1", "UInt32", &keys("4000000"), &le32(&[0, 70000, 1_000_000, 4_000_000]));
         let f = read_measurement_frame(&p32).unwrap();
         assert_eq!(mono(&f), &[0.0, 70000.0, 1_000_000.0, 4_000_000.0]);
-        assert_eq!(raw(&f), (4_000_000.0, 4_000_000.0, Some(0.8)));
+        assert_eq!(raw(&f), (4_000_000.0, 4_194_303.0, Some(0.8)));
         // the display reader is not touched
         let (_, pixels) = ImageConverter::read_raw(&p).unwrap();
         let PixelData::Float32(display) = pixels else { panic!("the XISF reader returns float") };

@@ -278,7 +278,8 @@ use std::path::Path;
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
 use astroimage::star_measure::raw::read_measurement_frame;
 
-// 1. Read: the file's own ADU values and facts (gain, saturation), in file row order. A Bayer mosaic stays a mosaic.
+// 1. Read: the file's own ADU values and facts (gain, saturation), in file row order; a float file states its own
+//    full scale and is read in units of it. A Bayer mosaic stays a mosaic.
 let mut frame = read_measurement_frame(Path::new("light.fits"))?;
 frame.drop_unmeasured_planes();   // frees the R and B planes of a debayered file
 

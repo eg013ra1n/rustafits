@@ -375,56 +375,8 @@ fn mask_mismatch(mask: Option<&[bool]>, w: usize, h: usize) -> bool {
     }
 }
 
-/// The file units of full scale a calibrated plane that is not in the unit range is read at (a float file written in
-/// 16-bit ADU, 0 to 65535): its `norm` is `ADU_SCALE × FILE_FULL_SCALE` in working units ([`calibrated_full_scale`]).
-const FILE_FULL_SCALE: f64 = 65535.0;
-/// A calibrated plane is beyond a full scale `fs` when more than this share of its present pixels stands above
-/// [`BEYOND_FACTOR`] `× fs` (its 99.9th percentile above it): one pixel, or a few clipped cores the flat lifted above
-/// full scale, do not move it. Its sky median cannot tell: a calibrated plane's sky statistic reads only the samples
-/// inside the unit range (`domain::sky_level`), so a plane in ADU has a sky of 0 to 1 unit.
-const BEYOND_SHARE: f64 = 1e-3;
-/// See [`BEYOND_SHARE`].
-const BEYOND_FACTOR: f64 = 2.0;
-/// A calibrated plane is also not at a full scale `fs` when this share or more of its present pixels stands above `fs`
-/// itself (#35 A7, Codex r5 P2): the sky cannot stand above full scale, so a plane with a constant pedestal of one unit
-/// (every pixel above one unit, 19 in 61 952 above two) is not in the unit range, whatever its upper tail.
-const ABOVE_SHARE: f64 = 0.5;
-
-/// The present pixels of a calibrated plane that stand above one full-scale candidate: `twice` above
-/// [`BEYOND_FACTOR`] `× fs`, `above` above `fs` itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LevelCounts {
-    twice: usize,
-    above: usize,
-}
-
-/// A `Domain::Calibrated` plane's full scale in working units, `norm`, from its own data (Athenaeum #35 A6, Codex r4
-/// P1-2; A7, Codex r5 P2): `ADU_SCALE` (one unit) when the plane is in the unit range; `ADU_SCALE × 65535` when it is
-/// beyond one unit (a float file written in 16-bit ADU: [`raw::read_measurement_frame`] reads a FITS float as is and
-/// the working copy is in ADU × 65535); infinite (no full-scale cap) when it is beyond that too. A level is kept only
-/// when neither of its two tests rejects it ([`level_rejected`]): `present` the present pixels, `unit` and `file` the
-/// counts above one unit and above 65535 file units.
-fn calibrated_full_scale(present: usize, unit: LevelCounts, file: LevelCounts) -> f64 {
-    let unit_scale = ADU_SCALE as f64;
-    if !level_rejected(present, unit) {
-        unit_scale
-    } else if !level_rejected(present, file) {
-        unit_scale * FILE_FULL_SCALE
-    } else {
-        f64::INFINITY
-    }
-}
-
-/// Whether a full-scale candidate is rejected by the plane's pixels: more than [`BEYOND_SHARE`] of them stand above
-/// `BEYOND_FACTOR ×` it (the plane is beyond it), or [`ABOVE_SHARE`] or more stand above it (the sky cannot stand above
-/// full scale: a pedestal).
-fn level_rejected(present: usize, c: LevelCounts) -> bool {
-    let p = present as f64;
-    c.twice as f64 > BEYOND_SHARE * p || (present > 0 && c.above as f64 >= ABOVE_SHARE * p)
-}
-
 /// The largest full scale the reader states from a type: a raw plane at or under it keeps its `full_scale` as `norm`
-/// (255, 4095, 32767, 65535). Above it the reader took the plane's own maximum ([`raw`]: `finite_max_full_scale`).
+/// (255, 4095, 32767, 65535). Above it the reader states the width its plane needs ([`raw`]: `finite_max_full_scale` for an integer plane, `float_scale` for a float one; both through [`raw_full_scale_norm`]).
 const STATED_FULL_SCALE: f64 = 65535.0;
 
 /// A `Domain::RawAdu` plane's `norm` from its `full_scale` (#35 A9, Codex r6 P2, the second judge's ruling 2). A full
@@ -451,9 +403,12 @@ fn raw_full_scale_norm(full_scale: f64) -> f64 {
 
 /// The plane-level inputs of the saturation test (spec §2.1, PA-23), in working units: `bg` = the sky median
 /// (`sky.median`, the native plane's, scaled by `ADU_SCALE` for a calibrated plane), σ = `noise.sigma`, `norm` =
-/// `full_scale` for `Domain::RawAdu` (Q2; [`raw_full_scale_norm`] above 65535) and, for `Domain::Calibrated`, the plane's own full scale
-/// ([`calibrated_full_scale`]: `ADU_SCALE` for a plane in the unit range, every plane before #35 A6), the plane max
-/// over the working copy's finite, unmasked pixels. Under [`NoiseSource::None`] σ is 0 and the threshold is the sky
+/// `full_scale` for `Domain::RawAdu` (Q2; [`raw_full_scale_norm`] above 65535) and, for `Domain::Calibrated`, one unit
+/// (`ADU_SCALE`): a calibrated plane is in the unit range, and who holds a file in ADU says so before the plane gets here
+/// (Athenaeum #48: [`raw::read_measurement_frame`] divides a float plane by the full scale it states, [`raw`]'s
+/// `float_scale`; #35 A6-A7 guessed it here, from the plane's pixels, and moved to the reader). A host that states a
+/// plane as calibrated states its unit range: a plane above one unit is censored at it. The plane max over the working
+/// copy's finite, unmasked pixels. Under [`NoiseSource::None`] σ is 0 and the threshold is the sky
 /// median (the caller says so once the seeds are known, Q1). Built before detection (Task 10b: the knot tests'
 /// near-clip exemption reads its range), from the same inputs.
 fn saturation_plane(
@@ -466,30 +421,17 @@ fn saturation_plane(
 ) -> SaturationPlane {
     let calibrated = matches!(domain, Domain::Calibrated { .. });
     let scale = if calibrated { ADU_SCALE as f64 } else { 1.0 };
-    // the levels a calibrated plane's full-scale tests count pixels above (none on a raw plane): each candidate and
-    // its twice
-    let (unit1, unit2, file1, file2) = if calibrated {
-        let unit = ADU_SCALE as f64;
-        let file = unit * FILE_FULL_SCALE;
-        (unit, BEYOND_FACTOR * unit, file, BEYOND_FACTOR * file)
-    } else {
-        (f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY)
-    };
-    // The maximum of the finite, unmasked values and how many pixels equal it (an exact clip has two or more), the
-    // present pixels and those above the full-scale test's two levels: all order-free, so read in one parallel reduce
-    // over blocks of rows' worth of pixels, each block one tight loop (the counts cost four comparisons a pixel).
+    // The maximum of the finite, unmasked values and how many pixels equal it (an exact clip has two or more): both
+    // order-free, so read in one parallel reduce over blocks of rows' worth of pixels, each block one tight loop.
     const BLOCK: usize = 1 << 16;
     #[derive(Clone, Copy)]
     struct Scan {
         max: f64,
         count: usize,
-        present: usize,
-        unit: LevelCounts,
-        file: LevelCounts,
     }
     let scan = |(b, block): (usize, &[f32])| -> Scan {
         let base = b * BLOCK;
-        let mut s = Scan { max: f64::NEG_INFINITY, count: 0, present: 0, unit: LevelCounts::default(), file: LevelCounts::default() };
+        let mut s = Scan { max: f64::NEG_INFINITY, count: 0 };
         for (k, &v) in block.iter().enumerate() {
             if v.is_finite() && mask.map_or(true, |m| m[base + k]) {
                 let v = v as f64;
@@ -499,11 +441,6 @@ fn saturation_plane(
                 } else if v == s.max {
                     s.count += 1;
                 }
-                s.present += 1;
-                s.unit.above += usize::from(v > unit1);
-                s.unit.twice += usize::from(v > unit2);
-                s.file.above += usize::from(v > file1);
-                s.file.twice += usize::from(v > file2);
             }
         }
         s
@@ -513,25 +450,19 @@ fn saturation_plane(
         .enumerate()
         .map(scan)
         .reduce(
-            || Scan { max: f64::NEG_INFINITY, count: 0, present: 0, unit: LevelCounts::default(), file: LevelCounts::default() },
+            || Scan { max: f64::NEG_INFINITY, count: 0 },
             |a, b| {
                 let (max, count) = match a.max.partial_cmp(&b.max) {
                     Some(std::cmp::Ordering::Greater) => (a.max, a.count),
                     Some(std::cmp::Ordering::Less) => (b.max, b.count),
                     _ => (a.max, a.count + b.count),
                 };
-                Scan {
-                    max,
-                    count,
-                    present: a.present + b.present,
-                    unit: LevelCounts { twice: a.unit.twice + b.unit.twice, above: a.unit.above + b.unit.above },
-                    file: LevelCounts { twice: a.file.twice + b.file.twice, above: a.file.above + b.file.above },
-                }
+                Scan { max, count }
             },
         );
     let bg = sky.median * scale;
     let norm = match domain {
-        Domain::Calibrated { .. } => calibrated_full_scale(s.present, s.unit, s.file),
+        Domain::Calibrated { .. } => ADU_SCALE as f64,
         Domain::RawAdu { full_scale, .. } => raw_full_scale_norm(*full_scale),
     };
     SaturationPlane::new(bg, noise.sigma, s.max, norm, colour).with_max_count(s.count)
@@ -675,12 +606,12 @@ mod tests {
         }
     }
 
-    /// A calibrated plane's full scale is read from its own data (#35 A6, Codex r4 P1-2): one unit for a plane in the
-    /// unit range, a lone pixel at 1e6 or a few clipped cores the flat lifted above one unit included; 65535 file units
-    /// for a plane in 16-bit ADU, with a pedestal or with its sky at zero; no cap beyond that; a raw plane's is its
-    /// own.
+    /// A calibrated plane's `norm` is one unit, whatever its values (Athenaeum #48: the reader states a float file's
+    /// full scale and divides the plane by it, `raw::float_scale`; #35 A6-A7 guessed it here): a plane in the unit
+    /// range, one with a lone pixel at 1e6, one in ADU (a host that states it calibrated is taken at its word), one
+    /// with a pedestal; a raw plane's is its own.
     #[test]
-    fn a_calibrated_plane_reads_its_full_scale_from_its_own_data() {
+    fn a_calibrated_planes_norm_is_one_unit() {
         let noise = NoiseModel { sigma: 1.0, source: NoiseSource::Mrs, m_star: 0.0, n_star: 0.0 };
         let sky_at = |median: f64| SkyLevel {
             median,
@@ -693,7 +624,6 @@ mod tests {
         };
         let cal = Domain::Calibrated { gain_e_per_unit: None };
         let n = (1usize << 16) * 2 + 777;
-        // native: a sky at `sky` with a spread of `spread`, the top `tail` pixels at `top`
         let plane = |sky: f32, spread: f32, tail: usize, top: f32| -> Vec<f32> {
             let mut p: Vec<f32> = (0..n).map(|i| sky + spread * ((i % 1013) as f32 / 1013.0 - 0.5)).collect();
             for v in p.iter_mut().take(tail) {
@@ -706,26 +636,12 @@ mod tests {
             saturation_plane(&work, None, &noise, &sky_at(sky), domain, false).norm
         };
         let unit = ADU_SCALE as f64;
-        let file = unit * 65535.0;
-        // the unit range: alone, with one pixel at 1e6, with 0.1 % of its pixels at 3 (above twice full scale, at the
-        // share and not over it), and with every tenth pixel at 1.9 (cores the flat lifted above one unit)
         assert_eq!(norm_of(&plane(0.05, 0.02, 0, 0.0), 0.05, &cal), unit);
-        assert_eq!(norm_of(&plane(0.05, 0.02, 1, 1.0e6), 0.05, &cal), unit, "a lone pixel moves the full scale");
-        assert_eq!(norm_of(&plane(0.05, 0.02, n / 1000, 3.0), 0.05, &cal), unit);
+        assert_eq!(norm_of(&plane(0.05, 0.02, 1, 1.0e6), 0.05, &cal), unit, "a lone pixel");
         assert_eq!(norm_of(&plane(0.05, 0.02, n / 10, 1.9), 0.05, &cal), unit);
-        assert_eq!(norm_of(&plane(0.05, 0.02, n / 1000 + 1, 3.0), 0.05, &cal), file, "over the share");
-        // 16-bit ADU: a pedestal at 356, and the sky at 0 with a spread of 40
-        assert_eq!(norm_of(&plane(356.0, 40.0, 30, 60000.0), 356.0, &cal), file);
-        assert_eq!(norm_of(&plane(0.0, 40.0, 30, 60000.0), 0.0, &cal), file, "a sky at zero ADU");
-        // a pedestal (#35 A7, Codex r5 P2): a plane at one unit and a little (all above one unit, none above two) is
-        // not in the unit range, a plane at 0.6 (a bright sky under one unit) is, and the same at 65535 file units
-        assert_eq!(norm_of(&plane(1.5, 0.02, 0, 0.0), 1.5, &cal), file, "a pedestal of one unit");
-        assert_eq!(norm_of(&plane(0.6, 0.02, 0, 0.0), 0.6, &cal), unit, "a sky of 0.6");
-        assert_eq!(norm_of(&plane(0.6, 0.02, n / 3, 1.5), 0.6, &cal), unit, "a third of the pixels above one unit");
-        assert_eq!(norm_of(&plane(0.6, 0.02, n / 2 + 1, 1.5), 0.6, &cal), file, "half of them above one unit");
-        assert_eq!(norm_of(&plane(1.5 * 65535.0, 100.0, 0, 0.0), 1.0, &cal), f64::INFINITY, "a pedestal of 65535 units");
-        // beyond 65535 file units: no cap
-        assert_eq!(norm_of(&plane(2.0e5, 100.0, 0, 0.0), 2.0e5, &cal), f64::INFINITY);
+        assert_eq!(norm_of(&plane(356.0, 40.0, 30, 60000.0), 356.0, &cal), unit, "a plane in ADU");
+        assert_eq!(norm_of(&plane(1.5, 0.02, 0, 0.0), 1.5, &cal), unit, "a pedestal of one unit");
+        assert_eq!(norm_of(&plane(2.0e5, 100.0, 0, 0.0), 2.0e5, &cal), unit);
         // a raw plane keeps its stated full scale, whatever its values
         let raw = Domain::RawAdu { clip: 4095.0, full_scale: 4095.0, gain_e_per_adu: None };
         assert_eq!(norm_of(&plane(2.0e5, 100.0, 0, 0.0), 2.0e5, &raw), 4095.0);

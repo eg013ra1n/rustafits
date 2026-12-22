@@ -9,30 +9,25 @@
 //! window does.
 //!
 //! **The full scale** `norm` comes with the plane's statistics (`saturation_plane` in the module root): a raw plane's
-//! stated integer full scale; a calibrated plane's read from its own data: one unit (`ADU_SCALE`) in the unit range,
-//! 65535 file units (`ADU_SCALE × 65535`) beyond one unit, and no cap beyond that too (`norm` infinite: the tie rule
-//! alone, [`StarSat::tie_only`]). A level is kept only when neither of two tests rejects it, both counted exactly in
-//! the plane-maximum scan (four comparisons a pixel, no sort and no sample). The plane is beyond a full scale `fs`
-//! when more than 1 in 1000 of its present pixels stand above `2·fs` (its 99.9th percentile above twice full scale).
-//! And the sky cannot stand above full scale (#35 A7, Codex r5 P2): a level is also rejected when half or more of the
-//! present pixels stand above `fs` itself. A unit-range plane with a constant pedestal of one unit (every pixel above
-//! one unit, a few above two) passed the first test alone, kept one unit, and every verdict region was censored, every
-//! star `MostlySaturated`; it now reads 65535 file units, and the same plane at 65535 units reads no cap. Such a
-//! plane's sky and gain are still read wrongly by the reader (`domain::sky_level` clamps to the unit range; issue #48),
-//! so only the verdict is mended here. The reason (#35 A6, Codex r4): `raw::read_measurement_frame` reads a
-//! float FITS as calibrated with its samples as written, some programs write float in ADU (0 to 65535), and its working
-//! copy then stands at ADU × 65535: with one unit as full scale and no certified floor the verdict censored every pixel
-//! and refused every star `MostlySaturated`, where the tie rule before #35 let them vote. The rule mirrors the raw
-//! reader's float rule (`raw::read_raw_frame`: a float plane whose maximum is at most one is in the unit range, else in
-//! ADU at 65535, else at its maximum), not its test: a maximum is one pixel, and a cold flat pixel reads 1e6 on a
-//! unit-range plane, so the test reads an upper share that no lone pixel moves, nor clipped cores the flat lifted above
-//! one unit (under two units while the flat is 0.5 or more; above it, on fewer than 1 in 1000 pixels). The sky median
-//! cannot tell (a calibrated plane's sky statistic reads only its samples inside the unit range, so a plane in ADU has
-//! a sky of 0 to 1 unit). Its limits: a unit-range plane with more than 1 in 1000 pixels above two units reads as ADU,
-//! and a plane in ADU with no more than 1 in 1000 pixels above 2 ADU (its sky at 0, a near-empty field with under 1 ADU
-//! of noise) reads as unit range. The reader and every other figure are as they were: such a file's sky statistic still
-//! reads only its samples under one unit, and its stated gain is still its `EGAIN` × 65535 e- per unit, as for a
-//! unit-range file.
+//! stated integer full scale; a calibrated plane's one unit (`ADU_SCALE`). The plane's own full scale is stated by the
+//! reader, not guessed here (Athenaeum #48; #35 A6-A7, moved to the reader): `raw::read_measurement_frame` reads a
+//! float file's family and full scale from its pixels (`raw::float_scale`: exact counts of the finite pixels above two
+//! units and above each rung of the ladder) and divides the plane by it, so a file in 16-bit ADU reaches the test in the
+//! unit range, its sky, noise and gain in the units the rest of the module reads. The reason (#35 A6, Codex r4): the
+//! reader took a float FITS as calibrated with its samples as written, some programs write float in ADU (0 to 65535),
+//! and its working copy then stood at ADU x 65535: with one unit as full scale and no certified floor the verdict
+//! censored every pixel and refused every star `MostlySaturated`. The reader's rule (#35 A6-A7): ADU when more than 1 in
+//! 1000 of the finite pixels stand above two units, so no lone pixel moves it, nor clipped cores the flat lifted above
+//! one unit (under two units while the flat is 0.5 or more; above it, on fewer than 1 in 1000 pixels); the scale is the
+//! first rung of the family's ladder (unit 1, 2; ADU 65535, 131071, ...) the plane is neither beyond (more than 1 in
+//! 1000 above twice the rung) nor under (#35 A7, Codex r5 P2: half or more above the rung, which the sky cannot be, a
+//! pedestal): a unit-range plane with a constant pedestal of one unit reads at two units, `(v + 1) / 2`, and the same
+//! plane at 65535 ADU at 131071. Its limits, kept as written: a unit-range plane with more than 1 in 1000 pixels above
+//! two units reads as ADU; a plane in ADU with no more than 1 in 1000 pixels above 2 ADU (its sky at 0, a near-empty
+//! field with under 1 ADU of noise) reads as unit range; an integer plane wider than 16 bits takes its width from its
+//! maximum (`raw::finite_max_full_scale`); and a plane a HOST states as calibrated is taken as the unit range:
+//! stacking's in-place float light in ADU is censored at one unit and every star is `MostlySaturated` (Athenaeum issue
+//! #60). The plane's `EGAIN` stays the header's: a file whose card is in other units states a gain in those.
 //!
 //! The steps, per plane, all before the fits:
 //!
@@ -135,13 +130,15 @@
 //! pixels above a clip under 0.9 of the tie: the tie plane keeps the tie's range (as the released path), whose band
 //! holds no core, and the tie is the local clip and floor of every seed, so the clipped stars under it are missed but by
 //! clause 1 (a censored fit beyond the tie's range). **A raw plane whose full scale the reader inferred** (#35 A9, Codex
-//! r6 P2; BITPIX 32, XISF UInt32 and Float32, a float FITS above 1.0 read as raw: `raw::finite_max_full_scale` takes the
-//! plane's own maximum above 65535): `norm` is not that maximum, which stands on the brightest pixel and would flag the
-//! brightest unclipped star by clause 1, but the smallest `2^k − 1` at or above it (`saturation_plane`), the width of
-//! the integer type the values fit in; above `2^24` the plane is `f32` and the width is compared as `f32` (`2^k`, an
-//! `i32` clip at `2^31 − 1` reads `2^31`). The plane's own maximum is still `clip` and `full_scale` for every other
-//! reader (issue #48). On such a plane an untied clip under 0.9 of the inferred width is not seen, as on a 16-bit raw
-//! (issue #48): a full-well clip (no tie) at 0.5 of the width shows no core in the anchored band and its stars vote;
+//! r6 P2; BITPIX 32 and XISF UInt32, the integer planes wider than 16 bits, and a float file read as raw above 65535 ADU:
+//! the reader states the smallest `2^k − 1` at or above an integer plane's maximum, `raw::finite_max_full_scale`, and
+//! a float plane's rung, `raw::float_scale`, Athenaeum #48): `norm` is not the maximum, which stands on the brightest
+//! pixel and would flag the brightest unclipped star by clause 1, but that width (`saturation_plane` keeps it as it is
+//! and still guards a host that states a full scale of its own), the width of the integer type the values fit in; above
+//! `2^24` the plane is `f32` and the width is compared as `f32` (`2^k`, an `i32` clip at `2^31 − 1` reads `2^31`). The
+//! plane's DATAMAX stays its `clip` (capped at the width). On such a plane an untied clip under 0.9 of the inferred width
+//! is not seen, as on a 16-bit raw: a full-well clip (no tie) at 0.5 of the width shows no core in the anchored band and
+//! its stars vote;
 //! a tie or a plateau within 0.1 of the width is flagged as before.
 //!
 //! # References
@@ -596,7 +593,7 @@ pub(crate) fn star_saturation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::star_measure::raw::{read_measurement_frame, RawPlanes};
+    use crate::star_measure::raw::{read_measurement_frame, RawFrame, RawPlanes};
     use crate::star_measure::{green, plane, MeasureOptions, PixelNoise};
     use std::path::Path;
 
@@ -745,11 +742,10 @@ mod tests {
         assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
     }
 
-    /// The committed clipped crop with each sample `f(v)` (the committed header kept), written as BITPIX −32 into a
-    /// temp dir, read back by [`read_measurement_frame`] (a float FITS: `Domain::Calibrated`, its samples as written)
-    /// and measured as [`clipped_crop`] measures it: the measurement and the eight clipped components not flagged or
-    /// voting.
-    fn rewritten_crop(f: impl Fn(f32) -> f32, egain_factor: f64) -> (plane::PlaneMeasurement, Vec<String>) {
+    /// The committed clipped crop with each sample `f(k, v)` (`k` its index, the committed header kept, its `EGAIN` times
+    /// `egain_factor`), written as BITPIX -32 into a temp dir and read back by [`read_measurement_frame`] (a float FITS:
+    /// `Domain::Calibrated`; the reader states its full scale, Athenaeum #48).
+    fn rewritten_frame(f: impl Fn(usize, f32) -> f32, egain_factor: f64) -> RawFrame {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path");
         let src = dir.join("osc_clipped_s174_352.fits");
         let bytes = std::fs::read(&src).expect("the committed crop");
@@ -767,7 +763,7 @@ mod tests {
         for k in 0..n {
             let at = data_at + 4 * k;
             let v = f32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
-            out.extend_from_slice(&f(v).to_be_bytes());
+            out.extend_from_slice(&f(k, v).to_be_bytes());
         }
         out.resize(out.len().div_ceil(2880) * 2880, 0);
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -775,6 +771,26 @@ mod tests {
         std::fs::write(&path, out).expect("the rewritten crop");
         let frame = read_measurement_frame(&path).expect("a readable frame");
         assert!(matches!(frame.domain, Domain::Calibrated { .. }), "the premise: a float FITS reads as calibrated");
+        frame
+    }
+
+    /// The mosaic of a crop frame.
+    fn crop_mosaic(frame: &RawFrame) -> &[f32] {
+        let RawPlanes::Cfa { mosaic, .. } = &frame.planes else { panic!("the crop is a mosaic") };
+        mosaic
+    }
+
+    /// The stated gain (e- per unit) of a calibrated frame.
+    fn stated_gain(frame: &RawFrame) -> f64 {
+        match frame.domain {
+            Domain::Calibrated { gain_e_per_unit } => gain_e_per_unit.expect("the crop states EGAIN"),
+            d => panic!("expected Calibrated, got {d:?}"),
+        }
+    }
+
+    /// The crop frame measured as [`clipped_crop`] measures it: the measurement and the eight clipped components not
+    /// flagged or voting.
+    fn measure_crop(frame: &RawFrame) -> (plane::PlaneMeasurement, Vec<String>) {
         let RawPlanes::Cfa { mosaic, pattern } = &frame.planes else { panic!("the crop is a mosaic") };
         let opts = MeasureOptions {
             domain: frame.domain,
@@ -785,6 +801,11 @@ mod tests {
         let pm = green::measure_green_sites_by(mosaic, frame.w, frame.h, *pattern, &opts, None, true);
         let bad = clipped_components_bad(&pm);
         (pm, bad)
+    }
+
+    /// [`rewritten_frame`] with each sample `f(v)`, measured.
+    fn rewritten_crop(f: impl Fn(f32) -> f32, egain_factor: f64) -> (plane::PlaneMeasurement, Vec<String>) {
+        measure_crop(&rewritten_frame(|_, v| f(v), egain_factor))
     }
 
     /// Every star's seed (to 0.01 px), whether it is flagged SATURATED and whether it votes, one line each.
@@ -820,37 +841,69 @@ mod tests {
         assert!(adu.frame.voters >= 10, "{what}: the crop is measured: {} voters", adu.frame.voters);
     }
 
-    /// A calibrated float FITS written in 16-bit ADU keeps its stars (#35 A6, Codex r4 P1-2): the committed crop ×
-    /// 65535 as BITPIX −32. The reader takes a FITS float as is, so its working copy is ADU × 65535 and its sky stands
-    /// far above one unit of full scale; 5331b3f's verdict, with no certified floor, censored at one unit, left no
-    /// pixel and refused every star `MostlySaturated`. The plane's full scale is read from its data (65535 file units):
-    /// the stars of the unit-range crop. The file's `EGAIN` is written in the reader's units (the reader takes a FITS
-    /// float's `EGAIN` × 65535 e- per unit, as for a unit-range file, and this card leaves it so): with the committed
-    /// `EGAIN` the shot term is 65535 times too small and more stars vote (36 against 29), every clipped one still
-    /// flagged.
+    /// The frame figures two measurements are compared on (FWHM, eccentricity, HFR, the SNR weight): each equal to
+    /// `rel` relative.
+    fn assert_same_figures(a: &plane::PlaneMeasurement, b: &plane::PlaneMeasurement, rel: f64, what: &str) {
+        let pairs = [
+            ("fwhm_px", a.frame.fwhm_px, b.frame.fwhm_px),
+            ("eccentricity", a.frame.eccentricity, b.frame.eccentricity),
+            ("hfr_median", a.frame.hfr_median, b.frame.hfr_median),
+            ("snr_weight", a.frame.snr_weight, b.frame.snr_weight),
+        ];
+        for (name, x, y) in pairs {
+            let (x, y) = (x.unwrap_or(f64::NAN), y.unwrap_or(f64::NAN));
+            assert!((x - y).abs() <= rel * x.abs().max(y.abs()), "{what}: {name} {x} against {y}");
+        }
+    }
+
+    /// A calibrated float FITS written in 16-bit ADU reads as the unit-range crop (#35 A6, Codex r4 P1-2; Athenaeum
+    /// #48): the committed crop x 65535 as BITPIX -32, with the committed `EGAIN` (the camera's e- per ADU). The reader
+    /// states the file's full scale (`raw::float_scale`: 65535 ADU) and divides the plane by it, so every sample is
+    /// `(v x 65535) / 65535` in f32, the stated gain is the unit crop's, and the stars, flags, refusals, voters and frame
+    /// figures are the unit crop's. With `EGAIN / 65535` the header is trusted: the gain is 65535 times smaller.
     #[test]
-    fn a_float_fits_in_adu_keeps_the_unit_crops_stars() {
-        let (unit, unit_bad) = rewritten_crop(|v| v, 1.0);
+    fn a_float_fits_in_adu_reads_as_the_unit_crop() {
+        let unit_frame = rewritten_frame(|_, v| v, 1.0);
+        let (unit, unit_bad) = measure_crop(&unit_frame);
         assert!(unit_bad.is_empty(), "the unit-range crop:\n{}", unit_bad.join("\n"));
-        let (adu, bad) = rewritten_crop(|v| v * 65535.0, 1.0 / 65535.0);
+        let adu_frame = rewritten_frame(|_, v| v * 65535.0, 1.0);
+        for (k, (&got, &v)) in crop_mosaic(&adu_frame).iter().zip(crop_mosaic(&unit_frame)).enumerate() {
+            assert_eq!(got.to_bits(), ((v * 65535.0) / 65535.0).to_bits(), "sample {k}");
+        }
+        assert_eq!(stated_gain(&adu_frame), stated_gain(&unit_frame), "the gain");
+        let (adu, bad) = measure_crop(&adu_frame);
         assert_same_stars(&unit, &adu, &bad, "ADU");
-        let (as_is, bad) = rewritten_crop(|v| v * 65535.0, 1.0);
-        let what = "ADU, EGAIN as committed";
-        assert!(bad.is_empty(), "{what}: clipped components not flagged or voting:\n{}", bad.join("\n"));
+        assert_same_figures(&unit, &adu, 1e-6, "ADU");
+        // the header is trusted: an EGAIN of the unit crop's / 65535 states a gain 65535 times smaller
+        let small = rewritten_frame(|_, v| v * 65535.0, 1.0 / 65535.0);
+        let ratio = stated_gain(&unit_frame) / stated_gain(&small);
+        assert!((ratio / 65535.0 - 1.0).abs() < 1e-9, "the gain ratio {ratio}");
+        let (small_pm, bad) = measure_crop(&small);
+        assert!(bad.is_empty(), "EGAIN / 65535: clipped components not flagged or voting:\n{}", bad.join("\n"));
         let sat = |pm: &plane::PlaneMeasurement| pm.stars.iter().map(|o| o.fit.flags.saturated()).collect::<Vec<_>>();
-        assert_eq!(sat(&as_is), sat(&unit), "ADU, EGAIN as committed: the SATURATED flags");
-        assert!(as_is.frame.voters >= unit.frame.voters, "ADU, EGAIN as committed: {} voters", as_is.frame.voters);
+        assert_eq!(sat(&small_pm), sat(&unit), "EGAIN / 65535: the SATURATED flags");
     }
 
     /// The same with the sky subtracted to about 0 ADU (no pedestal): the plane's upper share still stands above twice
-    /// one unit.
+    /// one unit, so it reads as ADU. The stars and the sky are those of the unit-range file `v - sky`, which the ADU file
+    /// divided by 65535 is, to rounding. (The sky median of both reads only the samples above 1/65535 of a unit,
+    /// `domain::sky_level`, so on a sky at 0 it stands above 0: the same in both.)
     #[test]
     fn a_float_fits_in_adu_without_a_pedestal_keeps_its_stars() {
         let (unit, _) = rewritten_crop(|v| v, 1.0);
         let sky = unit.sky.median as f32;
-        let (adu, bad) = rewritten_crop(|v| (v - sky) * 65535.0, 1.0 / 65535.0);
-        assert!(adu.sky.median.abs() < 5.0, "the premise: the sky at about 0 ADU, {}", adu.sky.median);
-        assert_same_stars(&unit, &adu, &bad, "ADU at sky 0");
+        let (shifted, _) = rewritten_crop(|v| v - sky, 1.0);
+        let (adu, bad) = rewritten_crop(|v| (v - sky) * 65535.0, 1.0);
+        assert_same_stars(&shifted, &adu, &bad, "ADU at sky 0");
+        assert_same_figures(&shifted, &adu, 1e-6, "ADU at sky 0");
+        assert!(
+            (adu.sky.median - shifted.sky.median).abs() < 1e-5 * unit.sky.median,
+            "the sky median {} against the unit plane's v - sky {}",
+            adu.sky.median,
+            shifted.sky.median
+        );
+        let (a, b) = (clips_and_votes(&unit), clips_and_votes(&adu));
+        assert_eq!(a.len(), b.len(), "the star counts, the unit crop's {} and the ADU crop's {}", a.len(), b.len());
     }
 
     /// The `MostlySaturated` refusals of a measurement.
@@ -858,16 +911,30 @@ mod tests {
         pm.refused.by_name().get("mostlySaturated").copied().unwrap_or(0)
     }
 
-    /// A constant pedestal does not erase the frame's voters (#35 A7, Codex r5 P2): the crop plus one unit is a plane
-    /// of which every green sample stands above one unit and 19 above two, so b3bdb76 kept one unit as full scale, the
-    /// verdict censored every region and every star was `MostlySaturated`. The plane now reads 65535 file units; its
-    /// sky and gain are still the reader's (issue #48), so the voters may move a little from the unit crop's: not under
-    /// 80 % of them, the eight clipped components flagged and no more `MostlySaturated` refusals than the unit crop's.
+    /// A constant pedestal does not erase the frame's voters (#35 A7, Codex r5 P2; Athenaeum #48): the crop plus one unit
+    /// is a plane of which every green sample stands above one unit and 19 above two, so b3bdb76 kept one unit as full
+    /// scale, the verdict censored every region and every star was `MostlySaturated`. The reader now states two units as
+    /// its full scale (the unit ladder's second rung) and reads the plane `(v + 1) / 2`, exactly; its sky is about
+    /// `(unit sky + 1) / 2` and its gain `EGAIN x 65535 x 2`. The voters stay (not under 80 % of the unit crop's), the
+    /// eight clipped components are flagged and none votes, and no more `MostlySaturated` refusals than the unit crop's.
     #[test]
     fn a_float_fits_with_a_pedestal_of_one_unit_keeps_its_voters() {
         let (unit, _) = rewritten_crop(|v| v, 1.0);
-        let (pm, bad) = rewritten_crop(|v| v + 1.0, 1.0);
+        let unit_gain = stated_gain(&rewritten_frame(|_, v| v, 1.0));
+        let frame = rewritten_frame(|_, v| v + 1.0, 1.0);
+        for (k, &got) in crop_mosaic(&frame).iter().enumerate() {
+            let written = f32::from_be_bytes(crop_sample(k, |v| v + 1.0).to_be_bytes());
+            assert_eq!(got.to_bits(), (written / 2.0).to_bits(), "sample {k}");
+        }
+        assert_eq!(stated_gain(&frame), unit_gain * 2.0, "the gain at two units");
+        let (pm, bad) = measure_crop(&frame);
         assert!(bad.is_empty(), "clipped components not flagged or voting:\n{}", bad.join("\n"));
+        assert!(
+            (pm.sky.median - (unit.sky.median + 1.0) / 2.0).abs() < 0.05 * (unit.sky.median + 1.0) / 2.0,
+            "the sky median {} against (unit sky {} + 1) / 2",
+            pm.sky.median,
+            unit.sky.median
+        );
         assert!(
             pm.frame.voters * 5 >= unit.frame.voters * 4,
             "{} voters against the unit crop's {}",
@@ -878,13 +945,21 @@ mod tests {
     }
 
     /// The same at 65535 file units: the crop in ADU with a pedestal of 65535 ADU stands above the full scale of a file
-    /// in ADU, so the plane has no cap (the tie rule alone, as any plane beyond 65535 file units): its voters stay and
-    /// no star is refused `MostlySaturated`. Its clipped components are not flagged then (a clip under the plane
-    /// maximum is no tie), as on every plane beyond 65535 file units.
+    /// in ADU at 65535, so the reader states the next rung, 131071 (Athenaeum #48), and reads the plane
+    /// `x / 131071`; its eight clipped components are flagged and none votes, its voters stay (not under 80 % of the
+    /// unit crop's) and no star is refused `MostlySaturated` beyond the unit crop's.
     #[test]
     fn a_float_fits_with_a_pedestal_of_65535_units_keeps_its_voters() {
         let (unit, _) = rewritten_crop(|v| v, 1.0);
-        let (pm, _) = rewritten_crop(|v| v * 65535.0 + 65535.0, 1.0 / 65535.0);
+        let unit_gain = stated_gain(&rewritten_frame(|_, v| v, 1.0));
+        let frame = rewritten_frame(|_, v| v * 65535.0 + 65535.0, 1.0);
+        for (k, &got) in crop_mosaic(&frame).iter().enumerate() {
+            let written = crop_sample(k, |v| v * 65535.0 + 65535.0);
+            assert_eq!(got.to_bits(), (written / 131071.0).to_bits(), "sample {k}");
+        }
+        assert_eq!(stated_gain(&frame), unit_gain / 65535.0 * 131071.0, "the gain at 131071 ADU");
+        let (pm, bad) = measure_crop(&frame);
+        assert!(bad.is_empty(), "clipped components not flagged or voting:\n{}", bad.join("\n"));
         assert!(
             pm.frame.voters * 5 >= unit.frame.voters * 4,
             "{} voters against the unit crop's {}",
@@ -894,14 +969,41 @@ mod tests {
         assert!(mostly_saturated(&pm) <= mostly_saturated(&unit), "{} MostlySaturated", mostly_saturated(&pm));
     }
 
+    /// Sample `k` of the committed crop, mapped by `f` (the value `rewritten_frame` writes there).
+    fn crop_sample(k: usize, f: impl Fn(f32) -> f32) -> f32 {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("one_path");
+        let bytes = std::fs::read(dir.join("osc_clipped_s174_352.fits")).expect("the committed crop");
+        let end = (0..bytes.len() / 80).find(|&c| bytes[c * 80..c * 80 + 8] == *b"END     ").expect("an END card");
+        let at = ((end + 1) * 80).div_ceil(2880) * 2880 + 4 * k;
+        f(f32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()))
+    }
+
     /// A bright sky under one unit keeps one unit (#35 A7 guard): the crop squeezed to `0.4 v + 0.6` (its sky at about
-    /// 0.6, its clip at 1.0, under one unit) is measured, the eight clipped components flagged, and voters stay.
+    /// 0.6, its clip at 1.0, under one unit) is read as written (bit for bit, no division) and measured, the eight
+    /// clipped components flagged, and voters stay.
     #[test]
     fn a_unit_plane_with_a_sky_of_0_6_keeps_one_unit() {
-        let (pm, bad) = rewritten_crop(|v| 0.4 * v + 0.6, 1.0);
+        let frame = rewritten_frame(|_, v| 0.4 * v + 0.6, 1.0);
+        for (k, &got) in crop_mosaic(&frame).iter().enumerate() {
+            assert_eq!(got.to_bits(), crop_sample(k, |v| 0.4 * v + 0.6).to_bits(), "sample {k}");
+        }
+        let (pm, bad) = measure_crop(&frame);
         assert!((0.55..0.7).contains(&pm.sky.median), "the premise: the sky near 0.6, {}", pm.sky.median);
         assert!(bad.is_empty(), "clipped components not flagged or voting:\n{}", bad.join("\n"));
         assert!(pm.frame.voters >= 10, "the crop is measured: {} voters", pm.frame.voters);
+    }
+
+    /// The reader's guard: one pixel at 1e6 in the unit-range file keeps one unit: the plane is bit-identical to the
+    /// file's and the gain is the file's `EGAIN x 65535`.
+    #[test]
+    fn a_lone_pixel_at_1e6_leaves_a_unit_file_as_written() {
+        let plain = rewritten_frame(|_, v| v, 1.0);
+        let poked = rewritten_frame(|k, v| if k == 1 { 1.0e6 } else { v }, 1.0);
+        for (k, (&a, &b)) in crop_mosaic(&plain).iter().zip(crop_mosaic(&poked)).enumerate() {
+            let want = if k == 1 { 1.0e6f32 } else { a };
+            assert_eq!(b.to_bits(), want.to_bits(), "sample {k}");
+        }
+        assert_eq!(stated_gain(&poked), stated_gain(&plain), "the gain");
     }
 
     /// The guard: one pixel at 1e6 on the unit-range crop does not move its full scale (one unit): every star's

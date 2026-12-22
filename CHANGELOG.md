@@ -63,6 +63,19 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Fixed
 
+- **The reader states a float plane's full scale** (Athenaeum issue #48; no `MEASURE_VERSION` bump: 12 is unreleased and
+  raw and unit-range frames do not move). `raw::read_measurement_frame` took a float FITS as `Domain::Calibrated` with
+  its samples as written, so a file written in 16-bit ADU (0 to 65535) was read as if in [0, 1]: its sky 0 to 1 ADU and
+  `EGAIN` x 65535 per unit 65535 times off, mended only in the saturation verdict (#35 A6-A7, from the plane's pixels).
+  The reader now reads the plane's family and full scale from exact counts (`float_scale`: ADU when more than 1 in 1000
+  of the finite pixels stand above two units, else the unit range; the first rung of the family's ladder, unit 1, 2 or
+  ADU 65535, 131071, ..., the plane is neither beyond nor under) and divides the plane by it (`x / 65535` for a file in
+  ADU; a unit-range file at one unit is left bit for bit); the stated gain is `EGAIN` x 65535 x S for a unit-range file
+  and `EGAIN` x S for a file in ADU. `read_raw_frame` takes a float FITS and XISF Float32 by the same rule instead of
+  the plane's maximum (a unit-range plane with a pixel at 1.5 reads as unit range), and an integer plane wider than 16
+  bits (BITPIX 32, XISF UInt32) takes the smallest `2^k - 1` at or above its maximum as full scale. The saturation test
+  of a `Domain::Calibrated` plane no longer guesses its full scale: `norm` is one unit (a host that states a plane
+  calibrated states its unit range).
 - **A clipped star is judged on its own region and listed flagged, never a voter** (`MEASURE_VERSION` 11, issue #35).
   The one saturation level per plane is replaced by the released verdict's three clauses run per star at the local clip
   of the nearest certified cores (`star_measure::sat`): a clip under 0.9 of full scale, a full-well clip under the ADC
