@@ -2344,6 +2344,53 @@ mod tests {
         );
     }
 
+    /// Athenaeum issue #46: `a_donut_field_reads_defocused` and `the_measure_path_marks_the_donut_field_plane_defocused`. The two deleted
+    /// scenes read no Defocused at the head, and that is the ring census's significance bar (a ring is counted only when a hole a tenth
+    /// of the star's height stands five sigma out of the noise of the core's and the ring's means, `ring.rs`). Scene (a) is
+    /// `test_support::donut_field(330, 100, 5)`: sixteen gain-1 annuli (8 × 2), whose depth sits under the bar, so the census tests none of them (0 of 0).
+    /// Scene (b) is the fit module's own: eight such annuli in one row and two sharp Moffat stars (FWHM 2.6, beta 4, peak 0.3), noise 0.002,
+    /// whose census tests only the two sharp stars and counts no ring (0 of 2). Both are scaled to ADU and read through the Analysis entry and judged
+    /// on the summary's signals, as the six-times-brighter scene of the test above is.
+    #[test]
+    fn the_deleted_tests_gain_one_donut_planes_read_no_defocused_under_the_rings_significance_bar() {
+        use crate::star_measure::verdict::{judge, FrameSignals, Verdict};
+        let (w, h) = (330usize, 100usize);
+        let o = FrameOptions::default();
+        let read = |plane: Vec<f32>| {
+            let adu: Vec<f32> = plane.iter().map(|v| v * 20_000.0).collect();
+            let s = summary(&mono(adu, w, h), &o);
+            let signals = FrameSignals {
+                measured: s.measured,
+                chi: s.chi,
+                ecc: s.median_eccentricity,
+                top_axis: s.top_axis,
+                ring_tested: s.ring_tested,
+                rings: s.rings,
+            };
+            let defocused = judge(&signals).verdicts.iter().any(|(v, _)| *v == Verdict::Defocused);
+            ((s.rings, s.ring_tested), defocused)
+        };
+        // (a) the shared fixture, gain 1
+        let (census_a, defocused_a) = read(crate::test_support::donut_field(w, h, 5));
+        assert_eq!((census_a, defocused_a), ((Some(0), Some(0)), false), "scene (a)");
+        // (b) the fit module's scene: eight gain-1 annuli and two sharp stars
+        let mut b = vec![0.05f32; w * h];
+        for i in 0..8 {
+            crate::test_support::add_donut_gain(&mut b, w, 30 + 35 * i, 30, 1.0);
+        }
+        let alpha = 2.6 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+        let sharp_stars: Vec<MoffatStar> = [(100.0, 75.0), (220.0, 75.0)]
+            .iter()
+            .map(|&(x, y)| MoffatStar { x, y, amp: 0.3, alpha_x: alpha, alpha_y: alpha, theta: 0.0 })
+            .collect();
+        for (d, v) in b.iter_mut().zip(&moffat_field(w, h, &sharp_stars, 4.0, 0.0)) {
+            *d += *v;
+        }
+        add_noise(&mut b, 0.002, 5);
+        let (census_b, defocused_b) = read(b);
+        assert_eq!((census_b, defocused_b), ((Some(0), Some(2)), false), "scene (b): no ring of the two sharp stars tested");
+    }
+
     /// A donut plane (eight annular stars on a 330 x 100 plane, scaled to ADU) read through the Analysis entry carries the ring census
     /// in its summary, and the judge reads it Defocused; a frame of round stars is counted and clear. A mosaic is counted on its green
     /// sites.
