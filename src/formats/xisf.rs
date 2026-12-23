@@ -67,6 +67,8 @@ struct XisfImageInfo {
     /// common case, and the identity mapping in `convert_to_float32`.
     bounds_lo: f32,
     bounds_hi: f32,
+    /// The `bounds` attribute's text, when the `<Image>` has one.
+    bounds_stated: Option<String>,
 }
 
 fn parse_sample_format(s: &str) -> XisfSampleFormat {
@@ -107,6 +109,19 @@ fn parse_bounds(s: &str) -> (f32, f32) {
         (Ok(lo), Ok(hi)) => (lo, hi),
         _ => (0.0, 1.0),
     }
+}
+
+/// The `bounds` of the image [`read_xisf_image`] would read, as the file states them: `None` when it states none, NaN for
+/// a part that is not a number (the pixel reader falls back to `0:1`; the scale record does not).
+pub(crate) fn read_xisf_bounds(path: &Path) -> Result<Option<(f64, f64)>> {
+    let file = File::open(path).context("Failed to open XISF file")?;
+    let xml = read_xml_header(&mut BufReader::new(file))?;
+    let info = parse_xisf_xml(&xml, Some(path))?;
+    Ok(info.bounds_stated.as_deref().map(|text| {
+        let number = |part: Option<&str>| part.and_then(|p| p.trim().parse().ok()).unwrap_or(f64::NAN);
+        let mut parts = text.split(':');
+        (number(parts.next()), number(parts.next()))
+    }))
 }
 
 fn parse_location(s: &str) -> Result<(XisfLocation, u64, u64)> {
@@ -176,6 +191,7 @@ fn default_image_info() -> XisfImageInfo {
         byte_order: XisfByteOrder::Little,
         bounds_lo: 0.0,
         bounds_hi: 1.0,
+        bounds_stated: None,
     }
 }
 
@@ -227,6 +243,7 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
                 let (lo, hi) = parse_bounds(&val);
                 info.bounds_lo = lo;
                 info.bounds_hi = hi;
+                info.bounds_stated = Some(val.to_string());
             }
             _ => {}
         }

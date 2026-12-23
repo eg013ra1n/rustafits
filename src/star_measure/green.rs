@@ -1181,7 +1181,7 @@ mod tests {
         let rb_lo = rb.iter().copied().fold(f64::INFINITY, f64::min);
         assert!(g_hi < rb_lo, "the channels' clips do not overlap: green {g_lo} to {g_hi}, red and blue from {rb_lo}");
 
-        let opts = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS) }, ..MeasureOptions::with_limit(9000) };
+        let opts = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS), ceiling: None }, ..MeasureOptions::with_limit(9000) };
         let pm = measure_green_sites(&cal, N, N, p, &opts, None);
         assert!(pm.sat_level.is_finite() && pm.sat_evidence >= 1, "level {} evidence {}", pm.sat_level, pm.sat_evidence);
         // the lowest floor is a green clip less the clip's own scatter (Athenaeum #35, `sat::FLOOR_SCATTER`)

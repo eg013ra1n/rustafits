@@ -268,6 +268,23 @@ The interior pass is parallelised over 64-row bands via rayon. The split is by
 output row and every band reads the same immutable mosaic, so the result does not
 depend on the thread count or on where a band boundary falls.
 
+### Scale of a frame
+
+What the stored numbers mean, in one place: `value = (sample - zero) * per_sample`, the camera's depth and the level
+where the frame clips. A *sample* is the file's own physical value; `read_raw_unit` is the same unit for the samples
+`ImageConverter::read_raw` returns. The rules and their limits are in the `astroimage::scale` module documentation.
+
+```rust
+use astroimage::scale;
+
+let file = scale::of_path("light.fits".as_ref())?;
+let unit = file.scale.unit?; // or the reason it cannot be told
+println!("{} per sample, {:?} bits, clips at {:?}", unit.per_sample, file.scale.depth, file.scale.ceiling);
+```
+
+A caller that decodes the pixels itself states the header facts (`scale::Facts`) and feeds a `scale::Accumulator` block
+by block, each block with the index of its first sample; accumulators of several threads `merge`.
+
 ### Image analysis
 
 Measure a frame the way Athenaeum's Analysis tab does. Three calls: read the

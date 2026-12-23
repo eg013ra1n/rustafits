@@ -265,10 +265,15 @@ impl SnrNoise {
 /// externally calibrated float file on this path, so its rows recompute, as does every stage hash that reads a calibrated
 /// plane's fits.
 ///
+/// 13 = never released (used in lab catalogs by an image-based clip search that was dropped, Athenaeum issue #47).
+/// 14 = Athenaeum issue #47: a calibrated plane whose camera ceiling is stated (`Domain::Calibrated { ceiling }`) reads it
+/// as its full scale in the clipped-star test. A plane with no stated ceiling measures bit for bit as at 12; Analysis
+/// states none.
+///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),
 /// Plan D = 8. `AnalysisConfig::config_hash` is Plan D's.
-pub const MEASURE_VERSION: u32 = 12;
+pub const MEASURE_VERSION: u32 = 14;
 
 /// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate); a phase
 /// that was not run reads 0.
@@ -401,10 +406,16 @@ fn raw_full_scale_norm(full_scale: f64) -> f64 {
     f64::INFINITY
 }
 
+/// A `Domain::Calibrated` plane's `norm` in working units: the stated ceiling (Athenaeum issue #47) when it is a level of
+/// the unit range, else one unit.
+fn calibrated_norm(ceiling: Option<f64>) -> f64 {
+    ceiling.filter(|c| c.is_finite() && *c > 0.0 && *c <= 1.0).map_or(ADU_SCALE as f64, |c| c * ADU_SCALE as f64)
+}
+
 /// The plane-level inputs of the saturation test (spec §2.1, PA-23), in working units: `bg` = the sky median
 /// (`sky.median`, the native plane's, scaled by `ADU_SCALE` for a calibrated plane), σ = `noise.sigma`, `norm` =
 /// `full_scale` for `Domain::RawAdu` (Q2; [`raw_full_scale_norm`] above 65535) and, for `Domain::Calibrated`, one unit
-/// (`ADU_SCALE`): a calibrated plane is in the unit range, and who holds a file in ADU says so before the plane gets here
+/// (`ADU_SCALE`) or the camera's stated ceiling under it (Athenaeum #47, [`calibrated_norm`]): a calibrated plane is in the unit range, and who holds a file in ADU says so before the plane gets here
 /// (Athenaeum #48: [`raw::read_measurement_frame`] divides a float plane by the full scale it states, [`raw`]'s
 /// `float_scale`; #35 A6-A7 guessed it here, from the plane's pixels, and moved to the reader). A host that states a
 /// plane as calibrated states its unit range: a plane above one unit is censored at it. The plane max over the working
@@ -462,7 +473,7 @@ fn saturation_plane(
         );
     let bg = sky.median * scale;
     let norm = match domain {
-        Domain::Calibrated { .. } => ADU_SCALE as f64,
+        Domain::Calibrated { ceiling, .. } => calibrated_norm(*ceiling),
         Domain::RawAdu { full_scale, .. } => raw_full_scale_norm(*full_scale),
     };
     SaturationPlane::new(bg, noise.sigma, s.max, norm, colour).with_max_count(s.count)
@@ -526,8 +537,8 @@ mod tests {
     /// unmasked pixels, whichever blocks the parallel scan cuts the plane into (the maximum sits in the last block, in
     /// the first, in several, in none; a masked or non-finite pixel is above it).
     #[test]
-    fn measure_version_is_11() {
-        assert_eq!(MEASURE_VERSION, 12);
+    fn measure_version_is_14() {
+        assert_eq!(MEASURE_VERSION, 14);
     }
 
     /// A raw plane's `norm` is its `full_scale` up to 65535 and the smallest `2^k - 1` at or above it beyond (#35 A9);
@@ -622,7 +633,7 @@ mod tests {
             noise_scale_low: 1.0,
             noise_scale_high: 1.0,
         };
-        let cal = Domain::Calibrated { gain_e_per_unit: None };
+        let cal = Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
         let n = (1usize << 16) * 2 + 777;
         let plane = |sky: f32, spread: f32, tail: usize, top: f32| -> Vec<f32> {
             let mut p: Vec<f32> = (0..n).map(|i| sky + spread * ((i % 1013) as f32 / 1013.0 - 0.5)).collect();
@@ -701,9 +712,7 @@ mod tests {
             &data,
             w,
             h,
-            &Domain::Calibrated {
-                gain_e_per_unit: None,
-            },
+            &Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
             ScaleEstimator::Bwmv,
         );
         let b = sky_level(
@@ -733,9 +742,7 @@ mod tests {
             &data,
             w,
             h,
-            &Domain::Calibrated {
-                gain_e_per_unit: None,
-            },
+            &Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
             ScaleEstimator::Bwmv,
         );
         let b = sky_level(
@@ -775,9 +782,7 @@ mod tests {
         let plane = [0.5f32, 1.0, 0.25];
         let cal = to_working_units(
             &plane,
-            &Domain::Calibrated {
-                gain_e_per_unit: None,
-            },
+            &Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
         );
         assert_eq!(&*cal, &[0.5 * ADU_SCALE, ADU_SCALE, 0.25 * ADU_SCALE]);
         let raw = to_working_units(

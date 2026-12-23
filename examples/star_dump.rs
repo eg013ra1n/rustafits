@@ -12,7 +12,8 @@
 //! joined by `+`), the three signals, and `verdicts`, which lists all of them as `verdict[reason+reason];verdict[reason]`
 //! (`trailed[eccentricity+chi+top_axis]`).
 //!
-//! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path); a file's domain is decided by
+//! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path), with an optional third column
+//! `<TAB>ceiling`: the camera's ceiling of a calibrated frame in its own unit (`Domain::Calibrated { ceiling }`); a file's domain is decided by
 //! the library (`astroimage::star_measure::raw::read_measurement_frame`, DOMAIN RULING r2) on the file's sample format: an
 //! integer format (FITS BITPIX 8, 16 and 32, XISF UInt8, UInt16 and UInt32) is a raw frame in its ADU, a float format (FITS
 //! -32 and -64, XISF Float32 and Float64, divided back by 65535) a calibrated light; a colour file is skipped with a line on stderr. `--max-stars N` is required (no default): the host's star limit, counted in voters.
@@ -209,7 +210,7 @@ pub enum Measured {
 
 /// Read and measure the file at `path` as the example does. `runs` is `--runs N`; `Err` is a table with no column for a
 /// refusal, never a file that cannot be read.
-pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa_only: bool, runs: Option<usize>) -> Result<Measured> {
+pub fn measure_file(label: &str, path: &str, ceiling: Option<f64>, config: &str, max_stars: usize, cfa_only: bool, runs: Option<usize>) -> Result<Measured> {
     let frame = match read_measurement_frame(Path::new(path)) {
         Ok(r) => r,
         Err(e) => {
@@ -221,7 +222,11 @@ pub fn measure_file(label: &str, path: &str, config: &str, max_stars: usize, cfa
     if cfa_only && matches!(frame.planes, RawPlanes::Mono(_)) {
         return Ok(Measured::Left);
     }
-    let opts = MeasureOptions { domain: frame.domain, pixel_noise: PixelNoise::White, ring_census: true, ..MeasureOptions::with_limit(max_stars) };
+    let mut domain = frame.domain;
+    if let (Some(c), Domain::Calibrated { ceiling: stated, .. }) = (ceiling, &mut domain) {
+        *stated = Some(c);
+    }
+    let opts = MeasureOptions { domain, pixel_noise: PixelNoise::White, ring_census: true, ..MeasureOptions::with_limit(max_stars) };
     let plane = match &frame.planes {
         RawPlanes::Mono(_) => "mono",
         RawPlanes::Cfa { .. } => "cfa-green",
@@ -461,8 +466,12 @@ fn main() -> Result<()> {
     table.pop();
     table.push_str("\tring_tested\trings\n");
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let (label, path) = line.split_once('\t').unwrap_or((line, line));
-        let run = match measure_file(label, path, &config, max_stars, cfa_only, runs)? {
+        let (label, rest) = line.split_once('\t').unwrap_or((line, line));
+        let (path, ceiling) = match rest.split_once('\t') {
+            Some((path, c)) => (path, Some(c.trim().parse::<f64>().with_context(|| format!("{label}: the ceiling {c}"))?)),
+            None => (rest, None),
+        };
+        let run = match measure_file(label, path, ceiling, &config, max_stars, cfa_only, runs)? {
             Measured::Run(r) => r,
             Measured::Left => continue,
             Measured::Skipped => {

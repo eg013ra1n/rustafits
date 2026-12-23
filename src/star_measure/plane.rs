@@ -131,7 +131,7 @@ impl MeasureOptions {
     /// measures its own).
     pub fn with_limit(max_stars: usize) -> MeasureOptions {
         MeasureOptions {
-            domain: Domain::Calibrated { gain_e_per_unit: None },
+            domain: Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
             detection_threshold: DEFAULT_THRESHOLD,
             max_stars,
             block_floor: BlockFloor::NONE,
@@ -1596,7 +1596,7 @@ mod tests {
         // a calibrated frame: the plane's values are in [0, 1]; flux, noise and background meet in the working units
         let adu = scene(48, |k| 800.0 + 30.0 * k as f64, 23);
         let cal: Vec<f32> = adu.iter().map(|v| v / 65535.0).collect();
-        let domain = Domain::Calibrated { gain_e_per_unit: Some(1.0 * 65535.0) };
+        let domain = Domain::Calibrated { gain_e_per_unit: Some(1.0 * 65535.0), ceiling: None };
         let o = MeasureOptions { domain: domain.clone(), ..MeasureOptions::with_limit(9000) };
         let pm = measure_plane(&cal, W, H, &o, None);
         assert!(pm.frame.measured());
@@ -2395,7 +2395,7 @@ mod tests {
         let mut adu = moffat_field(W, H, &stars, 4.0, SKY);
         add_noise(&mut adu, NOISE, 41);
         let cal: Vec<f32> = adu.iter().map(|v| v / 65535.0).collect();
-        let cal_domain = Domain::Calibrated { gain_e_per_unit: Some(65535.0) };
+        let cal_domain = Domain::Calibrated { gain_e_per_unit: Some(65535.0), ceiling: None };
         for (plane, domain) in [(adu, raw()), (cal, cal_domain)] {
             let o = MeasureOptions { domain: domain.clone(), ..MeasureOptions::with_limit(9000) };
             let pm = measure_plane(&plane, W, H, &o, None);
@@ -2589,7 +2589,7 @@ mod tests {
 
     /// A calibrated plane with a stated gain of 1 e- per working ADU.
     fn cal_opts() -> MeasureOptions {
-        MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS) }, ..MeasureOptions::with_limit(9000) }
+        MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS), ceiling: None }, ..MeasureOptions::with_limit(9000) }
     }
 
     /// 56 stars on a 40 px grid, amplitude `amp_of(k)`, FWHM `fwhm`.
@@ -3311,7 +3311,7 @@ mod tests {
     fn a_flat_divided_plane_votes_alike_at_the_centre_and_in_the_corners() {
         let (_, cal, pos) = vignetted_scene(71);
         // a gain of 1000 e- per ADU: the stars' own shot noise is nothing next to the sky's, which the scene's noise is
-        let o = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(1000.0 * FS) }, ..MeasureOptions::with_limit(9000) };
+        let o = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(1000.0 * FS), ceiling: None }, ..MeasureOptions::with_limit(9000) };
         let pm = measure_plane(&cal, VW, VH, &o, None);
         let centre = zone_figures(&pm, &pos, |r| r < 0.4);
         let corner = zone_figures(&pm, &pos, |r| r > 0.7);
@@ -3335,7 +3335,7 @@ mod tests {
     /// The calibrated options the given-positions tests share (the gain is the vignetted scene's).
     fn calibrated_given(mask: Option<Vec<bool>>, footprint: Option<&[bool]>) -> super::super::FitStarsOptions<'_> {
         super::super::FitStarsOptions {
-            domain: Domain::Calibrated { gain_e_per_unit: Some(1000.0 * FS) },
+            domain: Domain::Calibrated { gain_e_per_unit: Some(1000.0 * FS), ceiling: None },
             mask,
             footprint,
             ..Default::default()

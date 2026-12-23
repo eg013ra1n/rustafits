@@ -40,7 +40,7 @@ fn dir() -> PathBuf {
 
 fn measure(set: &str, n: usize) -> star_dump::FrameRun {
     let fits = dir().join(format!("{set}.fits"));
-    match star_dump::measure_file(set, fits.to_str().unwrap(), "cli", n, false, None).expect("the table has a column for every refusal") {
+    match star_dump::measure_file(set, fits.to_str().unwrap(), None, "cli", n, false, None).expect("the table has a column for every refusal") {
         star_dump::Measured::Run(r) => *r,
         _ => panic!("{set}: the fixture was skipped"),
     }
@@ -745,7 +745,7 @@ fn the_timed_table_puts_oy_ms_after_oy_ecc() {
     let mut without = head.clone();
     without.remove(ms);
     assert_eq!(without, plain, "the timed header is the plain one with `oy_ms` added");
-    let run = match star_dump::measure_file("mono_lab_512", dir().join("mono_lab_512.fits").to_str().unwrap(), "cli", 20, false, Some(1))
+    let run = match star_dump::measure_file("mono_lab_512", dir().join("mono_lab_512.fits").to_str().unwrap(), None, "cli", 20, false, Some(1))
         .expect("the table has a column for every refusal")
     {
         star_dump::Measured::Run(r) => *r,
@@ -770,7 +770,7 @@ fn the_timed_table_puts_oy_ms_after_oy_ecc() {
 #[test]
 fn a_real_clipped_star_is_flagged_and_never_votes() {
     let fits = dir().join("osc_clipped_s174_352.fits");
-    let run = match star_dump::measure_file("osc_clipped", fits.to_str().unwrap(), "cli", 1_000_000, false, None)
+    let run = match star_dump::measure_file("osc_clipped", fits.to_str().unwrap(), None, "cli", 1_000_000, false, None)
         .expect("the table has a column for every refusal")
     {
         star_dump::Measured::Run(r) => *r,

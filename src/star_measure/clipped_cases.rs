@@ -86,7 +86,7 @@ fn calibrate(raw: &[f64], flat: &dyn Fn(usize) -> f64, flat_noise: f32, seed: u6
 }
 
 fn cal_opts() -> MeasureOptions {
-    MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS) }, ..MeasureOptions::with_limit(9000) }
+    MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: Some(FS), ceiling: None }, ..MeasureOptions::with_limit(9000) }
 }
 
 fn raw_opts() -> MeasureOptions {
@@ -718,7 +718,7 @@ fn an_all_clipped_field_lists_every_star_as_an_accepted_flagged_fit() {
 /// default domain), measured through `measure_plane_by` with the production pass's own per-star saturation passed through
 /// unchanged and kept for the test to read: the verdict that sets each flagged star's level.
 fn measured_with_star_sat(data: &[f32], w: usize, h: usize) -> (PlaneMeasurement, StarSat) {
-    let opts = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: None }, ..MeasureOptions::with_limit(1_000_000) };
+    let opts = MeasureOptions { domain: Domain::Calibrated { gain_e_per_unit: None, ceiling: None }, ..MeasureOptions::with_limit(1_000_000) };
     let mut kept = None;
     let pm = measure_plane_by(data, w, h, &opts, None, true, |_, s| {
         kept = Some(s.clone());

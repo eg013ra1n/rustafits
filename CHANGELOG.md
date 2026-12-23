@@ -12,7 +12,25 @@ the fit of record runs on every seed, the frame figures are read off the voters.
 its sample, the plane-level defocus and trail verdicts, the budget and population modes, the cross-plane rule) is gone.
 Every number a fit, a frame or a list star carries is recomputed (the stage hashes and Analysis rows that read one with it).
 
+### Added
+
+- **`astroimage::scale`: what a frame's stored numbers mean** (Athenaeum issue #70). `of_path`, `Scale::of_u16` /
+  `of_f32` and a mergeable block-by-block `Accumulator` give a frame's scale record: the value of one sample on the 0-1
+  scale with the rule that decided it (integer container, the float rule of #48, which moved here unchanged, or an XISF's
+  `bounds`), or why it cannot be told; the camera's depth from the step between raw values; and the raw level where the
+  frame clips (at least 3 pixels tied at the maximum and outnumbering the 16 steps below it). The measurement reader
+  takes its float scale from it; no measured figure changes by this.
+
 ### Changed (breaking)
+
+- **A calibrated plane reads the camera's stated ceiling as its full scale** (Athenaeum issue #47). `Domain::Calibrated`
+  gains `ceiling: Option<f64>`, the level (in the plane's own unit) at which a clipped pixel stood before the flat
+  divided it: a 12- or 14-bit camera written unscaled clips far under one unit, and the clipped-star test, which reads
+  its range from the full scale, then missed those stars once the flat had raised the corners over them. With a ceiling
+  the verdicts are those of the plane divided by it; pixels, fluxes, gain and noise keep their unit, and no rule or
+  threshold of the test changed. `None` measures bit for bit as before, and the readers (`read_measurement_frame`, so
+  Analysis) state none. `MEASURE_VERSION` 14 (13 was never released). `star_dump`'s list takes an optional ceiling
+  column.
 
 - **`star_measure::measure_plane`** is the entry; `measure_plane_released`, `measure_green_released`, `ReleasedOptions`,
   `ReleasedMeasurement`, `ReleasedFrame`, `Mode`, `SeedSpec`, `PsfModel`, `BetaSource`, `frame_beta`, `frame_shape`,

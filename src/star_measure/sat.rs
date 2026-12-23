@@ -595,6 +595,7 @@ mod tests {
     use super::*;
     use crate::star_measure::raw::{read_measurement_frame, RawFrame, RawPlanes};
     use crate::star_measure::{green, plane, MeasureOptions, PixelNoise};
+    use crate::test_support::{add_noise, moffat_field, MoffatStar};
     use std::path::Path;
 
     /// The file at `path` measured as `star_dump` measures it (N 1 000 000, the ring census on), with the verdict's
@@ -783,7 +784,7 @@ mod tests {
     /// The stated gain (e- per unit) of a calibrated frame.
     fn stated_gain(frame: &RawFrame) -> f64 {
         match frame.domain {
-            Domain::Calibrated { gain_e_per_unit } => gain_e_per_unit.expect("the crop states EGAIN"),
+            Domain::Calibrated { gain_e_per_unit, .. } => gain_e_per_unit.expect("the crop states EGAIN"),
             d => panic!("expected Calibrated, got {d:?}"),
         }
     }
@@ -853,6 +854,66 @@ mod tests {
         for (name, x, y) in pairs {
             let (x, y) = (x.unwrap_or(f64::NAN), y.unwrap_or(f64::NAN));
             assert!((x - y).abs() <= rel * x.abs().max(y.abs()), "{what}: {name} {x} against {y}");
+        }
+    }
+
+    /// A flat-divided light of a camera that clips at `clip` units, mono: Moffat stars on a grid, every fifth one twice
+    /// over the clip, the sky and stars under a flat that falls to 0.45 in the corners. Every level is `clip` times the
+    /// unit-clip scene's, noise included, so the scene at any `clip` divided by it is the scene at 1.
+    fn flat_divided_scene(clip: f32) -> (Vec<f32>, usize, usize) {
+        let (w, h) = (640usize, 640usize);
+        let alpha = 3.5 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+        let mut stars = Vec::new();
+        for (k, (gx, gy)) in (0..15).flat_map(|gy| (0..15).map(move |gx| (gx, gy))).enumerate() {
+            let amp = if k % 5 == 0 { 2.0 } else { 0.1 + 0.04 * (k % 11) as f64 };
+            let (x, y) = (30.0 + 41.0 * gx as f64 + 0.3 * (k % 3) as f64, 30.0 + 41.0 * gy as f64 + 0.2 * (k % 4) as f64);
+            stars.push(MoffatStar { x, y, amp, alpha_x: alpha, alpha_y: alpha, theta: 0.0 });
+        }
+        let flat = |i: usize| {
+            let (dx, dy) = ((i % w) as f64 - 320.0, (i / w) as f64 - 320.0);
+            (1.0 - 0.55 * (dx * dx + dy * dy) / (2.0 * 320.0 * 320.0)) as f32
+        };
+        // the sensor sees the flat, clips, and the calibration divides it out
+        let mut data = moffat_field(w, h, &stars, 4.0, 0.04);
+        for (i, v) in data.iter_mut().enumerate() {
+            *v *= flat(i);
+        }
+        add_noise(&mut data, 0.003, 47);
+        for (i, v) in data.iter_mut().enumerate() {
+            *v = clip * (v.min(1.0) / flat(i));
+        }
+        (data, w, h)
+    }
+
+    /// A stated ceiling is the plane's full scale (Athenaeum issue #47): the scene of a camera that clips at 0.25 with
+    /// that ceiling stated has the stars, flags, refusals and voters of the same scene clipped at one unit, which is the
+    /// same plane divided by its ceiling. Without the ceiling it reads differently (the premise: the test can fail).
+    #[test]
+    fn a_stated_ceiling_reads_as_the_plane_divided_by_it() {
+        let measure = |clip: f32, ceiling: Option<f64>| {
+            let (data, w, h) = flat_divided_scene(clip);
+            let opts = MeasureOptions {
+                domain: Domain::Calibrated { gain_e_per_unit: Some(20_000.0 / f64::from(clip)), ceiling },
+                pixel_noise: PixelNoise::White,
+                ..MeasureOptions::with_limit(1_000_000)
+            };
+            plane::measure_plane(&data, w, h, &opts, None)
+        };
+        let unit = measure(1.0, None);
+        let low = measure(0.25, Some(0.25));
+        let flagged = unit.stars.iter().filter(|s| s.fit.flags.saturated()).count();
+        assert!(flagged >= 30 && unit.frame.voters >= 100, "the premise: {flagged} flagged, {} voters", unit.frame.voters);
+        let d = differing(&clips_and_votes(&unit), &clips_and_votes(&low));
+        assert!(d.is_empty(), "ceiling 0.25: the stars against the unit scene's:\n{}", d.join("\n"));
+        assert_eq!(format!("{:?}", low.refused), format!("{:?}", unit.refused), "the refusals");
+        assert_eq!(low.frame.voters, unit.frame.voters, "the voters");
+        let blind = measure(0.25, None);
+        assert_ne!(clips_and_votes(&unit), clips_and_votes(&blind), "the premise: without the ceiling the scene reads differently");
+        // a ceiling that is no level of the unit range states nothing
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -0.25, 1.5] {
+            let got = measure(0.25, Some(bad));
+            assert_eq!(clips_and_votes(&blind), clips_and_votes(&got), "ceiling {bad}");
+            assert_eq!(blind.sat_level.to_bits(), got.sat_level.to_bits(), "ceiling {bad}");
         }
     }
 

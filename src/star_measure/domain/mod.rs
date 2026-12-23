@@ -56,11 +56,19 @@ pub enum NoiseSource {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Domain {
     /// A calibrated float plane in [0, 1]; the module multiplies by `ADU_SCALE` exactly where the adapter did. Its full
-    /// scale is one unit: a plane above it is censored there (the saturation test's `norm` is `ADU_SCALE`, Athenaeum
-    /// #48). A file in ADU is divided by its full scale by the reader (`raw::read_measurement_frame`,
+    /// scale is one unit, or the stated `ceiling`: a plane above it is censored there (the saturation test's `norm`,
+    /// Athenaeum #48, #47). A file in ADU is divided by its full scale by the reader (`raw::read_measurement_frame`,
     /// `raw::float_scale`), not guessed here; a HOST that states a plane as calibrated states its unit range (stacking's
     /// in-place float light in ADU is censored at one unit, Athenaeum issue #60).
-    Calibrated { gain_e_per_unit: Option<f64> },
+    Calibrated {
+        gain_e_per_unit: Option<f64>,
+        /// The camera's ceiling in the plane's own unit (Athenaeum issue #47): the level a clipped pixel of this frame
+        /// stood at before the flat divided it, when the host knows it (a 12- or 14-bit camera written unscaled clips
+        /// far under one unit). It takes the place of one unit as the saturation test's full scale and of nothing else:
+        /// pixels, fluxes, gain and noise keep their unit. `None`, or a value that is not finite in `(0, 1]`, is one
+        /// unit.
+        ceiling: Option<f64>,
+    },
     /// A raw ADU plane; `clip` = the sensor's clip level in the plane's own units (BITPIX/BZERO or DATAMAX).
     /// `full_scale` = what the reader states for the plane's type: `2^bits − 1` from BITPIX/BZERO for an unsigned
     /// integer of 16 bits or fewer (65535 for unsigned 16-bit, 255 for 8-bit; never DATAMAX; 32767 for a BITPIX 16 / BZERO 0
@@ -82,7 +90,7 @@ pub enum Domain {
 impl Default for Domain {
     /// A calibrated plane with no stated gain (the record's `MeasureOptions::with_limit` value).
     fn default() -> Self {
-        Domain::Calibrated { gain_e_per_unit: None }
+        Domain::Calibrated { gain_e_per_unit: None, ceiling: None }
     }
 }
 
@@ -103,7 +111,7 @@ impl Domain {
     /// omits its shot term and says so; no camera table is consulted).
     pub fn gain_e_per_working_adu(&self) -> Option<f64> {
         let g = match *self {
-            Domain::Calibrated { gain_e_per_unit } => gain_e_per_unit.map(|g| g / ADU_SCALE as f64),
+            Domain::Calibrated { gain_e_per_unit, .. } => gain_e_per_unit.map(|g| g / ADU_SCALE as f64),
             Domain::RawAdu { gain_e_per_adu, .. } => gain_e_per_adu,
         };
         g.filter(|g| g.is_finite() && *g > 0.0)
@@ -651,9 +659,7 @@ mod tests {
         for y in 0..mh {
             mixed[y * mw + mw / 3] = 0.0;
         }
-        let cal = Domain::Calibrated {
-            gain_e_per_unit: None,
-        };
+        let cal = Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
         let working = to_working_units(&mixed, &cal);
         rows.extend(prep_rows("calibrated", &working, &mixed, mw, mh, None, &cal));
         rows
@@ -1036,9 +1042,7 @@ mod tests {
             ),
             (
                 &cal,
-                Domain::Calibrated {
-                    gain_e_per_unit: None,
-                },
+                Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
             ),
         ] {
             let sky = sky_level(plane, w, h, &domain, ScaleEstimator::Bwmv);
@@ -1094,7 +1098,7 @@ mod tests {
     #[test]
     fn the_sky_level_is_the_released_chains_bit_for_bit() {
         let raw = Domain::RawAdu { clip: 65535.0, full_scale: 65535.0, gain_e_per_adu: None };
-        let cal = Domain::Calibrated { gain_e_per_unit: None };
+        let cal = Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
         let big = scene(2100, 2100, 41);
         let big_cal: Vec<f32> = big.iter().map(|v| v / 65535.0).collect();
         let small = scene(37, 23, 5);

@@ -14,6 +14,7 @@ mod output;
 mod pipeline;
 pub mod platesolving;
 pub mod processing;
+pub mod scale;
 pub mod star_measure;
 pub mod stats;
 #[cfg(test)]

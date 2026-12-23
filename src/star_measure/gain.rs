@@ -314,7 +314,7 @@ mod tests {
         let (g, src) = frame_gain(&d, n, n, None, f64::INFINITY, &raw(Some(1.25)), &sky(500.0), &noise(10.0), None);
         assert_eq!((g, src), (1.25, GainSource::Stated));
         // a calibrated frame states e⁻ per calibrated unit; the working unit is `ADU_SCALE` times smaller
-        let cal = Domain::Calibrated { gain_e_per_unit: Some(65535.0 * 1.5) };
+        let cal = Domain::Calibrated { gain_e_per_unit: Some(65535.0 * 1.5), ceiling: None };
         let (g, src) = frame_gain(&d, n, n, None, f64::INFINITY, &cal, &sky(0.01), &noise(10.0), None);
         assert_eq!(src, GainSource::Stated);
         assert!((g - 1.5).abs() < 1e-12, "{g}");
@@ -364,7 +364,7 @@ mod tests {
         // a frame that the cells could read (it is a raw-looking Poisson plane) is not read: the calibrated rule is the ratio
         let n = 1024;
         let d = poisson_frame(n, 2.0, 500.0, 5000.0, 3);
-        let cal = Domain::Calibrated { gain_e_per_unit: None };
+        let cal = Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
         // sky 0.01 calibrated units = 655.35 working ADU, noise 10: 655.35 / 100
         let (g, src) = frame_gain(&d, n, n, None, f64::INFINITY, &cal, &sky(0.01), &noise(10.0), None);
         assert_eq!(src, GainSource::SkyRatio);
@@ -375,7 +375,7 @@ mod tests {
     fn the_gain_is_never_sky_only() {
         let n = 128;
         let d = vec![0.0f32; n * n];
-        let cal = Domain::Calibrated { gain_e_per_unit: None };
+        let cal = Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
         // no usable sky or noise: the fallbacks, finite and positive
         // (the last three reach the port's own non-finite filter: the record's `s > 0 && sigma > 0` lets them through)
         for (s, sg) in [

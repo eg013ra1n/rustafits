@@ -1,0 +1,240 @@
+use super::*;
+
+fn card(key: &str, value: impl std::fmt::Display) -> String {
+    format!("{:<80}", format!("{key:<8}= {value:>20}"))
+}
+
+/// A 2-D FITS: `extra` cards after the axes, `data` big-endian.
+fn write_fits(path: &Path, bitpix: i32, w: usize, h: usize, extra: &[(&str, String)], data: &[u8]) {
+    let mut cards = vec![card("SIMPLE", "T"), card("BITPIX", bitpix), card("NAXIS", 2), card("NAXIS1", w), card("NAXIS2", h)];
+    cards.extend(extra.iter().map(|(k, v)| card(k, v)));
+    cards.push(format!("{:<80}", "END"));
+    let mut bytes = cards.concat().into_bytes();
+    bytes.resize(bytes.len().div_ceil(2880) * 2880, b' ');
+    bytes.extend_from_slice(data);
+    bytes.resize(bytes.len().div_ceil(2880) * 2880, 0);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A grey XISF with one attached image of `format`, its `bounds` attribute when given, `data` little-endian.
+fn write_xisf(path: &Path, format: &str, w: usize, h: usize, bounds: Option<&str>, data: &[u8]) {
+    let bounds = bounds.map_or(String::new(), |b| format!(r#" bounds="{b}""#));
+    let xml = |at: usize| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><xisf version="1.0"><Image geometry="{w}:{h}:1" sampleFormat="{format}" colorSpace="Gray"{bounds} location="attachment:{at:08}:{}"/></xisf>"#,
+            data.len()
+        )
+    };
+    let at = 16 + xml(0).len();
+    let mut bytes = b"XISF0100".to_vec();
+    bytes.extend((xml(at).len() as u32).to_le_bytes());
+    bytes.extend([0u8; 4]);
+    bytes.extend(xml(at).into_bytes());
+    bytes.extend_from_slice(data);
+    std::fs::write(path, bytes).unwrap();
+}
+
+const N: usize = 200;
+
+/// The research's frame: a 14-bit sky of 1000 ± 30 with a 5 x 5 block clipped at 16383.
+fn sky14() -> Vec<u32> {
+    let mut state = 1u64;
+    let mut uniform = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let mut a: Vec<u32> = (0..N * N)
+        .map(|_| {
+            let normal = (-2.0 * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos();
+            (1000.0 + 30.0 * normal).round().max(0.0) as u32
+        })
+        .collect();
+    for y in 50..55 {
+        a[y * N + 50..y * N + 55].fill(16383);
+    }
+    a
+}
+
+fn u16_fits(path: &Path, values: impl Iterator<Item = u32>) {
+    let data: Vec<u8> = values.flat_map(|v| ((v as i32 - 32768) as i16).to_be_bytes()).collect();
+    write_fits(path, 16, N, N, &[("BZERO", "32768".into()), ("BSCALE", "1".into())], &data);
+}
+
+fn f32_fits(path: &Path, values: impl Iterator<Item = f32>) {
+    let data: Vec<u8> = values.flat_map(f32::to_be_bytes).collect();
+    write_fits(path, -32, N, N, &[], &data);
+}
+
+fn record(path: &Path) -> (f64, Rule, Option<u8>, Option<u16>) {
+    let s = of_path(path).unwrap().scale;
+    let u = s.unit.unwrap();
+    (u.per_sample, u.rule, s.depth, s.ceiling)
+}
+
+/// The eight formats of the research (Athenaeum #47, `r47/bits/mk.py`).
+#[test]
+fn the_eight_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.fits");
+    let a = sky14();
+    let int = |bits| Rule::Integer { bits };
+
+    let data: Vec<u8> = a.iter().map(|&v| (v as f64 / 64.25).min(255.0) as u8).collect();
+    write_fits(&p, 8, N, N, &[], &data);
+    assert_eq!(record(&p), (1.0 / 255.0, int(8), Some(8), Some(254)));
+    assert_eq!(of_path(&p).unwrap().read_raw_unit, Some(1.0 / 255.0 / 256.0));
+
+    u16_fits(&p, a.iter().copied());
+    assert_eq!(record(&p), (1.0 / 65535.0, int(16), Some(14), Some(16383)), "14 bits unshifted");
+    u16_fits(&p, a.iter().map(|&v| (v * 4).min(65535)));
+    assert_eq!(record(&p), (1.0 / 65535.0, int(16), Some(14), Some(65532)), "14 bits shifted into 16");
+
+    let data: Vec<u8> = a.iter().flat_map(|&v| (v as i32).to_be_bytes()).collect();
+    for extra in [vec![], vec![("DATAMAX", "16383".to_string())]] {
+        write_fits(&p, 32, N, N, &extra, &data);
+        assert_eq!(record(&p), (1.0 / 4_294_967_295.0, int(32), None, None));
+    }
+
+    f32_fits(&p, a.iter().map(|&v| v as f32));
+    assert_eq!(record(&p), (1.0 / 65535.0, Rule::FloatCounts { full_scale: 65535.0 }, None, None));
+    let unit = (1.0, Rule::FloatUnitRange { full_scale: 1.0 }, None, None);
+    f32_fits(&p, a.iter().map(|&v| v as f32 / 65535.0));
+    assert_eq!(record(&p), unit);
+    f32_fits(&p, a.iter().map(|&v| v as f32 / 16383.0 * 1.6));
+    assert_eq!(record(&p), unit);
+}
+
+#[test]
+fn an_xisf_float_is_read_by_its_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.xisf");
+    let counts: Vec<u8> = (0..64).flat_map(|i| (i as f32 * 100.0).to_le_bytes()).collect();
+    for (bounds, hi) in [("0:1", 1.0), ("0:65535", 65535.0)] {
+        write_xisf(&p, "Float32", 8, 8, Some(bounds), &counts);
+        let f = of_path(&p).unwrap();
+        let want = Unit { per_sample: 1.0 / hi, zero: 0.0, rule: Rule::Bounds { lo: 0.0, hi } };
+        assert_eq!(f.scale.unit, Ok(want), "{bounds}");
+        assert_eq!(f.read_raw_unit, Some(1.0 / 65535.0), "the reader applies the bounds");
+    }
+    write_xisf(&p, "Float32", 8, 8, Some("-1:1"), &counts);
+    let u = of_path(&p).unwrap().scale.unit.unwrap();
+    assert_eq!((u.per_sample, u.zero), (0.5, -1.0));
+    for bad in ["1:1", "low:high"] {
+        write_xisf(&p, "Float32", 8, 8, Some(bad), &counts);
+        let f = of_path(&p).unwrap();
+        assert!(matches!(f.scale.unit, Err(Untold::BadBounds { .. })), "{bad}: {:?}", f.scale.unit);
+        assert_eq!(f.read_raw_unit, None);
+    }
+    // no bounds: by the values, as a FITS float
+    write_xisf(&p, "Float32", 8, 8, None, &counts);
+    let f = of_path(&p).unwrap();
+    assert_eq!(f.scale.unit.unwrap().rule, Rule::FloatCounts { full_scale: 65535.0 });
+    assert_eq!(f.read_raw_unit, Some(1.0 / 65535.0 / 65535.0), "the reader gives the values x 65535");
+    let ints: Vec<u8> = (0..64u16).flat_map(|i| (i * 16).to_le_bytes()).collect();
+    write_xisf(&p, "UInt16", 8, 8, None, &ints);
+    let f = of_path(&p).unwrap();
+    assert_eq!((f.scale.unit.unwrap().rule, f.scale.depth), (Rule::Integer { bits: 16 }, Some(12)));
+    assert_eq!(f.read_raw_unit, Some(1.0 / 65535.0));
+}
+
+fn facts(encoding: Encoding, w: usize, h: usize) -> Facts {
+    Facts { encoding, width: w, height: h, channels: 1, pattern: BayerPattern::None, combined: false }
+}
+
+#[test]
+fn a_frame_with_no_finite_sample_has_no_unit() {
+    let float = facts(Encoding::Float { bounds: None }, 4, 1);
+    let s = Scale::of_f32(float, &[f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY]);
+    assert_eq!(s.unit, Err(Untold::NoFiniteSample));
+    assert_eq!(Scale::of_f32(float, &[]).unit, Err(Untold::NoFiniteSample));
+    let odd = facts(Encoding::Integer { bits: 64 }, 4, 1);
+    assert_eq!(Scale::of_u16(odd, &[1, 2, 3, 4]).unit, Err(Untold::UnsupportedBits(64)));
+}
+
+fn of_u16(values: &[u16]) -> (Option<u8>, Option<u16>) {
+    let s = Scale::of_u16(facts(Encoding::Integer { bits: 16 }, values.len(), 1), values);
+    (s.depth, s.ceiling)
+}
+
+/// `(level, pixels)` pairs.
+fn frame(levels: &[(u16, usize)]) -> Vec<u16> {
+    levels.iter().flat_map(|&(v, n)| std::iter::repeat_n(v, n)).collect()
+}
+
+#[test]
+fn a_ceiling_is_a_pile_up_not_a_tie() {
+    let sky = [(498, 40), (499, 90), (500, 120), (501, 90), (502, 40)];
+    let with = |top: &[(u16, usize)]| of_u16(&frame(&[&sky[..], top].concat()));
+    assert_eq!(with(&[(3000, 2)]), (None, None), "two bright pixels tie by chance");
+    assert_eq!(with(&[(3000, 3)]), (Some(12), Some(3000)), "a low ceiling: three alone over the sky");
+    assert_eq!(with(&[(503, 12), (504, 9), (505, 5)]), (None, None), "the tail of a bias frame: more just below");
+    assert_eq!(with(&[(64242, 1), (65535, 3)]), (Some(16), Some(65535)), "the smallest real clip");
+    assert_eq!(with(&[(53967, 1)]), (Some(16), None), "no clip");
+    assert_eq!(with(&[(16383, 25)]), (Some(14), Some(16383)));
+}
+
+#[test]
+fn depth_is_the_step_between_values() {
+    let shifted = |step: u16, top: u16| of_u16(&frame(&[(100 * step, 9), (101 * step, 9), (103 * step, 9), (top, 1)])).0;
+    assert_eq!(shifted(16, 65504), Some(12));
+    assert_eq!(shifted(4, 65532), Some(14));
+    assert_eq!(shifted(1, 65535), Some(16));
+    assert_eq!(shifted(1, 5000), None, "a 14-bit camera unshifted, or a dim 16-bit frame");
+    assert_eq!(of_u16(&frame(&[(0, 50), (4096, 50)])), (None, None), "two levels say nothing");
+    assert_eq!(of_u16(&[7; 100]), (None, None), "a constant frame");
+}
+
+#[test]
+fn a_master_and_fractions_state_no_depth() {
+    let values = frame(&[(1600, 9), (1616, 9), (1632, 9), (65520, 9)]);
+    let mut f = facts(Encoding::Integer { bits: 16 }, values.len(), 1);
+    assert_eq!(Scale::of_u16(f, &values).depth, Some(12));
+    f.combined = true;
+    let s = Scale::of_u16(f, &values);
+    assert_eq!((s.depth, s.ceiling, s.unit.is_ok()), (None, None, true));
+    f.combined = false;
+    let fractions: Vec<f32> = values.iter().map(|&v| f32::from(v) * 0.5 + 0.25).collect();
+    assert_eq!(Scale::of_f32(f, &fractions).depth, None);
+    let decoded: Vec<f32> = values.iter().map(|&v| f32::from(v)).collect();
+    assert_eq!(Scale::of_f32(f, &decoded), Scale::of_u16(f, &values), "integers decoded to f32");
+
+    for (key, value, want) in
+        [("NCOMBINE", "20", true), ("STACKCNT", "1", false), ("IMAGETYP", "Master Dark", true), ("IMAGETYP", "Light Frame", false)]
+    {
+        assert_eq!(Facts::header_says_combined(|k| (k == key).then_some(value)), want, "{key} {value}");
+    }
+}
+
+/// Any split into blocks, fed in any order to several accumulators, gives the slice form's record.
+#[test]
+fn blocks_give_the_slice_forms_record() {
+    let (w, h) = (101, 77);
+    let ints: Vec<u16> = (0..w * h).map(|i| if i % 97 == 0 { 65520 } else { (i % 50) as u16 * 16 }).collect();
+    // green sites (x + y odd on RGGB) near 0.3, the others on a pedestal that must not count
+    let floats: Vec<f32> =
+        (0..w * h).map(|i| if (i % w + i / w) % 2 == 1 { 0.3 + (i % 13) as f32 * 0.01 } else { 40_000.0 }).collect();
+    let mut mosaic = facts(Encoding::Float { bounds: None }, w, h);
+    mosaic.pattern = BayerPattern::Rggb;
+    let integer = facts(Encoding::Integer { bits: 16 }, w, h);
+
+    let whole_ints = Scale::of_u16(integer, &ints);
+    let whole_floats = Scale::of_f32(mosaic, &floats);
+    assert_eq!(whole_floats.unit.unwrap().rule, Rule::FloatUnitRange { full_scale: 1.0 });
+    assert_eq!((whole_ints.depth, whole_ints.ceiling), (Some(12), Some(65520)));
+
+    for size in [1, 7, 101, 1000, w * h] {
+        let mut a = [Accumulator::new(integer), Accumulator::new(integer)];
+        let mut b = [Accumulator::new(mosaic), Accumulator::new(mosaic)];
+        for k in (0..(w * h).div_ceil(size)).rev() {
+            let (lo, hi) = (k * size, ((k + 1) * size).min(w * h));
+            a[k % 2].push_u16(lo, &ints[lo..hi]);
+            b[k % 2].push_f32(lo, &floats[lo..hi]);
+        }
+        let [mut x, y] = a;
+        x.merge(&y);
+        assert_eq!(x.finish(), whole_ints, "blocks of {size}");
+        let [mut x, y] = b;
+        x.merge(&y);
+        assert_eq!(x.finish(), whole_floats, "blocks of {size}");
+    }
+}
