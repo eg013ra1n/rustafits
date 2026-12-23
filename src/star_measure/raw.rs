@@ -92,7 +92,6 @@ impl RawFrame {
 #[derive(Debug, Default)]
 struct HeaderFacts {
     bitpix: Option<i32>,
-    bzero: f64,
     bscale: f64,
     datamax: Option<f64>,
     egain: Option<f64>,
@@ -125,7 +124,6 @@ fn header_facts(path: &Path, xisf: bool) -> Result<HeaderFacts> {
         };
         Ok(HeaderFacts {
             bitpix: None,
-            bzero: 0.0,
             bscale: 1.0,
             datamax: map.as_ref().and_then(|m| m.number("DATAMAX")),
             egain: map.as_ref().and_then(|m| m.number("EGAIN")),
@@ -135,7 +133,6 @@ fn header_facts(path: &Path, xisf: bool) -> Result<HeaderFacts> {
         let h = fits_header(path).with_context(|| format!("header: {}", path.display()))?;
         Ok(HeaderFacts {
             bitpix: h.get_i32("BITPIX"),
-            bzero: h.get_f64("BZERO").unwrap_or(0.0),
             bscale: h.get_f64("BSCALE").unwrap_or(1.0),
             datamax: h.get_f64("DATAMAX"),
             egain: h.get_f64("EGAIN"),

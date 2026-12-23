@@ -328,12 +328,12 @@ pub fn read_fits_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
     let mut reader = BufReader::new(file);
 
     match plain_primary_header(&mut reader, path, None)? {
-        Some(hdr) => read_pixels(path, &hdr, &mut reader),
+        Some(hdr) => read_pixels(&hdr, &mut reader),
         None => {
             let bytes = read_fits_bytes(path)?;
             let (header, data) = image_hdu(&bytes)?;
             let hdr = read_fits_header(&mut header.as_slice(), path, None)?;
-            read_pixels(path, &hdr, &mut &*data)
+            read_pixels(&hdr, &mut &*data)
         }
     }
 }
@@ -341,7 +341,6 @@ pub fn read_fits_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
 /// Decode the data unit `reader` is positioned at (big-endian, as stored in
 /// a plain FITS file) per `hdr`.
 fn read_pixels<R: Read>(
-    path: &Path,
     hdr: &FitsHeader,
     reader: &mut R,
 ) -> Result<(ImageMetadata, PixelData)> {
