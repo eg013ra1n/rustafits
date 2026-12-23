@@ -1504,11 +1504,9 @@ pub(crate) const MASKED_GROWTH_SHARE: std::ops::RangeInclusive<f64> = 0.45..=0.5
 /// The clip screen's range on a path without a saturation verdict (F-5, owner ruling R6 / C6): F-3's
 /// `range = min(plane max, norm) − bg` ([`SaturationPlane::new`]) from the fitted plane itself, in the plane's own
 /// units — `plane max` over its present (finite, unmasked) pixels, `norm` the caller's `full_scale` in the same units
-/// (F-5 round 4: LN's native planes 1.0; `None` = uncapped, `range = plane max − bg`) and `bg` the module's sky
-/// median of the plane: the stratified sample ([`stats::stratified_sample`]) clipped to the open interval
-/// `(0, plane max)` — `SkyLevel`'s clipped median (PA-21) without its one-count margins, which need the plane's units
-/// (the refit paths hand native `[0, 1]` planes (LN) and ADU-scaled ones (the probe) alike). No in-range sample: `bg`
-/// is 0, one `warn!`.
+/// (F-5 round 4: LN's native planes 1.0; `None` = uncapped, `range = plane max − bg`) and `bg` the sky median of the
+/// plane: the median of every finite pixel of the stratified sample ([`stats::stratified_sample`]), zeros and negatives
+/// included, a calibrated plane's `SkyLevel::median` (PA-21). No finite sample: `bg` is 0, one `warn!`.
 pub(crate) fn unverdicted_clip_range(
     data: &[f32],
     mask: Option<&[bool]>,
@@ -1522,15 +1520,11 @@ pub(crate) fn unverdicted_clip_range(
         .filter(|&(i, v)| v.is_finite() && mask.map_or(true, |m| m[i]))
         .fold(f64::NEG_INFINITY, |m, (_, &v)| m.max(v as f64));
     let sample = stats::stratified_sample(data, w, h);
-    let clipped = stats::clip_sample(&sample, 0.0, plane_max as f32);
-    let bg = if clipped.is_empty() {
-        tracing::warn!(
-            samples = sample.len(),
-            "aperture correction: no sky sample below the plane max; the clip screen's sky median is 0"
-        );
+    let bg = if sample.is_empty() {
+        tracing::warn!("aperture correction: no finite sky sample; the clip screen's sky median is 0");
         0.0
     } else {
-        stats::median_of(&clipped) as f64
+        stats::median_of(&sample) as f64
     };
     SaturationPlane::new(
         bg,
@@ -3858,7 +3852,7 @@ mod snr_hfr_tests {
         assert_eq!(with.fits.len(), 1);
         let f = with.fits[0];
         assert!(f.snr.is_finite());
-        // the one path always has a gain (stated, the cells', the sky's or the fallback): the fit carries the shot term
+        // given a gain, the fit carries the shot term
         let (carried, terms) = star_snr(&data, 80, 80, &f, Some(1.0), None, &ApertureNoise::WHITE);
         assert!(terms.shot_term);
         assert_eq!(carried, f.snr);
@@ -3992,6 +3986,8 @@ mod snr_hfr_tests {
             &seeds,
             &FitStarsOptions {
                 domain: raw(),
+                // a noise-free plane has no noise to read a gain from: it states one
+                gain_e_per_working_adu: Some(1.0),
                 ..Default::default()
             },
             None,

@@ -270,8 +270,8 @@ depend on the thread count or on where a band boundary falls.
 
 ### Scale of a frame
 
-What the stored numbers mean, in one place: `value = (sample - zero) * per_sample`, the camera's depth and the level
-where the frame clips. A *sample* is the file's own physical value; `read_raw_unit` is the same unit for the samples
+What the stored numbers mean, in one place: `value = (sample - zero) * per_sample`, how far a 16-bit file's values sit
+above the camera's (`shift`) and the level where the frame clips. A *sample* is the file's own physical value; `read_raw_unit` is the same unit for the samples
 `ImageConverter::read_raw` returns. The rules and their limits are in the `astroimage::scale` module documentation.
 
 ```rust
@@ -279,7 +279,7 @@ use astroimage::scale;
 
 let file = scale::of_path("light.fits".as_ref())?;
 let unit = file.scale.unit?; // or the reason it cannot be told
-println!("{} per sample, {:?} bits, clips at {:?}", unit.per_sample, file.scale.depth, file.scale.ceiling);
+println!("{} per sample, shifted {} bits, clips at {:?}", unit.per_sample, file.scale.shift, file.scale.ceiling);
 ```
 
 A caller that decodes the pixels itself states the header facts (`scale::Facts`) and feeds a `scale::Accumulator` block
@@ -287,7 +287,7 @@ by block, each block with the index of its first sample; accumulators of several
 
 A header's `EGAIN` counts the sensor's ADU. For the gain per ADU of a raw file (divided by `2^shift` on a 12- or 14-bit
 camera written shifted into 16 bits), call `star_measure::raw::raw_file_gain(path)`; calibration writes that figure down
-for the frames it makes.
+for the frames it makes. A `BITPIX` 16 file with no `BZERO` holds signed values and is read as written.
 
 ### Image analysis
 
@@ -340,6 +340,11 @@ measured (fewer than 10 voters), never a 0 standing for "unknown".
 | `trail_r_squared` | Rayleigh statistic of the voters' angles: 0 = no direction, 1 = all aligned |
 | `chi`, `top_axis`, `extended_share`, `gain_source` | The verdict signals a judge over many frames reads, and where the gain came from |
 | `stars_refused` | Stars the fit refused (the reasons are in the measurement) |
+
+The sky of a calibrated (float) frame is the median of every finite pixel, so it can be 0 or negative; `frame_snr` is
+then 0 and `snr_weight` is `None`. The gain behind the star SNR and the fit's weights is, in order: the file's own
+(`SLM_GAIN`, else `EGAIN`); on a raw frame the photon-transfer slope of its background; `sky / noise²` when the sky is
+positive; else none, and the figures carry no photon term (`gain_source`).
 
 The measurement `pm` ([`PlaneMeasurement`](https://docs.rs/rustafits)) also holds the
 star list (`pm.stars`), in flux order. `frame.flip_vertical` says whether a

@@ -341,8 +341,8 @@ pub struct FitStarsOptions<'a> {
     pub ring_fwhm: Option<f64>,
     /// The plane's gain in e- per ADU of the working-unit plane ([`Domain::gain_e_per_working_adu`]): the fit's shot
     /// term and the SNR's. Both [`fit_stars_at`] and [`correct_at_ring`] read the frame's gain as [`measure_plane`] does
-    /// (`gain::frame_gain`) unless the caller already has it (a gain the Measure stage stated, say): there is no call
-    /// without a gain, and the pair reads the same one.
+    /// (`gain::frame_gain`) unless the caller already has it (a gain the Measure stage stated, say); a frame with no gain
+    /// source has no photon term, and the pair reads the same.
     pub gain_e_per_working_adu: Option<f64>,
     /// The plane's pixel-noise correlation and shot spreading the SNR's aperture noise reads (F-6, Task 11); the
     /// default is white (`kappa` 1, no spreading), which is what LN's and every refit's SNR is.

@@ -2065,7 +2065,7 @@ mod tests {
         // axis on fwhm_x and θ_canonical = 20° + 90° (mod 180°)
         let (stars, seeds) = grid(40, 3.0, 6.0, 20f64.to_radians());
         let data = moffat_field(360, 240, &stars, 4.0, 0.05);
-        let out = crate::star_measure::fit_stars_at(&data, 360, 240, &seeds, &FitStarsOptions::default(), None);
+        let out = crate::star_measure::fit_stars_at(&data, 360, 240, &seeds, &noise_free(), None);
         assert!(out.fits.len() >= 36, "{} {:?}", out.fits.len(), out.refused);
         let want = (20f64 + 90.0).to_radians();
         for f in &out.fits {
@@ -2126,7 +2126,7 @@ mod tests {
             peak: s.amp,
             flux: total,
         }];
-        let out = crate::star_measure::fit_stars_at(&data, 200, 200, &seeds, &FitStarsOptions::default(), None);
+        let out = crate::star_measure::fit_stars_at(&data, 200, 200, &seeds, &noise_free(), None);
         assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
         let f = &out.fits[0];
         // The fit's working unit is ADU_SCALE x the plane's: the bare model flux in the FWTM (no `c` from one star)
@@ -2340,9 +2340,14 @@ mod tests {
         )
     }
 
-    /// `fit_stars_at` on default options.
+    /// `fit_stars_at` on default options and a stated gain.
     fn fit_default(data: &[f32], w: usize, h: usize, seeds: &[Seed]) -> FitOutcome {
-        crate::star_measure::fit_stars_at(data, w, h, seeds, &FitStarsOptions::default(), None)
+        crate::star_measure::fit_stars_at(data, w, h, seeds, &noise_free(), None)
+    }
+
+    /// The options of a noise-free synthetic plane: it has no noise and no sky to read a gain from, so it states one.
+    fn noise_free() -> FitStarsOptions<'static> {
+        FitStarsOptions { gain_e_per_working_adu: Some(0.25), ..FitStarsOptions::default() }
     }
 
     fn refused_as(out: &FitOutcome, reason: RefusalReason) -> usize {

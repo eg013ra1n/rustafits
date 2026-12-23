@@ -6,7 +6,7 @@
 //!   [`Rule`] that decided it, or the reason it [cannot be told](Untold). A *sample* is the file's own physical value:
 //!   after `BZERO` / `BSCALE` for FITS, the stored number for XISF (the reader [`crate::ImageConverter::read_raw`]
 //!   rescales some of them: [`FileScale::read_raw_unit`]).
-//! - [`Scale::depth`]: the camera's bits, or `None`.
+//! - [`Scale::shift`]: how far a 16-bit container's values sit above the camera's, in bits.
 //! - [`Scale::ceiling`]: the raw level where the frame clips, or `None`.
 //!
 //! **Unit.** An integer is read by its container: `1 / (2^bits - 1)` for 8, 16 and 32 bits. It is not the camera's depth:
@@ -17,14 +17,12 @@
 //! `S` found, so 1 for a 0-1 plane, `1 / 65535` for a plane in counts. An XISF float with `bounds="lo:hi"` is read by
 //! them.
 //!
-//! **Depth and ceiling** come from the histogram of a raw integer frame of at most 16 bits. A frame that was combined from
+//! **Shift and ceiling** come from the histogram of a raw integer frame of at most 16 bits. A frame that was combined from
 //! others ([`Facts::combined`]), a float, a 32-bit container, a frame with fractional values (`BSCALE`) and a frame with
 //! fewer than three distinct levels state neither.
 //!
-//! - Depth: values that are all multiples of `2^k` are `bits - k` deep (a camera that writes 12 bits shifted into 16 gives
-//!   multiples of 16). Unshifted values above 16383 (the most an unshifted 14-bit camera can write) are 16-bit; unshifted
-//!   values that stay under it are told only by a ceiling, as the ceiling's bit length (10 bits or more).
-//! - [`Scale::shift`]: that `k` for a 16-bit container whose depth is stated, else 0. [`file_gain`] reads `EGAIN` by it.
+//! - Shift: the zero low bits all samples of a 16-bit container share, negative samples included, up to 8 (a camera that
+//!   writes 12 bits shifted into 16 gives multiples of 16, so 4). [`file_gain`] reads `EGAIN` by it.
 //! - Ceiling: the frame's maximum, when at least 3 pixels tie there and they outnumber all the pixels of the 16 steps
 //!   below it. A clip is a pile-up: the levels just under it are nearly empty. A natural maximum is the end of a tail,
 //!   where the levels below hold more pixels than the top one (a bias frame's maximum is often tied by several pixels).
@@ -62,8 +60,6 @@ use float::{FloatCounts, FloatFamily};
 const MIN_TIE: u64 = 3;
 /// Steps below the maximum that the tied pixels must outnumber.
 const PILE_UP_STEPS: usize = 16;
-/// The highest value an unshifted camera of 14 bits writes: a frame above it is a 16-bit one.
-const MAX_14_BIT: usize = (1 << 14) - 1;
 /// Samples each parallel piece of a slice form takes at least (a histogram per piece is 256 KB).
 const PIECE: usize = 1 << 20;
 
@@ -86,7 +82,7 @@ pub struct Facts {
     pub channels: usize,
     /// The mosaic of a one-channel frame in file row order, `XBAYROFF` / `YBAYROFF` folded in, as the readers report it.
     pub pattern: BayerPattern,
-    /// The frame was combined from others (a master): it states no depth and no ceiling ([`Facts::header_says_combined`]).
+    /// The frame was combined from others (a master): it states no shift and no ceiling ([`Facts::header_says_combined`]).
     pub combined: bool,
 }
 
@@ -171,8 +167,6 @@ impl std::error::Error for Untold {}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scale {
     pub unit: Result<Unit, Untold>,
-    /// The camera's bits.
-    pub depth: Option<u8>,
     /// The bits a 16-bit container's values sit above the camera's (multiples of `2^shift`); 0 when not shifted or not told.
     pub shift: u8,
     /// The raw level (a sample value) where the frame clips.
@@ -218,6 +212,8 @@ pub struct Accumulator {
     levels: Vec<u32>,
     /// An integer frame holds a value that is no level (a `BSCALE` that makes fractions).
     fractional: bool,
+    /// The bits set in any negative integer sample, for the shift.
+    negative_bits: u16,
     float: FloatCounts,
     /// The samples of a 32-bit integer frame, and those above 65535.
     samples32: u64,
@@ -230,7 +226,7 @@ impl Accumulator {
             Encoding::Integer { bits: 8 | 16 } => vec![0; 1 << 16],
             _ => Vec::new(),
         };
-        Accumulator { facts, levels, fractional: false, float: FloatCounts::default(), samples32: 0, above_u16: 0 }
+        Accumulator { facts, levels, fractional: false, negative_bits: 0, float: FloatCounts::default(), samples32: 0, above_u16: 0 }
     }
 
     /// Whether [`Accumulator::finish`] needs the samples: a float with `bounds` is told by the header alone.
@@ -267,9 +263,11 @@ impl Accumulator {
                     return;
                 }
                 for &v in block {
-                    // a negative value (signed data) is no camera level and says nothing
+                    // a negative value (signed data) is no level: it is read for the shift alone
                     if v >= 0.0 && v <= 65535.0 && v.fract() == 0.0 {
                         self.levels[v as usize] += 1;
+                    } else if v < 0.0 && v.fract() == 0.0 {
+                        self.negative_bits |= v as i32 as u16;
                     } else if v > 0.0 {
                         self.fractional = true;
                     }
@@ -288,15 +286,10 @@ impl Accumulator {
             *a += b;
         }
         self.fractional |= other.fractional;
+        self.negative_bits |= other.negative_bits;
         self.float.merge(&other.float);
         self.samples32 += other.samples32;
         self.above_u16 += other.above_u16;
-    }
-
-    /// The trailing zero bits every level of the frame shares.
-    fn shift(&self) -> u8 {
-        let set_bits = self.levels.iter().enumerate().filter(|(_, &n)| n > 0).fold(0, |all, (v, _)| all | v);
-        set_bits.trailing_zeros().min(16) as u8
     }
 
     pub fn finish(&self) -> Scale {
@@ -311,16 +304,12 @@ impl Accumulator {
                     8 | 16 | 32 => unit(1.0 / ((1u64 << bits) - 1) as f64, Rule::Integer { bits }),
                     _ => Err(Untold::UnsupportedBits(bits)),
                 };
-                let (depth, ceiling) = if self.facts.combined || self.fractional || self.levels.is_empty() {
-                    (None, None)
+                let (shift, ceiling) = if self.facts.combined || self.fractional || self.levels.is_empty() {
+                    (0, None)
                 } else {
-                    depth_and_ceiling(&self.levels, bits)
+                    shift_and_ceiling(&self.levels, self.negative_bits, bits)
                 };
-                let shift = match depth {
-                    Some(d) if bits == 16 => bits.saturating_sub(d).min(self.shift()),
-                    _ => 0,
-                };
-                Scale { unit, depth, shift, ceiling }
+                Scale { unit, shift, ceiling }
             }
             Encoding::Float { bounds: Some((lo, hi)) } => {
                 let unit = if lo.is_finite() && hi.is_finite() && lo < hi {
@@ -328,7 +317,7 @@ impl Accumulator {
                 } else {
                     Err(Untold::BadBounds { lo, hi })
                 };
-                Scale { unit, depth: None, shift: 0, ceiling: None }
+                Scale { unit, shift: 0, ceiling: None }
             }
             Encoding::Float { bounds: None } => {
                 let unit = if self.float.present() == 0 {
@@ -342,7 +331,7 @@ impl Accumulator {
                     };
                     unit(1.0 / full_scale, rule)
                 };
-                Scale { unit, depth: None, shift: 0, ceiling: None }
+                Scale { unit, shift: 0, ceiling: None }
             }
         }
     }
@@ -359,28 +348,48 @@ pub fn file_gain(egain: f64, shift: u8) -> f64 {
     }
 }
 
-/// The depth and the ceiling of the level counts of an integer frame in a container of `bits` (see the module doc).
-fn depth_and_ceiling(levels: &[u32], bits: u8) -> (Option<u8>, Option<u16>) {
+/// The shift and the ceiling of the level counts of an integer frame in a container of `bits` (see the module doc);
+/// `negative_bits` are the bits set in any negative sample.
+fn shift_and_ceiling(levels: &[u32], negative_bits: u16, bits: u8) -> (u8, Option<u16>) {
     let mut present = (0..levels.len()).rev().filter(|&v| levels[v] > 0);
     // two levels under the maximum: a constant or two-valued frame says nothing
     let (Some(max), Some(_), Some(_)) = (present.next(), present.next(), present.next()) else {
-        return (None, None);
+        return (0, None);
     };
     let set_bits = levels.iter().enumerate().filter(|(_, &n)| n > 0).fold(0, |all, (v, _)| all | v);
-    let shift = set_bits.trailing_zeros() as u8;
+    let zeros = (set_bits | usize::from(negative_bits)).trailing_zeros() as u8;
     let ties = u64::from(levels[max]);
-    let below: u64 = levels[max.saturating_sub(PILE_UP_STEPS << shift)..max].iter().map(|&n| u64::from(n)).sum();
+    let below: u64 = levels[max.saturating_sub(PILE_UP_STEPS << zeros)..max].iter().map(|&n| u64::from(n)).sum();
     let ceiling = (ties >= MIN_TIE && ties > below).then_some(max as u16);
-    let depth = if shift > 0 {
-        bits.checked_sub(shift).filter(|&d| d >= 8)
-    } else if bits == 8 {
-        Some(8)
-    } else if max > MAX_14_BIT {
-        Some(16)
-    } else {
-        ceiling.map(|c| (u16::BITS - c.leading_zeros()) as u8).filter(|&d| d >= 10)
-    };
-    (depth, ceiling)
+    let shift = if bits == 16 && zeros <= 8 { zeros } else { 0 };
+    (shift, ceiling)
+}
+
+/// About so many samples are read for a plane's scatter.
+const SCATTER_SAMPLES: usize = 65536;
+
+/// The 95th percentile of the distance of a plane's samples from their median, over every `stride`-th finite sample, the
+/// stride odd so that a mosaic's four colors are all read; 0 for a plane with none.
+fn scatter(data: &[f32]) -> f64 {
+    let stride = (data.len() / SCATTER_SAMPLES) | 1;
+    let mut v: Vec<f32> = data.iter().copied().step_by(stride).filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    let median = *v.select_nth_unstable_by(mid, f32::total_cmp).1;
+    v.iter_mut().for_each(|x| *x = (*x - median).abs());
+    let k = (v.len() - 1) * 95 / 100;
+    f64::from(*v.select_nth_unstable_by(k, f32::total_cmp).1)
+}
+
+/// Whether a float dark or bias that states no scale, and that the pixel rule reads as the unit range
+/// ([`Rule::FloatUnitRange`]), is in fact in 16-bit counts. A master whose bias was subtracted stands near zero, where
+/// its values cannot tell the two. It is read as the unit range unless it would then scatter more than the frame it is
+/// subtracted from (for a flat's dark or bias, the flat), which carries the master's own noise and more. `master_full`
+/// and `light_full` are the samples that stand for 1.0 in each plane.
+pub fn near_zero_master_is_counts(master: &[f32], master_full: f64, light: &[f32], light_full: f64) -> bool {
+    scatter(master) / master_full > scatter(light) / light_full
 }
 
 /// [`of_path`]'s result.
@@ -440,7 +449,7 @@ fn of_path_inner(path: &Path) -> Result<FileScale> {
         (false, Encoding::Integer { bits: 8 }) => u.per_sample / 256.0,
         (false, _) => u.per_sample,
     });
-    tracing::debug!(path = %path.display(), unit = ?scale.unit, depth = ?scale.depth, ceiling = ?scale.ceiling, "frame scale");
+    tracing::debug!(path = %path.display(), unit = ?scale.unit, shift = scale.shift, ceiling = ?scale.ceiling, "frame scale");
     Ok(FileScale { scale, facts, read_raw_unit })
 }
 

@@ -371,50 +371,40 @@ fn read_pixels<R: Read>(
             // value on any host; the loops below auto-vectorize.
             let bzero = hdr.bzero;
             let bscale = hdr.bscale;
-            // BITPIX 16 without BZERO: the stored value is signed. Some writers
-            // store unsigned data shifted by -32768 and omit BZERO; more than 1 %
-            // negative samples marks that case, read it as BZERO 32768. Otherwise
-            // the file is genuinely signed and negatives clamp to 0 (never wrap).
-            let offset_data = bzero == 0.0 && bscale == 1.0 && {
-                // The sign bit of the big-endian sample, before any conversion.
-                let count_neg =
-                    |d: &[u16]| -> usize { d.iter().filter(|v| u16::from_be(**v) & 0x8000 != 0).count() };
-                let negatives: usize = if use_par {
-                    u16_data.par_chunks(CHUNK).map(count_neg).sum()
-                } else {
-                    count_neg(&u16_data)
-                };
-                let offset_data = negatives * 100 > num_pixels;
-                tracing::debug!(
-                    path = %path.display(),
-                    negatives,
-                    samples = num_pixels,
-                    offset_data,
-                    "fits bitpix16 bzero0 sign rule"
-                );
-                offset_data
-            };
-            let convert: &(dyn Fn(&mut [u16]) + Sync) = if (bzero == 32768.0 && bscale == 1.0) || offset_data {
-                // Fast path: signed→unsigned via byte-swap + XOR 0x8000
-                &|d: &mut [u16]| d.iter_mut().for_each(|v| *v = u16::from_be(*v) ^ 0x8000)
-            } else if bzero == 0.0 && bscale == 1.0 {
-                &|d: &mut [u16]| d.iter_mut().for_each(|v| *v = (u16::from_be(*v) as i16).max(0) as u16)
-            } else {
-                &move |d: &mut [u16]| {
-                    for v in d.iter_mut() {
-                        let val = u16::from_be(*v) as i16;
-                        let scaled = bzero + bscale * val as f64;
-                        *v = scaled.clamp(0.0, 65535.0) as u16;
+            if bzero == 0.0 {
+                // BITPIX 16 without BZERO: the stored values are signed and are read as written, negatives kept.
+                let mut f32_data = vec![0f32; num_pixels];
+                let convert = |s: &[u16], d: &mut [f32]| {
+                    for (v, out) in s.iter().zip(d) {
+                        *out = (bscale * f64::from(u16::from_be(*v) as i16)) as f32;
                     }
+                };
+                if use_par {
+                    u16_data.par_chunks(CHUNK).zip(f32_data.par_chunks_mut(CHUNK)).for_each(|(s, d)| convert(s, d));
+                } else {
+                    convert(&u16_data, &mut f32_data);
                 }
-            };
-            if use_par {
-                u16_data.par_chunks_mut(CHUNK).for_each(convert);
+                (DataType::Float32, PixelData::Float32(f32_data))
             } else {
-                convert(&mut u16_data);
+                let convert: &(dyn Fn(&mut [u16]) + Sync) = if bzero == 32768.0 && bscale == 1.0 {
+                    // Fast path: signed→unsigned via byte-swap + XOR 0x8000
+                    &|d: &mut [u16]| d.iter_mut().for_each(|v| *v = u16::from_be(*v) ^ 0x8000)
+                } else {
+                    &move |d: &mut [u16]| {
+                        for v in d.iter_mut() {
+                            let val = u16::from_be(*v) as i16;
+                            let scaled = bzero + bscale * val as f64;
+                            *v = scaled.clamp(0.0, 65535.0) as u16;
+                        }
+                    }
+                };
+                if use_par {
+                    u16_data.par_chunks_mut(CHUNK).for_each(convert);
+                } else {
+                    convert(&mut u16_data);
+                }
+                (DataType::Uint16, PixelData::Uint16(u16_data))
             }
-
-            (DataType::Uint16, PixelData::Uint16(u16_data))
         }
         -32 | 32 => {
             let mut f32_data = vec![0f32; num_pixels];
@@ -1077,47 +1067,22 @@ mod tests {
         std::fs::write(path, bytes).expect("failed to write synthetic FITS test file");
     }
 
-    fn read_u16(path: &Path) -> Vec<u16> {
-        let result = read_fits_image(path);
-        let _ = std::fs::remove_file(path);
-        match result.expect("read failed").1 {
-            PixelData::Uint16(v) => v,
-            _ => panic!("expected Uint16 pixels"),
-        }
-    }
-
+    /// BITPIX 16 with no BZERO, or BZERO 0: the stored signed values as written, however many are negative.
     #[test]
-    fn bitpix16_bzero0_offset_data_reads_with_32768() {
-        let path = std::env::temp_dir()
-            .join(format!("rustafits_test_b16z0_offset_{}.fits", std::process::id()));
-        // 1000 samples, mostly negative (offset-stored unsigned data).
-        let mut stored: Vec<i16> = (0..1000).map(|i| -30000 + i as i16).collect();
-        stored[0] = -30000;
-        stored[1] = 0;
-        stored[2] = 32767;
-        write_bitpix16_bzero0(&path, 100, 10, &stored);
-        let out = read_u16(&path);
-        assert_eq!(out[0], 2768);
-        assert_eq!(out[1], 32768);
-        assert_eq!(out[2], 65535);
-        assert_eq!(out[3], (-30000i32 + 3 + 32768) as u16);
-    }
-
-    #[test]
-    fn bitpix16_bzero0_signed_data_clamps_negatives() {
-        let path = std::env::temp_dir()
-            .join(format!("rustafits_test_b16z0_signed_{}.fits", std::process::id()));
-        let mut stored: Vec<i16> = (0..1000).map(|i| 100 + (i % 901) as i16).collect();
-        for i in [3usize, 100, 400, 700, 999] {
-            stored[i] = -5;
+    fn bitpix16_bzero0_reads_the_signed_values_as_written() {
+        for (name, stored) in [
+            ("mostly_negative", (0..1000).map(|i| -30000 + i as i16).collect::<Vec<i16>>()),
+            ("few_negative", (0..1000).map(|i| if i % 250 == 3 { -5 } else { 100 + (i % 901) as i16 }).collect()),
+            ("ends", (0..1000).map(|i| [i16::MIN, -1, 0, i16::MAX][i % 4]).collect()),
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("rustafits_test_b16z0_{name}_{}.fits", std::process::id()));
+            write_bitpix16_bzero0(&path, 100, 10, &stored);
+            let result = read_fits_image(&path);
+            let _ = std::fs::remove_file(&path);
+            let PixelData::Float32(out) = result.expect("read failed").1 else { panic!("{name}: expected Float32") };
+            assert!(out.iter().zip(&stored).all(|(&got, &v)| got == f32::from(v)), "{name}: {:?}", &out[..5]);
         }
-        write_bitpix16_bzero0(&path, 100, 10, &stored);
-        let out = read_u16(&path);
-        for (i, v) in stored.iter().enumerate() {
-            let want = (*v).max(0) as u16;
-            assert_eq!(out[i], want, "sample {i}");
-        }
-        assert_eq!(out[3], 0);
     }
 
     /// Stored samples of a synthetic image, as a plain FITS data unit holds them.
@@ -1422,14 +1387,14 @@ mod tests {
 
     #[test]
     fn compressed_and_extension_bitpix16_bzero0_match_plain() {
-        // No BZERO and mostly negative samples: the offset-data rule applies alike.
+        // No BZERO: the signed values as written, alike in every form.
         let img = Synthetic {
             naxes: vec![100, 10],
             cards: vec![],
             stored: Stored::I16((0..1000).map(|i| -30000 + i as i16).collect()),
         };
         let (_, pixels) = assert_other_forms_match_plain("b16z0", &img);
-        assert!(matches!(pixels, PixelData::Uint16(ref v) if v[0] == 2768));
+        assert!(matches!(pixels, PixelData::Float32(ref v) if v[0] == -30000.0));
     }
 
     #[test]

@@ -222,7 +222,7 @@ pub(crate) fn corrected_voters(
         inp.seeds.len(),
         ctx.field_fwhm,
     );
-    // the gain the fits used, whether the header gave it or the cell estimate did
+    // the gain the fits used, whether the header gave it or an estimate did; `None` = no photon term
     let gain = (inp.gain.is_finite() && inp.gain > 0.0).then_some(inp.gain);
     let correction = Correction {
         saturation: Some(ctx.sat),

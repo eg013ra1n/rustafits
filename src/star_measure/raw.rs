@@ -2,15 +2,14 @@
 //!
 //! Reads a FITS / XISF file through `ImageConverter::read_raw` and states what the pixels ARE: the
 //! planes as `f32` in the file's own ADU, and the [`super::Domain::RawAdu`] the module's saturation test and
-//! SNR shot term read (`clip`, `full_scale`, `gain_e_per_adu`). Rulings PC-2 / PC-3 (amended by R-PC-1).
+//! SNR shot term read (`clip`, `full_scale`, `gain_e_per_adu`). Rulings PC-2 / PC-3.
 //!
 //! A float file states its full scale by the plane's own pixels ([`crate::scale::float`], Athenaeum #48): a unit-range file or
 //! one in ADU, on its ladder of rungs. The integer rule is the file's type; an integer wider than 16 bits takes the width
 //! its maximum needs (`finite_max_full_scale`), counts being bounded by the ADC.
 //!
-//! BITPIX 16 / BZERO 0 (R-PC-1): the rule lives in the rustafits 1.6 reader. More than 1 % negative samples means an
-//! offset-written unsigned file and the reader returns `stored + 32768`; otherwise negatives clamp to 0. This module
-//! only picks the full scale of the plane it is handed.
+//! BITPIX 16 with no BZERO: the reader returns the signed values as written, and such a plane clips at 32767, the most
+//! its container holds (at 65535 with a `BSCALE` other than 1).
 //!
 //! **In rustafits** (port plan phase 4, `docs/superpowers/plans/2026-11-04-star-measure-port-phase-4.md`): copied from
 //! Athenaeum's `analysis/input.rs` at e6344ddd. The header facts are read by the catalog's reader, as `header` ports
@@ -145,7 +144,7 @@ fn header_facts(path: &Path, xisf: bool) -> Result<HeaderFacts> {
     }
 }
 
-/// Read `path` as a raw frame (PC-2, PC-3 as amended by R-PC-1).
+/// Read `path` as a raw frame (PC-2, PC-3).
 pub fn read_raw_frame(path: &Path) -> Result<RawFrame> {
     read_inner(path).map(|(frame, _)| frame).map_err(|e| {
         tracing::error!(path = %path.display(), error = %format!("{e:#}"), "raw frame read failed");
@@ -212,19 +211,14 @@ fn raw_frame_from(
                     v.len()
                 );
             }
-            match (facts.bitpix, facts.bzero == 0.0 && facts.bscale == 1.0) {
-                (Some(16), true) => {
-                    let (s, full) = read_bitpix16_bzero0(path, &v);
-                    (s, full, None)
-                }
+            match facts.bitpix {
                 // The reader scales 8-bit samples by 256 into the u16 plane: undo it, the plane is in file ADU (R-PC-2).
-                (Some(8), _) => (
+                Some(8) => (
                     v.iter().map(|&x| f32::from(x) / 256.0).collect(),
                     255.0,
                     None,
                 ),
-                // BITPIX 16 with BSCALE != 1 or BZERO not in {0, 32768} arrives clamped to [0, 65535] by the reader:
-                // negatives are lost and the 1 % rule cannot run.
+                // BITPIX 16 with a BZERO other than 0 is unsigned here: a sample under 0 arrives as 0.
                 _ => (v.iter().map(|&x| f32::from(x)).collect(), 65535.0, None),
             }
         }
@@ -236,7 +230,10 @@ fn raw_frame_from(
                     v.len()
                 );
             }
-            if xisf && sample_type == "u8" {
+            if sample_type == "i16" {
+                // BITPIX 16 with no BZERO: signed values as written.
+                (v, if facts.bscale == 1.0 { f64::from(i16::MAX) } else { 65535.0 }, None)
+            } else if xisf && sample_type == "u8" {
                 // An XISF integer sample is in the file's ADU ([`read_measurement_pixels`]): UInt8 is a 255 full scale,
                 // as a BITPIX 8 FITS file is, and DATAMAX is in the same unit.
                 (v, 255.0, None)
@@ -445,9 +442,10 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
                     *x /= divisor;
                 }
             }
-            // EGAIN is e- per ADU of the file; one unit of the plane read is 65535 ADU x S for a unit-range file (its
-            // ADU is 1/65535 of its unit) and S ADU for a file in ADU.
-            let gain_e_per_unit = read_header_key_map(path)
+            // One unit of the plane read is `scale.full_scale` of the file's own values. `SLM_GAIN` is e- per 1.0 of them,
+            // written by a calibration that knows it; else `EGAIN`, e- per ADU of the file, whose ADU is 1/65535 of a
+            // unit-range file's values and 1 of a file's in ADU.
+            let keys = read_header_key_map(path)
                 .map_err(|e| {
                     tracing::warn!(
                         path = %path.display(),
@@ -455,13 +453,16 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
                         "calibrated frame header keywords unreadable; no stated gain"
                     );
                 })
-                .ok()
-                .and_then(|m| m.number("EGAIN"))
-                .filter(|g| g.is_finite() && *g > 0.0)
-                .map(|g| match scale.family {
-                    FloatFamily::Unit => g * f64::from(UNIT_SCALE) * scale.full_scale,
-                    FloatFamily::Adu => g * scale.full_scale,
-                });
+                .ok();
+            let stated = |key: &str| keys.as_ref().and_then(|m| m.number(key)).filter(|g| g.is_finite() && *g > 0.0);
+            let gain_e_per_unit = stated("SLM_GAIN")
+                .or_else(|| {
+                    stated("EGAIN").map(|g| match scale.family {
+                        FloatFamily::Unit => g * f64::from(UNIT_SCALE),
+                        FloatFamily::Adu => g,
+                    })
+                })
+                .map(|g| g * scale.full_scale);
             let planes = if meta.channels == 3 {
                 // a debayered file: planar R, G, B, measured on G (spec 4.7)
                 let mut v = v;
@@ -513,20 +514,6 @@ fn finite_max_full_scale(path: &Path, max: f32) -> f64 {
     } else {
         65535.0
     }
-}
-
-/// BITPIX 16 / BZERO 0: the rustafits 1.6 reader already applied the R-PC-1 rule (offset or clamp). Full scale is
-/// 65535 when the plane's maximum exceeds 32767, else 32767.
-fn read_bitpix16_bzero0(path: &Path, plane: &[u16]) -> (Vec<f32>, f64) {
-    let max = plane.iter().copied().max().unwrap_or(0);
-    let full = if max > 32767 { 65535.0 } else { 32767.0 };
-    if max > 32767 {
-        // Only the 32768 offset can produce a value above 32767 from a BZERO 0 file (R-PC-1a).
-        tracing::warn!(path = %path.display(), plane_max = max, "BITPIX 16 / BZERO 0 file read with the 32768 offset");
-    } else {
-        tracing::debug!(path = %path.display(), plane_max = max, full_scale = full, "BITPIX 16 / BZERO 0 full scale chosen");
-    }
-    (plane.iter().map(|&x| f32::from(x)).collect(), full)
 }
 
 #[cfg(test)]
@@ -635,8 +622,7 @@ mod tests {
         }
         write_fits(&p, 16, &[40, 25], &[], &be16(&v));
         let f = read_raw_frame(&p).unwrap();
-        // The 1.6 reader clamps the few negatives to 0.
-        assert_eq!(mono(&f)[0], 0.0);
+        assert_eq!(mono(&f)[0], -5.0);
         assert_eq!(mono(&f)[10], 100.0);
         let (clip, full, gain) = raw(&f);
         assert_eq!((clip, full, gain), (32767.0, 32767.0, None));
@@ -659,21 +645,38 @@ mod tests {
         assert_eq!(raw(&f).1, 65535.0);
     }
 
+    /// Mostly negative samples and no BZERO: as written, for a light and for a flat alike (Athenaeum issue #70).
     #[test]
-    fn bitpix16_bzero0_holding_offset_data_reads_with_the_32768_offset() {
+    fn bitpix16_bzero0_mostly_negative_reads_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, imagetyp) in [("light.fits", "'Light'"), ("flat.fits", "'Flat'")] {
+            let p = dir.path().join(name);
+            write_fits(&p, 16, &[3, 1], &[("IMAGETYP", imagetyp.into())], &be16(&[-30000, 0, 32767]));
+            let f = read_raw_frame(&p).unwrap();
+            assert_eq!(mono(&f), &[-30000.0, 0.0, 32767.0], "{name}");
+            assert_eq!(raw(&f), (32767.0, 32767.0, None), "{name}");
+            let scale = crate::scale::of_path(&p).unwrap();
+            assert_eq!(scale.read_raw_unit, Some(1.0 / 65535.0), "{name}");
+        }
+    }
+
+    /// A calibrated file states its gain per 1.0 of its own values in `SLM_GAIN`, read before `EGAIN`, which stays the
+    /// camera's (Athenaeum issue #70).
+    #[test]
+    fn a_calibrated_files_slm_gain_is_read_before_egain() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.fits");
-        write_fits(&p, 16, &[3, 1], &[], &be16(&[-30000, 0, 32767]));
-        let (f, log) = warn_log(|| read_raw_frame(&p).unwrap());
-        assert_eq!(mono(&f), &[2768.0, 32768.0, 65535.0]);
-        assert_eq!(raw(&f).1, 65535.0);
-        assert_eq!(log.len(), 1, "one warn per offset-read file: {log:?}");
-        assert!(
-            log[0].iter().any(|(k, v)| k == "path" && v.contains("a.fits")),
-            "the warn names the path: {:?}",
-            log[0]
-        );
-        assert!(log[0].iter().any(|(k, v)| k == "plane_max" && v == "65535"));
+        for (values, full) in [([0.1f32, 0.2, 0.3, 0.4], 1.0), ([100.0f32, 200.0, 300.0, 400.0], 65535.0)] {
+            for (cards, want) in [
+                (vec![("EGAIN", "0.8".to_string()), ("SLM_GAIN", "1000".to_string())], 1000.0 * full),
+                (vec![("EGAIN", "0.8".to_string())], 0.8 * 65535.0),
+            ] {
+                write_fits(&p, -32, &[2, 2], &cards, &bef32(&values));
+                let frame = read_measurement_frame(&p).unwrap();
+                let Domain::Calibrated { gain_e_per_unit, .. } = frame.domain else { panic!("{:?}", frame.domain) };
+                assert!((gain_e_per_unit.unwrap() / want - 1.0).abs() < 1e-12, "{gain_e_per_unit:?} against {want}");
+            }
+        }
     }
 
     #[test]
@@ -1831,21 +1834,5 @@ mod tests {
         let dir = std::env::var("STAR_TEST_DIR").expect("STAR_TEST_DIR");
         let f = read_measurement_frame(&Path::new(&dir).join("singles/test.xisf")).unwrap();
         assert_eq!(domain_of(&f), (true, None));
-    }
-
-    #[test]
-    #[ignore = "needs STAR_TEST_DIR (the star test corpus)"]
-    fn dsc5767_reads_with_the_32768_offset() {
-        let dir = std::env::var("STAR_TEST_DIR").expect("STAR_TEST_DIR");
-        let f = read_raw_frame(&Path::new(&dir).join("singles/_DSC5767.fit")).unwrap();
-        let RawPlanes::Rgb([_, g, _]) = &f.planes else {
-            panic!("expected Rgb")
-        };
-        let mut s = g.clone();
-        s.sort_by(f32::total_cmp);
-        let median = s[s.len() / 2];
-        assert!((median - 3855.0).abs() <= 1.0, "G median {median}");
-        assert_eq!(s[s.len() - 1], 65535.0);
-        assert_eq!(raw(&f).1, 65535.0);
     }
 }

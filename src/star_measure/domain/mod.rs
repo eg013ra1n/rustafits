@@ -28,7 +28,7 @@ use tracing::warn;
 use super::substeps;
 use super::{PhaseTimings, Step, SubSteps};
 use crate::stats::{
-    self, LocationScale, ScaleEstimator, CLIP_HI, CLIP_LO, NOISE_CLIP_HI, NOISE_CLIP_LO,
+    self, LocationScale, ScaleEstimator,
 };
 
 /// Calibrated frames are float32 in `[0, 1]`; the detector and the MRS
@@ -71,8 +71,8 @@ pub enum Domain {
     },
     /// A raw ADU plane; `clip` = the sensor's clip level in the plane's own units (BITPIX/BZERO or DATAMAX).
     /// `full_scale` = what the reader states for the plane's type: `2^bits − 1` from BITPIX/BZERO for an unsigned
-    /// integer of 16 bits or fewer (65535 for unsigned 16-bit, 255 for 8-bit; never DATAMAX; 32767 for a BITPIX 16 / BZERO 0
-    /// plane whose maximum is at most 32767), and, where no type states it, the reader's own: an integer plane wider than
+    /// integer of 16 bits or fewer (65535 for unsigned 16-bit, 255 for 8-bit; never DATAMAX; 32767 for a BITPIX 16 file with no BZERO,
+    /// whose values are signed), and, where no type states it, the reader's own: an integer plane wider than
     /// 16 bits (BITPIX 32, XISF UInt32) takes 65535 or, above it, the smallest `2^k − 1` at or above its finite maximum
     /// (`raw::finite_max_full_scale`: counts are bounded by the ADC); a float plane read as raw (`read_raw_frame`) takes
     /// the full scale its pixels state (`raw::float_scale`, Athenaeum #48: 65535 × the unit rung for a unit-range file,
@@ -366,12 +366,12 @@ pub struct SkyLevel {
     pub noise_scale_high: f64,
 }
 
-/// The stratified-sample sky statistic (`stats::stratified_sample` → `clip_sample` → median / MAD / avg-dev /
-/// `location_scale` / `noise_scale_factors`) on the NATIVE plane, moved from the stacking Measure stage so every
-/// consumer reads one value (I-8, PA-21). The clip range is the domain's: `Calibrated` → `[CLIP_LO, CLIP_HI]` with
-/// the noise-scale factors on `[NOISE_CLIP_LO, NOISE_CLIP_HI]` (today's bytes, today's numbers); `RawAdu { clip }` →
-/// `[1, clip − 1]` with the noise-scale factors on `[2, clip − 2]`, the same one- and two-count margins in the
-/// plane's own ADU.
+/// The stratified-sample sky statistic (`stats::stratified_sample` → median / MAD / avg-dev / `location_scale` /
+/// `noise_scale_factors`) on the NATIVE plane, moved from the stacking Measure stage so every consumer reads one value
+/// (I-8, PA-21). A `Calibrated` plane's sample is every finite pixel of it, zeros and negatives included: a dark sky
+/// stands around 0, and a sample cut there reads it high. A `RawAdu { clip }` plane is clipped to `[1, clip − 1]`, with
+/// the noise-scale factors on `[2, clip − 2]`, in the plane's own ADU: a raw sample at 0 or at the clip is no sky.
+/// The median, and with it `location`, can be 0 or negative; a consumer that divides by it states no figure then.
 ///
 /// The `stats` chain's numbers by the record's way of reading them (`sky`): the sample and its filters gathered in
 /// parallel in order, every median by the exact histogram select, every sum the released serial sum, the independent
@@ -385,7 +385,7 @@ pub fn sky_level(
 ) -> SkyLevel {
     let sample = sky::stratified_sample(native, w, h);
     let (lo, hi, noise_lo, noise_hi) = match domain {
-        Domain::Calibrated { .. } => (CLIP_LO, CLIP_HI, NOISE_CLIP_LO, NOISE_CLIP_HI),
+        Domain::Calibrated { .. } => (f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY),
         Domain::RawAdu { clip, .. } => (1.0, (clip - 1.0) as f32, 2.0, (clip - 2.0) as f32),
     };
     let clipped = sky::clip(&sample, lo, hi);
@@ -403,17 +403,7 @@ pub fn sky_level(
     let (median, mad, median_mean_dev) = match (m, mad_avg) {
         (Some(m), Some((mad, avg))) => (m as f64, mad as f64, avg as f64),
         _ => {
-            match domain {
-                Domain::Calibrated { .. } => warn!(
-                    samples = sample.len(),
-                    "no in-range samples after clipping; the plane may not be in [0, 1]"
-                ),
-                Domain::RawAdu { clip, .. } => warn!(
-                    samples = sample.len(),
-                    clip = *clip,
-                    "no in-range samples after clipping; the plane may not be in [1, clip - 1] ADU"
-                ),
-            }
+            warn!(samples = sample.len(), "no sky sample: the plane has no pixel inside its domain's range");
             (0.0, 0.0, 0.0)
         }
     };
@@ -689,7 +679,7 @@ mod tests {
                 ("calibrated/noise_map", 0xa47eec602e7c6f4d),
                 ("calibrated/background_only", 0xa49bda788bc5198e),
                 ("calibrated/noise_scalars", 0x4301cfeead5d7ff6),
-                ("calibrated/sky_level", 0xc58fff020c7f6d8b),
+                ("calibrated/sky_level", 0x0dd53b35f0f7ed92),
             ]),
             // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand.
             ("x86_64", "linux") => Some(&[
@@ -712,7 +702,7 @@ mod tests {
                 ("calibrated/noise_map", 0xa47eec602e7c6f4d),
                 ("calibrated/background_only", 0xa49bda788bc5198e),
                 ("calibrated/noise_scalars", 0x4301cfeead5d7ff6),
-                ("calibrated/sky_level", 0xc58fff020c7f6d8b),
+                ("calibrated/sky_level", 0x0dd53b35f0f7ed92),
             ]),
             // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2387; rustafits rows re-printed from its binaries, pipeline 549).
             ("x86_64", "windows") => Some(&[
@@ -735,7 +725,7 @@ mod tests {
                 ("calibrated/noise_map", 0xa47eec602e7c6f4d),
                 ("calibrated/background_only", 0xa49bda788bc5198e),
                 ("calibrated/noise_scalars", 0x4301cfeead5d7ff6),
-                ("calibrated/sky_level", 0xc58fff020c7f6d8b),
+                ("calibrated/sky_level", 0x0dd53b35f0f7ed92),
             ]),
             _ => None,
         }
@@ -1047,7 +1037,7 @@ mod tests {
         ] {
             let sky = sky_level(plane, w, h, &domain, ScaleEstimator::Bwmv);
             let (lo, hi) = match domain {
-                Domain::Calibrated { .. } => (CLIP_LO, CLIP_HI),
+                Domain::Calibrated { .. } => (f32::NEG_INFINITY, f32::INFINITY),
                 Domain::RawAdu { clip, .. } => (1.0, (clip - 1.0) as f32),
             };
             let clipped = stats::clip_sample(&stats::stratified_sample(plane, w, h), lo, hi);
@@ -1058,11 +1048,29 @@ mod tests {
         }
     }
 
+    /// Athenaeum issue #70: a calibrated plane's sky is the median of every finite sample. On a plane whose sky stands at
+    /// 2 ADU under 10 ADU of noise, a sample cut at 0 read about 7; a plane with a sky below 0 reads it below 0.
+    #[test]
+    fn a_calibrated_sky_takes_the_zeros_and_negatives() {
+        let (w, h) = (512, 512);
+        let cal = Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
+        for adu in [2.0f32, -4.0] {
+            let mut d = vec![adu / 65535.0; w * h];
+            add_noise(&mut d, 10.0 / 65535.0, 7);
+            d[0] = 0.0;
+            d[1] = f32::NAN;
+            let sky = sky_level(&d, w, h, &cal, ScaleEstimator::Bwmv);
+            assert_eq!(sky.median, stats::median_of(&stats::stratified_sample(&d, w, h)) as f64);
+            assert!((sky.median * 65535.0 - f64::from(adu)).abs() < 0.3, "sky {} ADU for {adu}", sky.median * 65535.0);
+            assert!(sky.location == sky.median && sky.scale > 0.0 && sky.noise_scale_low > 0.0);
+        }
+    }
+
     /// The released `sky_level` body: the serial `stats` chain the fast one (`sky`) is held to, bit for bit.
     fn sky_level_released(native: &[f32], w: usize, h: usize, domain: &Domain, est: ScaleEstimator) -> SkyLevel {
         let sample = stats::stratified_sample(native, w, h);
         let (lo, hi, noise_lo, noise_hi) = match domain {
-            Domain::Calibrated { .. } => (CLIP_LO, CLIP_HI, NOISE_CLIP_LO, NOISE_CLIP_HI),
+            Domain::Calibrated { .. } => (f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY),
             Domain::RawAdu { clip, .. } => (1.0, (clip - 1.0) as f32, 2.0, (clip - 2.0) as f32),
         };
         let clipped = stats::clip_sample(&sample, lo, hi);
@@ -1102,6 +1110,8 @@ mod tests {
         let big = scene(2100, 2100, 41);
         let big_cal: Vec<f32> = big.iter().map(|v| v / 65535.0).collect();
         let small = scene(37, 23, 5);
+        // a dark sky: the plane stands around 0, half of it below
+        let around_zero: Vec<f32> = small.iter().map(|v| (v - 1000.0) / 65535.0).collect();
         let constant = vec![1234.0f32; 64 * 64];
         let zeros = vec![0.0f32; 64 * 64];
         let mut few = vec![0.0f32; 16 * 16];
@@ -1112,7 +1122,8 @@ mod tests {
         for (k, i) in [0usize, 4, 8].into_iter().enumerate() {
             three[i] = 50.0 + k as f32;
         }
-        let cases: [(&str, &[f32], usize, usize, &Domain); 7] = [
+        let cases: [(&str, &[f32], usize, usize, &Domain); 8] = [
+            ("around zero", &around_zero, 37, 23, &cal),
             ("big raw", &big, 2100, 2100, &raw),
             ("big calibrated", &big_cal, 2100, 2100, &cal),
             ("small raw", &small, 37, 23, &raw),

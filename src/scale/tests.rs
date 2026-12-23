@@ -65,10 +65,10 @@ fn f32_fits(path: &Path, values: impl Iterator<Item = f32>) {
     write_fits(path, -32, N, N, &[], &data);
 }
 
-fn record(path: &Path) -> (f64, Rule, Option<u8>, Option<u16>) {
+fn record(path: &Path) -> (f64, Rule, u8, Option<u16>) {
     let s = of_path(path).unwrap().scale;
     let u = s.unit.unwrap();
-    (u.per_sample, u.rule, s.depth, s.ceiling)
+    (u.per_sample, u.rule, s.shift, s.ceiling)
 }
 
 /// The eight formats of the research (Athenaeum #47, `r47/bits/mk.py`).
@@ -81,19 +81,18 @@ fn the_eight_formats() {
 
     let data: Vec<u8> = a.iter().map(|&v| (v as f64 / 64.25).min(255.0) as u8).collect();
     write_fits(&p, 8, N, N, &[], &data);
-    assert_eq!(record(&p), (1.0 / 255.0, int(8), Some(8), Some(254)));
+    assert_eq!(record(&p), (1.0 / 255.0, int(8), 0, Some(254)));
     assert_eq!(of_path(&p).unwrap().read_raw_unit, Some(1.0 / 255.0 / 256.0));
 
     u16_fits(&p, a.iter().copied());
-    assert_eq!(record(&p), (1.0 / 65535.0, int(16), Some(14), Some(16383)), "14 bits unshifted");
+    assert_eq!(record(&p), (1.0 / 65535.0, int(16), 0, Some(16383)), "14 bits unshifted");
     u16_fits(&p, a.iter().map(|&v| (v * 4).min(65535)));
-    assert_eq!(record(&p), (1.0 / 65535.0, int(16), Some(14), Some(65532)), "14 bits shifted into 16");
-    assert_eq!(of_path(&p).unwrap().scale.shift, 2);
+    assert_eq!(record(&p), (1.0 / 65535.0, int(16), 2, Some(65532)), "14 bits shifted into 16");
 
     let data: Vec<u8> = a.iter().flat_map(|&v| (v as i32).to_be_bytes()).collect();
     for extra in [vec![], vec![("DATAMAX", "16383".to_string())]] {
         write_fits(&p, 32, N, N, &extra, &data);
-        assert_eq!(record(&p), (1.0 / 65535.0, Rule::Counts32, None, None), "a 32-bit container of counts");
+        assert_eq!(record(&p), (1.0 / 65535.0, Rule::Counts32, 0, None), "a 32-bit container of counts");
     }
     // one hot pixel beyond 65535 decides nothing; a frame on the 32-bit scale does
     let data: Vec<u8> =
@@ -102,11 +101,11 @@ fn the_eight_formats() {
     assert_eq!(record(&p).1, Rule::Counts32);
     let data: Vec<u8> = a.iter().flat_map(|&v| (v as i32 * 65536).to_be_bytes()).collect();
     write_fits(&p, 32, N, N, &[], &data);
-    assert_eq!(record(&p), (1.0 / 4_294_967_295.0, int(32), None, None));
+    assert_eq!(record(&p), (1.0 / 4_294_967_295.0, int(32), 0, None));
 
     f32_fits(&p, a.iter().map(|&v| v as f32));
-    assert_eq!(record(&p), (1.0 / 65535.0, Rule::FloatCounts { full_scale: 65535.0 }, None, None));
-    let unit = (1.0, Rule::FloatUnitRange { full_scale: 1.0 }, None, None);
+    assert_eq!(record(&p), (1.0 / 65535.0, Rule::FloatCounts { full_scale: 65535.0 }, 0, None));
+    let unit = (1.0, Rule::FloatUnitRange { full_scale: 1.0 }, 0, None);
     f32_fits(&p, a.iter().map(|&v| v as f32 / 65535.0));
     assert_eq!(record(&p), unit);
     f32_fits(&p, a.iter().map(|&v| v as f32 / 16383.0 * 1.6));
@@ -142,7 +141,7 @@ fn an_xisf_float_is_read_by_its_bounds() {
     let ints: Vec<u8> = (0..64u16).flat_map(|i| (i * 16).to_le_bytes()).collect();
     write_xisf(&p, "UInt16", 8, 8, None, &ints);
     let f = of_path(&p).unwrap();
-    assert_eq!((f.scale.unit.unwrap().rule, f.scale.depth), (Rule::Integer { bits: 16 }, Some(12)));
+    assert_eq!((f.scale.unit.unwrap().rule, f.scale.shift), (Rule::Integer { bits: 16 }, 4));
     assert_eq!(f.read_raw_unit, Some(1.0 / 65535.0));
 }
 
@@ -160,9 +159,9 @@ fn a_frame_with_no_finite_sample_has_no_unit() {
     assert_eq!(Scale::of_u16(odd, &[1, 2, 3, 4]).unit, Err(Untold::UnsupportedBits(64)));
 }
 
-fn of_u16(values: &[u16]) -> (Option<u8>, Option<u16>) {
+fn of_u16(values: &[u16]) -> (u8, Option<u16>) {
     let s = Scale::of_u16(facts(Encoding::Integer { bits: 16 }, values.len(), 1), values);
-    (s.depth, s.ceiling)
+    (s.shift, s.ceiling)
 }
 
 /// `(level, pixels)` pairs.
@@ -174,36 +173,40 @@ fn frame(levels: &[(u16, usize)]) -> Vec<u16> {
 fn a_ceiling_is_a_pile_up_not_a_tie() {
     let sky = [(498, 40), (499, 90), (500, 120), (501, 90), (502, 40)];
     let with = |top: &[(u16, usize)]| of_u16(&frame(&[&sky[..], top].concat()));
-    assert_eq!(with(&[(3000, 2)]), (None, None), "two bright pixels tie by chance");
-    assert_eq!(with(&[(3000, 3)]), (Some(12), Some(3000)), "a low ceiling: three alone over the sky");
-    assert_eq!(with(&[(503, 12), (504, 9), (505, 5)]), (None, None), "the tail of a bias frame: more just below");
-    assert_eq!(with(&[(64242, 1), (65535, 3)]), (Some(16), Some(65535)), "the smallest real clip");
-    assert_eq!(with(&[(53967, 1)]), (Some(16), None), "no clip");
-    assert_eq!(with(&[(16383, 25)]), (Some(14), Some(16383)));
+    assert_eq!(with(&[(3000, 2)]), (0, None), "two bright pixels tie by chance");
+    assert_eq!(with(&[(3000, 3)]), (0, Some(3000)), "a low ceiling: three alone over the sky");
+    assert_eq!(with(&[(503, 12), (504, 9), (505, 5)]), (0, None), "the tail of a bias frame: more just below");
+    assert_eq!(with(&[(64242, 1), (65535, 3)]), (0, Some(65535)), "the smallest real clip");
+    assert_eq!(with(&[(53967, 1)]), (0, None), "no clip");
+    assert_eq!(with(&[(16383, 25)]), (0, Some(16383)));
 }
 
 #[test]
-fn depth_is_the_step_between_values() {
+fn the_shift_is_the_zero_low_bits_all_samples_share() {
     let shifted = |step: u16, top: u16| of_u16(&frame(&[(100 * step, 9), (101 * step, 9), (103 * step, 9), (top, 1)])).0;
-    assert_eq!(shifted(16, 65504), Some(12));
-    assert_eq!(shifted(4, 65532), Some(14));
-    assert_eq!(shifted(1, 65535), Some(16));
-    assert_eq!(shifted(1, 5000), None, "a 14-bit camera unshifted, or a dim 16-bit frame");
-    assert_eq!(of_u16(&frame(&[(0, 50), (4096, 50)])), (None, None), "two levels say nothing");
-    assert_eq!(of_u16(&[7; 100]), (None, None), "a constant frame");
+    assert_eq!(shifted(16, 65504), 4);
+    assert_eq!(shifted(4, 65532), 2);
+    assert_eq!(shifted(1, 65535), 0);
+    assert_eq!(shifted(512, 65024), 0, "a step over 8 bits is no camera's");
+    assert_eq!(of_u16(&frame(&[(0, 50), (4096, 50)])), (0, None), "two levels say nothing");
+    assert_eq!(of_u16(&[7; 100]), (0, None), "a constant frame");
+    // negative samples share the low bits too
+    let facts = facts(Encoding::Integer { bits: 16 }, 6, 1);
+    assert_eq!(Scale::of_f32(facts, &[-32.0, 16.0, 32.0, 48.0, 64.0, -16.0]).shift, 4);
+    assert_eq!(Scale::of_f32(facts, &[-3.0, 16.0, 32.0, 48.0, 64.0, -16.0]).shift, 0);
 }
 
 #[test]
-fn a_master_and_fractions_state_no_depth() {
+fn a_master_and_fractions_state_no_shift() {
     let values = frame(&[(1600, 9), (1616, 9), (1632, 9), (65520, 9)]);
     let mut f = facts(Encoding::Integer { bits: 16 }, values.len(), 1);
-    assert_eq!(Scale::of_u16(f, &values).depth, Some(12));
+    assert_eq!(Scale::of_u16(f, &values).shift, 4);
     f.combined = true;
     let s = Scale::of_u16(f, &values);
-    assert_eq!((s.depth, s.ceiling, s.unit.is_ok()), (None, None, true));
+    assert_eq!((s.shift, s.ceiling, s.unit.is_ok()), (0, None, true));
     f.combined = false;
     let fractions: Vec<f32> = values.iter().map(|&v| f32::from(v) * 0.5 + 0.25).collect();
-    assert_eq!(Scale::of_f32(f, &fractions).depth, None);
+    assert_eq!(Scale::of_f32(f, &fractions).shift, 0);
     let decoded: Vec<f32> = values.iter().map(|&v| f32::from(v)).collect();
     assert_eq!(Scale::of_f32(f, &decoded), Scale::of_u16(f, &values), "integers decoded to f32");
 
@@ -229,7 +232,7 @@ fn blocks_give_the_slice_forms_record() {
     let whole_ints = Scale::of_u16(integer, &ints);
     let whole_floats = Scale::of_f32(mosaic, &floats);
     assert_eq!(whole_floats.unit.unwrap().rule, Rule::FloatUnitRange { full_scale: 1.0 });
-    assert_eq!((whole_ints.depth, whole_ints.ceiling), (Some(12), Some(65520)));
+    assert_eq!((whole_ints.shift, whole_ints.ceiling), (4, Some(65520)));
 
     for size in [1, 7, 101, 1000, w * h] {
         let mut a = [Accumulator::new(integer), Accumulator::new(integer)];
@@ -254,4 +257,18 @@ fn egain_is_per_sensor_adu() {
     assert_eq!(file_gain(1.0, 2), 0.25);
     // no shift, and a step of 2, which is no camera depth
     assert_eq!((file_gain(1.0056, 0), file_gain(1.0, 1)), (1.0056, 1.0));
+}
+
+/// Athenaeum issue #70: a master near zero with no stated scale is counts only when, read as the unit range, it would
+/// scatter more than the light.
+#[test]
+fn a_near_zero_master_is_counts_when_it_would_out_scatter_the_light() {
+    let light: Vec<f32> = (0..1000).map(|i| 1000.0 + (i % 41) as f32).collect();
+    let around_zero = |step: f32| (0..1000).map(|i| ((i % 5) as f32 - 2.0) * step).collect::<Vec<f32>>();
+    // half a count of noise: as the unit range it would scatter by a whole frame
+    assert!(near_zero_master_is_counts(&around_zero(0.4), 1.0, &light, 65535.0));
+    // the same noise written in the unit range
+    assert!(!near_zero_master_is_counts(&around_zero(0.4 / 65535.0), 1.0, &light, 65535.0));
+    assert!(!near_zero_master_is_counts(&[0.0; 16], 1.0, &light, 65535.0));
+    assert!(!near_zero_master_is_counts(&[], 1.0, &light, 65535.0));
 }

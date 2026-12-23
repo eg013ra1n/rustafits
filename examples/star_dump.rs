@@ -278,7 +278,7 @@ pub fn measure_file(label: &str, path: &str, ceiling: Option<f64>, config: &str,
         GainSource::Stated => "header",
         GainSource::Cells => "cells",
         GainSource::SkyRatio => "sky-ratio",
-        GainSource::Fallback => "fallback",
+        GainSource::None => "none",
     };
     let point_like = pm.seeds.saturating_sub(pm.extended_seeds).to_string();
     // the voters' trail R^2 (the probe's `oy_trail_r2`, S6): `trail_r_squared` of the voters' angles as the solver left them (the production fit's, unfolded) at the frame's fitted (pre-pixel) width, 0 when it
@@ -307,7 +307,7 @@ pub fn measure_file(label: &str, path: &str, ceiling: Option<f64>, config: &str,
     cells.extend([
         pm.lm_iters.to_string(),
         pm.lm_evals.to_string(),
-        format!("{:.4}", pm.gain),
+        pm.gain.map_or_else(|| "none".to_string(), |g| format!("{g:.4}")),
         gain_src.to_string(),
         five(fr.fwhm_px),
     ]);

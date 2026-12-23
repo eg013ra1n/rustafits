@@ -1032,7 +1032,7 @@ mod tests {
         assert_eq!(format!("{:?}", a.sky), format!("{:?}", b.sky), "{what}: sky");
         assert_eq!((a.seeds, a.found, a.candidates, a.visited, a.whole), (b.seeds, b.found, b.candidates, b.visited, b.whole), "{what}: seeds");
         assert_eq!(a.refused, b.refused, "{what}: refusals");
-        assert_eq!(a.gain.to_bits(), b.gain.to_bits(), "{what}: gain");
+        assert_eq!(a.gain.map(f64::to_bits), b.gain.map(f64::to_bits), "{what}: gain");
         assert_eq!(a.aperture_correction, b.aperture_correction, "{what}: c");
         assert_eq!(a.aperture_stars, b.aperture_stars, "{what}: c stars");
         assert_eq!(a.aperture_se, b.aperture_se, "{what}: c se");
@@ -1111,7 +1111,7 @@ mod tests {
         assert!(pm.seeds >= 30, "seeds {}", pm.seeds);
         assert_eq!(pm.stars.len(), pm.seeds, "the list is never cut");
         assert_eq!((pm.found, pm.whole), (pm.seeds, true));
-        assert!(pm.gain.is_finite() && pm.gain > 0.0);
+        assert!(pm.gain.unwrap().is_finite() && pm.gain.unwrap() > 0.0);
         assert!(pm.frame.voters >= 10, "voters {}", pm.frame.voters);
         let fw = pm.frame.fwhm_px.expect("a measured mosaic has a frame width");
         assert!((fw - 4.0).abs() < 0.6, "frame width {fw}");

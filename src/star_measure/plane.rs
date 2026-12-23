@@ -256,8 +256,8 @@ pub struct PlaneMeasurement {
     pub candidates: usize,
     pub visited: usize,
     pub whole: bool,
-    /// The frame's gain, e⁻ per working ADU, and where it came from.
-    pub gain: f64,
+    /// The frame's gain, e⁻ per working ADU, `None` when it has no photon term, and where it came from.
+    pub gain: Option<f64>,
     pub gain_source: GainSource,
     /// The detection's extended (knot) flag of each seed, in list order, and their count. (The seeds themselves, in
     /// native pixels, are `stars[i].seed`.)
@@ -1067,7 +1067,7 @@ pub(crate) fn assemble(
         candidates: fitted.candidates,
         visited: fitted.visited,
         whole: fitted.whole,
-        gain: inp.gain,
+        gain: inp.gain.is_finite().then_some(inp.gain),
         gain_source,
         extended_seeds,
         seed_extended,
@@ -1476,7 +1476,7 @@ mod tests {
         for (k, s) in stars.iter_mut().enumerate() {
             s.fit.weight = if k == first { 1.0e6 } else { 1.0 };
         }
-        let voters = rerun(&pm, &d, &raw(), pm.gain, &stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap().voters;
+        let voters = rerun(&pm, &d, &raw(), pm.gain.unwrap(), &stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap().voters;
         assert_eq!(voters.len(), n, "every voter, the extended one included");
         let ext = voters.iter().find(|f| f.flags.extended()).expect("the extended voter is in the list");
         let fig = figures::voter_figures(&voters.iter().collect::<Vec<_>>());
@@ -1489,16 +1489,37 @@ mod tests {
         assert_eq!(f.voters, n);
     }
 
+    /// Athenaeum issue #70: a calibrated frame with no stated gain and a sky below 0 has no source, so no photon term. The
+    /// pixels weigh by the noise alone, the figures exist, and the star SNR says it carries no shot term.
+    #[test]
+    fn a_frame_with_no_gain_source_has_no_photon_term() {
+        let d: Vec<f32> =
+            scene(48, |k| 800.0 + 30.0 * k as f64, 22).iter().map(|v| (v - SKY - 2.0) / 65535.0).collect();
+        let cal = |gain_e_per_unit| MeasureOptions {
+            domain: Domain::Calibrated { gain_e_per_unit, ceiling: None },
+            ..MeasureOptions::with_limit(9000)
+        };
+        let pm = measure_plane(&d, W, H, &cal(None), None);
+        assert!(pm.sky.median < 0.0, "premise: {}", pm.sky.median);
+        assert_eq!((pm.gain, pm.gain_source), (None, GainSource::None));
+        assert!(pm.frame.measured());
+        assert!(pm.stars.iter().filter(|s| s.voter()).all(|s| s.fit.snr.is_finite() && s.fit.snr > 0.0));
+        // the noise alone is the limit of a gain without bound
+        let unbounded = measure_plane(&d, W, H, &cal(Some(f64::MAX)), None);
+        let (own, limit) = (pm.frame.snr_median.unwrap(), unbounded.frame.snr_median.unwrap());
+        assert!((own - limit).abs() < 1e-9 * limit, "{own} against {limit}");
+    }
+
     #[test]
     fn the_star_snr_shot_term_reads_the_fits_gain() {
         let d = scene(48, |k| 800.0 + 30.0 * k as f64, 22);
         let pm = measure_plane(&d, W, H, &opts(), None);
-        assert!(pm.gain.is_finite() && pm.gain > 0.0);
+        assert!(pm.gain.unwrap().is_finite() && pm.gain.unwrap() > 0.0);
         let snr_at = |g: f64| {
             let v = rerun(&pm, &d, &raw(), g, &pm.stars, |i, c, st| figures::corrected_voters(i, c, st, None)).unwrap().voters;
             figures::voter_figures(&v.iter().collect::<Vec<_>>()).snr.unwrap()
         };
-        let (at_fit, at_4x, at_quarter) = (snr_at(pm.gain), snr_at(4.0 * pm.gain), snr_at(0.25 * pm.gain));
+        let (at_fit, at_4x, at_quarter) = (snr_at(pm.gain.unwrap()), snr_at(4.0 * pm.gain.unwrap()), snr_at(0.25 * pm.gain.unwrap()));
         // more e- per ADU, less shot noise per ADU: a higher SNR; and the frame's own figure is the fit's gain's
         assert!(at_4x > at_fit && at_fit > at_quarter, "{at_4x} {at_fit} {at_quarter}");
         let own = pm.frame.snr_median.unwrap();
@@ -1539,8 +1560,8 @@ mod tests {
         let domain = Domain::RawAdu { clip: 65535.0, full_scale: 65535.0, gain_e_per_adu: None };
         let o = MeasureOptions { domain: domain.clone(), ..MeasureOptions::with_limit(9000) };
         let pm = measure_plane(&d, n, n, &o, None);
-        assert_eq!(pm.gain_source, GainSource::Cells, "gain {}", pm.gain);
-        assert!((pm.gain - 2.0).abs() < 0.2, "the slope reads the Poisson frame's gain 2: {}", pm.gain);
+        assert_eq!(pm.gain_source, GainSource::Cells, "gain {}", pm.gain.unwrap());
+        assert!((pm.gain.unwrap() - 2.0).abs() < 0.2, "the slope reads the Poisson frame's gain 2: {}", pm.gain.unwrap());
         assert!(pm.frame.measured(), "voters {}", pm.frame.voters);
         let snr_at = |g: f64| {
             let v = rerun_at(&pm, &d, (n, n), &domain, g, &pm.stars, |i, c, st| figures::corrected_voters(i, c, st, None))
@@ -1549,7 +1570,7 @@ mod tests {
             figures::voter_figures(&v.iter().collect::<Vec<_>>()).snr.unwrap()
         };
         // the domain states no gain, so a reading of it gives the fit no shot term at all (an unusable gain: none)
-        let (at_fit, no_shot) = (snr_at(pm.gain), snr_at(f64::NAN));
+        let (at_fit, no_shot) = (snr_at(pm.gain.unwrap()), snr_at(f64::NAN));
         assert!(no_shot > 1.15 * at_fit, "a missing shot term reads far above the true SNR: {no_shot} vs {at_fit}");
         let own = pm.frame.snr_median.unwrap();
         assert!((own - at_fit).abs() < 1e-9 * own, "the frame's figure is the cell gain's: {own} vs {at_fit}");
@@ -1569,7 +1590,7 @@ mod tests {
             let mut z = pm.clone();
             z.noise.sigma = noise;
             let mut frame = pm.frame.clone();
-            rerun(&z, &d, &raw(), z.gain, &z.stars, |i, c, st| figures::fill(&mut frame, i, c, st, sky, None));
+            rerun(&z, &d, &raw(), z.gain.unwrap(), &z.stars, |i, c, st| figures::fill(&mut frame, i, c, st, sky, None));
             frame
         };
         // the same inputs: the same figures (the rerun's ring pass reads no saturation test: the flux within 1 %)
@@ -1664,7 +1685,7 @@ mod tests {
             if s.visited && s.reason == Some(RefusalReason::Unfitted) && !s.fit.flags.saturated() {
                 skipped += 1;
                 let win = window_of(&working, None, W, H, &seeds, &grid, i, pm.noise.sigma, &mut sc);
-                let fitted = fit_one(&working, None, W, H, &seeds, &grid, i, &win, &pm.noise, pm.gain, f64::INFINITY, &mut sc);
+                let fitted = fit_one(&working, None, W, H, &seeds, &grid, i, &win, &pm.noise, pm.gain.unwrap(), f64::INFINITY, &mut sc);
                 assert!(
                     !(fitted.reason.is_none() && fitted.fit.flags.voter()),
                     "seed {i} was screened out (pre {:?}) and votes",
@@ -1796,7 +1817,7 @@ mod tests {
             extended: &ext,
             noise: &pm.noise,
             position_noise: None,
-            gain: pm.gain,
+            gain: pm.gain.unwrap(),
             sat_level: f64::INFINITY,
             sat: None,
             max_stars: 9000,
@@ -2352,7 +2373,7 @@ mod tests {
         let grid = SeedGrid::new(&seeds, W, H);
         let mut sc = RingScratch::default();
         let win = window_of(&working, None, W, H, &seeds, &grid, 0, pm.noise.sigma, &mut sc);
-        let want = fit_one(&working, None, W, H, &seeds, &grid, 0, &win, &pm.noise, pm.gain, f64::INFINITY, &mut sc);
+        let want = fit_one(&working, None, W, H, &seeds, &grid, 0, &win, &pm.noise, pm.gain.unwrap(), f64::INFINITY, &mut sc);
         assert!(want.reason.is_none());
         let (a, b) = (&out.fits[0], &want.fit);
         for (name, x, y) in [
@@ -2564,7 +2585,7 @@ mod tests {
             (
                 format!("{:?}", pm.stars),
                 format!("{:?}", pm.frame),
-                format!("{:?}", (pm.noise, pm.sky, pm.seeds, pm.candidates, pm.visited, pm.whole, pm.gain, &pm.refused)),
+                format!("{:?}", (pm.noise, pm.sky, pm.seeds, pm.candidates, pm.visited, pm.whole, pm.gain.unwrap(), &pm.refused)),
                 format!("{:?}", (pm.aperture_correction, pm.clip_floor, pm.clip_evidence, pm.lm_iters, pm.lm_evals)),
             )
         };
@@ -2645,7 +2666,7 @@ mod tests {
         [
             format!("{:?}", pm.stars),
             format!("{:?}", pm.frame),
-            format!("{:?}", (pm.noise, pm.sky, pm.seeds, pm.candidates, pm.visited, pm.whole, pm.gain, &pm.refused)),
+            format!("{:?}", (pm.noise, pm.sky, pm.seeds, pm.candidates, pm.visited, pm.whole, pm.gain.unwrap(), &pm.refused)),
             format!("{:?}", (pm.aperture_correction, pm.clip_floor, pm.clip_evidence, pm.lm_iters, pm.lm_evals)),
         ]
     }
@@ -2804,7 +2825,7 @@ mod tests {
         let shape = |st: &[SeedOutcome]| format!("{:?}", frame_of(st, &pm.seed_extended));
         assert_eq!(shape(&pm.stars), shape(&stripped), "FWHM, eccentricity, beta, chi, top axis");
         let filled = |st: &[SeedOutcome]| {
-            rerun(&pm, &d, &raw(), pm.gain, st, |inp, ctx, st| {
+            rerun(&pm, &d, &raw(), pm.gain.unwrap(), st, |inp, ctx, st| {
                 let mut f = frame_of(st, inp.extended);
                 let out = figures::fill(&mut f, inp, ctx, st, pm.sky.median, None);
                 (format!("{f:?}"), out.aperture.correction.map(f64::to_bits), out.aperture.stars)
@@ -3119,7 +3140,7 @@ mod tests {
             new.stars.iter().filter(|s| s.sat_clip != FS || s.sat_floor != FS).map(|s| (s.sat_clip, s.sat_floor)).collect();
         assert!(off.is_empty(), "{} seeds off the tie, e.g. {:?}", off.len(), off.first());
         assert_eq!(new.sat_level, FS);
-        assert_eq!((new.gain.to_bits(), new.gain_source), (old.gain.to_bits(), old.gain_source), "the gain cells' level");
+        assert_eq!((new.gain.map(f64::to_bits), new.gain_source), (old.gain.map(f64::to_bits), old.gain_source), "the gain cells' level");
         let s = &new.stars[near(&new, peak.0, peak.1).expect("a seed at the unclipped star")];
         assert!(s.voter(), "the unclipped star under the flat top's level votes: {:?} {:?}", s.reason, s.fit.flags);
         let t = &new.stars[near(&new, top.0, top.1).expect("a seed at the flat top")];
@@ -3223,7 +3244,7 @@ mod tests {
         for (pm, what) in [(&forced, "the tie exclusions flagged"), (&new, "as measured")] {
             assert_eq!(format!("{:?}", pm.frame), format!("{:?}", old.frame), "{what}: the frame figures and signals");
             assert_eq!((pm.rings, pm.ring_tested), (old.rings, old.ring_tested), "{what}: the ring census");
-            assert_eq!((pm.gain.to_bits(), pm.gain_source), (old.gain.to_bits(), old.gain_source), "{what}: the gain");
+            assert_eq!((pm.gain.map(f64::to_bits), pm.gain_source), (old.gain.map(f64::to_bits), old.gain_source), "{what}: the gain");
             assert_eq!(pm.aperture_correction.map(f64::to_bits), old.aperture_correction.map(f64::to_bits), "{what}: c");
             assert_eq!(voters(pm), voters(&old), "{what}: the voters");
         }

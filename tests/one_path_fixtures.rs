@@ -487,7 +487,7 @@ fn bits_of_view(pm: &PlaneMeasurement, view: View, with_elongation: bool) -> Vec
     let SkyLevel { median, mad, median_mean_dev, location, scale, noise_scale_low, noise_scale_high } = *sky;
     out.extend([median, mad, median_mean_dev, location, scale, noise_scale_low, noise_scale_high].map(bits));
     out.push(format!("{seeds} {found} {candidates} {visited} {whole} {lm_iters} {lm_evals} {extended_seeds}"));
-    out.push(format!("{} {:?}", bits(*gain), gain_source));
+    out.push(format!("{} {:?}", bits(gain.unwrap_or(f64::INFINITY)), gain_source));
     out.push(seed_extended.iter().map(|&e| if e { '1' } else { '0' }).collect());
     out.push(format!("{refused:?}"));
     out.push(format!("{detection:?}"));

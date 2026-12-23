@@ -947,12 +947,12 @@ mod tests {
 
     /// The same with the sky subtracted to about 0 ADU (no pedestal): the plane's upper share still stands above twice
     /// one unit, so it reads as ADU. The stars and the sky are those of the unit-range file `v - sky`, which the ADU file
-    /// divided by 65535 is, to rounding. (The sky median of both reads only the samples above 1/65535 of a unit,
-    /// `domain::sky_level`, so on a sky at 0 it stands above 0: the same in both.)
+    /// divided by 65535 is, to rounding. (The sky keeps 1 % of itself: `snr_weight` divides by it, and at exactly 0 the
+    /// two files' rounding alone would decide it.)
     #[test]
     fn a_float_fits_in_adu_without_a_pedestal_keeps_its_stars() {
         let (unit, _) = rewritten_crop(|v| v, 1.0);
-        let sky = unit.sky.median as f32;
+        let sky = 0.99 * unit.sky.median as f32;
         let (shifted, _) = rewritten_crop(|v| v - sky, 1.0);
         let (adu, bad) = rewritten_crop(|v| (v - sky) * 65535.0, 1.0);
         assert_same_stars(&shifted, &adu, &bad, "ADU at sky 0");

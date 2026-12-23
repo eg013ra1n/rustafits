@@ -17,18 +17,29 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 - **`astroimage::scale`: what a frame's stored numbers mean** (Athenaeum issue #70). `of_path`, `Scale::of_u16` /
   `of_f32` and a mergeable block-by-block `Accumulator` give a frame's scale record: the value of one sample on the 0-1
   scale with the rule that decided it (integer container, the float rule of #48, which moved here unchanged, or an XISF's
-  `bounds`), or why it cannot be told; the camera's depth from the step between raw values; and the raw level where the
-  frame clips (at least 3 pixels tied at the maximum and outnumbering the 16 steps below it). The measurement reader
-  takes its float scale from it; no measured figure changes by this.
+  `bounds`), or why it cannot be told; `shift`, the zero low bits all samples of a 16-bit file share; and the raw level
+  where the frame clips (at least 3 pixels tied at the maximum and outnumbering the 16 steps below it). The measurement
+  reader takes its float scale from it. `scale::near_zero_master_is_counts` settles a float dark or bias near zero that
+  states no scale: the unit range, unless it would then scatter more than the frame it is subtracted from.
 
 - **A raw frame's `EGAIN` is read in the file's ADU** (Athenaeum issue #54). A 12- or 14-bit camera written shifted into
   16 bits states its gain per sensor ADU (the ZWO SDK's value, as N.I.N.A. writes it); the raw measurement now reads
-  `EGAIN / 2^shift`. `star_measure::raw::raw_file_gain` gives that figure, `scale::file_gain` is the rule and `Scale`
-  gains `shift`. A frame with no shift reads `EGAIN` as written.
+  `EGAIN / 2^shift`. `star_measure::raw::raw_file_gain` gives that figure and `scale::file_gain` is the rule. A frame
+  with no shift reads `EGAIN` as written.
 - **A 32-bit integer frame that stays within 65535 holds counts** (`Rule::Counts32`, unit 1/65535; Athenaeum issue #70).
 
 ### Changed (breaking)
 
+- **A calibrated plane's sky is the median of every finite pixel** (Athenaeum issue #70), zeros and negatives included,
+  and its scale and noise-scale factors come from the same sample; a sample cut at 0 read a dark sky high. The sky can
+  be 0 or negative: `frame_snr` is then 0 and `snr_weight` is `None`. A raw frame's sky does not change.
+- **The gain has no fallback** (Athenaeum issue #70). It is the stated gain (`SLM_GAIN`, e- per 1.0 of the file's own
+  values, else `EGAIN`); else a raw frame's cells; else `sky / noise²` when the sky is positive; else the frame has no
+  photon term and `gain_source` is `GainSource::None` (`Fallback` and the figures 16 000 e- per unit and 1.0 e- per ADU
+  are removed). `PlaneMeasurement::gain` is `Option<f64>`.
+- **BITPIX 16 with no `BZERO` is read as written** (Athenaeum issue #70): signed values, negatives kept, as
+  `PixelData::Float32`, with no lift by 32768 and no clamp; the unit is the container's, 1/65535, and a raw frame of one
+  clips at 32767. A file with `BZERO` 32768 is unchanged.
 - **A calibrated plane reads the camera's stated ceiling as its full scale** (Athenaeum issue #47). `Domain::Calibrated`
   gains `ceiling: Option<f64>`, the level (in the plane's own unit) at which a clipped pixel stood before the flat
   divided it: a 12- or 14-bit camera written unscaled clips far under one unit, and the clipped-star test, which reads

@@ -433,7 +433,7 @@ impl<'a> PassContext<'a> {
                 of_fit[k],
                 &win,
                 &noise,
-                pm.gain,
+                pm.gain.unwrap_or(f64::INFINITY),
                 sat_level,
                 sc,
             );
@@ -514,7 +514,7 @@ impl<'a> PassContext<'a> {
             flux: FluxCorrection::Given(1.0),
             saturation: Some(&saturation),
             ring_fwhm: Some(frame_fwhm),
-            gain: Some(pm.gain),
+            gain: pm.gain,
             noise: ApertureNoise {
                 rho: pm.rho,
                 shot_spread: pm.shot_spread,

@@ -1,10 +1,12 @@
 //! The frame's gain, one for the whole frame (starloom #5, E4 and OY1 step 3; spec §4.3).
 //!
-//! The star SNR's shot term, the fit's pixel weights and its clipping, and the aperture correction all read the gain
-//! `g` (e⁻ per working ADU): a pixel of level `x` above the sky has variance `σ² + x / g`. One rule gives it, and the
-//! rule records which of its four sources answered ([`GainSource`]):
+//! The star SNR's shot term, the fit's pixel weights and its clipping, its flat-sky test and the aperture correction all
+//! read the gain `g` (e⁻ per working ADU): a pixel of level `x` above the sky has variance `σ² + x / g`. One rule gives
+//! it, and the rule records which source answered ([`GainSource`]):
 //!
-//! 1. **Stated.** The domain's own gain (header `EGAIN`, in the data's units, [`Domain::gain_e_per_working_adu`]).
+//! 1. **Stated.** The gain the caller states or the file's header does ([`Domain::gain_e_per_working_adu`]). It is first
+//!    because it is the camera's own figure: measured by photon transfer it holds within 16 % where the header's unit
+//!    matches the file's, and every estimate from one frame reads read noise as sky noise.
 //! 2. **Cells.** On a raw frame, the photon-transfer slope across the frame's own background cells ([`cell_gain`]):
 //!    for each 64 px cell the level (median) and the pixel variance from neighbour differences, the cells grouped into
 //!    32 equal-count level bins, and `var = c + level / g` fitted by weighted least squares with one round that drops
@@ -12,14 +14,15 @@
 //!    offset, read noise, dark) moves the intercept and not the gain.
 //! 3. **Sky ratio.** On a calibrated frame (its bias and dark are removed, so the cells' curve is not the camera's), or
 //!    when the cells' estimate fails: `g = sky / σ²`, the sky level over its variance, which holds for a sky-limited
-//!    pixel (Howell 1989, the CCD equation without read noise; Merline & Howell 1995). Read noise makes it low, which
-//!    is a conservative shot term. A raw frame's sky carries the bias pedestal, which biases this ratio high, so the
-//!    raw frame goes through the cells first.
-//! 4. **Fallback.** 16 000 e⁻ per calibrated unit on a calibrated frame, 1.0 e⁻ per ADU on a raw one.
+//!    pixel (Howell 1989, the CCD equation without read noise; Merline & Howell 1995). Read noise makes it low. A raw
+//!    frame's sky carries the bias pedestal, which biases this ratio high, so the raw frame goes through the cells first.
+//! 4. **None.** No source: the sky is not positive, or the noise is not. The frame has no photon term (`1 / g = 0`): the
+//!    pixels weigh by the noise alone and the star SNR says it carries no shot term. No figure stands in for a camera
+//!    nobody described.
 //!
-//! The gain is never "sky only" (an infinite gain that drops the shot term): a frame whose header says nothing reads
-//! the same shot term as one whose header does, so two identical cameras read the same star SNR whether or not the
-//! capture software writes `EGAIN` (controller, 2026-12-12, V1b R7a).
+//! **Known limits.** Without a header gain, a sky near zero reads a gain far too low (the variance is then read noise,
+//! not photons). A header can also be wrong where nothing in the pixels shows it: a 16-bit camera binned 2 × 2 by
+//! averaging keeps its unbinned `EGAIN`, 4 times too low for the file.
 //!
 //! # References
 //!
@@ -39,10 +42,6 @@ use serde::{Deserialize, Serialize};
 use super::domain::{Domain, NoiseModel, SkyLevel, ADU_SCALE};
 use super::fit::window::median;
 
-/// The fallback gain of a calibrated frame, e⁻ per calibrated unit.
-pub(crate) const FALLBACK_E_PER_CALIBRATED_UNIT: f64 = 16_000.0;
-/// The fallback gain of a raw frame, e⁻ per ADU.
-pub(crate) const FALLBACK_E_PER_ADU: f64 = 1.0;
 /// The side of a background cell, px.
 const CELL_PX: usize = 64;
 /// The fewest cells the photon-transfer curve is read from (also the fewest that survive the cell filters).
@@ -61,21 +60,22 @@ const MAD_TO_SIGMA: f64 = 1.4826;
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum GainSource {
-    /// The domain's own gain (header `EGAIN`).
+    /// The domain's own gain (the caller's, or the header's).
     Stated,
     /// The photon-transfer slope over the frame's background cells (a raw frame without a stated gain).
     Cells,
     /// The sky level over its variance.
     SkyRatio,
-    /// The fixed fallback: 16 000 e⁻ per calibrated unit, 1.0 e⁻ per raw ADU.
-    Fallback,
+    /// No source: the frame has no photon term.
+    None,
 }
 
 /// The frame's gain in e⁻ per working ADU and the source that gave it. `working` is the plane in working units
 /// ([`super::domain::to_working_units`]), `mask` its present pixels (`true` = present, `false` = absent), `sat_level`
 /// the level from which a pixel is left out of the cells (infinite when the plane has no clipped level), `sky` the
 /// native plane's sky ([`SkyLevel`], in the plane's own units) and `noise` the working plane's noise. See the module
-/// for the rule; the result is finite and positive.
+/// for the rule; the result is positive, and infinite ([`GainSource::None`]) when the frame has no photon term: every
+/// consumer reads `x / g`, which is then 0.
 ///
 /// The record's two calls, which the driver must repeat to keep the gain's bits:
 ///
@@ -110,23 +110,11 @@ pub(crate) fn frame_gain(
     if let Some(g) = sky_ratio_gain(sky, domain, noise.sigma) {
         return (g, GainSource::SkyRatio);
     }
-    (fallback_gain(domain), GainSource::Fallback)
+    (f64::INFINITY, GainSource::None)
 }
 
-/// The fixed fallback, e⁻ per working ADU.
-fn fallback_gain(domain: &Domain) -> f64 {
-    match domain {
-        Domain::Calibrated { .. } => FALLBACK_E_PER_CALIBRATED_UNIT / ADU_SCALE as f64,
-        Domain::RawAdu { .. } => FALLBACK_E_PER_ADU,
-    }
-}
-
-/// The sky level over its variance in working units, `sky / σ²`; `None` unless both are positive and finite.
-///
-/// The final `.filter` is the port's own guard: the record (`oy.rs` ~3511) takes any `Some(g)` as the sky ratio, so a
-/// sky or noise of infinity, or a σ under about 1e-154 (σ² underflows), would give it an infinite gain, i.e. sky only.
-/// The record's inputs never reach it (the sky median is finite and non-negative, σ is MRS's f32 σ or N* or 0, which is
-/// refused), so no real frame reads a different bit.
+/// The sky level over its variance in working units, `sky / σ²`; `None` unless both are positive and the ratio is a
+/// positive finite number.
 fn sky_ratio_gain(sky: &SkyLevel, domain: &Domain, sigma: f64) -> Option<f64> {
     let scale = match domain {
         Domain::Calibrated { .. } => ADU_SCALE as f64,
@@ -372,12 +360,11 @@ mod tests {
     }
 
     #[test]
-    fn the_gain_is_never_sky_only() {
+    fn a_frame_with_no_source_has_no_photon_term() {
         let n = 128;
         let d = vec![0.0f32; n * n];
         let cal = Domain::Calibrated { gain_e_per_unit: None, ceiling: None };
-        // no usable sky or noise: the fallbacks, finite and positive
-        // (the last three reach the port's own non-finite filter: the record's `s > 0 && sigma > 0` lets them through)
+        // no usable sky or noise: no photon term (the last three reach the non-finite filter)
         for (s, sg) in [
             (0.0, 10.0),
             (-5.0, 10.0),
@@ -388,13 +375,12 @@ mod tests {
             (500.0, f64::INFINITY),
             (500.0, 1e-200),
         ] {
-            let (g, src) = frame_gain(&d, n, n, None, f64::INFINITY, &raw(None), &sky(s), &noise(sg), None);
-            assert_eq!((g, src), (1.0, GainSource::Fallback), "raw sky {s} sigma {sg}");
-            let (g, src) = frame_gain(&d, n, n, None, f64::INFINITY, &cal, &sky(s), &noise(sg), None);
-            assert_eq!(src, GainSource::Fallback, "calibrated sky {s} sigma {sg}");
-            assert!((g - 16_000.0 / 65535.0).abs() < 1e-12, "{g}");
+            for domain in [raw(None), cal] {
+                let (g, src) = frame_gain(&d, n, n, None, f64::INFINITY, &domain, &sky(s), &noise(sg), None);
+                assert_eq!((g, src), (f64::INFINITY, GainSource::None), "{domain:?} sky {s} sigma {sg}");
+            }
         }
-        // and whatever the answer, it is a finite positive number
+        // a stated or estimated gain is a finite positive number
         for dom in [raw(None), raw(Some(2.0)), cal] {
             let (g, _) = frame_gain(&d, n, n, None, f64::INFINITY, &dom, &sky(100.0), &noise(3.0), None);
             assert!(g.is_finite() && g > 0.0, "{g}");

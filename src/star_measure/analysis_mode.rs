@@ -434,7 +434,7 @@ pub struct FrameSummary {
     /// The voters' median aperture SNR and half-flux radius.
     pub median_snr: Option<f64>,
     pub median_hfr: Option<f64>,
-    /// background / noise, a ratio (PC-11); 0.0 without noise.
+    /// background / noise, a ratio (PC-11); 0.0 without noise or with a sky at or below zero.
     pub frame_snr: f64,
     /// (median flux)² / (noise² · background) over the voters, in working units.
     pub snr_weight: Option<f64>,
@@ -497,7 +497,7 @@ impl FrameSummary {
         let finite = |v: Option<f64>| v.filter(|x| x.is_finite());
         let background = finite_or_zero(pm.sky.median);
         let noise = finite_or_zero(pm.noise.sigma);
-        let frame_snr = if noise > 0.0 { background / noise } else { 0.0 };
+        let frame_snr = if noise > 0.0 && background > 0.0 { background / noise } else { 0.0 };
         // the trail evidence reads the voters' angles as the solver left them, at the frame's fitted (pre-pixel) width:
         // the 2 px floor of `trail_r_squared` guards the pixel grid's quantization of the angle, which is the fitted
         // width's to answer for, not the effective figure's (the probe's S6 figure is read the same way)
