@@ -32,7 +32,7 @@ const UNIT_SCALE: f32 = 65535.0;
 /// A float plane is in ADU when more than this share of its present (finite) values stands above [`BEYOND_FACTOR`] units,
 /// and a full-scale candidate `S` is beyond the plane when more than this share stands above `BEYOND_FACTOR × S`: a lone
 /// pixel, or a few clipped cores a flat lifted above full scale, move neither (#35 A6, moved to the reader by #48).
-const BEYOND_SHARE: f64 = 1e-3;
+pub(crate) const BEYOND_SHARE: f64 = 1e-3;
 /// See [`BEYOND_SHARE`].
 pub(crate) const BEYOND_FACTOR: f64 = 2.0;
 /// A full-scale candidate `S` is also not the plane's when this share or more of its present values stands above `S`

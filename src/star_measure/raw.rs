@@ -26,6 +26,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::header::{fits_header, read_header_key_map};
 use crate::scale::float::{measured_float_scale, FloatFamily, FloatScale, BEYOND_FACTOR};
+use crate::scale::{file_gain, Encoding, Facts, Scale};
 use crate::star_measure::Domain;
 use crate::{BayerPattern, FileFormat, ImageConverter, PixelData};
 
@@ -96,6 +97,8 @@ struct HeaderFacts {
     bscale: f64,
     datamax: Option<f64>,
     egain: Option<f64>,
+    /// The header names a combined frame ([`Facts::header_says_combined`]).
+    combined: bool,
 }
 
 /// The header facts of `path`, each read by the catalog's reader (`header`, R-P4-C1 and starloom phase 2, P2-R1): a
@@ -127,6 +130,7 @@ fn header_facts(path: &Path, xisf: bool) -> Result<HeaderFacts> {
             bscale: 1.0,
             datamax: map.as_ref().and_then(|m| m.number("DATAMAX")),
             egain: map.as_ref().and_then(|m| m.number("EGAIN")),
+            combined: false,
         })
     } else {
         let h = fits_header(path).with_context(|| format!("header: {}", path.display()))?;
@@ -136,23 +140,38 @@ fn header_facts(path: &Path, xisf: bool) -> Result<HeaderFacts> {
             bscale: h.get_f64("BSCALE").unwrap_or(1.0),
             datamax: h.get_f64("DATAMAX"),
             egain: h.get_f64("EGAIN"),
+            combined: false,
         })
     }
 }
 
 /// Read `path` as a raw frame (PC-2, PC-3 as amended by R-PC-1).
 pub fn read_raw_frame(path: &Path) -> Result<RawFrame> {
-    read_inner(path).map_err(|e| {
+    read_inner(path).map(|(frame, _)| frame).map_err(|e| {
         tracing::error!(path = %path.display(), error = %format!("{e:#}"), "raw frame read failed");
         e
     })
 }
 
-fn read_inner(path: &Path) -> Result<RawFrame> {
+/// The gain of a raw frame in the unit of its file (e- per ADU of one stored step), as the measurement reads it
+/// ([`crate::scale::file_gain`], Athenaeum #54): what a calibration writes down for the frames it makes, which keep no
+/// trace of the camera's bit depth. `None` when the header states no positive `EGAIN`. Reads the whole frame.
+///
+/// # Errors
+/// As [`read_raw_frame`].
+pub fn raw_file_gain(path: &Path) -> Result<Option<f64>> {
+    read_inner(path).map(|(_, gain)| gain).map_err(|e| {
+        tracing::error!(path = %path.display(), error = %format!("{e:#}"), "raw frame gain read failed");
+        e
+    })
+}
+
+fn read_inner(path: &Path) -> Result<(RawFrame, Option<f64>)> {
     let header = ImageConverter::read_header(path)
         .map_err(|e| anyhow::anyhow!("{}: {e:#}", path.display()))?;
     let xisf = header.format == FileFormat::Xisf;
-    let facts = header_facts(path, xisf)?;
+    let mut facts = header_facts(path, xisf)?;
+    facts.combined = Facts::header_says_combined(|key| header.get(key));
     let (meta, pixels) = read_measurement_pixels(path, xisf)?;
     raw_frame_from(path, xisf, header.sample_type, &facts, meta, pixels)
 }
@@ -178,7 +197,7 @@ fn raw_frame_from(
     facts: &HeaderFacts,
     meta: crate::ImageMetadata,
     pixels: PixelData,
-) -> Result<RawFrame> {
+) -> Result<(RawFrame, Option<f64>)> {
     let (w, h, channels) = (meta.width, meta.height, meta.channels);
     let n = w * h * channels;
 
@@ -290,7 +309,26 @@ fn raw_frame_from(
         Some(d) if d.is_finite() && d > 0.0 => (d * factor).min(full_scale),
         _ => full_scale,
     };
-    let gain_e_per_adu = facts.egain.filter(|g| g.is_finite() && *g > 0.0);
+    let gain_e_per_adu = facts.egain.filter(|g| g.is_finite() && *g > 0.0).map(|egain| {
+        // only a 16-bit integer file can hold shifted camera values
+        let shift = match sample_type {
+            "u16" | "i16" => {
+                let scale_facts = Facts {
+                    encoding: Encoding::Integer { bits: 16 },
+                    width: w,
+                    height: h,
+                    channels,
+                    pattern: meta.bayer_pattern,
+                    combined: facts.combined,
+                };
+                Scale::of_f32(scale_facts, &samples).shift
+            }
+            _ => 0,
+        };
+        let gain = file_gain(egain, shift);
+        tracing::debug!(path = %path.display(), egain, shift, e_per_adu = gain, "frame gain");
+        gain
+    });
     let domain = Domain::RawAdu {
         clip,
         full_scale,
@@ -313,14 +351,15 @@ fn raw_frame_from(
         }
         c => bail!("{}: {c} channels, expected 1 or 3", path.display()),
     };
-    Ok(RawFrame {
+    let frame = RawFrame {
         planes,
         w,
         h,
         domain,
         flip_vertical: meta.flip_vertical,
         channels,
-    })
+    };
+    Ok((frame, gain_e_per_adu))
 }
 
 /// Read `path` as a light frame and state its [`Domain`]: the one place a file's domain is decided for a measurement
@@ -329,8 +368,8 @@ fn raw_frame_from(
 /// The rule is the file's SAMPLE FORMAT, read from its header before any conversion (`ImageHeader::sample_type`):
 ///
 /// - **An integer format is [`Domain::RawAdu`]**: FITS `BITPIX` 8, 16 and 32, XISF `UInt8`, `UInt16` and `UInt32`. The
-///   planes, the clip, the full scale and the header's `EGAIN` (e- per ADU, as the file says it) are
-///   [`read_raw_frame`]'s. The XISF reader returns every format as float in the 16-bit ADU range, so the XISF integer
+///   planes, the clip, the full scale and the gain (the header's `EGAIN` in the file's ADU: divided by `2^shift` on a
+///   camera written shifted into 16 bits, [`crate::scale::file_gain`]) are [`read_raw_frame`]'s. The XISF reader returns every format as float in the 16-bit ADU range, so the XISF integer
 ///   formats are told apart by the header, not by the pixels.
 /// - **A float format is [`Domain::Calibrated`]**: FITS `BITPIX` -32 and -64, XISF `Float32` and `Float64`. The plane
 ///   states its own full scale (Athenaeum #48; [`crate::scale::float`], #35 A6-A7 moved to the reader) and is read in units of
@@ -445,8 +484,9 @@ fn read_measurement_inner(path: &Path) -> Result<RawFrame> {
             })
         }
         pixels => {
-            let facts = header_facts(path, xisf)?;
-            raw_frame_from(path, xisf, header.sample_type, &facts, meta, pixels)
+            let mut facts = header_facts(path, xisf)?;
+            facts.combined = Facts::header_says_combined(|key| header.get(key));
+            raw_frame_from(path, xisf, header.sample_type, &facts, meta, pixels).map(|(frame, _)| frame)
         }
     }
 }
@@ -841,6 +881,29 @@ mod tests {
             assert_eq!(f.domain, Domain::Calibrated { gain_e_per_unit: Some(1.5 * 65535.0), ceiling: None });
         }
         assert_eq!(bits(mono(&b)), bits(mono(&a)), "a Float64 XISF is bit for bit its Float32 twin");
+    }
+
+    /// Athenaeum #54: `EGAIN` of a camera written shifted into 16 bits is read in the file's ADU; with no shift, or on a
+    /// combined frame, it is read as written.
+    #[test]
+    fn egain_of_a_shifted_camera_is_read_in_the_files_adu() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("g.fits");
+        let gain = |step: u16, extra: &[(&str, String)]| {
+            let data: Vec<u8> = (0..64 * 64u16)
+                .flat_map(|i| ((i32::from((100 + i % 977) * step)) - 32768).try_into().map(i16::to_be_bytes).unwrap())
+                .collect();
+            let mut cards = vec![("BZERO", "32768".to_string()), ("EGAIN", "1.6".to_string())];
+            cards.extend_from_slice(extra);
+            write_fits(&p, 16, &[64, 64], &cards, &data);
+            let read = raw_file_gain(&p).unwrap().unwrap();
+            let Domain::RawAdu { gain_e_per_adu, .. } = read_measurement_frame(&p).unwrap().domain else { panic!() };
+            assert_eq!(gain_e_per_adu, Some(read));
+            read
+        };
+        assert_eq!(gain(16, &[]), 0.1);
+        assert_eq!(gain(1, &[]), 1.6);
+        assert_eq!(gain(16, &[("NCOMBINE", "20".to_string())]), 1.6);
     }
 
     /// Athenaeum #48 (I2): a non-conformant writer stores ADU in a `bounds="0:1"` Float32 or Float64 XISF (values x 65535):
@@ -1430,7 +1493,7 @@ mod tests {
     fn gzipped_and_tile_compressed_fits_read_as_the_plain_file() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
-        let stored: Vec<i16> = (0..64).map(|i| (i * 900 - 20000) as i16).collect();
+        let stored: Vec<i16> = (0..64).map(|i| (i * 901 - 20000) as i16).collect();
         let extra = [
             ("BZERO", "32768".to_string()),
             ("DATAMAX", "60000".to_string()),

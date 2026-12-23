@@ -88,12 +88,21 @@ fn the_eight_formats() {
     assert_eq!(record(&p), (1.0 / 65535.0, int(16), Some(14), Some(16383)), "14 bits unshifted");
     u16_fits(&p, a.iter().map(|&v| (v * 4).min(65535)));
     assert_eq!(record(&p), (1.0 / 65535.0, int(16), Some(14), Some(65532)), "14 bits shifted into 16");
+    assert_eq!(of_path(&p).unwrap().scale.shift, 2);
 
     let data: Vec<u8> = a.iter().flat_map(|&v| (v as i32).to_be_bytes()).collect();
     for extra in [vec![], vec![("DATAMAX", "16383".to_string())]] {
         write_fits(&p, 32, N, N, &extra, &data);
-        assert_eq!(record(&p), (1.0 / 4_294_967_295.0, int(32), None, None));
+        assert_eq!(record(&p), (1.0 / 65535.0, Rule::Counts32, None, None), "a 32-bit container of counts");
     }
+    // one hot pixel beyond 65535 decides nothing; a frame on the 32-bit scale does
+    let data: Vec<u8> =
+        a.iter().enumerate().flat_map(|(i, &v)| if i == 7 { 1 << 30 } else { v as i32 }.to_be_bytes()).collect();
+    write_fits(&p, 32, N, N, &[], &data);
+    assert_eq!(record(&p).1, Rule::Counts32);
+    let data: Vec<u8> = a.iter().flat_map(|&v| (v as i32 * 65536).to_be_bytes()).collect();
+    write_fits(&p, 32, N, N, &[], &data);
+    assert_eq!(record(&p), (1.0 / 4_294_967_295.0, int(32), None, None));
 
     f32_fits(&p, a.iter().map(|&v| v as f32));
     assert_eq!(record(&p), (1.0 / 65535.0, Rule::FloatCounts { full_scale: 65535.0 }, None, None));
@@ -237,4 +246,12 @@ fn blocks_give_the_slice_forms_record() {
         x.merge(&y);
         assert_eq!(x.finish(), whole_floats, "blocks of {size}");
     }
+}
+
+#[test]
+fn egain_is_per_sensor_adu() {
+    assert_eq!(file_gain(1.6, 4), 0.1);
+    assert_eq!(file_gain(1.0, 2), 0.25);
+    // no shift, and a step of 2, which is no camera depth
+    assert_eq!((file_gain(1.0056, 0), file_gain(1.0, 1)), (1.0056, 1.0));
 }

@@ -10,7 +10,9 @@
 //! - [`Scale::ceiling`]: the raw level where the frame clips, or `None`.
 //!
 //! **Unit.** An integer is read by its container: `1 / (2^bits - 1)` for 8, 16 and 32 bits. It is not the camera's depth:
-//! 14-bit counts written into a 32-bit container are worth `1 / (2^32 - 1)` each. A FITS float, and an XISF float with no
+//! 14-bit counts written into a 16-bit container are worth `1 / 65535` each. One exception: a 32-bit container whose
+//! samples stay within 65535 (no more than 1 in 1000 of them above it, so no lone hot pixel decides) holds
+//! counts, `1 / 65535` ([`Rule::Counts32`]). A FITS float, and an XISF float with no
 //! `bounds`, is in the unit range or in counts by the frame's own values ([`float`], Athenaeum #48): `1 / S` for the rung
 //! `S` found, so 1 for a 0-1 plane, `1 / 65535` for a plane in counts. An XISF float with `bounds="lo:hi"` is read by
 //! them.
@@ -22,6 +24,7 @@
 //! - Depth: values that are all multiples of `2^k` are `bits - k` deep (a camera that writes 12 bits shifted into 16 gives
 //!   multiples of 16). Unshifted values above 16383 (the most an unshifted 14-bit camera can write) are 16-bit; unshifted
 //!   values that stay under it are told only by a ceiling, as the ceiling's bit length (10 bits or more).
+//! - [`Scale::shift`]: that `k` for a 16-bit container whose depth is stated, else 0. [`file_gain`] reads `EGAIN` by it.
 //! - Ceiling: the frame's maximum, when at least 3 pixels tie there and they outnumber all the pixels of the 16 steps
 //!   below it. A clip is a pile-up: the levels just under it are nearly empty. A natural maximum is the end of a tail,
 //!   where the levels below hold more pixels than the top one (a bias frame's maximum is often tied by several pixels).
@@ -30,6 +33,17 @@
 //! What the rules cannot tell: a frame whose clipped pixels are only one or two (no ceiling); a soft full well that
 //! smears the clip over many levels (no ceiling); three equal peaks with nothing near them in a frame that never clipped
 //! (read as its ceiling); a frame combined by a program that writes no such card (read as a raw frame).
+//!
+//! **Gain** (Athenaeum #54). One ADU of a shifted file is `1 / 2^shift` of one ADU of the sensor, and a header's `EGAIN`
+//! (e- per ADU) counts the sensor's: the ZWO ASI SDK states `ElecPerADU` so, and N.I.N.A. writes it as it is while its ASI
+//! camera states that the values are stretched to 16 bits. So the file's gain is `EGAIN / 2^shift` ([`file_gain`]).
+//! Measured with photon transfer from flat pairs (Janesick) on an ASI294MM (12 and 14 bits) and an ASI183MM (12 bits):
+//! within 14 %. The frame's own background is not asked: its single-frame estimate is off by up to 8x on short, flat
+//! exposures, which would flip the reading from frame to frame. Limits: a writer that states the file's ADU on a shifted
+//! file would be read `2^shift` too low; a file with no shift reads `EGAIN` as written, also where the writer states it
+//! for a depth the file does not have (seen: one ASIAIR version on 16-bit cameras, 4x too high).
+//!
+//! Reference: Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press.
 //!
 //! A caller that decodes the file itself feeds an [`Accumulator`] block by block, in any order, from any number of
 //! threads ([`Accumulator::merge`]); [`Scale::of_u16`] / [`Scale::of_f32`] take a whole frame; [`of_path`] takes a file.
@@ -111,6 +125,8 @@ impl Facts {
 pub enum Rule {
     /// The integer container.
     Integer { bits: u8 },
+    /// A 32-bit integer container that holds 16-bit counts.
+    Counts32,
     /// A float plane in the unit range, at the rung `full_scale` (1, or 2, ... on a pedestal).
     FloatUnitRange { full_scale: f64 },
     /// A float plane in counts, at the rung `full_scale` (65535, or 131071, ... beyond it).
@@ -157,6 +173,8 @@ pub struct Scale {
     pub unit: Result<Unit, Untold>,
     /// The camera's bits.
     pub depth: Option<u8>,
+    /// The bits a 16-bit container's values sit above the camera's (multiples of `2^shift`); 0 when not shifted or not told.
+    pub shift: u8,
     /// The raw level (a sample value) where the frame clips.
     pub ceiling: Option<u16>,
 }
@@ -201,6 +219,9 @@ pub struct Accumulator {
     /// An integer frame holds a value that is no level (a `BSCALE` that makes fractions).
     fractional: bool,
     float: FloatCounts,
+    /// The samples of a 32-bit integer frame, and those above 65535.
+    samples32: u64,
+    above_u16: u64,
 }
 
 impl Accumulator {
@@ -209,13 +230,12 @@ impl Accumulator {
             Encoding::Integer { bits: 8 | 16 } => vec![0; 1 << 16],
             _ => Vec::new(),
         };
-        Accumulator { facts, levels, fractional: false, float: FloatCounts::default() }
+        Accumulator { facts, levels, fractional: false, float: FloatCounts::default(), samples32: 0, above_u16: 0 }
     }
 
-    /// Whether [`Accumulator::finish`] needs the samples: a 32-bit integer and a float with `bounds` are told by the
-    /// header alone.
+    /// Whether [`Accumulator::finish`] needs the samples: a float with `bounds` is told by the header alone.
     pub fn needs_samples(facts: &Facts) -> bool {
-        matches!(facts.encoding, Encoding::Integer { bits: 8 | 16 } | Encoding::Float { bounds: None })
+        matches!(facts.encoding, Encoding::Integer { bits: 8 | 16 | 32 } | Encoding::Float { bounds: None })
     }
 
     pub fn push_u16(&mut self, first: usize, block: &[u16]) {
@@ -238,7 +258,11 @@ impl Accumulator {
 
     pub fn push_f32(&mut self, first: usize, block: &[f32]) {
         match self.facts.encoding {
-            Encoding::Integer { .. } => {
+            Encoding::Integer { bits } => {
+                if bits == 32 {
+                    self.samples32 += block.len() as u64;
+                    self.above_u16 += block.iter().filter(|&&v| v > 65535.0).count() as u64;
+                }
                 if self.levels.is_empty() {
                     return;
                 }
@@ -265,13 +289,25 @@ impl Accumulator {
         }
         self.fractional |= other.fractional;
         self.float.merge(&other.float);
+        self.samples32 += other.samples32;
+        self.above_u16 += other.above_u16;
+    }
+
+    /// The trailing zero bits every level of the frame shares.
+    fn shift(&self) -> u8 {
+        let set_bits = self.levels.iter().enumerate().filter(|(_, &n)| n > 0).fold(0, |all, (v, _)| all | v);
+        set_bits.trailing_zeros().min(16) as u8
     }
 
     pub fn finish(&self) -> Scale {
         let unit = |per_sample: f64, rule: Rule| Ok(Unit { per_sample, zero: 0.0, rule });
         match self.facts.encoding {
             Encoding::Integer { bits } => {
+                let counts = bits == 32
+                    && self.samples32 > 0
+                    && self.above_u16 as f64 <= float::BEYOND_SHARE * self.samples32 as f64;
                 let unit = match bits {
+                    32 if counts => unit(1.0 / 65535.0, Rule::Counts32),
                     8 | 16 | 32 => unit(1.0 / ((1u64 << bits) - 1) as f64, Rule::Integer { bits }),
                     _ => Err(Untold::UnsupportedBits(bits)),
                 };
@@ -280,7 +316,11 @@ impl Accumulator {
                 } else {
                     depth_and_ceiling(&self.levels, bits)
                 };
-                Scale { unit, depth, ceiling }
+                let shift = match depth {
+                    Some(d) if bits == 16 => bits.saturating_sub(d).min(self.shift()),
+                    _ => 0,
+                };
+                Scale { unit, depth, shift, ceiling }
             }
             Encoding::Float { bounds: Some((lo, hi)) } => {
                 let unit = if lo.is_finite() && hi.is_finite() && lo < hi {
@@ -288,7 +328,7 @@ impl Accumulator {
                 } else {
                     Err(Untold::BadBounds { lo, hi })
                 };
-                Scale { unit, depth: None, ceiling: None }
+                Scale { unit, depth: None, shift: 0, ceiling: None }
             }
             Encoding::Float { bounds: None } => {
                 let unit = if self.float.present() == 0 {
@@ -302,9 +342,20 @@ impl Accumulator {
                     };
                     unit(1.0 / full_scale, rule)
                 };
-                Scale { unit, depth: None, ceiling: None }
+                Scale { unit, depth: None, shift: 0, ceiling: None }
             }
         }
+    }
+}
+
+/// A header's `EGAIN` (e- per sensor ADU) as e- per ADU of the file, whose values sit `shift` bits above the sensor's
+/// ([`Scale::shift`]; see the module doc). No camera is 15 bits deep, so values that are merely all even (`shift` 1) say
+/// nothing about one and the gain is read as written.
+pub fn file_gain(egain: f64, shift: u8) -> f64 {
+    if shift < 2 {
+        egain
+    } else {
+        egain / f64::from(shift).exp2()
     }
 }
 
@@ -381,7 +432,9 @@ fn of_path_inner(path: &Path) -> Result<FileScale> {
         }
     }
     let scale = acc.finish();
-    let read_raw_unit = scale.unit.ok().map(|u| match (xisf, facts.encoding) {
+    // that reader shifts a UInt32 XISF down by 16 bits: counts in it are gone, so it has no unit
+    let lost = xisf && scale.unit.is_ok_and(|u| u.rule == Rule::Counts32);
+    let read_raw_unit = scale.unit.ok().filter(|_| !lost).map(|u| match (xisf, facts.encoding) {
         (true, Encoding::Float { bounds: None }) => u.per_sample / 65535.0,
         (true, _) => 1.0 / 65535.0,
         (false, Encoding::Integer { bits: 8 }) => u.per_sample / 256.0,

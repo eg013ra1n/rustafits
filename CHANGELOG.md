@@ -21,6 +21,12 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   frame clips (at least 3 pixels tied at the maximum and outnumbering the 16 steps below it). The measurement reader
   takes its float scale from it; no measured figure changes by this.
 
+- **A raw frame's `EGAIN` is read in the file's ADU** (Athenaeum issue #54). A 12- or 14-bit camera written shifted into
+  16 bits states its gain per sensor ADU (the ZWO SDK's value, as N.I.N.A. writes it); the raw measurement now reads
+  `EGAIN / 2^shift`. `star_measure::raw::raw_file_gain` gives that figure, `scale::file_gain` is the rule and `Scale`
+  gains `shift`. A frame with no shift reads `EGAIN` as written.
+- **A 32-bit integer frame that stays within 65535 holds counts** (`Rule::Counts32`, unit 1/65535; Athenaeum issue #70).
+
 ### Changed (breaking)
 
 - **A calibrated plane reads the camera's stated ceiling as its full scale** (Athenaeum issue #47). `Domain::Calibrated`
