@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn bitpix16_bzero0_reads_signed() {
+    fn bitpix16_without_bzero_reads_signed() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.fits");
         let mut v = vec![100i16; 1000];
@@ -644,7 +644,7 @@ mod tests {
 
     /// Mostly negative samples and no BZERO: as written, for a light and for a flat alike (Athenaeum issue #70).
     #[test]
-    fn bitpix16_bzero0_mostly_negative_reads_as_written() {
+    fn bitpix16_without_bzero_mostly_negative_reads_as_written() {
         let dir = tempfile::tempdir().unwrap();
         for (name, imagetyp) in [("light.fits", "'Light'"), ("flat.fits", "'Flat'")] {
             let p = dir.path().join(name);
@@ -655,6 +655,35 @@ mod tests {
             let scale = crate::scale::of_path(&p).unwrap();
             assert_eq!(scale.read_raw_unit, Some(1.0 / 65535.0), "{name}");
         }
+    }
+
+    /// A stated BZERO 0: the plane, the full scale and the clip of the BZERO 32768 twin.
+    #[test]
+    fn bitpix16_stated_bzero0_reads_unsigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.fits");
+        let stored = (40000i32 - 32768) as i16;
+        write_fits(&p, 16, &[2, 2], &[("BZERO", "0".into())], &be16(&[stored; 4]));
+        let f = read_raw_frame(&p).unwrap();
+        assert!(mono(&f).iter().all(|&x| x == 40000.0));
+        assert_eq!(raw(&f), (65535.0, 65535.0, None));
+    }
+
+    /// The corpus' PixInsight file that states `BZERO = 0.` over samples from -32768.
+    #[test]
+    #[ignore = "needs STAR_TEST_DIR (the star test corpus)"]
+    fn dsc5767_reads_with_the_32768_offset() {
+        let dir = std::env::var("STAR_TEST_DIR").expect("STAR_TEST_DIR");
+        let f = read_raw_frame(&Path::new(&dir).join("singles/_DSC5767.fit")).unwrap();
+        let RawPlanes::Rgb([_, g, _]) = &f.planes else {
+            panic!("expected Rgb")
+        };
+        let mut s = g.clone();
+        s.sort_by(f32::total_cmp);
+        let median = s[s.len() / 2];
+        assert!((median - 3855.0).abs() <= 1.0, "G median {median}");
+        assert_eq!(s[s.len() - 1], 65535.0);
+        assert_eq!(raw(&f).1, 65535.0);
     }
 
     /// A calibrated file states its gain per 1.0 of its own values in `SLM_GAIN`, read before `EGAIN`, which stays the

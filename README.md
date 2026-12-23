@@ -287,7 +287,7 @@ by block, each block with the index of its first sample; accumulators of several
 
 A header's `EGAIN` counts the sensor's ADU. For the gain per ADU of a raw file (divided by `2^shift` on a 12- or 14-bit
 camera written shifted into 16 bits), call `star_measure::raw::raw_file_gain(path)`; calibration writes that figure down
-for the frames it makes. A `BITPIX` 16 file with no `BZERO` holds signed values and is read as written.
+for the frames it makes. A `BITPIX` 16 file with no `BZERO` holds signed values and is read as written; one whose `BZERO` card states 0 is stored less 32768 and is read as unsigned 16-bit.
 
 ### Image analysis
 

@@ -37,6 +37,8 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   values, else `EGAIN`); else a raw frame's cells; else `sky / noise²` when the sky is positive; else the frame has no
   photon term and `gain_source` is `GainSource::None` (`Fallback` and the figures 16 000 e- per unit and 1.0 e- per ADU
   are removed). `PlaneMeasurement::gain` is `Option<f64>`.
+- **BITPIX 16 with a `BZERO` card that states 0 is data stored less 32768** (`scale::fits_bzero`, Athenaeum issue #70):
+  read as unsigned 16-bit, as `BZERO` 32768, by every reader; the header alone decides.
 - **BITPIX 16 with no `BZERO` is read as written** (Athenaeum issue #70): signed values, negatives kept, as
   `PixelData::Float32`, with no lift by 32768 and no clamp; the unit is the container's, 1/65535, and a raw frame of one
   clips at 32767. A file with `BZERO` 32768 is unchanged.

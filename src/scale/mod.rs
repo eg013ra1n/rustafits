@@ -337,6 +337,17 @@ impl Accumulator {
     }
 }
 
+/// The offset a FITS file's samples are read with: its `BZERO` card (`stated`; `None` when there is none, read as 0),
+/// except that BITPIX 16 data under a card that states 0 (with `BSCALE` 1) is stored less 32768, so 32768 (some writers
+/// state 0 over offset data; Athenaeum issue #70). Without a card the signed samples are as written, by the FITS
+/// standard. The one place that decides it: every reader of FITS pixels asks here, and no pixel is counted.
+pub fn fits_bzero(bitpix: i32, stated: Option<f64>, bscale: f64) -> f64 {
+    match stated {
+        Some(zero) if bitpix == 16 && zero == 0.0 && bscale == 1.0 => 32768.0,
+        _ => stated.unwrap_or(0.0),
+    }
+}
+
 /// A header's `EGAIN` (e- per sensor ADU) as e- per ADU of the file, whose values sit `shift` bits above the sensor's
 /// ([`Scale::shift`]; see the module doc). No camera is 15 bits deep, so values that are merely all even (`shift` 1) say
 /// nothing about one and the gain is read as written.

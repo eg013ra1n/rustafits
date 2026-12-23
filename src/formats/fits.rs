@@ -90,6 +90,7 @@ fn read_fits_header<R: Read>(
         roworder: String::new(),
     };
 
+    let mut bzero_stated = None;
     let mut block = [0u8; FITS_BLOCK_SIZE];
     let mut header_bytes: Vec<u8> = Vec::with_capacity(FITS_BLOCK_SIZE);
     let mut found_end = false;
@@ -123,7 +124,7 @@ fn read_fits_header<R: Read>(
             } else if let Some(v) = parse_int_keyword(card, "NAXIS3") {
                 hdr.naxis3 = v as usize;
             } else if let Some(v) = parse_float_keyword(card, "BZERO") {
-                hdr.bzero = v;
+                bzero_stated = Some(v);
             } else if let Some(v) = parse_float_keyword(card, "BSCALE") {
                 hdr.bscale = v;
             } else if let Some(v) = parse_string_keyword(card, "BAYERPAT") {
@@ -157,6 +158,7 @@ fn read_fits_header<R: Read>(
     if hdr.bitpix == 0 {
         bail!("Missing BITPIX keyword in FITS header");
     }
+    hdr.bzero = crate::scale::fits_bzero(hdr.bitpix, bzero_stated, hdr.bscale);
 
     Ok(hdr)
 }
@@ -371,7 +373,8 @@ fn read_pixels<R: Read>(
             let bzero = hdr.bzero;
             let bscale = hdr.bscale;
             if bzero == 0.0 {
-                // BITPIX 16 without BZERO: the stored values are signed and are read as written, negatives kept.
+                // BITPIX 16 without a BZERO card (`scale::fits_bzero` lifts a stated 0): signed values as written,
+                // negatives kept.
                 let mut f32_data = vec![0f32; num_pixels];
                 let convert = |s: &[u16], d: &mut [f32]| {
                     for (v, out) in s.iter().zip(d) {
@@ -1041,20 +1044,20 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// Writes a BITPIX 16, BZERO 0 FITS (width x height, mono) with the given
-    /// stored samples (big-endian signed).
-    fn write_bitpix16_bzero0(path: &Path, width: usize, height: usize, stored: &[i16]) {
+    /// Writes a BITPIX 16 FITS (width x height, mono) with the given stored samples (big-endian signed) and the
+    /// `BZERO` card `bzero`, or none.
+    fn write_bitpix16(path: &Path, width: usize, height: usize, stored: &[i16], bzero: Option<i32>) {
         assert_eq!(stored.len(), width * height);
-        let cards = vec![
+        let mut cards = vec![
             make_card("SIMPLE", "T"),
             make_card("BITPIX", 16),
             make_card("NAXIS", 2),
             make_card("NAXIS1", width),
             make_card("NAXIS2", height),
-            make_card("BZERO", 0),
             make_card("BSCALE", 1),
             make_card("ROWORDER", "'TOP-DOWN'"),
         ];
+        cards.extend(bzero.map(|z| make_card("BZERO", z)));
         let mut bytes = build_header_block(&cards);
         for v in stored {
             bytes.extend(v.to_be_bytes());
@@ -1066,9 +1069,9 @@ mod tests {
         std::fs::write(path, bytes).expect("failed to write synthetic FITS test file");
     }
 
-    /// BITPIX 16 with no BZERO, or BZERO 0: the stored signed values as written, however many are negative.
+    /// BITPIX 16 with no BZERO: the stored signed values as written, however many are negative.
     #[test]
-    fn bitpix16_bzero0_reads_the_signed_values_as_written() {
+    fn bitpix16_without_bzero_reads_the_signed_values_as_written() {
         for (name, stored) in [
             ("mostly_negative", (0..1000).map(|i| -30000 + i as i16).collect::<Vec<i16>>()),
             ("few_negative", (0..1000).map(|i| if i % 250 == 3 { -5 } else { 100 + (i % 901) as i16 }).collect()),
@@ -1076,12 +1079,30 @@ mod tests {
         ] {
             let path =
                 std::env::temp_dir().join(format!("rustafits_test_b16z0_{name}_{}.fits", std::process::id()));
-            write_bitpix16_bzero0(&path, 100, 10, &stored);
+            write_bitpix16(&path, 100, 10, &stored, None);
             let result = read_fits_image(&path);
             let _ = std::fs::remove_file(&path);
             let PixelData::Float32(out) = result.expect("read failed").1 else { panic!("{name}: expected Float32") };
             assert!(out.iter().zip(&stored).all(|(&got, &v)| got == f32::from(v)), "{name}: {:?}", &out[..5]);
         }
+    }
+
+    /// A stated BZERO 0 is data stored less 32768: the same u16 samples as its BZERO 32768 twin.
+    #[test]
+    fn bitpix16_stated_bzero0_reads_as_bzero32768() {
+        let stored: Vec<i16> = (0..1000).map(|i| [i16::MIN, -1, 0, i16::MAX, -28913][i % 5]).collect();
+        let read = |zero: i32| {
+            let path = std::env::temp_dir().join(format!("rustafits_test_b16_{zero}_{}.fits", std::process::id()));
+            write_bitpix16(&path, 100, 10, &stored, Some(zero));
+            let pixels = read_fits_image(&path).expect("read failed").1;
+            let header = read_fits_header_info(&path).expect("header failed");
+            let _ = std::fs::remove_file(&path);
+            let PixelData::Uint16(out) = pixels else { panic!("BZERO {zero}: expected Uint16") };
+            (out, header.sample_type)
+        };
+        let (zero, twin) = (read(0), read(32768));
+        assert_eq!(zero, twin);
+        assert_eq!((zero.1, &zero.0[..5]), ("u16", &[0, 32767, 32768, 65535, 3855][..]));
     }
 
     /// Stored samples of a synthetic image, as a plain FITS data unit holds them.
@@ -1385,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn compressed_and_extension_bitpix16_bzero0_match_plain() {
+    fn compressed_and_extension_bitpix16_without_bzero_match_plain() {
         // No BZERO: the signed values as written, alike in every form.
         let img = Synthetic {
             naxes: vec![100, 10],
