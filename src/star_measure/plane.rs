@@ -304,7 +304,7 @@ pub struct PlaneMeasurement {
     /// The plane's lowest saturation floor, in working units (Athenaeum #35, `sat`): the least of its seeds' floors
     /// ([`SeedOutcome::sat_floor`]; the tied plane maximum on a raw plane with an ADC clip), infinite when the plane shows
     /// no clip. Each star is judged and fitted at its own floor; what reads the plane's pixels rather than its stars (the
-    /// mono gain cells, the list entry's unmatched positions) reads this one.
+    /// mono gain cells, the list entry's positions with no detection) reads this one.
     pub sat_level: f64,
     /// The clip evidence behind the floors: 1 for a tie, plus the certified clipped cores.
     pub sat_evidence: usize,
@@ -586,7 +586,8 @@ fn take_fit(out: &mut SeedOutcome, mut o: StarOutcome, extended: bool) {
 }
 
 /// Seed `i` as a given position: its window and its fit, outside the screen and the limit (spec §4.9: a given position
-/// is fitted as asked). A window that could not be made ends it, as in [`outcome_of`]; a saturated start window does not:
+/// is fitted as asked). The list entry also asks it for a detected star the limit or the screen left unfitted, at the
+/// star's own floor in [`Inputs::sat_level`]: the fit is then [`outcome_of`]'s, bit for bit (Athenaeum issue #79). A window that could not be made ends it, as in [`outcome_of`]; a saturated start window does not:
 /// the fit leaves the clipped pixels out and flags the star. Its weight is 1.
 pub(crate) fn outcome_given(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
     let mut out = SeedOutcome::unvisited(inp.seeds[i], false);
@@ -902,7 +903,6 @@ pub(crate) struct Fitted {
 /// and a non-candidate stay `Unfitted`.
 pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> Fitted {
     let n = inp.seeds.len();
-    debug_assert!(inp.seeds.windows(2).all(|p| p[0].flux >= p[1].flux), "rule D's block is the brightest: the list is in flux order");
     // a flagged seed takes no place in rule D's order; the others are candidates by their own floor
     let cand: Vec<usize> = (0..n)
         .filter(|&i| {
@@ -914,6 +914,7 @@ pub(crate) fn fit_seeds(inp: &Inputs, pool: Option<&Arc<rayon::ThreadPool>>) -> 
     for &i in &cand {
         stars[i].candidate = true;
     }
+    // the grid holds the list to flux order, which rule D reads too: its block is the brightest
     let grid = SeedGrid::new(inp.seeds, inp.w, inp.h);
     let visits = limit::run_limit(
         &cand,

@@ -490,8 +490,9 @@ fn saturation_plane(
 /// plane is native, in `opts.domain`, and is prepared as [`measure_plane`] prepares one: its background mesh, noise
 /// model, sky, saturation level (`opts.sat_level` when the caller has it) and gain (`opts.gain_e_per_working_adu` when
 /// the caller has it, else the frame's own). The fits are in working units; `opts.full_scale`, a native figure, is
-/// converted with the plane (the same options give [`correct_at_ring`] the same figures). Seeds in the order the caller gives; a seed earlier in the list
-/// is a brighter neighbour of a later one (its pixels are left out of the window's rings). `opts.mask` makes pixels
+/// converted with the plane (the same options give [`correct_at_ring`] the same figures). The seeds come in flux order, the
+/// brightest first (a debug build checks it): a seed's place says which of two neighbours is the brighter, whose pixels
+/// are left out of the fainter one's window. `opts.mask` makes pixels
 /// absent; `opts.flux_correction`, `full_scale`, `footprint`, `ring_fwhm` and `aperture_noise` are the aperture
 /// correction's inputs (`full_scale`, when given, replaces the plane's own saturation plane in `c`'s clip screen).
 /// Every fit's `theta` is the angle as the solver left it, as the voters' of [`measure_plane`].

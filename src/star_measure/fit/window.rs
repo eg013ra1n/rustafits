@@ -80,7 +80,8 @@ pub(crate) enum WindowStatus {
     Border,
 }
 
-/// A grid of the seeds' indices (cells of [`SEED_CELL_PX`]), for the nearest-brighter questions.
+/// A grid of the seeds' indices (cells of [`SEED_CELL_PX`]), for the nearest-brighter questions. The seeds are in flux
+/// order, the brightest first: a seed's place in the list is what says which of two is the brighter ([`brighter_nb`]).
 pub(crate) struct SeedGrid {
     cols: usize,
     rows: usize,
@@ -89,6 +90,7 @@ pub(crate) struct SeedGrid {
 
 impl SeedGrid {
     pub(crate) fn new(seeds: &[Seed], w: usize, h: usize) -> SeedGrid {
+        debug_assert!(seeds.windows(2).all(|p| p[0].flux >= p[1].flux), "a seed's place in the list is its brightness: the list is in flux order");
         let cols = (w as f64 / SEED_CELL_PX) as usize + 1;
         let rows = (h as f64 / SEED_CELL_PX) as usize + 1;
         let mut cells = vec![Vec::new(); cols * rows];
@@ -320,7 +322,8 @@ pub(crate) fn growth(
 /// The seeds that mask seed `i`'s rings, within `reach` px of it, as `(ux, uy, rho²)` with `u` the offset from seed `i`:
 /// every brighter seed (earlier in the list; `rho² = 1`, the bisector), and with `all` every other seed too, a fainter
 /// one at `rho² = min(1, its peak / the seed's peak)`, so a faint neighbour owns only the pixels it is nearest in
-/// proportion to its brightness. A pixel at offset `q` is the neighbour's when `|q - u| < rho |q|` ([`nb_masked`]).
+/// proportion to its brightness. A pixel at offset `q` is the neighbour's when `|q - u| < rho |q|` ([`nb_masked`]). Only
+/// the seeds in `grid` are neighbours: the list entry puts a position where nothing was detected after them, in no cell.
 pub(crate) fn brighter_nb(
     seeds: &[Seed],
     grid: &SeedGrid,
@@ -333,6 +336,7 @@ pub(crate) fn brighter_nb(
     let s = &seeds[i];
     grid.near(s.x, s.y, reach, |j| {
         if j < i || (all && j != i) {
+            debug_assert!(if j < i { seeds[j].flux >= s.flux } else { s.flux >= seeds[j].flux }, "the list is in flux order");
             let (ux, uy) = (seeds[j].x - s.x, seeds[j].y - s.y);
             let d2 = ux * ux + uy * uy;
             if d2 <= reach * reach && d2 > 0.0 {
@@ -507,13 +511,14 @@ mod tests {
     }
 
     #[test]
-    fn a_brighter_neighbour_listed_later_masks_the_faint_star_too() {
+    fn a_neighbour_of_higher_peak_listed_later_masks_the_star_too() {
         let n = 301;
         let lone = plane(n, &[(150.0, 150.0, 600.0)], 3.0);
         let pair = plane(n, &[(150.0, 150.0, 600.0), (164.0, 150.0, 3000.0)], 3.0);
         let w_lone = window(&lone, n, &[seed(150.0, 150.0, 600.0)], 0);
-        // the faint star is listed first: the bright one is only a neighbour through `nb_all`
-        let seeds = [seed(150.0, 150.0, 600.0), seed(164.0, 150.0, 3000.0)];
+        // the list is in flux order, not in peak order: the later seed is only a neighbour through `nb_all`, and its
+        // higher peak owns no more than the bisector gives it
+        let seeds = [Seed { flux: 4000.0, ..seed(150.0, 150.0, 600.0) }, seed(164.0, 150.0, 3000.0)];
         let w_pair = window(&pair, n, &seeds, 0);
         assert_eq!(w_pair.status, WindowStatus::Ok);
         assert!(
@@ -579,7 +584,7 @@ mod tests {
             seed(100.0, 100.0, 1000.0), // 0: brighter than 1 (listed earlier)
             seed(110.0, 100.0, 400.0),  // 1: the seed asked about
             seed(100.0, 118.0, 100.0),  // 2: fainter, later
-            seed(400.0, 400.0, 900.0),  // 3: out of reach
+            seed(400.0, 400.0, 90.0),   // 3: out of reach
         ];
         let grid = SeedGrid::new(&seeds, 512, 512);
         let mut out = Vec::new();

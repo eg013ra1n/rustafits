@@ -54,7 +54,7 @@ use crate::star_measure::list::{measure_list, ListPlane, Prebuilt};
 use crate::star_measure::raw::{RawFrame, RawPlanes};
 use crate::star_measure::trail::trail_r_squared;
 use crate::star_measure::{
-    measure_plane, MeasureOptions, PixelNoise, PlaneMeasurement, RefusalCounts, Seed, StarFlags, DEFAULT_THRESHOLD,
+    measure_plane, MeasureOptions, PixelNoise, PlaneMeasurement, RefusalCounts, StarFlags, DEFAULT_THRESHOLD,
 };
 #[cfg(test)]
 use crate::star_measure::StarFit;
@@ -217,6 +217,11 @@ pub struct ListFit {
     pub accepted: bool,
     /// Accepted, not saturated or near the clip, and centred within the request's tolerance. No SNR cut.
     pub kept: bool,
+    /// A star stands at the position, whatever became of its fit: the accepted fit is centred within the request's
+    /// tolerance (saturated or not), or the detection found a star there (the position's own detection, the nearest within
+    /// the larger of the tolerance and one frame FWHM) and its fit was refused. False says the stars are not where the
+    /// caller expects them; `kept` false alone does not (Athenaeum issue #79).
+    pub stands: bool,
     /// Distance of the fitted centre from its seed, px.
     pub centre_offset_px: f64,
 }
@@ -339,11 +344,12 @@ impl ListMeasurement {
 /// - `None` when `list` returns `None` or an empty request, or when the request or the plane's mask cannot be
 ///   measured (each says why in the log).
 ///
-/// A position within [`ListRequest::max_centre_offset_px`] of an accepted star of the measurement takes that star's fit
-/// (the nearest one); an unmatched position is fitted once at its position with its own window, on the measurement's
-/// noise, gain and saturation level. The frame's detected seeds, except a seed's own detection (the nearest one within
-/// the larger of the tolerance and one frame FWHM), keep their `3F` discs out of every ring sky. No aperture correction
-/// is measured. The sums are [`ListAperture`]'s: no fit, plain apertures with a per-phase sky.
+/// A position with a detection of its own (the nearest one within the larger of [`ListRequest::max_centre_offset_px`] and
+/// one frame FWHM) takes the measurement's fit of that star, accepted or refused; a star the limit or the screen left
+/// unfitted is fitted by the measurement's own function at its place in the detection list, so the fit does not depend on
+/// the limit. A position where nothing was detected is fitted once, as asked, on the measurement's noise, gain and
+/// saturation level. The frame's detected seeds, except the positions' own detections, keep their `3F` discs out of every
+/// ring sky. No aperture correction is measured. The sums are [`ListAperture`]'s: no fit, plain apertures with a per-phase sky.
 pub fn measure_raw_frame_and_list<F, P>(
     frame: &RawFrame,
     opts: &FrameOptions,
@@ -379,27 +385,23 @@ where
         domain: frame.domain,
         mask: mask.as_deref(),
     };
-    // The detected seeds, the list never cut, in the plane's native pixels (a mosaic's are the four-site-sum filter's,
-    // mapped to native pixels, each peak a quarter of the super-pixel sum's in working units and each flux the sum over
-    // all four sites: Athenaeum's zero-point neighbour rule reads that peak).
-    let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
     // What the passes need of the plane and the detected seeds does not read the request, so it is built on the pool
     // while `list` (a sequential callback on this thread) builds the list. A `list` that returns no request leaves it
     // unused.
     let mut pre = None;
     let mut request = None;
     {
-        let (pm_ref, input_ref, detected_ref) = (&pm, &input, &detected[..]);
+        let (pm_ref, input_ref) = (&pm, &input);
         let pre_slot = &mut pre;
         in_place_on(pool, |s| {
-            s.spawn(move |_| *pre_slot = Prebuilt::new(input_ref, pm_ref, detected_ref));
+            s.spawn(move |_| *pre_slot = Prebuilt::new(input_ref, pm_ref));
             request = list(&pm);
         });
     }
     let Some(request) = request else {
         return (pm, None);
     };
-    let measured = measure_list(&input, &pm, &detected, &request, place, pool, pre);
+    let measured = measure_list(&input, &pm, &request, place, pool, pre);
     (pm, measured)
 }
 
@@ -540,7 +542,7 @@ impl FrameSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::star_measure::Domain;
+    use crate::star_measure::{Domain, Seed};
     use crate::test_support::{add_noise, moffat_field, MoffatStar};
     use crate::BayerPattern;
 
@@ -1354,6 +1356,82 @@ mod tests {
         assert_eq!(list.refused.total(), unvisited.len() - list.fits.iter().filter(|f| f.accepted).count());
     }
 
+    /// Athenaeum issue #79: a detected star has one fit, the measurement's, whoever asks for it. A list measured beside a
+    /// star limit of 40, which leaves most of the field unvisited, gives every star the measurement of the whole field
+    /// (limit 1 000 000) fitted that measurement's own outcome: the same verdict and the same centre and flux, bit for bit
+    /// (tolerance 0: one function on one input). The dense field is the one the zero point lost its reference stars in: no
+    /// star is without a much fainter neighbour, whose place after it in the detection list is what says it is fainter. A
+    /// mosaic is read the same way, its positions on sites of every colour.
+    #[test]
+    fn a_detected_star_has_the_measurements_own_fit_whether_or_not_the_limit_visited_it() {
+        use crate::star_measure::{figures::production_fit, photometry::model_flux_in_fwtm, RefusalReason, SeedOutcome};
+        let (w, h) = (640, 640);
+        let limited = FrameOptions { max_stars: 40, ..FrameOptions::default() };
+        let whole = FrameOptions { max_stars: 1_000_000, ..FrameOptions::default() };
+        let mut failed = Vec::new();
+        for (field, n, sep) in [("dense", 1100, 9.0), ("sparse", 60, 60.0)] {
+            // amplitudes over a factor of 400, evenly in magnitudes
+            let stars: Vec<(f64, f64, f64)> = scattered(n, w, h, sep, 24.0, (0.0, 1.0), 5)
+                .into_iter()
+                .map(|(x, y, u)| (x, y, 60.0 * 400f64.powf(u)))
+                .collect();
+            let scene = integrated(w, h, &stars, 3.0);
+            let mut mono_plane: Vec<f32> = scene.iter().map(|&v| v + 1000.0).collect();
+            add_noise(&mut mono_plane, 4.0, 6);
+            let pattern = BayerPattern::Rggb;
+            let mosaic = mosaic_of(&scene, w, h, pattern, (1.0, 0.98), 3.0, 7);
+            // the positions a catalogue would ask: the true ones, 0.2 px off in x and y
+            let positions: Vec<(f64, f64)> = stars.iter().map(|s| (s.0 + 0.2, s.1 - 0.2)).collect();
+            for (layout, planes) in [("mono", RawPlanes::Mono(mono_plane)), ("mosaic", RawPlanes::Cfa { mosaic, pattern })] {
+                let name = format!("{field} {layout}");
+                let frame = raw(planes, w, h, 1);
+                let of_whole = measure_raw_frame(&frame, &whole, None);
+                let (pm, list) = measure_raw_frame_and_list(
+                    &frame,
+                    &limited,
+                    None,
+                    |_| Some(ListRequest::new(positions.clone(), 1.0)),
+                    |_| None,
+                );
+                let list = list.expect("measured");
+                let (mut unvisited, mut refused, mut wrong) = (0, 0, Vec::new());
+                for (p, f) in positions.iter().zip(&list.fits) {
+                    let near = |s: &SeedOutcome| (s.seed.x - p.0).hypot(s.seed.y - p.1);
+                    let Some(j) = (0..of_whole.stars.len())
+                        .min_by(|&a, &b| near(&of_whole.stars[a]).total_cmp(&near(&of_whole.stars[b])))
+                        .filter(|&j| near(&of_whole.stars[j]) <= 1.0)
+                    else {
+                        continue;
+                    };
+                    let star = &of_whole.stars[j];
+                    // a star the screen left out has no fit of the measurement's to compare with
+                    if star.reason == Some(RefusalReason::Unfitted) || star.fit.flags.saturated() {
+                        continue;
+                    }
+                    unvisited += usize::from(!pm.stars[j].visited);
+                    refused += usize::from(!star.accepted());
+                    let same = if star.accepted() {
+                        let flux = model_flux_in_fwtm(&production_fit(&star.fit, star.theta_solved));
+                        f.accepted && [f.x, f.y, f.model_flux].map(f64::to_bits) == [star.fit.x, star.fit.y, flux].map(f64::to_bits)
+                    } else {
+                        !f.accepted
+                    };
+                    if !same {
+                        wrong.push((j, star.reason, f.accepted, f.x - star.fit.x));
+                    }
+                }
+                assert!(unvisited >= 15, "{name}: premise: the limit left {unvisited} of the stars unvisited");
+                assert!(field == "sparse" || refused >= 15, "{name}: premise: the measurement refused {refused} of the stars");
+                if !wrong.is_empty() {
+                    let lost = wrong.iter().filter(|w| w.1.is_none() && !w.2).count();
+                    let first = &wrong[..wrong.len().min(4)];
+                    failed.push(format!("{name}: {} of the stars have another fit, {lost} of them none: {first:?}", wrong.len()));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
     /// The `test-support` constructors build the list rows a caller's own pure tests need.
     #[test]
     fn the_test_constructors_build_list_rows() {
@@ -1509,16 +1587,15 @@ mod tests {
         let positions: Vec<(f64, f64)> = stars.iter().map(|s| (s.0, s.1)).collect();
         let with_frame = frame_of(&companions);
         let (pm, with) = run_list(&with_frame, &positions, fwhm);
-        let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
         for b in &companions {
             assert!(
-                detected
+                pm.stars
                     .iter()
-                    .any(|d| (d.x - b.0).hypot(d.y - b.1) < 1.0),
+                    .any(|s| (s.seed.x - b.0).hypot(s.seed.y - b.1) < 1.0),
                 "premise: the unlisted companion {b:?} is detected"
             );
         }
-        let measure_on = |frame: &RawFrame, detected: &[crate::star_measure::Seed]| {
+        let measure_on = |frame: &RawFrame, pm: &PlaneMeasurement| {
             let RawPlanes::Mono(plane) = &frame.planes else {
                 unreachable!()
             };
@@ -1530,10 +1607,10 @@ mod tests {
                 mask: None,
             };
             let req = ListRequest::new(positions.clone(), 1.0);
-            measure_list(&input, &pm, detected, &req, |_| None, None, None).expect("measured")
+            measure_list(&input, pm, &req, |_| None, None, None).expect("measured")
         };
         // The reference: the companion-free plane, the companion frame's detections (the same discs masked at the same F).
-        let reference = measure_on(&frame_of(&[]), &detected);
+        let reference = measure_on(&frame_of(&[]), &pm);
         // (The field's brightest star can read as clipped by the plane-max amplitude clause, and a brighter companion
         // lifts the plane max and clears it: only the stars kept in both runs are compared.)
         let mut ratios = Vec::new();
@@ -1555,7 +1632,7 @@ mod tests {
             "median snr ratio {median} over {ratios:?}"
         );
         // Control: with no detected neighbour to keep out of the ring, the companions' cores are in it.
-        let bare = measure_on(&with_frame, &[]);
+        let bare = measure_on(&with_frame, &PlaneMeasurement { stars: Vec::new(), ..pm.clone() });
         let mut controlled = 0;
         for (a, b) in reference.fits.iter().zip(&bare.fits) {
             if a.kept && b.accepted {
@@ -1670,7 +1747,7 @@ mod tests {
     #[test]
     fn a_list_star_next_to_a_detected_neighbour_is_refused_blend() {
         use crate::star_measure::list::{measure_list, ListPlane};
-        use crate::star_measure::RefusalReason;
+        use crate::star_measure::{RefusalReason, SeedOutcome};
         let (w, h) = (400, 400);
         let mut stars = scattered(30, w, h, 50.0, 45.0, (1500.0, 5000.0), 5);
         // a sharper star, far from the fat one, sets the plane's range: the brightest star of a plane stands near its
@@ -1684,21 +1761,23 @@ mod tests {
         add_noise(&mut p, 4.0, 6);
         let frame = raw(RawPlanes::Mono(p), w, h, 1);
         let pm = measure_raw_frame(&frame, &FrameOptions::default(), None);
-        let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
         let RawPlanes::Mono(plane) = &frame.planes else {
             unreachable!()
         };
         let input = ListPlane { plane, w, h, domain: RAW, mask: None };
         let req = ListRequest::new(vec![(fat.0, fat.1)], 1.0);
-        let alone = measure_list(&input, &pm, &detected, &req, |_| None, None, None).expect("measured");
+        let alone = measure_list(&input, &pm, &req, |_| None, None, None).expect("measured");
         assert!(alone.fits[0].accepted && alone.fits[0].kept, "premise: the fat star is kept alone: {:?}", alone.fits[0]);
         assert!(!alone.fits[0].flags.saturated());
         let fwhm = pm.frame.fwhm_px.expect("a measured frame");
-        let mut with = detected.clone();
-        with.push(Seed { x: fat.0 + 2.4, y: fat.1, peak: 500.0, flux: 500.0 });
+        // a second detection beside the fat star, the faintest of the list
+        let mut with = pm.clone();
+        let flux = pm.stars.last().expect("a detection").seed.flux;
+        with.stars.push(SeedOutcome::unvisited(Seed { x: fat.0 + 2.4, y: fat.1, peak: flux, flux }, false));
         assert!(2.4 >= 0.5 * fwhm && 2.4 < 0.5 * 6.0, "premise: past the guard, inside the contour (F {fwhm})");
-        let blended = measure_list(&input, &pm, &with, &req, |_| None, None, None).expect("measured");
+        let blended = measure_list(&input, &with, &req, |_| None, None, None).expect("measured");
         assert!(!blended.fits[0].accepted && !blended.fits[0].kept, "{:?}", blended.fits[0]);
+        assert!(blended.fits[0].stands, "a refused fit does not take the star away: {:?}", blended.fits[0]);
         assert_eq!(blended.refused.by_reason.get(&RefusalReason::Blend), Some(&1), "{:?}", blended.refused);
     }
 
@@ -1741,9 +1820,8 @@ mod tests {
             unreachable!()
         };
         let input = ListPlane { plane, w, h, domain: RAW, mask: None };
-        let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
         let listed: Vec<(f64, f64)> = stars[1..4].iter().map(|s| (s.0, s.1)).collect();
-        let list = measure_list(&input, &pm, &detected, &ListRequest::new(listed, 1.0), |_| None, None, None)
+        let list = measure_list(&input, &pm, &ListRequest::new(listed, 1.0), |_| None, None, None)
             .expect("measured");
         assert!(list.clip_level.is_some_and(|l| l < 65535.0 && l > 65000.0), "{:?}", list.clip_level);
         let near = list.fits[0];
@@ -1774,10 +1852,9 @@ mod tests {
             unreachable!()
         };
         let input = ListPlane { plane, w, h, domain: RAW, mask: None };
-        let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
         let req = ListRequest::new(stars.iter().map(|s| (s.0, s.1)).collect(), 1.0);
         let snrs = |pm: &PlaneMeasurement| -> Vec<f64> {
-            let l = measure_list(&input, pm, &detected, &req, |_| None, None, None).expect("measured");
+            let l = measure_list(&input, pm, &req, |_| None, None, None).expect("measured");
             l.fits.iter().map(|f| if f.kept { f.snr } else { f64::NAN }).collect()
         };
         let white = snrs(&pm);
@@ -1980,9 +2057,8 @@ mod tests {
                 unreachable!()
             };
             let input = ListPlane { plane, w, h, domain: RAW, mask: None };
-            let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
             let req = ListRequest::new(listed.iter().map(|s| (s.0, s.1)).collect(), 1.0);
-            measure_list(&input, &pm, &detected, &req, |_| None, None, None).expect("measured")
+            measure_list(&input, &pm, &req, |_| None, None, None).expect("measured")
         };
         let clean = run(&build(false), &stars);
         assert!(clean.clip_level.is_none(), "premise: a clip-free plane has no level");
@@ -2019,8 +2095,10 @@ mod tests {
             h,
             1,
         );
-        let pm = measure_raw_frame(&frame, &FrameOptions::default(), None);
-        let seeds: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
+        let mut pm = measure_raw_frame(&frame, &FrameOptions::default(), None);
+        for s in &mut pm.stars {
+            s.seed.x += 1.3;
+        }
         let mask = crate::processing::cfa::green_mask(w, h, BayerPattern::Rggb);
         let input = ListPlane {
             plane: &mosaic,
@@ -2030,21 +2108,15 @@ mod tests {
             mask: Some(&mask),
         };
         let req = ListRequest::new(stars.iter().map(|s| (s.0, s.1)).collect(), 1.0);
-        let moved: Vec<Seed> = seeds.iter().map(|s| Seed { x: s.x + 1.3, ..*s }).collect();
+        let moved: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
         let fwhm = pm.frame.fwhm_px.expect("a measured mosaic");
         assert!(fwhm > 1.3, "premise: F_frame {fwhm}");
         // every list star's own detection, moved 1.3 px, is still found (the nearest within max(tolerance, 1 F))
         let tree = crate::geometry::kdtree::KdTree2::build(&moved.iter().map(|s| (s.x, s.y)).collect::<Vec<_>>());
         let listed: Vec<Seed> = stars.iter().map(|s| Seed { x: s.0, y: s.1, peak: 1.0, flux: 1.0 }).collect();
         let own = crate::star_measure::list::own_detections(&moved, &tree, &listed, 1.0f64.max(fwhm));
-        let owned = listed
-            .iter()
-            .filter(|l| {
-                moved.iter().zip(&own).any(|(d, &o)| o && (d.x - l.x).hypot(d.y - l.y) <= 1.0f64.max(fwhm))
-            })
-            .count();
-        assert_eq!(owned, listed.len(), "every list star has its own detection");
-        let list = measure_list(&input, &pm, &moved, &req, |_| None, None, None).expect("measured");
+        assert!(own.iter().all(Option::is_some), "every list star has its own detection");
+        let list = measure_list(&input, &pm, &req, |_| None, None, None).expect("measured");
         assert!(list.fits.iter().filter(|f| f.kept).count() >= 20);
     }
 
@@ -2302,8 +2374,7 @@ mod tests {
             domain: RAW,
             mask: None,
         };
-        let detected: Vec<Seed> = pm.stars.iter().map(|s| s.seed).collect();
-        let ctx = PassContext::new(&input, &pm, &detected, 1.0, None, None).expect("a context");
+        let ctx = PassContext::new(&input, &pm, 1.0, None, None).expect("a context");
         let positions: Vec<(f64, f64)> = stars.iter().map(|s| (s.0, s.1)).collect();
         let pass = ctx.fit(&positions);
         assert!(pass.fits.iter().filter(|f| f.accepted).count() >= 20);

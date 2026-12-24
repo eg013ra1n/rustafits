@@ -207,11 +207,15 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   neighbour's mask covers is not counted; a clipped pixel is. It rides the window's own gather (no new pixel pass), a
   refused or unfitted seed keeps NaN, it is not persisted (NaN on a decoded fit), and no other field moves (the fixture
   digests over every field but `peak5` are the ones recorded before; the full digests are re-pinned).
-- The list entry (`analysis_mode::measure_raw_frame_and_list`): a list position takes the fit of the nearest accepted
-  star of the measurement within the centre offset, and one with no such star is fitted once at its position. The list
-  keeps production's classes as the released list had them: the saturation verdict's three clauses (the fitted amplitude
-  beyond the plane's range, a plateau at the clip, the near-clip class from the plane's measured clip floor), the blend
-  refusal, the duplicate drop (two positions on one star keep one fit; the other is refused `Duplicate`) and the
+- The list entry (`analysis_mode::measure_raw_frame_and_list`): a detected star has one fit, the measurement's
+  (Athenaeum issue #79). A position with a detection of its own takes that star's outcome, accepted or refused; a star
+  the limit or the screen left unfitted is fitted by the measurement's own function at its place in the detection list,
+  so the list's fits do not depend on the star limit. Only a position where nothing was detected is fitted as asked.
+  `ListFit::stands` says whether a star stands at the position, whatever became of its fit. The seeds of every fit are
+  in flux order (`fit_stars_at` too; a debug build checks it): the fit reads a seed's place in the list as its
+  brightness. The list keeps production's classes as the released list had them: the saturation verdict's three clauses
+  (the fitted amplitude beyond the plane's range, a plateau at the clip, the near-clip class from the plane's measured
+  clip floor), the blend refusal, the duplicate drop (two positions on one star keep one fit; the other is refused `Duplicate`) and the
   aperture noise of the measurement. A frame that is not measured (under 10 voters) measures no list:
   `ListMeasurement::refusal` is `ListRefusal::NotMeasured` (`"not_measured"`) and `fits` is empty.
 - `star_measure::verdict` (the bad-frame judge): one frame judged alone from its own signals by fixed bars, never against the night or its

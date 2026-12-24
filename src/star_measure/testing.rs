@@ -54,6 +54,7 @@ impl crate::star_measure::analysis_mode::ListFit {
             flags: crate::star_measure::StarFlags::default(),
             accepted: true,
             kept: true,
+            stands: true,
             centre_offset_px: 0.0,
         }
     }
