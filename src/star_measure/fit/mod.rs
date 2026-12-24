@@ -211,7 +211,8 @@ impl StarFlags {
         self.contains(StarFlags::BETA_AT_CAP)
     }
 
-    /// [`StarFlags::EXTENDED`] is set (F-10): the β sample, `c`'s qualifiers and the frame statistic skip the star.
+    /// [`StarFlags::EXTENDED`] is set (F-10): `c`'s qualifiers skip the star. The frame figures do not: an extended
+    /// voter counts in them.
     pub const fn extended(self) -> bool {
         self.contains(StarFlags::EXTENDED)
     }
@@ -1468,10 +1469,10 @@ pub(super) fn resolve_field_width(
     }
 }
 
-/// The measure path's head (F-3, Task 8; `super::prepare_plane`): the fit's field width ([`resolve_field_width`]
-/// of `field_width`) and every seed's verdict-pass record ([`seed_passes`]) on `saturation`, the plane's saturation
-/// inputs. A multi-plane caller runs it on every plane and applies the cross-plane rule
-/// (`super::cross_plane_flags`) before `fit_after_passes`.
+/// The verdict pass on one plane's saturation inputs (F-3, Task 8): the fit's field width ([`resolve_field_width`] of
+/// `field_width`) and every seed's verdict-pass record ([`seed_passes`]) on `saturation`. The plane's clip floor
+/// (`super::plane`) and the star list's entry (`super::list`) run it; the measure path's own flags come from
+/// [`verdict_pass_each`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verdict_pass(
     data: &[f32],

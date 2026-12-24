@@ -140,8 +140,7 @@ impl FieldWidth {
     /// more hot pixels, a dense jump path). `from_stars > 0 && fwhm_px < FIELD_WIDTH_FLOOR_READ_PX` is exactly that,
     /// because the clamp floor (1.5) lies below the floor read: a mode under 1.5 reads 1.5, a mode in
     /// `[1.5, 1.607042)` reads itself. `false` for a caller's own width and for a pool that read nothing. It is a
-    /// method, not a field, so the postcard `PlanePrep` of the first-pass artifact carries the flag in the width it
-    /// already stores and its bytes do not move.
+    /// method, not a field: the two stored figures already say it.
     ///
     /// Two silent limits, both named: a debayered plane (an interpolated event reads about 1.86 px, above the floor
     /// read, and takes no median, so the width can move without a flag — triggers: a refused cosmetic map on an OSC

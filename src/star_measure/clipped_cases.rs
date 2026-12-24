@@ -468,9 +468,10 @@ fn a_cores_clip_sample_is_its_plateaus_median_not_its_seed_pixel() {
 
 /// A core clipped on one pixel where the flat stands 0.75 % above the flat at the cores around it is flagged (#35 A3,
 /// Codex r1 P1-1: set 174 frame 79964's one-pixel clips at (2250, 2901) and (2994, 1643) read 0.16 % and 0.06 % of the
-/// clip under their floors and voted). No plateau and no censored pixel of its own: only its 3 x 3 maximum at its
-/// floor (clause 3) flags it, and the floor stands [`super::sat::FLOOR_SCATTER`] of the clip under the local clip, 1 %
-/// (the clip's scatter after the flat on set 174's raw truth); at a3def30's 0.5 % the clipped pixel lay under it.
+/// clip under their floors and voted). It has no plateau. Two clauses flag it, and either is enough: its 3 x 3 maximum
+/// at its floor (clause 3), and the amplitude the verdict fit reads without that pixel (clause 1). Both read the floor,
+/// which stands [`super::sat::FLOOR_SCATTER`] of the clip under the local clip, 1 % (the clip's scatter after the flat
+/// on set 174's raw truth); at a3def30's 0.5 % the clipped pixel lay under it.
 #[test]
 fn a_core_clipped_on_one_pixel_where_the_flat_is_high_is_flagged() {
     let mut stars = nine_cores();

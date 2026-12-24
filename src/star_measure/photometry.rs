@@ -13,19 +13,14 @@
 //!    iteration limit ×3 when any pixel is excluded; no more pixels than the fit's 8 parameters refuses the seed
 //!    [`RefusalReason::MostlySaturated`]. From Task 9 (F-4, ruling R-OSP-6) it is rustafits' bounded fit
 //!    (`fit_moffat_2d_bounded`: ln β in [`BETA_BOUNDS`], start β [`BETA_START`], the corrected θ column), a point
-//!    model; the unflagged bright seeds are the frame β's sample, each re-fitted on the same pixels from the same
-//!    starts with the pixel-integrated model (`integrated_beta`, the owner's E5; `super::beta`).
+//!    model. Its β is the verdict's alone: the frame β is read from the voters' own fits (`super::shape`).
 //! 3. **The flag**: the verdict fit's amplitude above the range, or (plateau-clip clause, owner 2026-10-09) a passed
 //!    plateau test with `pixel0 − bg ≥ 0.9·range`, whatever the fitted amplitude and even when the fit failed.
 //!
-//! 4. **The cross-plane rule** (owner ruling 2026-10-09): on an image of more than one plane, a star flagged on any
-//!    plane is flagged on every plane at that position (seeds within 1 px; `super::cross_plane_flags`), because the
-//!    debayer mixes the channels.
-//!
-//! The order on the measure path is seeds → field width → verdicts → (every plane's verdicts, then the cross-plane
-//! rule) → β sample → fits at β (`super::prepare_plane`, `super::finish_plane`); every star is fitted at β and
-//! carries its flag, and a flagged one (own or cross) is fitted without its pixels ≥ its level (Q6 as revised
-//! 2026-10-09: an unflagged star is fitted with no exclusion).
+//! The order on the measure path is seeds and field width → verdicts (`super::sat`, each seed on its own local clip) →
+//! fits (`super::plane`). Every plane is judged alone: no flag is carried from one plane to another. An unflagged star
+//! is fitted with a free β; a flagged one stays in the list with its flag, fitted without its pixels ≥ its level and
+//! with β held at 4, and never votes.
 //!
 //! The star flux (F-5, Task 10, ruling R-OSP-7): a fit's `signal` is [`model_flux_in_fwtm`] (the fitted model's
 //! analytic flux inside its own FWTM ellipse) times the plane's [`aperture_correction`] `c`, the median ratio of the
@@ -359,9 +354,8 @@ pub struct SaturationVerdict {
     pub excluded: u32,
     /// The verdict fit's A (working units).
     pub amplitude: f64,
-    /// Its free β, inside [`BETA_BOUNDS`]: the point model's, reported (the probe's verdict line). The frame β's
-    /// sample does not read it: a sample star is re-fitted pixel-integrated (`integrated_beta`, E5), because the
-    /// point model reads an undersampled star's β high.
+    /// Its free β, inside [`BETA_BOUNDS`]: the point model's, which reads an undersampled star's β high. Reported only;
+    /// no frame figure reads it.
     pub beta: f64,
     /// Its FWHM, `√(fwhm_x·fwhm_y)` (the payoff reads it, C-d).
     pub fwhm: f64,
@@ -390,14 +384,12 @@ pub struct SaturationVerdict {
     /// The verdict fit's LM iterations (F-4: [`super::FitDiagnostics::iterations`]); 0 when the fitter returned
     /// nothing.
     pub iterations: u16,
-    /// The flag came from another plane (the cross-plane rule, owner ruling 2026-10-09, ruling R-OSP-5): on an image of
-    /// more than one plane a star flagged on any plane is flagged on every plane at that position
-    /// (`super::cross_plane_flags`); `saturated` is then true and the rest of the verdict stays this plane's own.
-    /// Always `false` on a single plane.
+    /// The flag came from another plane. Nothing sets it any more: every plane is judged alone and
+    /// [`saturation_verdict`] writes `false`. It stays so that the record's fields do not move.
     pub cross: bool,
     /// The verdict fit passed the fit's own centre and region tests (Task 10b ruling A4; `CentreMoved`,
-    /// `CentreAtRim`, `RegionTooSmall`, [`super::fit`]'s `placement`, on the seed's region): only a centred verdict
-    /// joins the frame β's sample. `false` when the fit failed (`fit = false`).
+    /// `CentreAtRim`, `RegionTooSmall`, [`super::fit`]'s `placement`, on the seed's region). Reported only. `false` when
+    /// the fit failed (`fit = false`).
     pub centred: bool,
 }
 
