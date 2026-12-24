@@ -60,10 +60,10 @@ pub enum RefusalReason {
     /// not move.
     Trailed,
     /// Another seed of the plane's detection (any seed the detector produced or the caller gave, fitted or not, other
-    /// than the fit's own) lies inside the fit's half-maximum ellipse and at least [`super::fit::BLEND_SEED_GUARD`]
-    /// `· F_field` from the fit's own seed: the fit is two stars (Plan C R-PC-10). Both fits of a merged pair are
-    /// refused. Not a containment refusal, so no streak ([`super::streak::STREAK_REASONS`]). Only the star list's entry
-    /// (`super::list`) makes it: the measure path refuses no blend.
+    /// than the fit's own) lies inside the fit's half-maximum ellipse: the fit is two stars (Plan C R-PC-10). Both fits
+    /// of a merged pair are refused. Not a containment refusal, so no streak ([`super::streak::STREAK_REASONS`]). The fit
+    /// of record makes it on every path, and the star list's entry (`super::list`), which also wants the seed at least
+    /// [`super::fit::BLEND_SEED_GUARD`] `· F_field` from the fit's own.
     Blend,
     /// The solve ended without settling: it ran out of iterations, or a parameter is not finite (the fit of record,
     /// `fit::one`). The one-yardstick port's reasons from here on, declared last so every earlier reason keeps its
