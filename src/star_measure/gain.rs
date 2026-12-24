@@ -201,13 +201,22 @@ pub(crate) fn cell_gain(
         Some(p) => p.install(run),
         None => run(),
     })
+    .map(|line| line.gain)
+}
+
+/// What [`line_gain`] reads off its line.
+pub(super) struct Line {
+    pub gain: f64,
+    /// Every bin the line rests on stands at one level.
+    pub one_level: bool,
 }
 
 /// The gain of the photon-transfer line `var = c + level / g` through `cells` (each a level and a pixel variance): the
 /// cells grouped into [`LEVEL_BINS`] equal-count level bins (median level and variance per bin), weighted least squares
 /// (weights `n / V²`), one round dropping the bins off the line by more than [`DROP_SE`] standard errors. `None` when
-/// there are fewer than [`MIN_CELLS`] cells, the bins stand at one level (no line) or the slope is not positive.
-pub(super) fn line_gain(mut cells: Vec<(f64, f64)>) -> Option<f64> {
+/// there are fewer than [`MIN_CELLS`] cells or the slope is not positive. Bins at one level draw no line, but the rounding
+/// of their determinant can pass for a slope: [`Line::one_level`] says so.
+pub(super) fn line_gain(mut cells: Vec<(f64, f64)>) -> Option<Line> {
     if cells.len() < MIN_CELLS {
         return None;
     }
@@ -223,12 +232,6 @@ pub(super) fn line_gain(mut cells: Vec<(f64, f64)>) -> Option<f64> {
     }
     // the line `var = a + b · level` over the kept bins: (a, b)
     let fit = |keep: &[bool]| -> Option<(f64, f64)> {
-        // at one level the determinant below is rounding, not zero
-        let mut levels = rows.iter().zip(keep).filter(|(_, &k)| k).map(|(r, _)| r.0);
-        let first = levels.next()?;
-        if levels.all(|l| l == first) {
-            return None;
-        }
         let (mut s0, mut s1, mut s2, mut t0, mut t1) = (0.0, 0.0, 0.0, 0.0, 0.0);
         for (r, &k) in rows.iter().zip(keep) {
             if !k {
@@ -260,7 +263,10 @@ pub(super) fn line_gain(mut cells: Vec<(f64, f64)>) -> Option<f64> {
         }
     }
     let (_, b) = fit(&keep)?;
-    (b > 0.0).then(|| 1.0 / b)
+    let mut levels = rows.iter().zip(&keep).filter(|(_, &k)| k).map(|(r, _)| r.0);
+    let first = levels.next()?;
+    let one_level = levels.all(|l| l == first);
+    (b > 0.0).then(|| Line { gain: 1.0 / b, one_level })
 }
 
 #[cfg(test)]
@@ -287,16 +293,6 @@ mod tests {
 
     fn raw(gain: Option<f64>) -> Domain {
         Domain::RawAdu { clip: 65535.0, full_scale: 65535.0, gain_e_per_adu: gain }
-    }
-
-    /// Cells at one level draw no line: the rounding of its determinant is no gain.
-    #[test]
-    fn cells_at_one_level_give_no_gain() {
-        for level in [1000.0, 1000.1, 31234.567] {
-            assert_eq!(line_gain(vec![(level, 9.0); 64]), None);
-            let scattered = (0..640).map(|i| (level, 9.0 + (i % 7) as f64)).collect();
-            assert_eq!(line_gain(scattered), None);
-        }
     }
 
     /// A raw frame of integer ADU whose electrons are Poisson with mean `level · gain` and whose level climbs

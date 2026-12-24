@@ -91,9 +91,9 @@ pub fn pair_cells(a: &RawFrame, b: &RawFrame, pool: Option<&Arc<rayon::ThreadPoo
 }
 
 /// The gain in e⁻ per ADU of the files from the cells of the night's pairs; `None` when there are too few cells or the
-/// variance does not grow with the level.
+/// variance does not grow with the level, or when they all stand at one level.
 pub fn cells_gain(cells: &[PairCell]) -> Option<f64> {
-    line_gain(cells.iter().map(|c| (c.level, c.variance)).collect())
+    line_gain(cells.iter().map(|c| (c.level, c.variance)).collect()).filter(|line| !line.one_level).map(|line| line.gain)
 }
 
 fn pattern(frame: &RawFrame) -> Option<crate::BayerPattern> {
@@ -328,6 +328,19 @@ mod tests {
     fn close(gain: Option<f64>, tolerance: f64) {
         let gain = gain.expect("a gain");
         assert!((gain / GAIN - 1.0).abs() < tolerance, "gain {gain}, true {GAIN}");
+    }
+
+    /// Cells at one level draw no line: the rounding of its determinant is no gain.
+    #[test]
+    fn cells_at_one_level_give_no_gain() {
+        for level in [1000.0, 1000.1, 31234.567] {
+            for spread in [1, 7] {
+                let cells: Vec<PairCell> =
+                    (0..640).map(|i| PairCell { level, variance: 9.0 + (i % spread) as f64 }).collect();
+                assert_eq!(cells_gain(&cells), None, "level {level}");
+                assert_eq!(cells_gain(&cells[..64]), None, "level {level}");
+            }
+        }
     }
 
     #[test]
