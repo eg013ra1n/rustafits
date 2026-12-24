@@ -14,6 +14,14 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Added
 
+- **`astroimage::stored`: one reader of a file's stored values** (Athenaeum issue #73). `Layout` (data offset,
+  `SampleKind`, width, height, planes) comes from the FITS reader's own header parse, from a file or from header bytes;
+  `Reader` reads rows of an uncompressed primary-HDU image by position, so threads may share it; `read_stored` gives the
+  whole image of any format the crate reads, in `f32`, with an XISF float's `bounds` beside it, not applied. The display
+  reader `read_raw` gives what it gave. `scale::FileScale` has no `read_raw_unit` (it was not released): `of_path` reads
+  stored values, so a FITS integer under a `BZERO` / `BSCALE` other than the usual ones is no longer clamped to
+  0..65535 before its scale is told.
+
 - **`astroimage::scale`: what a frame's stored numbers mean** (Athenaeum issue #70). `of_path`, `Scale::of_u16` /
   `of_f32` and a mergeable block-by-block `Accumulator` give a frame's scale record: the value of one sample on the 0-1
   scale with the rule that decided it (integer container, the float rule of #48, which moved here unchanged, or an XISF's

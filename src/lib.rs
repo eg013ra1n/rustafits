@@ -17,6 +17,7 @@ pub mod processing;
 pub mod scale;
 pub mod star_measure;
 pub mod stats;
+pub mod stored;
 #[cfg(test)]
 mod test_support;
 mod types;

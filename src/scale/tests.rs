@@ -1,4 +1,5 @@
 use super::*;
+use crate::PixelData;
 
 fn card(key: &str, value: impl std::fmt::Display) -> String {
     format!("{:<80}", format!("{key:<8}= {value:>20}"))
@@ -82,7 +83,6 @@ fn the_eight_formats() {
     let data: Vec<u8> = a.iter().map(|&v| (v as f64 / 64.25).min(255.0) as u8).collect();
     write_fits(&p, 8, N, N, &[], &data);
     assert_eq!(record(&p), (1.0 / 255.0, int(8), 0, Some(254)));
-    assert_eq!(of_path(&p).unwrap().read_raw_unit, Some(1.0 / 255.0 / 256.0));
 
     u16_fits(&p, a.iter().copied());
     assert_eq!(record(&p), (1.0 / 65535.0, int(16), 0, Some(16383)), "14 bits unshifted");
@@ -122,7 +122,6 @@ fn an_xisf_float_is_read_by_its_bounds() {
         let f = of_path(&p).unwrap();
         let want = Unit { per_sample: 1.0 / hi, zero: 0.0, rule: Rule::Bounds { lo: 0.0, hi } };
         assert_eq!(f.scale.unit, Ok(want), "{bounds}");
-        assert_eq!(f.read_raw_unit, Some(1.0 / 65535.0), "the reader applies the bounds");
     }
     write_xisf(&p, "Float32", 8, 8, Some("-1:1"), &counts);
     let u = of_path(&p).unwrap().scale.unit.unwrap();
@@ -131,18 +130,15 @@ fn an_xisf_float_is_read_by_its_bounds() {
         write_xisf(&p, "Float32", 8, 8, Some(bad), &counts);
         let f = of_path(&p).unwrap();
         assert!(matches!(f.scale.unit, Err(Untold::BadBounds { .. })), "{bad}: {:?}", f.scale.unit);
-        assert_eq!(f.read_raw_unit, None);
     }
     // no bounds: by the values, as a FITS float
     write_xisf(&p, "Float32", 8, 8, None, &counts);
     let f = of_path(&p).unwrap();
     assert_eq!(f.scale.unit.unwrap().rule, Rule::FloatCounts { full_scale: 65535.0 });
-    assert_eq!(f.read_raw_unit, Some(1.0 / 65535.0 / 65535.0), "the reader gives the values x 65535");
     let ints: Vec<u8> = (0..64u16).flat_map(|i| (i * 16).to_le_bytes()).collect();
     write_xisf(&p, "UInt16", 8, 8, None, &ints);
     let f = of_path(&p).unwrap();
     assert_eq!((f.scale.unit.unwrap().rule, f.scale.shift), (Rule::Integer { bits: 16 }, 4));
-    assert_eq!(f.read_raw_unit, Some(1.0 / 65535.0));
 }
 
 fn facts(encoding: Encoding, w: usize, h: usize) -> Facts {

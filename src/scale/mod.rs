@@ -4,8 +4,8 @@
 //!
 //! - [`Scale::unit`]: what one physical sample is worth on the 0-1 scale, `value = (sample - zero) * per_sample`, and the
 //!   [`Rule`] that decided it, or the reason it [cannot be told](Untold). A *sample* is the file's own physical value:
-//!   after `BZERO` / `BSCALE` for FITS, the stored number for XISF (the reader [`crate::ImageConverter::read_raw`]
-//!   rescales some of them: [`FileScale::read_raw_unit`]).
+//!   after `BZERO` / `BSCALE` for FITS, the stored number for XISF, as [`crate::stored`] reads it (the display reader
+//!   [`crate::ImageConverter::read_raw`] rescales some of them).
 //! - [`Scale::shift`]: how far a 16-bit container's values sit above the camera's, in bits.
 //! - [`Scale::ceiling`]: the raw level where the frame clips, or `None`.
 //!
@@ -53,7 +53,7 @@ use std::path::Path;
 use anyhow::{bail, Result};
 use rayon::prelude::*;
 
-use crate::{BayerPattern, FileFormat, ImageConverter, ImageHeader, PixelData};
+use crate::{BayerPattern, FileFormat, ImageConverter, ImageHeader};
 use float::{FloatCounts, FloatFamily};
 
 /// Pixels that must tie at the maximum for it to be a ceiling (the smallest tie of a clipped frame in the data).
@@ -410,10 +410,6 @@ pub fn near_zero_master_is_counts(master: &[f32], master_full: f64, light: &[f32
 pub struct FileScale {
     pub scale: Scale,
     pub facts: Facts,
-    /// What one sample **as [`ImageConverter::read_raw`] returns it** is worth (that reader brings every XISF into the
-    /// 16-bit range, `bounds` applied, and an 8-bit FITS x 256): `value = sample * read_raw_unit`. `None` when the unit
-    /// cannot be told.
-    pub read_raw_unit: Option<f64>,
 }
 
 /// The record of the file at `path`. The pixels are decoded only when the header does not settle it.
@@ -433,37 +429,11 @@ fn of_path_inner(path: &Path) -> Result<FileScale> {
     let facts = Facts::from_header(&header, bounds)?;
     let mut acc = Accumulator::new(facts);
     if Accumulator::needs_samples(&facts) {
-        let (_, pixels) = if xisf {
-            crate::formats::xisf::read_xisf_file_adu(path).map_err(at)?
-        } else {
-            ImageConverter::read_raw(path).map_err(at)?
-        };
-        match pixels {
-            // an 8-bit FITS arrives x 256
-            PixelData::Uint16(v) if header.sample_type == "u8" => {
-                acc.push_u16(0, &v.iter().map(|&x| x >> 8).collect::<Vec<_>>())
-            }
-            PixelData::Uint16(v) => acc.push_u16(0, &v),
-            // an XISF float arrives x 65535
-            PixelData::Float32(mut v) => {
-                if xisf && float {
-                    v.iter_mut().for_each(|x| *x /= 65535.0);
-                }
-                acc.push_f32(0, &v)
-            }
-        }
+        acc.push_f32(0, &crate::stored::read_stored(path).map_err(at)?.data);
     }
     let scale = acc.finish();
-    // that reader shifts a UInt32 XISF down by 16 bits: counts in it are gone, so it has no unit
-    let lost = xisf && scale.unit.is_ok_and(|u| u.rule == Rule::Counts32);
-    let read_raw_unit = scale.unit.ok().filter(|_| !lost).map(|u| match (xisf, facts.encoding) {
-        (true, Encoding::Float { bounds: None }) => u.per_sample / 65535.0,
-        (true, _) => 1.0 / 65535.0,
-        (false, Encoding::Integer { bits: 8 }) => u.per_sample / 256.0,
-        (false, _) => u.per_sample,
-    });
     tracing::debug!(path = %path.display(), unit = ?scale.unit, shift = scale.shift, ceiling = ?scale.ceiling, "frame scale");
-    Ok(FileScale { scale, facts, read_raw_unit })
+    Ok(FileScale { scale, facts })
 }
 
 #[cfg(test)]

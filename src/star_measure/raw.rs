@@ -664,8 +664,8 @@ mod tests {
             let f = read_raw_frame(&p).unwrap();
             assert_eq!(mono(&f), &[-30000.0, 0.0, 32767.0], "{name}");
             assert_eq!(raw(&f), (32767.0, 32767.0, None), "{name}");
-            let scale = crate::scale::of_path(&p).unwrap();
-            assert_eq!(scale.read_raw_unit, Some(1.0 / 65535.0), "{name}");
+            let unit = crate::scale::of_path(&p).unwrap().scale.unit.unwrap();
+            assert_eq!(unit.per_sample, 1.0 / 65535.0, "{name}");
         }
     }
 

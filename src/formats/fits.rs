@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use fitsio_pure::hdu::{FitsData, Hdu, HduInfo};
 use rayon::prelude::*;
 
+use crate::stored::{Image, Layout, SampleKind};
 use crate::types::{BayerPattern, DataType, FileFormat, HeaderKeyword, ImageHeader, ImageMetadata, PixelData};
 
 const FITS_BLOCK_SIZE: usize = 2880;
@@ -74,14 +75,42 @@ fn parse_string_keyword(card: &str, keyword: &str) -> Option<String> {
 fn read_fits_header<R: Read>(
     reader: &mut R,
     path: &Path,
-    mut cards_out: Option<&mut Vec<String>>,
+    cards_out: Option<&mut Vec<String>>,
 ) -> Result<FitsHeader> {
+    let (mut hdr, header_bytes) = scan_fits_header(reader, cards_out, usize::MAX)?;
+
+    // The offsets by the catalog's rule; the integer-prefix values the card loop
+    // read stay only if the catalog reader cannot parse this header at all. The
+    // warning reaches a caller that installs a tracing subscriber (Athenaeum's
+    // log); the `rustafits` binary installs none yet, so it shows nothing there.
+    match crate::header::fits_bayer_offsets_of_blocks(&header_bytes) {
+        Ok((x, y)) => {
+            hdr.xbayroff = x.unwrap_or(0);
+            hdr.ybayroff = y.unwrap_or(0);
+        }
+        Err(e) => tracing::warn!(
+            path = %path.display(),
+            error = %format!("{e:#}"),
+            "catalog header parse failed; Bayer offsets from the reader"
+        ),
+    }
+
+    Ok(hdr)
+}
+
+/// The one card scan of a FITS header: the values the readers decode by and the header blocks they came from, at most
+/// `max_blocks` of them.
+fn scan_fits_header<R: Read>(
+    reader: &mut R,
+    mut cards_out: Option<&mut Vec<String>>,
+    max_blocks: usize,
+) -> Result<(FitsHeader, Vec<u8>)> {
     let mut hdr = FitsHeader {
         bitpix: 0,
         naxis: 0,
         naxis1: 0,
         naxis2: 0,
-        naxis3: 0,
+        naxis3: 1,
         bzero: 0.0,
         bscale: 1.0,
         bayerpat: String::new(),
@@ -96,6 +125,9 @@ fn read_fits_header<R: Read>(
     let mut found_end = false;
 
     while !found_end {
+        if header_bytes.len() / FITS_BLOCK_SIZE >= max_blocks {
+            bail!("FITS header over {max_blocks} blocks");
+        }
         reader
             .read_exact(&mut block)
             .context("Failed to read FITS header block")?;
@@ -139,28 +171,72 @@ fn read_fits_header<R: Read>(
         }
     }
 
-    // The offsets by the catalog's rule; the integer-prefix values the card loop
-    // read stay only if the catalog reader cannot parse this header at all. The
-    // warning reaches a caller that installs a tracing subscriber (Athenaeum's
-    // log); the `rustafits` binary installs none yet, so it shows nothing there.
-    match crate::header::fits_bayer_offsets_of_blocks(&header_bytes) {
-        Ok((x, y)) => {
-            hdr.xbayroff = x.unwrap_or(0);
-            hdr.ybayroff = y.unwrap_or(0);
-        }
-        Err(e) => tracing::warn!(
-            path = %path.display(),
-            error = %format!("{e:#}"),
-            "catalog header parse failed; Bayer offsets from the reader"
-        ),
-    }
-
     if hdr.bitpix == 0 {
         bail!("Missing BITPIX keyword in FITS header");
     }
     hdr.bzero = crate::scale::fits_bzero(hdr.bitpix, bzero_stated, hdr.bscale);
 
-    Ok(hdr)
+    Ok((hdr, header_bytes))
+}
+
+/// The most header blocks of a file that is read in rows; a longer header takes the whole-frame reader.
+const LAYOUT_MAX_BLOCKS: usize = 65;
+
+/// [`Layout::read`]: the layout of a primary image from the one header scan, or `None`.
+pub(crate) fn plain_layout(reader: &mut impl Read) -> Option<Layout> {
+    let (hdr, header_bytes) = scan_fits_header(reader, None, LAYOUT_MAX_BLOCKS).ok()?;
+    if !states_one_layout(&header_bytes, &hdr) {
+        return None;
+    }
+    // A plain 2-D image, or a 3-D one with one or three planes (a debayered calibrated light).
+    let ok_shape = (hdr.naxis == 2 && hdr.naxis3 == 1) || (hdr.naxis == 3 && matches!(hdr.naxis3, 1 | 3));
+    if !ok_shape || hdr.naxis1 == 0 || hdr.naxis2 == 0 {
+        return None;
+    }
+    Some(Layout {
+        data_offset: header_bytes.len() as u64,
+        kind: SampleKind::for_bitpix(hdr.bitpix, hdr.bzero, hdr.bscale)?,
+        axes: hdr.naxis as usize,
+        width: hdr.naxis1,
+        height: hdr.naxis2,
+        planes: hdr.naxis3,
+    })
+}
+
+/// Whether the structural cards, read strictly (the key in columns 1-8, the value from column 11, a number as a whole),
+/// say what the scan read. A file that is read in rows is decoded with no second look, so a header the two readings
+/// part on (a Fortran `D` exponent, a value that is no number, a keyword that only begins like `BZERO`) has no layout.
+fn states_one_layout(header_bytes: &[u8], hdr: &FitsHeader) -> bool {
+    let (mut bitpix, mut naxis, mut width, mut height, mut planes) = (0i32, 0i32, 0usize, 0usize, 1usize);
+    let (mut zero, mut scale) = (None, 1.0f64);
+    for card in header_bytes.chunks_exact(FITS_CARD_SIZE) {
+        let Ok(key) = std::str::from_utf8(&card[..8]) else { return false };
+        let key = key.trim_end();
+        if key == "END" {
+            return bitpix == hdr.bitpix
+                && naxis == hdr.naxis
+                && (width, height, planes) == (hdr.naxis1, hdr.naxis2, hdr.naxis3)
+                && scale.to_bits() == hdr.bscale.to_bits()
+                && crate::scale::fits_bzero(bitpix, zero, scale).to_bits() == hdr.bzero.to_bits();
+        }
+        if !matches!(key, "BITPIX" | "NAXIS" | "NAXIS1" | "NAXIS2" | "NAXIS3" | "BZERO" | "BSCALE") {
+            continue;
+        }
+        let value = std::str::from_utf8(&card[10..])
+            .ok()
+            .and_then(|s| s.split('/').next()?.trim().parse::<f64>().ok());
+        let Some(value) = value else { return false };
+        match key {
+            "BITPIX" => bitpix = value as i32,
+            "NAXIS" => naxis = value as i32,
+            "NAXIS1" => width = value as usize,
+            "NAXIS2" => height = value as usize,
+            "NAXIS3" => planes = value as usize,
+            "BZERO" => zero = Some(value),
+            _ => scale = value,
+        }
+    }
+    false
 }
 
 /// The image dimensions a header must carry for the pixel and header readers.
@@ -338,6 +414,41 @@ pub fn read_fits_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
             read_pixels(&hdr, &mut &*data)
         }
     }
+}
+
+/// [`crate::stored::read_stored`] for a FITS file: the image [`read_fits_image`] reads, in stored values.
+pub(crate) fn read_fits_stored(path: &Path) -> Result<Image> {
+    let file = File::open(path).context("Failed to open FITS file")?;
+    let mut reader = BufReader::new(file);
+
+    match plain_primary_header(&mut reader, path, None)? {
+        Some(hdr) => stored_pixels(&hdr, &mut reader),
+        None => {
+            let bytes = read_fits_bytes(path)?;
+            let (header, data) = image_hdu(&bytes)?;
+            let hdr = read_fits_header(&mut header.as_slice(), path, None)?;
+            stored_pixels(&hdr, &mut &*data)
+        }
+    }
+}
+
+/// The data unit `reader` is positioned at, in stored values. It is read and decoded a piece at a time, so the raw bytes
+/// of a whole frame are never held beside its samples.
+fn stored_pixels<R: Read>(hdr: &FitsHeader, reader: &mut R) -> Result<Image> {
+    check_dims(hdr)?;
+    let (channels, _, _) = layout(hdr)?;
+    let Some(kind) = SampleKind::for_bitpix(hdr.bitpix, hdr.bzero, hdr.bscale) else {
+        bail!("Unsupported BITPIX value: {}", hdr.bitpix);
+    };
+    const PIECE: usize = 65536;
+    let mut data = vec![0f32; hdr.naxis1 * hdr.naxis2 * channels];
+    let mut raw = vec![0u8; PIECE.min(data.len()) * kind.bytes_per_sample()];
+    for piece in data.chunks_mut(PIECE) {
+        let bytes = &mut raw[..piece.len() * kind.bytes_per_sample()];
+        reader.read_exact(bytes).context("Failed to read FITS data")?;
+        kind.decode_run(bytes, 0, piece);
+    }
+    Ok(Image { width: hdr.naxis1, height: hdr.naxis2, channels, bounds: None, data })
 }
 
 /// Decode the data unit `reader` is positioned at (big-endian, as stored in
