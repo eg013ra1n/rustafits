@@ -2322,7 +2322,7 @@ mod tests {
         /// On the production path (`measure_plane`, its detection's own seeds): a broad star (FWHM 9 at β 4, peak 0.75 on 0.05)
         /// passes the plateau test but stays under the range the clipped star sets, so the per-star test does not flag it and
         /// its list fit is the fit `fit_stars_at` gives it with no verdict, bit for bit on the same machine (every field of
-        /// the record but the SNR, which differs: only the measure path reads the plane's noise correlation); the clipped star
+        /// the record but the SNR, which is left out as the note below says); the clipped star
         /// (peak 3.0 at 0.95) is flagged, its list fit leaves out the pixels at its level and reads its width closer to the
         /// truth than the uncensored fit of the same pixels.
         #[test]
@@ -2348,9 +2348,10 @@ mod tests {
             assert!(listed_p.accepted() && listed_p.fit.flags.saturated(), "the clipped star is flagged: {:?}", listed_p.fit.flags);
             // an unflagged star: the fit's own figures are the no-verdict fit's, bit for bit (the measure path adds its
             // own bookkeeping to the record: the vote's flags, the ring pass's fields, the screen's SNR; the FWTM is the
-            // same width through another expression, equal to the last bit or two). The SNR is the one field that is not
-            // the same: the measure path's reads the plane's noise correlation (this plane's noise is stated `Unknown`) and
-            // a bare fit call reads white noise (Athenaeum issue #57)
+            // same width through another expression, equal to the last bit or two). The SNR is left out: the listed
+            // star's is the vote's (the model's flux), the bare call's is read from the pixels, so the two differ whatever the
+            // noise; that the measure path reads the plane's noise correlation is held by
+            // `snr_on_a_mixed_plane_reads_the_aperture_correlation` (Athenaeum issue #57)
             let (with, without) = (&listed_b.fit, &free.fits[ib]);
             for (name, a, b) in [
                 ("x", with.x, without.x),
@@ -2370,8 +2371,6 @@ mod tests {
             for (a, b) in [(with.fwtm_x, without.fwtm_x), (with.fwtm_y, without.fwtm_y)] {
                 assert!((a / b - 1.0).abs() < 1e-12, "unflagged, fwtm: {a} vs {b}");
             }
-            assert!(m.rho.is_some(), "the measure path read a correlation");
-            assert_ne!(with.snr.to_bits(), without.snr.to_bits(), "unflagged, snr: {}", with.snr);
             // a flagged star: censored at its level, it reads the width the uncensored fit misses
             let truth = 2.0 * 3.0 * (2f64.powf(0.25) - 1.0).sqrt();
             let (censored, whole) = (listed_p.fit.fwhm(), free.fits[ip].fwhm());
