@@ -136,9 +136,10 @@ impl Default for FitParams {
 
 /// Per-accepted-fit flags (spec 2026-10-07 §3 F-0), persisted as the `.athf` record's flags byte
 /// (`stacking::fits_artifact`). `SATURATED` is set from Task 8 (the measure path's saturation verdict), `BETA_AT_CAP`
-/// from Task 9, `EXTENDED` from Task 10b (the matched filter's knot test), `SIBLING_POINT` from Plan D D2c (PD-30),
-/// `BLEND_NEIGHBOUR` from Plan D D3 (PD-36). A bit this build does not name is kept as it is (a newer writer's flag
-/// survives a round trip).
+/// from Task 9, `EXTENDED` from Task 10b (the matched filter's knot test), `SIBLING_POINT` from Plan D D2c (PD-30).
+/// A bit this build does not name is kept as it is (a newer writer's flag survives a round trip).
+/// Bit 16 was `BLEND_NEIGHBOUR` (measure version 8): no longer set or read, free, but not to be given another meaning
+/// lightly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -163,15 +164,6 @@ impl StarFlags {
     /// star set may read it ([`StarFlags::in_common_set`]); the frame statistic, the β sample and [`StarFlags::in_statistic`]
     /// still leave it out. Never set without `EXTENDED`.
     pub const SIBLING_POINT: StarFlags = StarFlags(8);
-    /// A fit the blend refusal (`refuse_blends`) refused lies within the frame-common star set's isolation radius of this
-    /// kept fit (Plan D D3, PD-36): [`CORRECTION_ISOLATION_PER_FIELD_FWHM`](super::photometry::CORRECTION_ISOLATION_PER_FIELD_FWHM)
-    /// x the plane's frame FWHM, the very radius `stacking::common_set::candidates` isolates with, read off the persisted
-    /// `fwhm_px` (`finish_working` sets the bit after the frame statistic, `mark_blend_neighbours`). A refused fit leaves
-    /// the `.athf`, so without the bit the set would see its kept neighbour as isolated, which it was not before D3 (the refused
-    /// fit was a kept neighbour then); the set reads the bit as "not isolated". It changes nothing else:
-    /// [`StarFlags::in_statistic`], [`StarFlags::in_common_set`] and every sum leave it out. Set only by the stacking Measure
-    /// (`finish_working`), never by the Analysis budget path, never by LN's refits.
-    pub const BLEND_NEIGHBOUR: StarFlags = StarFlags(16);
     /// The fit of record accepted the star and it votes for the frame figure (spec §4.5): its aperture SNR is at least
     /// ν₀ and it carries none of saturated, faint, β fixed, Gaussian-limit refused or weak, β at the upper bound.
     /// Set by `fit::one`; the released path never sets it.
@@ -223,12 +215,6 @@ impl StarFlags {
         self.contains(StarFlags::SIBLING_POINT)
     }
 
-    /// [`StarFlags::BLEND_NEIGHBOUR`] is set (Plan D D3, PD-36): a Blend-refused fit lay within the set's isolation radius of
-    /// the fit.
-    pub const fn blend_neighbour(self) -> bool {
-        self.contains(StarFlags::BLEND_NEIGHBOUR)
-    }
-
     /// [`StarFlags::VOTER`] is set: the fit of record counts the star in the frame figure.
     pub const fn voter(self) -> bool {
         self.contains(StarFlags::VOTER)
@@ -257,14 +243,13 @@ impl StarFlags {
     }
 
     /// The named flags set, in bit order, as the probe's star lines write them (`"saturated"`, `"betaAtCap"`,
-    /// `"extended"`, `"siblingPoint"`, `"blendNeighbour"`, `"voter"`, `"block"`, `"gaussian"`).
+    /// `"extended"`, `"siblingPoint"`, `"voter"`, `"block"`, `"gaussian"`).
     pub fn names(self) -> Vec<&'static str> {
         [
             (StarFlags::SATURATED, "saturated"),
             (StarFlags::BETA_AT_CAP, "betaAtCap"),
             (StarFlags::EXTENDED, "extended"),
             (StarFlags::SIBLING_POINT, "siblingPoint"),
-            (StarFlags::BLEND_NEIGHBOUR, "blendNeighbour"),
             (StarFlags::VOTER, "voter"),
             (StarFlags::BLOCK, "block"),
             (StarFlags::GAUSSIAN, "gaussian"),
@@ -470,10 +455,6 @@ pub struct FitOutcome {
     /// `ring_fwhm`, else the plane's frame FWHM over the kept fits neither saturated nor extended); `None` when no ring
     /// width existed (no fit in the statistic). The one owner of that width: LN's pair-common arm reads it here.
     pub ring_fwhm: Option<f64>,
-    /// The fitted centre of every fit the blend refusal refused ([`refuse_blends`]), in the order it refused them; empty where
-    /// the rule is off. The kept fits do not name them (a refused fit is not kept): `finish_working` marks the kept fits near
-    /// one with [`StarFlags::BLEND_NEIGHBOUR`] once the frame FWHM the radius reads is known (Plan D D3, PD-36).
-    pub blend_refused: Vec<(f64, f64)>,
 }
 
 /// Full width at tenth maximum of a Moffat profile, `2α√(10^{1/β} − 1)`.
@@ -1289,9 +1270,8 @@ pub const BLEND_SEED_GUARD: f64 = 0.5;
 /// fit's own seed (`of_fit[i]`, else `i`) never counts. A refused fit leaves `accepted` (the order of the rest is
 /// kept, so a plane without a pair reaches the duplicate drop exactly as before) and its outcome is set. Runs only when
 /// the call's the blend refusal is set: every `measure_plane` path (the Analysis budget path since Plan C
-/// R-PC-10b, the stacking Measure's since Plan D D3, PD-10); never LN's refits. Returns the fitted centre of every fit it
-/// refused, in `accepted` order (empty when it is off or refused none): a refused fit leaves the kept list, and the frame-common star
-/// set still needs to know where it was (Plan D D3, PD-36: [`mark_blend_neighbours`]).
+/// R-PC-10b, the stacking Measure's since Plan D D3, PD-10); never LN's refits. Returns how many fits it refused (0 when
+/// it is off).
 pub(super) fn refuse_blends(
     accepted: &mut Vec<(usize, StarFit)>,
     outcomes: &mut [Outcome],
@@ -1300,11 +1280,11 @@ pub(super) fn refuse_blends(
     split: Option<NeighbourSplit<'_>>,
     field_fwhm: f64,
     enabled: bool,
-) -> Vec<(f64, f64)> {
-    let mut refused_at: Vec<(f64, f64)> = Vec::new();
+) -> usize {
     if !enabled || accepted.is_empty() {
-        return refused_at;
+        return 0;
     }
+    let before = accepted.len();
     if let Some(split) = split {
         // The neighbours are the detected seeds less the own detections, and the fit call's seeds: two trees, the first
         // built once for the plane. A fit is a blend when ANY neighbour but its own seed passes the test, whatever the
@@ -1331,11 +1311,10 @@ pub(super) fn refuse_blends(
                     .any(|(j, _)| j != *i && test(&seeds[j]));
             if blend {
                 outcomes[*i] = Outcome::Refused(RefusalReason::Blend);
-                refused_at.push((f.x, f.y));
             }
             !blend
         });
-        return refused_at;
+        return before - accepted.len();
     }
     let (plane, of_fit): (&[Seed], Option<&[usize]>) = match neighbours {
         Some(n) => (n.seeds, Some(n.of_fit)),
@@ -1359,33 +1338,10 @@ pub(super) fn refuse_blends(
             });
         if blend {
             outcomes[*i] = Outcome::Refused(RefusalReason::Blend);
-            refused_at.push((f.x, f.y));
         }
         !blend
     });
-    refused_at
-}
-
-/// Set [`StarFlags::BLEND_NEIGHBOUR`] on every fit of `fits` within `radius` (inclusive, the kd-tree's own test, the one
-/// `stacking::common_set::candidates` isolates with) of one of the `refused` centres (Plan D D3, PD-36). A fit's own
-/// refusal is not a neighbour of itself: the refused fits are not in `fits`. Nothing else about a fit moves, and nothing is
-/// done for no refused centre or a `radius` that is not a positive finite number (the set reads no candidate then).
-///
-/// The distance here is taken between f64 centres. The `.athf` stores `x` and `y` as `f32`, so `candidates` (which reads the
-/// persisted fits) measures distances between f32-rounded centres: the two can disagree on a pair that lies within about
-/// 3e-4 px of the radius (the rounding of two coordinates near 5 000 px), a pair the set's isolation cannot tell apart
-/// from one on the radius (review n-1 of D3 r2).
-#[doc(hidden)]
-pub fn mark_blend_neighbours(fits: &mut [StarFit], refused: &[(f64, f64)], radius: f64) {
-    if refused.is_empty() || fits.is_empty() || !(radius.is_finite() && radius > 0.0) {
-        return;
-    }
-    let tree = crate::geometry::kdtree::KdTree2::build(refused);
-    for f in fits.iter_mut() {
-        if f.x.is_finite() && f.y.is_finite() && !tree.within(f.x, f.y, radius).is_empty() {
-            f.flags |= StarFlags::BLEND_NEIGHBOUR;
-        }
-    }
+    before - accepted.len()
 }
 
 /// What a fit call's aperture correction reads from its caller (F-5, Task 10; one struct from round 4): where `c`
@@ -2710,14 +2666,14 @@ mod tests {
                 .collect()
         }
 
-        /// The list's rule on `accepted` ([`refuse_blends`]), the field width `F`: what is left, the outcomes and the
-        /// centres it refused.
+        /// The list's rule on `accepted` ([`refuse_blends`]), the field width `F`: what is left, the outcomes and how
+        /// many fits it refused.
         fn rule(
             mut accepted: Vec<(usize, StarFit)>,
             seeds: &[Seed],
             neighbours: Option<Neighbours<'_>>,
             enabled: bool,
-        ) -> (Vec<(usize, StarFit)>, Vec<Outcome>, Vec<(f64, f64)>) {
+        ) -> (Vec<(usize, StarFit)>, Vec<Outcome>, usize) {
             let mut outcomes = vec![Outcome::Refused(RefusalReason::Unfitted); seeds.len()];
             let at = refuse_blends(&mut accepted, &mut outcomes, seeds, neighbours, None, F, enabled);
             (accepted, outcomes, at)
@@ -2740,7 +2696,7 @@ mod tests {
             let (kept, outcomes, at) = rule(accepted, &seeds, None, true);
             assert!(kept.is_empty(), "{kept:?}");
             assert!(outcomes.iter().all(is_blend), "{outcomes:?}");
-            assert_eq!(at.len(), 2);
+            assert_eq!(at, 2);
         }
 
         #[test]
@@ -2762,7 +2718,7 @@ mod tests {
             assert_eq!(accepted.len(), 2);
             let (kept, outcomes, at) = rule(accepted, &seeds, None, true);
             assert_eq!(kept.len(), 2);
-            assert!(at.is_empty() && !outcomes.iter().any(is_blend), "{outcomes:?}");
+            assert!(at == 0 && !outcomes.iter().any(is_blend), "{outcomes:?}");
             for (_, f) in &kept {
                 for v in [f.fwhm_x, f.fwhm_y] {
                     assert!((v / F - 1.0).abs() < 0.02, "FWHM {v} against {F}: {f:?}");
@@ -2782,7 +2738,7 @@ mod tests {
             let accepted = fit_each(&data, 120, 120, &seeds);
             assert_eq!(accepted.len(), 2, "premise: both seeds fit the one star");
             let (kept, outcomes, at) = rule(accepted, &seeds, None, true);
-            assert!(at.is_empty() && !outcomes.iter().any(is_blend), "{outcomes:?}");
+            assert!(at == 0 && !outcomes.iter().any(is_blend), "{outcomes:?}");
             assert_eq!(kept.len(), 2);
         }
 
@@ -2798,7 +2754,7 @@ mod tests {
             let (kept, outcomes, at) = rule(accepted, &seeds, None, true);
             assert!(kept.is_empty(), "{kept:?}");
             assert!(outcomes.iter().all(is_blend), "{outcomes:?}");
-            assert_eq!(at.len(), 2, "both fits are named as refused");
+            assert_eq!(at, 2, "both fits are refused");
         }
 
         /// Athenaeum issue #46: a_faint_companion_inside_the_contour_refuses_the_bright_star_blend, on the branch the
@@ -2806,7 +2762,7 @@ mod tests {
         /// mark of each list star's own detection) and no [`Neighbours`]; the `rule` helper above passes neither, so the
         /// tests there reach the other branch. The same 0.6 F pair, the split built as `list.rs` builds it (the detected
         /// seeds are the pair, each the own detection of its list star): nothing of the pair is kept, both seeds are
-        /// refused `Blend`, both fitted centres are named.
+        /// refused `Blend`.
         #[test]
         fn a_faint_companion_inside_the_contour_leaves_nothing_of_the_pair_on_the_lists_split_branch() {
             let stars = [star(60.0, 60.0, 0.8), star(60.0 + 0.6 * F, 60.0, 0.16)];
@@ -2814,7 +2770,6 @@ mod tests {
             let seeds = seeds_from(&stars, 4.0);
             let mut accepted = fit_each(&data, 120, 120, &seeds);
             assert_eq!(accepted.len(), 2, "premise: both lone fits are accepted");
-            let centres: Vec<(f64, f64)> = accepted.iter().map(|(_, f)| (f.x, f.y)).collect();
             let detected = seeds.clone();
             let points: Vec<(f64, f64)> = detected.iter().map(|s| (s.x, s.y)).collect();
             let tree = crate::geometry::kdtree::KdTree2::build(&points);
@@ -2831,10 +2786,7 @@ mod tests {
             );
             assert!(accepted.is_empty(), "{accepted:?}");
             assert!(outcomes.iter().all(is_blend), "{outcomes:?}");
-            assert_eq!(at.len(), 2, "both fits are named as refused: {at:?}");
-            for c in &centres {
-                assert!(at.contains(c), "{c:?} is named: {at:?}");
-            }
+            assert_eq!(at, 2, "both fits are refused");
         }
 
         /// A faint companion (amplitude 0.2 of the bright star's; 0.8 and 0.16, so that no peak tops the calibrated
@@ -2874,10 +2826,10 @@ mod tests {
             let accepted = fit_each(&data, 120, 120, &all[..1]);
             assert_eq!(accepted.len(), 1);
             let (kept, _, at) = rule(accepted.clone(), &all[..1], None, true);
-            assert_eq!((kept.len(), at.len()), (1, 0));
+            assert_eq!((kept.len(), at), (1, 0));
             let neighbours = Neighbours { seeds: &all, of_fit: &[0] };
             let (kept, outcomes, at) = rule(accepted, &all[..1], Some(neighbours), true);
-            assert_eq!((kept.len(), at.len()), (0, 1), "{outcomes:?}");
+            assert_eq!((kept.len(), at), (0, 1), "{outcomes:?}");
             assert!(is_blend(&outcomes[0]));
         }
 
@@ -2893,37 +2845,10 @@ mod tests {
             let accepted: Vec<(usize, StarFit)> = out.fit_seeds.iter().copied().zip(out.fits.iter().cloned()).collect();
             let (on, o_on, at_on) = rule(accepted.clone(), &seeds, None, true);
             let (off, _, at_off) = rule(accepted, &seeds, None, false);
-            assert!(at_on.is_empty() && at_off.is_empty());
+            assert!(at_on == 0 && at_off == 0);
             assert!(!o_on.iter().any(is_blend));
             assert_eq!(format!("{on:?}"), format!("{off:?}"));
             assert_eq!(on.len(), out.fits.len());
-        }
-
-        /// Plan D D3 (PD-36): the rule names the fitted centre of every fit it refused (both of a merged pair), none
-        /// with the rule off and none on a plane without a pair.
-        #[test]
-        fn the_outcome_names_the_centre_of_every_blend_refused_fit() {
-            let stars = [star(60.0, 60.0, 0.5), star(60.0 + 1.2 * F, 60.0, 0.5)];
-            let data = plane(120, 120, &stars, 3);
-            let seeds = seeds_from(&stars, 4.0);
-            let accepted = fit_each(&data, 120, 120, &seeds);
-            let (_, _, at) = rule(accepted.clone(), &seeds, None, true);
-            assert_eq!(at.len(), 2, "{at:?}");
-            // Two equal stars 1.2 F apart fit as one merged ellipse: both refused fits sit at the pair's middle.
-            let middle = 60.0 + 0.6 * F;
-            for &(x, y) in &at {
-                assert!(
-                    (x - middle).abs() < 1.5 && (y - 60.0).abs() < 1.0,
-                    "refused centre ({x}, {y}) vs the pair's middle ({middle}, 60)"
-                );
-            }
-            let (kept, _, off) = rule(accepted, &seeds, None, false);
-            assert!(off.is_empty() && kept.len() == 2);
-            let lone = [star(60.0, 60.0, 0.5)];
-            let lone_seeds = seeds_from(&lone, 4.0);
-            let alone = fit_each(&plane(120, 120, &lone, 4), 120, 120, &lone_seeds);
-            let (kept, _, at) = rule(alone, &lone_seeds, None, true);
-            assert_eq!((kept.len(), at.len()), (1, 0));
         }
 
         /// R-PC-10b: with the rule off a close pair's fits are kept whole; the same fits with it on lose the pair (the old
@@ -2939,100 +2864,12 @@ mod tests {
             let accepted = fit_each(&data, 120, 120, &seeds);
             assert_eq!(accepted.len(), 2, "premise: both lone fits are accepted");
             let (kept, outcomes, at) = rule(accepted.clone(), &seeds, None, false);
-            assert_eq!((kept.len(), at.len()), (2, 0));
+            assert_eq!((kept.len(), at), (2, 0));
             assert!(!outcomes.iter().any(is_blend));
             let (kept, outcomes, at) = rule(accepted, &seeds, None, true);
-            assert!(kept.is_empty() && at.len() == 2, "{kept:?} {at:?}");
+            assert!(kept.is_empty() && at == 2, "{kept:?} {at}");
             assert!(outcomes.iter().all(is_blend), "{outcomes:?}");
         }
-
-        /// Plan D D3 (PD-36): `mark_blend_neighbours` sets the one bit on a fit within the radius of a refused centre, the
-        /// radius inclusive (the kd-tree's own test, `candidates`'), and moves nothing else; no refused centre, an empty list
-        /// or a radius that is not a positive number marks nothing.
-        #[test]
-        fn mark_blend_neighbours_marks_inside_the_radius_inclusive_and_only_the_bit() {
-            let fit = |x: f64, y: f64, flags: StarFlags| StarFit {
-                x,
-                y,
-                background: 0.0,
-                amplitude: 1.0,
-                fwhm_x: F,
-                fwhm_y: F,
-                fwtm_x: 1.8 * F,
-                fwtm_y: 1.8 * F,
-                theta: 0.0,
-                beta: 4.0,
-                residual: 0.01,
-                signal: 1.0,
-                area: 50.0,
-                peak5: f64::NAN,
-                sky_ring: f64::NAN,
-                sky_ring_sigma: f64::NAN,
-                sky_ring_n: 0,
-                ap_sum: 1.0,
-                snr: f64::NAN,
-                hfr: f64::NAN,
-                flags,
-                fwhm_eff: None,
-                pre_snr: None,
-                sigma_d: None,
-                weight: 1.0,
-            };
-            // One refused centre at (100, 100); radius 24 px (6 x a field FWHM of 4).
-            let refused = [(100.0, 100.0)];
-            let radius = 6.0 * F;
-            let mut fits = vec![
-                fit(100.0 + radius, 100.0, StarFlags::default()), // exactly on the radius: marked
-                fit(100.0 + radius + 0.01, 100.0, StarFlags::default()), // a hair beyond: not
-                fit(100.0, 100.0 - radius + 0.5, StarFlags::EXTENDED), // inside: marked, EXTENDED kept
-                fit(
-                    100.0 + 3.0,
-                    100.0 + 4.0,
-                    StarFlags::SATURATED | StarFlags::BETA_AT_CAP,
-                ), // 5 px: marked, the rest kept
-                fit(400.0, 400.0, StarFlags::SIBLING_POINT),           // far: untouched
-            ];
-            let before = fits.clone();
-            mark_blend_neighbours(&mut fits, &refused, radius);
-            let marked: Vec<bool> = fits.iter().map(|f| f.flags.blend_neighbour()).collect();
-            assert_eq!(marked, vec![true, false, true, true, false]);
-            for (a, b) in fits.iter().zip(&before) {
-                assert_eq!(
-                    a.flags.bits() & !StarFlags::BLEND_NEIGHBOUR.bits(),
-                    b.flags.bits(),
-                    "no other flag moves"
-                );
-                assert_eq!(
-                    format!(
-                        "{:?}",
-                        StarFit {
-                            flags: b.flags,
-                            ..*a
-                        }
-                    ),
-                    format!("{b:?}"),
-                    "no other field moves"
-                );
-            }
-            for (list, centres, r) in [
-                (&before, &[][..], radius),
-                (&before, &refused[..], 0.0),
-                (&before, &refused[..], f64::NAN),
-                (&before, &refused[..], -1.0),
-            ] {
-                let mut untouched = list.clone();
-                mark_blend_neighbours(&mut untouched, centres, r);
-                assert_eq!(
-                    format!("{untouched:?}"),
-                    format!("{list:?}"),
-                    "centres {centres:?}, radius {r}"
-                );
-            }
-            let mut empty: Vec<StarFit> = Vec::new();
-            mark_blend_neighbours(&mut empty, &refused, radius);
-            assert!(empty.is_empty());
-        }
-
     }
 
     /// The blend test over a list pass's two-part neighbours (a tree over the detected seeds, built once, less the own
@@ -3112,7 +2949,7 @@ mod tests {
                 3.0,
                 true,
             );
-            refused_in_all += r1.len();
+            refused_in_all += r1;
             fits_in_all += list.len();
             assert_eq!(r1, r2, "spacing {spacing}");
             assert_eq!(a1.iter().map(|a| a.0).collect::<Vec<_>>(), a2.iter().map(|a| a.0).collect::<Vec<_>>());

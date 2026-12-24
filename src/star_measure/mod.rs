@@ -233,9 +233,8 @@ impl SnrNoise {
 /// mono and 2-plane images are untouched. Plan D D3 (PD-10): the `Blend`
 /// refusal runs on every `measure_plane` path (the stacking Measure's subs,
 /// the master and both SNR-gain crops under every released mode, as the budget mode has since 7); LN's refits and every
-/// `fit_stars_at` caller still fit without it. A kept fit within the common
-/// set's isolation radius of a refused one carries `StarFlags::BLEND_NEIGHBOUR`
-/// (PD-36: the `.athf` flags byte, no format change). What the stacking Measure
+/// `fit_stars_at` caller still fit without it. (The mark it put on a refused
+/// fit's neighbours, `BLEND_NEIGHBOUR`, is gone: Athenaeum issue #56.) What the stacking Measure
 /// accepts moves, so every stage hash that reads a fit recomputes under this
 /// same number (one bump per plan).
 /// 9 = the one yardstick (starloom #4 / #5): ONE star-measurement path, [`measure_plane`] (the matched filter's list,
@@ -1597,8 +1596,7 @@ mod tests {
     }
 
     /// Plan D D3 (PD-10): LN's refits and every `fit_stars_at` caller fit a resolved pair as two stars and never run the
-    /// list's blend rule: the 1.5 F pair, handed to `fit_stars_at` as two seeds, gives both fits, no `Blend` and no
-    /// refused centre. (The old test's discriminating arm, the rule on the same call refusing one of the two, is not
+    /// list's blend rule: the 1.5 F pair, handed to `fit_stars_at` as two seeds, gives both fits and no `Blend`. (The old test's discriminating arm, the rule on the same call refusing one of the two, is not
     /// ported: the one fit resolves this pair, each fit's contour holds only its own seed, so the rule has nothing to
     /// refuse; finding 4 of the report. The rule's own firing is `fit::tests::blend`.)
     #[test]
@@ -1608,15 +1606,13 @@ mod tests {
         let out = fit_stars_at(&data, 340, 300, &seeds, &FitStarsOptions::default(), None);
         assert_eq!(blends(&out), 0, "{:?}", out.refused);
         assert_eq!(out.fits.len(), 32, "both stars of the pair are fitted: {:?}", out.refused);
-        assert!(out.blend_refused.is_empty(), "{:?}", out.blend_refused);
         let pair = fits_in_window(&out, 118.0, 8.0);
         assert_eq!(pair.len(), 2, "{:?}", out.refused);
     }
 
-    /// Plan D D3 (PD-36): a plane with no Blend carries no `BLEND_NEIGHBOUR` (the fit sets none: the bit is the stacking
-    /// adapter's, `mark_blend_neighbours`, pinned in `fit`). Thirty isolated stars.
+    /// Thirty isolated stars: no fit is refused as `Blend`.
     #[test]
-    fn a_plane_with_no_blend_carries_no_blend_neighbour() {
+    fn a_plane_of_isolated_stars_has_no_blend_refusal() {
         let alpha = 4.0 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
         let grid = grid30(alpha);
         let mut data = moffat_field(480, 400, &grid, 4.0, 0.05);
@@ -1624,7 +1620,6 @@ mod tests {
         let m = fit_stars_at(&data, 480, 400, &seeds_of(&grid), &FitStarsOptions::default(), None);
         assert_eq!(blends(&m), 0, "{:?}", m.refused);
         assert!(m.fits.len() >= 25, "premise: {} stars", m.fits.len());
-        assert!(m.fits.iter().all(|f| f.flags.bits() & StarFlags::BLEND_NEIGHBOUR.bits() == 0));
     }
 
     /// Rulings B2, B4: every accepted fit carries B_i (R6's ring) and σ_i. Flat sky 0.05, noise 0.002, β 4, FWHM 4.35:

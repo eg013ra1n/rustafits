@@ -500,7 +500,7 @@ impl<'a> PassContext<'a> {
             field_fwhm,
             true,
         );
-        for _ in &blend_refused {
+        for _ in 0..blend_refused {
             refused.add(RefusalReason::Blend);
         }
         // The duplicate drop, after the blend refusal as released: two positions on one star keep one fit.
@@ -513,7 +513,6 @@ impl<'a> PassContext<'a> {
         let (fit_seeds, starts): (Vec<usize>, Vec<StarFit>) = accepted.into_iter().unzip();
         let mut outcome = blank_outcome(starts, fit_seeds, seeds.len(), field_fwhm);
         outcome.refused = refused;
-        outcome.blend_refused = blend_refused;
         let correction = Correction {
             // The list measures no `c`: the unit correction is given, so no growth curve runs (the ring sky and the SNR
             // pass still do; the caller reads the SNR).

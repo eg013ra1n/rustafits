@@ -119,6 +119,13 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   and population arguments of `aperture_correction` and `ring_skies`, `NearIndex`, the point-source screen); the
   sub-step timers keep only the detection and noise steps.
 
+### Removed
+
+- **The blend-neighbour mark** (Athenaeum issue #56): `StarFlags::BLEND_NEIGHBOUR` and `StarFlags::blend_neighbour`
+  (its `"blendNeighbour"` name with them), `FitOutcome::blend_refused` and `mark_blend_neighbours`. Nothing had set the
+  mark since the one yardstick, so no measured number moves. Bit 16 of the flags byte is free. The blend refusal itself
+  is unchanged.
+
 ### Fixed
 
 - **The reader states a float plane's full scale** (Athenaeum issue #48; no `MEASURE_VERSION` bump: 12 is unreleased and

@@ -206,7 +206,6 @@ pub(crate) fn blank_outcome(fits: Vec<StarFit>, fit_seeds: Vec<usize>, seeds: us
         ring_sky_missing: 0,
         fit_seeds,
         ring_fwhm: None,
-        blend_refused: Vec::new(),
     }
 }
 
