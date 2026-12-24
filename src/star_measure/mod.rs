@@ -270,11 +270,15 @@ impl SnrNoise {
 /// 14 = Athenaeum issue #47: a calibrated plane whose camera ceiling is stated (`Domain::Calibrated { ceiling }`) reads it
 /// as its full scale in the clipped-star test. A plane with no stated ceiling measures bit for bit as at 12; Analysis
 /// states none.
+/// 15 = Athenaeum issue #57: the star SNR (the fit's own, which the vote and the fit's SNR thresholds read, and the
+/// voters' figure) reads the plane's noise correlation `kappa(A)` and the debayer's shot spreading again. Planes stated
+/// `Mixed` or `Unknown` move (debayered colour files and integrated masters); a mono light and a Bayer mosaic, stated
+/// white, measure bit for bit as at 14.
 ///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),
 /// Plan D = 8. `AnalysisConfig::config_hash` is Plan D's.
-pub const MEASURE_VERSION: u32 = 14;
+pub const MEASURE_VERSION: u32 = 15;
 
 /// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate); a phase
 /// that was not run reads 0.
@@ -345,8 +349,9 @@ pub struct FitStarsOptions<'a> {
     /// (`gain::frame_gain`) unless the caller already has it (a gain the Measure stage stated, say); a frame with no gain
     /// source has no photon term, and the pair reads the same.
     pub gain_e_per_working_adu: Option<f64>,
-    /// The plane's pixel-noise correlation and shot spreading the SNR's aperture noise reads (F-6, Task 11); the
-    /// default is white (`kappa` 1, no spreading), which is what LN's and every refit's SNR is.
+    /// The plane's pixel-noise correlation and shot spreading the SNR's aperture noise reads (F-6, Task 11): the
+    /// returned fits' SNR, and the fit's own SNR (its vote and its SNR thresholds). The default is white (`kappa` 1, no
+    /// spreading), which is what LN's and every refit's SNR is.
     pub aperture_noise: ApertureNoise,
 }
 
@@ -538,8 +543,8 @@ mod tests {
     /// unmasked pixels, whichever blocks the parallel scan cuts the plane into (the maximum sits in the last block, in
     /// the first, in several, in none; a masked or non-finite pixel is above it).
     #[test]
-    fn measure_version_is_14() {
-        assert_eq!(MEASURE_VERSION, 14);
+    fn measure_version_is_15() {
+        assert_eq!(MEASURE_VERSION, 15);
     }
 
     /// A raw plane's `norm` is its `full_scale` up to 65535 and the smallest `2^k - 1` at or above it beyond (#35 A9);
@@ -2317,7 +2322,7 @@ mod tests {
         /// On the production path (`measure_plane`, its detection's own seeds): a broad star (FWHM 9 at β 4, peak 0.75 on 0.05)
         /// passes the plateau test but stays under the range the clipped star sets, so the per-star test does not flag it and
         /// its list fit is the fit `fit_stars_at` gives it with no verdict, bit for bit on the same machine (every field of
-        /// the record but the SNR, which is left out as the note below says); the clipped star
+        /// the record but the SNR, which differs: only the measure path reads the plane's noise correlation); the clipped star
         /// (peak 3.0 at 0.95) is flagged, its list fit leaves out the pixels at its level and reads its width closer to the
         /// truth than the uncensored fit of the same pixels.
         #[test]
@@ -2343,11 +2348,9 @@ mod tests {
             assert!(listed_p.accepted() && listed_p.fit.flags.saturated(), "the clipped star is flagged: {:?}", listed_p.fit.flags);
             // an unflagged star: the fit's own figures are the no-verdict fit's, bit for bit (the measure path adds its
             // own bookkeeping to the record: the vote's flags, the ring pass's fields, the screen's SNR; the FWTM is the
-            // same width through another expression, equal to the last bit or two). The SNR is left out of the comparison: the deleted
-            // test asserted that the measure path's SNR differs from the bare call's because the measure path read the plane's
-            // noise correlation, but at the head the measure path's star SNR reads white noise (`figures.rs`,
-            // `ApertureNoise::WHITE`), so that assertion is not ported; the lost read of the correlation is filed as
-            // Athenaeum issue #57)
+            // same width through another expression, equal to the last bit or two). The SNR is the one field that is not
+            // the same: the measure path's reads the plane's noise correlation (this plane's noise is stated `Unknown`) and
+            // a bare fit call reads white noise (Athenaeum issue #57)
             let (with, without) = (&listed_b.fit, &free.fits[ib]);
             for (name, a, b) in [
                 ("x", with.x, without.x),
@@ -2367,6 +2370,8 @@ mod tests {
             for (a, b) in [(with.fwtm_x, without.fwtm_x), (with.fwtm_y, without.fwtm_y)] {
                 assert!((a / b - 1.0).abs() < 1e-12, "unflagged, fwtm: {a} vs {b}");
             }
+            assert!(m.rho.is_some(), "the measure path read a correlation");
+            assert_ne!(with.snr.to_bits(), without.snr.to_bits(), "unflagged, snr: {}", with.snr);
             // a flagged star: censored at its level, it reads the width the uncensored fit misses
             let truth = 2.0 * 3.0 * (2f64.powf(0.25) - 1.0).sqrt();
             let (censored, whole) = (listed_p.fit.fwhm(), free.fits[ip].fwhm());

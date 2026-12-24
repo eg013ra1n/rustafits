@@ -15,7 +15,9 @@
 //! (NoFlux, Border) and TooFewPixels from its pixels; WideFaint and Border / Runaway come from the growing. An
 //! accepted fit votes when its aperture SNR over `r = max(1.5 × FWHM_geo, 3)` px (Howell 1989) is at least ν₀ = 20 and
 //! none of [`NoVote`] holds. The SNR's shot term reads the gain the caller passes: the frame's gain of record, the one
-//! the fit's own weights read.
+//! the fit's own weights read. The same SNR (the vote, and the thresholds above) reads the plane's noise correlation
+//! `κ` inside its aperture and the debayer's shot spreading ([`ApertureNoise`]; `κ` 1 and no spreading on a white
+//! plane).
 //!
 //! The record's switches are constants here (spec Appendix A); there is no method choice at run time. Extended seeds
 //! vote like any other (R6 is reverted, spec §4.5).
@@ -27,6 +29,8 @@
 //! - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and
 //!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616.
 //!   doi:10.1086/132477
+//! - Casertano, S., et al. (2000). WFPC2 Observations of the Hubble Deep Field South. *The Astronomical Journal*, 120,
+//!   2747. (The noise of an aperture over correlated pixels.)
 //! - Holland, P. W., & Welsch, R. E. (1977). Robust regression using iteratively reweighted least-squares.
 //!   *Communications in Statistics - Theory and Methods*, 6, 813. doi:10.1080/03610927708827533
 //! - Anderson, J., & King, I. R. (2000). Toward High-Precision Astrometry with WFPC2. I. Deriving an Accurate
@@ -57,6 +61,7 @@ use super::window::{brighter_nb, median, nb_masked, RingScratch, SeedGrid, Windo
 use super::{canonical_theta, present, Seed, StarFit, StarFlags};
 use crate::star_measure::diagnostics::RefusalReason;
 use crate::star_measure::domain::NoiseModel;
+use crate::star_measure::photometry::{aperture_kappa, ApertureNoise};
 
 /// ν₀: an accepted fit votes from this aperture SNR.
 pub(crate) const NU0: f64 = 20.0;
@@ -251,26 +256,33 @@ fn reweight(s: &mut Samples, model: &[f64], bg: f64, sig2: f64, gain: f64, clip_
 }
 
 /// The model's flux above the sky inside the vote's aperture, `r = max(1.5 × FWHM_geo, 3)` px about the fitted centre,
-/// and the pixels in it.
-fn aperture(s: &Samples, model: &[f64], par: &[f64; 8]) -> (f64, usize) {
+/// the pixels in it, and their `kappa` on the plane's noise correlation (1 without one).
+fn aperture(s: &Samples, model: &[f64], par: &[f64; 8], noise: &ApertureNoise) -> (f64, usize, f64) {
     let fg = (par[4] * par[5]).max(0.0).sqrt();
     let ra = (1.5 * fg).max(3.0);
     let (mut flux, mut n) = (0.0, 0usize);
+    // filled only for a correlated plane: an empty `Vec` does not allocate
+    let mut pix: Vec<(i64, i64)> = Vec::new();
     for j in 0..s.len() {
         let (dx, dy) = s.pos[j];
         let (ux, uy) = (dx as f64 - par[2], dy as f64 - par[3]);
         if ux * ux + uy * uy <= ra * ra {
             flux += model[j] - par[0];
             n += 1;
+            if noise.rho.is_some() {
+                pix.push((i64::from(dx), i64::from(dy)));
+            }
         }
     }
-    (flux, n)
+    let kappa = noise.rho.as_ref().map_or(1.0, |rho| aperture_kappa(&pix, rho));
+    (flux, n, kappa)
 }
 
-/// Howell's (1989) aperture SNR from the sums: `S / sqrt(S / g + n σ² (1 + n / n_ring))`.
-fn howell(flux: f64, n_ap: usize, n_ring: usize, sig2: f64, gain: f64) -> f64 {
+/// Howell's (1989) aperture SNR from the sums: `S / sqrt(s S / g + κ n σ² (1 + n / n_ring))`, with `κ` the noise
+/// correlation inside the aperture (Casertano et al. 2000) and `s` the shot noise's spreading ([`ApertureNoise`]).
+fn howell(flux: f64, n_ap: usize, n_ring: usize, sig2: f64, gain: f64, kappa: f64, shot_spread: f64) -> f64 {
     let n = n_ap as f64;
-    let var = flux.max(0.0) / gain + n * sig2 * (1.0 + n / n_ring.max(1) as f64);
+    let var = shot_spread * flux.max(0.0) / gain + kappa * n * sig2 * (1.0 + n / n_ring.max(1) as f64);
     if var > 0.0 {
         flux / var.sqrt()
     } else {
@@ -279,10 +291,11 @@ fn howell(flux: f64, n_ap: usize, n_ring: usize, sig2: f64, gain: f64) -> f64 {
 }
 
 /// The fit's own aperture SNR at `par` on the samples.
-fn ap_snr(s: &Samples, kind: Kind, par: &[f64; 8], gain: f64, sig2: f64, n_ring: usize) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn ap_snr(s: &Samples, kind: Kind, par: &[f64; 8], gain: f64, sig2: f64, n_ring: usize, noise: &ApertureNoise) -> f64 {
     let model = s.model(kind, par);
-    let (flux, n) = aperture(s, &model, par);
-    howell(flux, n, n_ring, sig2, gain)
+    let (flux, n, kappa) = aperture(s, &model, par, noise);
+    howell(flux, n, n_ring, sig2, gain, kappa, noise.shot_spread)
 }
 
 /// The profile's β for the effective width and the FWTM: `None` for the Gaussian.
@@ -364,10 +377,11 @@ pub(crate) fn fit_one(
     noise: &NoiseModel,
     gain: f64,
     sat_level: f64,
+    snr_noise: &ApertureNoise,
     sc: &mut RingScratch,
 ) -> StarOutcome {
     let mut nb = std::mem::take(&mut sc.nb);
-    let out = fit_in(plane, mask, w, h, seeds, grid, i, win, noise, gain, sat_level, false, &mut nb);
+    let out = fit_in(plane, mask, w, h, seeds, grid, i, win, noise, gain, sat_level, false, snr_noise, &mut nb);
     sc.nb = nb;
     out
 }
@@ -389,10 +403,11 @@ pub(crate) fn fit_one_flagged(
     noise: &NoiseModel,
     gain: f64,
     level: f64,
+    snr_noise: &ApertureNoise,
     sc: &mut RingScratch,
 ) -> StarOutcome {
     let mut nb = std::mem::take(&mut sc.nb);
-    let out = fit_in(plane, mask, w, h, seeds, grid, i, win, noise, gain, level, true, &mut nb);
+    let out = fit_in(plane, mask, w, h, seeds, grid, i, win, noise, gain, level, true, snr_noise, &mut nb);
     sc.nb = nb;
     out
 }
@@ -411,6 +426,7 @@ fn fit_in(
     gain: f64,
     sat_level: f64,
     flagged: bool,
+    snr_noise: &ApertureNoise,
     nb: &mut Vec<(f64, f64, f64)>,
 ) -> StarOutcome {
     let sd = &seeds[i];
@@ -619,7 +635,7 @@ fn fit_in(
         // minor width)
         let polish = exit.is_none()
             && !(2.0 * par[4].max(par[5]) > hw - 1e-6)
-            && (par[4].min(par[5]) < 2.0 * NARROW_MIN || ap_snr(&s, kind, &par, gain, sig2, n_ring) >= POLISH_SNR);
+            && (par[4].min(par[5]) < 2.0 * NARROW_MIN || ap_snr(&s, kind, &par, gain, sig2, n_ring, snr_noise) >= POLISH_SNR);
         if polish {
             if !exact {
                 s = s.to_exact(fwhm0);
@@ -645,7 +661,7 @@ fn fit_in(
         if need {
             let gate = if warm.is_some() { GROW_SNR } else { 0.0 };
             if gate > 0.0 {
-                let snr = ap_snr(&s, kind, &par, gain, sig2, n_ring);
+                let snr = ap_snr(&s, kind, &par, gain, sig2, n_ring, snr_noise);
                 if !(snr >= gate) {
                     out.iters = iters;
                     out.evals = evals;
@@ -676,7 +692,7 @@ fn fit_in(
             && par[7] >= hi_ln - 1e-9
             && !notes.saturated
             && !notes.beta_fixed
-            && ap_snr(&s, kind, &par, gain, sig2, n_ring) >= NU0.max(GLIM_SNR)
+            && ap_snr(&s, kind, &par, gain, sig2, n_ring, snr_noise) >= NU0.max(GLIM_SNR)
         {
             // the Gaussian limit, refit once in this window from where the free fit ended; only for a fit that can
             // vote (not saturated, not β-fixed, its own aperture SNR at the vote's bound): a fainter one keeps its fit
@@ -845,10 +861,10 @@ fn fit_in(
     // an accepted fit carries the window's peak5 (a refused one keeps NaN)
     out.fit.peak5 = peak5;
     // the vote: the aperture SNR over r = max(1.5 FWHM_geo, 3) px (Howell 1989)
-    let (flux, n_ap) = aperture(&s, &model, &par);
+    let (flux, n_ap, kappa) = aperture(&s, &model, &par, snr_noise);
     out.ap_flux = flux;
     out.ap_pixels = n_ap;
-    let snr = howell(flux, n_ap, n_ring, sig2, gain);
+    let snr = howell(flux, n_ap, n_ring, sig2, gain, kappa, snr_noise.shot_spread);
     out.fit.snr = snr;
     out.no_vote = if notes.saturated {
         Some(NoVote::Saturated)
@@ -1108,7 +1124,7 @@ mod tests {
         let grid = SeedGrid::new(seeds, n, n);
         let mut sc = RingScratch::default();
         let win = window_of(d, None, n, n, seeds, &grid, i, nm.sigma, &mut sc);
-        fit_one(d, None, n, n, seeds, &grid, i, &win, nm, gain, sat_level, &mut sc)
+        fit_one(d, None, n, n, seeds, &grid, i, &win, nm, gain, sat_level, &ApertureNoise::WHITE, &mut sc)
     }
 
     fn run(d: &[f32], n: usize, seeds: &[Seed], i: usize, gain: f64) -> StarOutcome {
@@ -1319,7 +1335,7 @@ mod tests {
             let win = self.win.unwrap_or_else(|| {
                 window_of(&self.d, mask, self.n, self.n, &self.seeds, &grid, self.i, SIGMA, &mut sc)
             });
-            fit_one(&self.d, mask, self.n, self.n, &self.seeds, &grid, self.i, &win, &noise(SIGMA), GAIN, self.sat_level, &mut sc)
+            fit_one(&self.d, mask, self.n, self.n, &self.seeds, &grid, self.i, &win, &noise(SIGMA), GAIN, self.sat_level, &ApertureNoise::WHITE, &mut sc)
         }
     }
 

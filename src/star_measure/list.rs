@@ -5,7 +5,7 @@
 //! A list star is not refitted at a frame β and field width any more. A position within the match radius of an accepted
 //! star of the measurement takes that star's fit (the nearest one); an unmatched one is fitted once, at its position, by
 //! the one fit ([`fit_one`]) with a window of its own growth curve, outside the screen and the limit, on the
-//! measurement's own noise, gain and saturation level ([`PlaneMeasurement::sat_level`]: the tie rule's maximum or a
+//! measurement's own noise (its correlation and shot spreading with it), gain and saturation level ([`PlaneMeasurement::sat_level`]: the tie rule's maximum or a
 //! calibrated plane's clip floor, Athenaeum #35, as the measurement's fits read it). Every fit then goes through the post-fit steps the measure path
 //! runs on its voters ([`fit::correct_at_ring`]): the ring sky (the detected seeds, except a list star's own detection,
 //! keep their `3F` discs out), the aperture SNR and the half-flux radius, with no aperture correction measured
@@ -400,6 +400,10 @@ impl<'a> PassContext<'a> {
         // Each position: the nearest accepted star of the measurement within the tolerance takes its fit, else the
         // position is fitted once, with its own window, on the measurement's noise, gain and saturation level.
         let sat_level = self.sat_level();
+        let aperture_noise = ApertureNoise {
+            rho: pm.rho,
+            shot_spread: pm.shot_spread,
+        };
         let matched: Vec<Option<usize>> = seeds
             .iter()
             .map(|s| self.fit_tree.nearest_within(s.x, s.y, tol).map(|(k, _)| self.accepted[k]))
@@ -435,6 +439,8 @@ impl<'a> PassContext<'a> {
                 &noise,
                 pm.gain.unwrap_or(f64::INFINITY),
                 sat_level,
+                // as the measurement's own fits read it, so an unmatched position gets the same fit as a matched one
+                &aperture_noise,
                 sc,
             );
             match o.reason {
@@ -515,10 +521,7 @@ impl<'a> PassContext<'a> {
             saturation: Some(&saturation),
             ring_fwhm: Some(frame_fwhm),
             gain: pm.gain,
-            noise: ApertureNoise {
-                rho: pm.rho,
-                shot_spread: pm.shot_spread,
-            },
+            noise: aperture_noise,
             neighbours: Some(Neighbours {
                 seeds: &neighbour_seeds,
                 of_fit: &of_fit,

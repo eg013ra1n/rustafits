@@ -7,9 +7,10 @@
 //! Every other seed stays `Unfitted`, with its window's half-flux radius where one was made. A *given* position
 //! ([`super::fit_stars_at`], Task 8) is fitted as asked, outside the screen and the limit.
 //!
-//! The screen's value is the vote's formula on the data's own aperture flux, so it is the largest aperture SNR the
-//! seed's data can reach: a star that votes had a pre-fit SNR of at least 0.846 ν₀ on the record (902 357 voters, S4),
-//! and the screen drops none of them.
+//! The screen's value is the vote's formula for white pixels (`κ` 1, one site per pixel) on the data's own aperture
+//! flux, so it is the largest aperture SNR the seed's data can reach (on a correlated plane the vote's own `κ >= 1` and
+//! shot spreading only lower it): a star that votes had a pre-fit SNR of at least 0.846 ν₀ on the record (902 357
+//! voters, S4), and the screen drops none of them.
 //!
 //! # References
 //!
@@ -20,6 +21,8 @@
 //! - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and
 //!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616. (The
 //!   aperture SNR the screen and the vote both read.)
+//! - Casertano, S., et al. (2000). WFPC2 Observations of the Hubble Deep Field South. *The Astronomical Journal*, 120,
+//!   2747. (The noise of an aperture over correlated pixels: the vote's and the voters' SNR.)
 //! - Anderson, J., & King, I. R. (2000). Toward high-precision astrometry with WFPC2. I. Deriving an accurate
 //!   point-spread function. *Publications of the Astronomical Society of the Pacific*, 112, 1360. (The effective width
 //!   the frame figure is the median of.)
@@ -42,7 +45,7 @@ use rayon::prelude::*;
 
 use super::diagnostics::{RefusalCounts, RefusalReason};
 use super::domain::{self, Domain, NoiseModel, NoiseSource, SkyLevel};
-use super::photometry::SaturationPlane;
+use super::photometry::{ApertureNoise, SaturationPlane};
 use super::fit::one::{fit_one, fit_one_flagged, StarOutcome, NU0};
 use super::sat::{self, StarSat, Verdict};
 use super::fit::window::{
@@ -306,14 +309,15 @@ pub struct PlaneMeasurement {
     /// The clip evidence behind the floors: 1 for a tie, plus the certified clipped cores.
     pub sat_evidence: usize,
     /// The plane's pixel-noise correlation `rho` (the matched filter's own read) the aperture SNR's `kappa(A)` sums;
-    /// `None` on a plane stated white and where the read failed. Reported only.
+    /// `None` on a plane stated white and where the read failed. The fit's own SNR (the vote) and the voters' SNR read
+    /// it (Casertano et al. 2000).
     pub rho: Option<[[f64; 5]; 5]>,
     /// The plane's noise by position ([`domain::noise_by_position`], Athenaeum issue #42), what every fit, window and
     /// screen of the measurement read, and what the list entry's refits at given positions read; `None` on a plane the gate
     /// leaves out (a raw plane) and where the plane has no shape. A mosaic's is its green phase's.
     pub(crate) position_noise: Option<Arc<domain::PositionNoise>>,
     /// The aperture shot noise's spreading by a debayered plane's CFA site share, `1 / share` (1 when the pixels are
-    /// sites). Reported only.
+    /// sites). Read by the same SNRs as [`Self::rho`].
     pub shot_spread: f64,
     /// The ring census ([`super::ring`], Athenaeum #34): the testable stars among the plane's brightest ones (at most
     /// [`super::ring::TESTED_WANTED`]), counted over every detection seed, not the limit's sample. The Defocused verdict's evidence
@@ -376,6 +380,9 @@ pub(crate) struct Inputs<'a> {
     pub max_stars: usize,
     /// The host's floor on the block ([`MeasureOptions::block_floor`]).
     pub block_floor: BlockFloor,
+    /// The noise correlation and shot spreading that the fit's own SNR and the voters' SNR read. [`assemble`] sets it
+    /// from the plane it is assembling; given positions state the caller's ([`super::FitStarsOptions::aperture_noise`]).
+    pub snr_noise: ApertureNoise,
 }
 
 impl Inputs<'_> {
@@ -543,7 +550,7 @@ fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> 
         return out;
     }
     let mut o = fit_one(
-        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, inp.floor(i), sc,
+        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, inp.floor(i), &inp.snr_noise, sc,
     );
     o.fit.pre_snr = Some(pre);
     take_fit(&mut out, o, inp.extended.get(i).copied().unwrap_or(false));
@@ -601,7 +608,7 @@ pub(crate) fn outcome_given(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut Ri
         WindowStatus::Ok => {}
     }
     let mut o = fit_one(
-        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, inp.sat_level, sc,
+        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, inp.sat_level, &inp.snr_noise, sc,
     );
     o.fit.weight = 1.0;
     take_fit(&mut out, o, inp.extended.get(i).copied().unwrap_or(false));
@@ -640,7 +647,7 @@ fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch
         WindowStatus::Ok => {}
     }
     let mut o = fit_one_flagged(
-        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, level, sc,
+        inp.data, inp.mask, inp.w, inp.h, inp.seeds, grid, i, &win, &noise, inp.gain, level, &inp.snr_noise, sc,
     );
     o.fit.weight = 1.0;
     o.fit.flags |= StarFlags::SATURATED;
@@ -816,6 +823,7 @@ pub(crate) fn fit_at(
         sat: None,
         max_stars: usize::MAX,
         block_floor: BlockFloor::NONE,
+        snr_noise: opts.aperture_noise,
     };
     let grid = SeedGrid::new(seeds, w, h);
     let stars: Vec<SeedOutcome> = install_in_span(pool, || {
@@ -1038,6 +1046,10 @@ pub(crate) fn assemble(
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> PlaneMeasurement {
     debug_assert!(inp.sat.is_none_or(|s| s.lowest.to_bits() == inp.sat_level.to_bits()), "the plane's lowest floor");
+    // the aperture's noise, read before the fits: the vote and the fit's own thresholds read it
+    let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
+    let snr_noise = ApertureNoise { rho, shot_spread: shot_spread(figures_ctx.cfa_site_share) };
+    let inp = &Inputs { snr_noise, ..*inp };
     let fitted = fit_seeds(inp, pool);
     let seed_extended: Vec<bool> = (0..inp.seeds.len()).map(|i| inp.extended.get(i).copied().unwrap_or(false)).collect();
     let mut frame = fitted.frame;
@@ -1048,7 +1060,6 @@ pub(crate) fn assemble(
     figures::keep_ring_fields(&mut stars, accepted);
     let extended_seeds = frame.extended_seeds;
     let clip = inp.sat.and_then(|s| s.own_floor).unwrap_or_else(|| clip_floor_of(inp, figures_ctx, pool));
-    let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
     // the census reads each star at its own floor, flagged or not: its own clip test (a core pixel at the floor makes a
     // star untestable) is how it read the stars the tie rule left `Unfitted`, and a clipped donut's hole is not clipped,
     // so it stays a ring (#35 A2)
@@ -1086,7 +1097,7 @@ pub(crate) fn assemble(
         sat_level: inp.sat_level,
         sat_evidence: inp.sat.map_or(usize::from(inp.sat_level.is_finite()), |s| s.evidence),
         rho,
-        shot_spread: shot_spread(figures_ctx.cfa_site_share),
+        shot_spread: snr_noise.shot_spread,
         ring_tested: census.map(|c| c.tested),
         rings: census.map(|c| c.rings),
         judged: streaks.judged,
@@ -1254,6 +1265,7 @@ pub(crate) fn measure_plane_by(
         sat: Some(&star_sat),
         max_stars: opts.max_stars,
         block_floor: opts.block_floor,
+        snr_noise: ApertureNoise::WHITE,
     };
     let ctx = figures::Context {
         sat: &saturation,
@@ -1446,6 +1458,7 @@ mod tests {
             sat: None,
             max_stars: 9000,
             block_floor: BlockFloor::NONE,
+            snr_noise: ApertureNoise::WHITE,
         };
         let ctx = figures::Context {
             sat: &crate::star_measure::SaturationPlane::UNTESTED,
@@ -1685,7 +1698,7 @@ mod tests {
             if s.visited && s.reason == Some(RefusalReason::Unfitted) && !s.fit.flags.saturated() {
                 skipped += 1;
                 let win = window_of(&working, None, W, H, &seeds, &grid, i, pm.noise.sigma, &mut sc);
-                let fitted = fit_one(&working, None, W, H, &seeds, &grid, i, &win, &pm.noise, pm.gain.unwrap(), f64::INFINITY, &mut sc);
+                let fitted = fit_one(&working, None, W, H, &seeds, &grid, i, &win, &pm.noise, pm.gain.unwrap(), f64::INFINITY, &ApertureNoise::WHITE, &mut sc);
                 assert!(
                     !(fitted.reason.is_none() && fitted.fit.flags.voter()),
                     "seed {i} was screened out (pre {:?}) and votes",
@@ -1726,7 +1739,7 @@ mod tests {
     }
 
     fn quiet_inputs<'a>(d: &'a [f32], seeds: &'a [Seed], extended: &'a [bool], noise: &'a NoiseModel) -> Inputs<'a> {
-        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, position_noise: None, gain: 1.0, sat_level: f64::INFINITY, sat: None, max_stars: 9000, block_floor: BlockFloor::NONE }
+        Inputs { data: d, mask: None, w: 200, h: 200, seeds, extended, noise, position_noise: None, gain: 1.0, sat_level: f64::INFINITY, sat: None, max_stars: 9000, block_floor: BlockFloor::NONE, snr_noise: ApertureNoise::WHITE }
     }
 
     fn noise_of(sigma: f64) -> NoiseModel {
@@ -1822,6 +1835,7 @@ mod tests {
             sat: None,
             max_stars: 9000,
             block_floor: BlockFloor::NONE,
+            snr_noise: ApertureNoise::WHITE,
         };
         let again = fit_seeds(&inp, None);
         assert!(again.stars[first].fit.flags.extended());
@@ -2373,7 +2387,7 @@ mod tests {
         let grid = SeedGrid::new(&seeds, W, H);
         let mut sc = RingScratch::default();
         let win = window_of(&working, None, W, H, &seeds, &grid, 0, pm.noise.sigma, &mut sc);
-        let want = fit_one(&working, None, W, H, &seeds, &grid, 0, &win, &pm.noise, pm.gain.unwrap(), f64::INFINITY, &mut sc);
+        let want = fit_one(&working, None, W, H, &seeds, &grid, 0, &win, &pm.noise, pm.gain.unwrap(), f64::INFINITY, &ApertureNoise::WHITE, &mut sc);
         assert!(want.reason.is_none());
         let (a, b) = (&out.fits[0], &want.fit);
         for (name, x, y) in [

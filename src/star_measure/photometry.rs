@@ -1730,7 +1730,7 @@ const _: () = assert!(
 /// `rho` is the plane's noise correlation `rho(L) = C(L) / C(0)` (`rho[dy + 2][dx + 2]`), read ONCE per plane by the
 /// matched filter's own noise read (Task 10b A1c; this module never reads or fits it): the variance of a sum over the
 /// aperture's pixels is `sigma^2 * sum_{i,j} rho(i - j)` and not `N * sigma^2` once neighbouring pixels share noise
-/// (a debayered, resampled or integrated plane). `None` = the pixels are white (a sensor plane the caller stated
+/// (a debayered, resampled or integrated plane; Casertano, S., et al. 2000, The Astronomical Journal, 120, 2747). `None` = the pixels are white (a sensor plane the caller stated
 /// white: `kappa` is 1, derived, nothing read) or the read failed (then `kappa` is 1 too and the frame line says so,
 /// [`super::SnrNoise`]).
 ///
@@ -1777,7 +1777,7 @@ pub struct SnrTerms {
 /// the variance of the aperture sum of correlated noise in units of its white value `N_ap * sigma^2`. 1 for white
 /// pixels (`rho` = 1 at lag 0 and 0 elsewhere); only pairs within the read's reach (2 px) contribute, and a pixel
 /// absent from the aperture (masked, non-finite, off the plane) contributes none.
-fn aperture_kappa(pix: &[(i64, i64)], rho: &[[f64; 5]; 5]) -> f64 {
+pub(crate) fn aperture_kappa(pix: &[(i64, i64)], rho: &[[f64; 5]; 5]) -> f64 {
     if pix.is_empty() {
         return 1.0;
     }
@@ -3538,7 +3538,9 @@ mod tests {
 mod snr_hfr_tests {
     use super::*;
     use crate::star_measure::tests::median;
-    use crate::star_measure::{fit_stars_at, FitStarsOptions, ADU_SCALE};
+    use crate::star_measure::fit::one::fit_one;
+    use crate::star_measure::fit::window::{window_of, RingScratch, SeedGrid};
+    use crate::star_measure::{fit_stars_at, measure_plane, FitStarsOptions, MeasureOptions, PixelNoise, ADU_SCALE};
     use crate::test_support::{add_noise, gaussian_field, moffat_field, MoffatStar};
 
     /// The FWHM of a β = 4 Moffat of alpha 2.99 (the ring width the tests hand the fit, so the ring's pixel count is
@@ -3680,9 +3682,8 @@ mod snr_hfr_tests {
     }
 
     /// 512 x 512 white noise smoothed by the separable [1, 2, 1] / 4 (a correlated plane: lag-1 rho 2/3 per axis, lag-2
-    /// 1/6) and one star, measured with the seed given and the noise stated mixed.
-    fn smoothed_plane() -> (Vec<f32>, Seed) {
-        let n = 512usize;
+    /// 1/6).
+    fn smoothed_noise(n: usize) -> Vec<f32> {
         let mut noise = vec![0.0f32; n * n];
         add_noise(&mut noise, 0.004, 21);
         let at = |x: i64, y: i64| {
@@ -3706,33 +3707,7 @@ mod snr_hfr_tests {
                     (0..3).map(|j| k[j] * at2(x, y + j as i64 - 1)).sum();
             }
         }
-        let s = MoffatStar {
-            x: 256.3,
-            y: 255.7,
-            amp: 0.3,
-            alpha_x: 2.99,
-            alpha_y: 2.99,
-            theta: 0.0,
-        };
-        // an unseeded brighter star sets the plane's range (R11-5: a lone star flags itself saturated)
-        let range = MoffatStar {
-            x: 100.0,
-            y: 100.0,
-            amp: 0.6,
-            ..s
-        };
-        let sky = moffat_field(n, n, &[s, range], 4.0, 0.05);
-        // the native (unit-domain) plane: `measure_plane` scales it by `ADU_SCALE` itself
-        let data: Vec<f32> = sky.iter().zip(&sm).map(|(a, b)| a + b).collect();
-        (
-            data,
-            Seed {
-                x: s.x,
-                y: s.y,
-                peak: 0.3 * ADU_SCALE as f64,
-                flux: 1.0,
-            },
-        )
+        sm
     }
 
     /// The plane's native units are ADU: the working-unit plane the tests build goes in as it is.
@@ -4257,90 +4232,107 @@ mod snr_hfr_tests {
         assert!(hfr_scan(&data, w, h, &f, f64::NAN, None).ap_sum.is_nan());
     }
 
+    /// Through [`measure_plane`], on a plane whose noise is smoothed by [1/4, 1/2, 1/4] both ways and stated mixed: the
+    /// fit's vote SNR and the voters' SNR figure read `kappa(A)` and the shot spreading; stated white, both read white.
     #[test]
     fn snr_on_a_mixed_plane_reads_the_aperture_correlation() {
-        let (native, seed) = smoothed_plane();
-        let data = scaled(&native); // the working-unit plane the fits and the aperture read
         let n = 512usize;
-        // the caller reads the plane's noise correlation once (as the measure path does for a mixed plane) and hands it to
-        // the fit's aperture
-        let rho = crate::star_measure::seeds::read_noise_correlation(
-            &data,
-            n,
-            n,
-            None,
-            &crate::star_measure::domain::background_mesh(&data, n, n, None, true),
-        )
-        .expect("the read")
-        .rho();
-        let out = fit_stars_at(
-            &data,
-            n,
-            n,
-            &[seed],
-            &FitStarsOptions {
-                domain: raw(),
-                // a gain so large the shot term is nothing: the fit's SNR is the noise part alone, as on the plane
-                // the test was written for (no gain), so the identity below is sqrt(kappa) to the bit
-                gain_e_per_working_adu: Some(1e12),
-                aperture_noise: ApertureNoise {
-                    rho: Some(rho),
-                    shot_spread: 1.0,
-                },
-                ..Default::default()
-            },
-            None,
-        );
-        assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
-        let f = out.fits[0];
-        // the same plane through a white aperture: the ratio is sqrt(kappa) of the star's own aperture
-        let gain = Some(1e12);
-        let (white, wt) = star_snr(&data, n, n, &f, gain, None, &ApertureNoise::WHITE);
-        assert_eq!(wt.kappa, 1.0);
-        assert_eq!(wt.shot_spread, 1.0);
-        let mixed_noise = ApertureNoise {
-            rho: Some(rho),
-            shot_spread: 1.0,
-        };
-        let (mixed, mt) = (f.snr, star_snr(&data, n, n, &f, gain, None, &mixed_noise).1);
-        assert!(
-            (white / mixed - mt.kappa.sqrt()).abs() < 1e-9 * mt.kappa.sqrt(),
-            "{white} / {mixed} vs {}",
-            mt.kappa
-        );
-        // kappa analytic over the star's aperture pixels: rho(dx, dy) = r(dx) r(dy), r = 1, 2/3, 1/6
-        let r = |d: i64| match d.abs() {
+        let mut stars = Vec::new();
+        for j in 0..4 {
+            for i in 0..4 {
+                stars.push(MoffatStar {
+                    x: 80.3 + 110.0 * i as f64,
+                    y: 80.7 + 110.0 * j as f64,
+                    amp: 0.15 + 0.005 * (4 * j + i) as f64,
+                    alpha_x: 2.99,
+                    alpha_y: 2.99,
+                    theta: 0.0,
+                });
+            }
+        }
+        // a brighter star sets the plane's range (a lone brightest star flags itself saturated)
+        stars.push(MoffatStar { x: 30.0, y: 30.0, amp: 0.6, ..stars[0] });
+        let native: Vec<f32> = moffat_field(n, n, &stars, 4.0, 0.05)
+            .iter()
+            .zip(&smoothed_noise(n))
+            .map(|(a, b)| a + b)
+            .collect();
+        let data = scaled(&native);
+        // rho(dx, dy) = r(dx) r(dy), r = 1, 2/3, 1/6
+        let r = |d: f64| match d.abs() as i64 {
             0 => 1.0,
             1 => 2.0 / 3.0,
             2 => 1.0 / 6.0,
             _ => 0.0,
         };
-        let r_ap = (1.5 * f.fwhm()).max(3.0);
-        let mut pix = Vec::new();
-        for y in 0..n as i64 {
-            for x in 0..n as i64 {
-                if ((x as f64 - f.x).powi(2) + (y as f64 - f.y).powi(2)) <= r_ap * r_ap
-                    && (x - 256).abs() < 8
-                    && (y - 256).abs() < 8
-                {
-                    pix.push((x, y));
+        for (pixel_noise, share) in [(PixelNoise::Mixed, Some(0.5)), (PixelNoise::White, None)] {
+            let opts = MeasureOptions {
+                domain: raw(),
+                pixel_noise,
+                cfa_site_share: share,
+                ..MeasureOptions::with_limit(1_000_000)
+            };
+            let pm = measure_plane(&data, n, n, &opts, None);
+            let mixed = pixel_noise == PixelNoise::Mixed;
+            assert_eq!(pm.rho.is_some(), mixed);
+            assert_eq!(pm.shot_spread, if mixed { 2.0 } else { 1.0 });
+            let gain = pm.gain.expect("a gain");
+            let seeds: Vec<Seed> = pm.stars.iter().map(|o| o.seed).collect();
+            let grid = SeedGrid::new(&seeds, n, n);
+            let mut sc = RingScratch::default();
+            let (mut voters, mut checked) = (Vec::new(), 0);
+            for (i, o) in pm.stars.iter().enumerate().filter(|(_, o)| o.voter()) {
+                // the vote: the same fit handed white noise gives the flux, the pixel count and the white SNR
+                let win = window_of(&data, None, n, n, &seeds, &grid, i, pm.noise.sigma, &mut sc);
+                let white = fit_one(
+                    &data, None, n, n, &seeds, &grid, i, &win, &pm.noise, gain, o.sat_floor, &ApertureNoise::WHITE,
+                    &mut sc,
+                );
+                let f = o.fit;
+                assert_eq!(white.fit.x.to_bits(), f.x.to_bits(), "star {i}: the same fit");
+                let r_ap = (1.5 * (f.fwhm_x * f.fwhm_y).sqrt()).max(3.0);
+                let mut pix = Vec::new();
+                for y in 0..n as i64 {
+                    for x in 0..n as i64 {
+                        if (x as f64 - f.x).powi(2) + (y as f64 - f.y).powi(2) <= r_ap * r_ap {
+                            pix.push((x, y));
+                        }
+                    }
                 }
+                assert_eq!(pix.len(), white.ap_pixels, "star {i}");
+                let kappa = pm.rho.map_or(1.0, |rho| aperture_kappa(&pix, &rho));
+                let flux = white.ap_flux;
+                let sky_var = (flux / white.fit.snr).powi(2) - flux / gain;
+                let want = flux / (pm.shot_spread * flux / gain + kappa * sky_var).sqrt();
+                assert!((f.snr / want - 1.0).abs() < 1e-9, "star {i} vote: {} vs {want}", f.snr);
+                if mixed {
+                    let analytic = pix
+                        .iter()
+                        .flat_map(|a| pix.iter().map(move |b| r((a.0 - b.0) as f64) * r((a.1 - b.1) as f64)))
+                        .sum::<f64>()
+                        / pix.len() as f64;
+                    assert!(analytic > 4.5 && analytic < 7.2, "{analytic}");
+                    assert!((kappa / analytic - 1.0).abs() < 0.03, "kappa {kappa} vs analytic {analytic}");
+                }
+                // the voter's figure SNR, from its ring sky and its pixels
+                let (white_snr, t) = star_snr(&data, n, n, &f, Some(gain), None, &ApertureNoise::WHITE);
+                let n_ap = t.n_ap as f64;
+                let sky = n_ap * t.sigma_sky.powi(2) * (1.0 + n_ap / f64::from(t.n_sky));
+                let snr = if mixed {
+                    t.s / (pm.shot_spread * t.s / gain + kappa * sky).sqrt()
+                } else {
+                    white_snr
+                };
+                voters.push(StarFit { snr, ..f });
+                checked += 1;
             }
+            assert!(checked >= 10, "{checked} voters");
+            let want = crate::star_measure::figures::voter_figures(&voters.iter().collect::<Vec<_>>())
+                .snr
+                .expect("a figure");
+            let got = pm.frame.snr_median.expect("a measured frame");
+            assert!((got / want - 1.0).abs() < 1e-9, "figure {got} vs {want}");
         }
-        let mut analytic = 0.0;
-        for &(x, y) in &pix {
-            for &(x2, y2) in &pix {
-                analytic += r(x - x2) * r(y - y2);
-            }
-        }
-        analytic /= pix.len() as f64;
-        assert_eq!(pix.len(), mt.n_ap);
-        assert!(analytic > 4.5 && analytic < 7.2, "{analytic}");
-        assert!(
-            (mt.kappa / analytic - 1.0).abs() < 0.03,
-            "kappa read {} vs analytic {analytic}",
-            mt.kappa
-        );
     }
 
 }

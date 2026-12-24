@@ -137,6 +137,7 @@ pub(crate) fn measure_green_sites_by(
         sat: Some(&star_sat),
         max_stars: opts.max_stars,
         block_floor: opts.block_floor,
+        snr_noise: crate::star_measure::ApertureNoise::WHITE,
     };
     let ctx = figures::Context {
         sat: &saturation,
@@ -1011,6 +1012,7 @@ mod tests {
             sat: Some(&star_sat),
             max_stars: opts.max_stars,
             block_floor: opts.block_floor,
+            snr_noise: crate::star_measure::ApertureNoise::WHITE,
         };
         let ctx = figures::Context {
             sat: &saturation,

@@ -12,6 +12,9 @@
 //! **One gain.** The star SNR's shot term reads the gain the fits used ([`super::PlaneMeasurement::gain`]; on a mosaic
 //! the green phase's), whether the header gave one or the cell estimate did.
 //!
+//! **One noise.** The star SNR reads the plane's noise correlation and shot spreading as the fits' own SNR does
+//! ([`super::PlaneMeasurement::rho`], [`super::PlaneMeasurement::shot_spread`]).
+//!
 //! **One unit system.** `snr_weight` = (median flux)² / (noise² · background) reads flux, noise and background in the
 //! plane's working units; the sky median is the native plane's, so it is scaled by the domain's working scale first.
 //!
@@ -25,6 +28,8 @@
 //! - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and
 //!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616. (The
 //!   star SNR.)
+//! - Casertano, S., et al. (2000). WFPC2 Observations of the Hubble Deep Field South. *The Astronomical Journal*, 120,
+//!   2747. (The noise of an aperture over correlated pixels.)
 //! - Horvitz, D. G., & Thompson, D. J. (1952). A generalization of sampling without replacement from a finite
 //!   universe. *Journal of the American Statistical Association*, 47, 663; Kuk, A. Y. C. (1988). Estimation of
 //!   distribution functions and medians under sampling with unequal probabilities. *Biometrika*, 75, 97. (The weighted
@@ -37,7 +42,7 @@ use super::domain::{Domain, ADU_SCALE};
 use super::fit::{self, Correction, FitOutcome};
 use super::frame::FrameAggregates;
 use super::limit::weighted_median;
-use super::photometry::{model_flux_in_fwtm, ApertureNoise};
+use super::photometry::model_flux_in_fwtm;
 use super::plane::{Inputs, SeedOutcome};
 use super::{fwtm_from_alpha, PixelNoise, SaturationPlane, StarFit, StarFlags};
 
@@ -227,7 +232,7 @@ pub(crate) fn corrected_voters(
     let correction = Correction {
         saturation: Some(ctx.sat),
         gain,
-        noise: ApertureNoise::WHITE,
+        noise: inp.snr_noise,
         report_aperture: ctx.report_aperture,
         ..Default::default()
     };

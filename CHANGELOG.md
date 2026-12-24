@@ -67,6 +67,10 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   threshold of the test changed. `None` measures bit for bit as before, and the readers (`read_measurement_frame`, so
   Analysis) state none. `MEASURE_VERSION` 14 (13 was never released). `star_dump`'s list takes an optional ceiling
   column.
+- **The star SNR reads the plane's noise correlation again** (Athenaeum issue #57). The fit's own SNR (the vote and the
+  fit's SNR thresholds) and the voters' figure take `kappa(A)` over the aperture and the debayer's shot spreading on a
+  plane stated `Mixed` or `Unknown`, so debayered colour files and integrated masters measure differently; a mono light
+  and a Bayer mosaic are bit for bit as before. `MEASURE_VERSION` 15.
 
 - **`star_measure::measure_plane`** is the entry; `measure_plane_released`, `measure_green_released`, `ReleasedOptions`,
   `ReleasedMeasurement`, `ReleasedFrame`, `Mode`, `SeedSpec`, `PsfModel`, `BetaSource`, `frame_beta`, `frame_shape`,
