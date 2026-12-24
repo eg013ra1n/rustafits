@@ -25,34 +25,26 @@ struct FitsHeader {
     xbayroff: i32,
     ybayroff: i32,
     roworder: String,
+    /// Every structural number (`BITPIX`, `NAXIS*`, `BZERO`, `BSCALE`) is a number as a whole.
+    whole: bool,
 }
 
-fn get_keyword_value(card: &str, keyword: &str) -> Option<String> {
-    if !card.starts_with(keyword) {
-        return None;
-    }
-    let eq_pos = card.find('=')?;
-    let val = card[eq_pos + 1..].trim_start();
-    Some(val.to_string())
+/// The value of `card` when its keyword is `keyword` itself, not one that only begins like it (`BZERO1`).
+fn get_keyword_value<'a>(card: &'a str, keyword: &str) -> Option<&'a str> {
+    let (gap, value) = card.strip_prefix(keyword)?.split_once('=')?;
+    gap.trim().is_empty().then(|| value.trim_start())
 }
 
-fn parse_int_keyword(card: &str, keyword: &str) -> Option<i32> {
-    let val = get_keyword_value(card, keyword)?;
-    // Take chars until non-digit (or minus sign)
-    let num_str: String = val
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+')
-        .collect();
-    num_str.parse().ok()
-}
-
-fn parse_float_keyword(card: &str, keyword: &str) -> Option<f64> {
-    let val = get_keyword_value(card, keyword)?;
-    let num_str: String = val
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+' || *c == '.' || *c == 'E' || *c == 'e')
-        .collect();
-    num_str.parse().ok()
+/// The number `card` states for `keyword`, a Fortran `D` exponent included. A value that is no number as a whole is read
+/// by the number it begins with, if any, and clears `whole`.
+fn parse_number(card: &str, keyword: &str, whole: &mut bool) -> Option<f64> {
+    let text = get_keyword_value(card, keyword)?.split('/').next()?.trim();
+    let parse = |s: &str| s.replace(['D', 'd'], "E").parse::<f64>().ok().filter(|v| v.is_finite());
+    parse(text).or_else(|| {
+        *whole = false;
+        let end = text.find(|c: char| !(c.is_ascii_digit() || "+-.Ee".contains(c))).unwrap_or(text.len());
+        parse(&text[..end])
+    })
 }
 
 fn parse_string_keyword(card: &str, keyword: &str) -> Option<String> {
@@ -117,9 +109,11 @@ fn scan_fits_header<R: Read>(
         xbayroff: 0,
         ybayroff: 0,
         roworder: String::new(),
+        whole: true,
     };
 
     let mut bzero_stated = None;
+    let mut whole = true;
     let mut block = [0u8; FITS_BLOCK_SIZE];
     let mut header_bytes: Vec<u8> = Vec::with_capacity(FITS_BLOCK_SIZE);
     let mut found_end = false;
@@ -145,26 +139,26 @@ fn scan_fits_header<R: Read>(
                 cards.push(card.to_string());
             }
 
-            if let Some(v) = parse_int_keyword(card, "BITPIX  ") {
-                hdr.bitpix = v;
-            } else if let Some(v) = parse_int_keyword(card, "NAXIS   ") {
-                hdr.naxis = v;
-            } else if let Some(v) = parse_int_keyword(card, "NAXIS1") {
+            if let Some(v) = parse_number(card, "BITPIX", &mut whole) {
+                hdr.bitpix = v as i32;
+            } else if let Some(v) = parse_number(card, "NAXIS", &mut whole) {
+                hdr.naxis = v as i32;
+            } else if let Some(v) = parse_number(card, "NAXIS1", &mut whole) {
                 hdr.naxis1 = v as usize;
-            } else if let Some(v) = parse_int_keyword(card, "NAXIS2") {
+            } else if let Some(v) = parse_number(card, "NAXIS2", &mut whole) {
                 hdr.naxis2 = v as usize;
-            } else if let Some(v) = parse_int_keyword(card, "NAXIS3") {
+            } else if let Some(v) = parse_number(card, "NAXIS3", &mut whole) {
                 hdr.naxis3 = v as usize;
-            } else if let Some(v) = parse_float_keyword(card, "BZERO") {
+            } else if let Some(v) = parse_number(card, "BZERO", &mut whole) {
                 bzero_stated = Some(v);
-            } else if let Some(v) = parse_float_keyword(card, "BSCALE") {
+            } else if let Some(v) = parse_number(card, "BSCALE", &mut whole) {
                 hdr.bscale = v;
             } else if let Some(v) = parse_string_keyword(card, "BAYERPAT") {
                 hdr.bayerpat = v;
-            } else if let Some(v) = parse_int_keyword(card, "XBAYROFF") {
-                hdr.xbayroff = v;
-            } else if let Some(v) = parse_int_keyword(card, "YBAYROFF") {
-                hdr.ybayroff = v;
+            } else if let Some(v) = parse_number(card, "XBAYROFF", &mut true) {
+                hdr.xbayroff = v as i32;
+            } else if let Some(v) = parse_number(card, "YBAYROFF", &mut true) {
+                hdr.ybayroff = v as i32;
             } else if let Some(v) = parse_string_keyword(card, "ROWORDER") {
                 hdr.roworder = v;
             }
@@ -175,6 +169,7 @@ fn scan_fits_header<R: Read>(
         bail!("Missing BITPIX keyword in FITS header");
     }
     hdr.bzero = crate::scale::fits_bzero(hdr.bitpix, bzero_stated, hdr.bscale);
+    hdr.whole = whole;
 
     Ok((hdr, header_bytes))
 }
@@ -185,7 +180,8 @@ const LAYOUT_MAX_BLOCKS: usize = 65;
 /// [`Layout::read`]: the layout of a primary image from the one header scan, or `None`.
 pub(crate) fn plain_layout(reader: &mut impl Read) -> Option<Layout> {
     let (hdr, header_bytes) = scan_fits_header(reader, None, LAYOUT_MAX_BLOCKS).ok()?;
-    if !states_one_layout(&header_bytes, &hdr) {
+    // decoded with no second look, so every number that places or scales the pixels must be one as a whole
+    if !hdr.whole {
         return None;
     }
     // A plain 2-D image, or a 3-D one with one or three planes (a debayered calibrated light).
@@ -201,42 +197,6 @@ pub(crate) fn plain_layout(reader: &mut impl Read) -> Option<Layout> {
         height: hdr.naxis2,
         planes: hdr.naxis3,
     })
-}
-
-/// Whether the structural cards, read strictly (the key in columns 1-8, the value from column 11, a number as a whole),
-/// say what the scan read. A file that is read in rows is decoded with no second look, so a header the two readings
-/// part on (a Fortran `D` exponent, a value that is no number, a keyword that only begins like `BZERO`) has no layout.
-fn states_one_layout(header_bytes: &[u8], hdr: &FitsHeader) -> bool {
-    let (mut bitpix, mut naxis, mut width, mut height, mut planes) = (0i32, 0i32, 0usize, 0usize, 1usize);
-    let (mut zero, mut scale) = (None, 1.0f64);
-    for card in header_bytes.chunks_exact(FITS_CARD_SIZE) {
-        let Ok(key) = std::str::from_utf8(&card[..8]) else { return false };
-        let key = key.trim_end();
-        if key == "END" {
-            return bitpix == hdr.bitpix
-                && naxis == hdr.naxis
-                && (width, height, planes) == (hdr.naxis1, hdr.naxis2, hdr.naxis3)
-                && scale.to_bits() == hdr.bscale.to_bits()
-                && crate::scale::fits_bzero(bitpix, zero, scale).to_bits() == hdr.bzero.to_bits();
-        }
-        if !matches!(key, "BITPIX" | "NAXIS" | "NAXIS1" | "NAXIS2" | "NAXIS3" | "BZERO" | "BSCALE") {
-            continue;
-        }
-        let value = std::str::from_utf8(&card[10..])
-            .ok()
-            .and_then(|s| s.split('/').next()?.trim().parse::<f64>().ok());
-        let Some(value) = value else { return false };
-        match key {
-            "BITPIX" => bitpix = value as i32,
-            "NAXIS" => naxis = value as i32,
-            "NAXIS1" => width = value as usize,
-            "NAXIS2" => height = value as usize,
-            "NAXIS3" => planes = value as usize,
-            "BZERO" => zero = Some(value),
-            _ => scale = value,
-        }
-    }
-    false
 }
 
 /// The image dimensions a header must carry for the pixel and header readers.
@@ -448,7 +408,7 @@ fn stored_pixels<R: Read>(hdr: &FitsHeader, reader: &mut R) -> Result<Image> {
         reader.read_exact(bytes).context("Failed to read FITS data")?;
         kind.decode_run(bytes, 0, piece);
     }
-    Ok(Image { width: hdr.naxis1, height: hdr.naxis2, channels, bounds: None, data })
+    Ok(Image { width: hdr.naxis1, height: hdr.naxis2, channels, data })
 }
 
 /// Decode the data unit `reader` is positioned at (big-endian, as stored in

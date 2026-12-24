@@ -106,7 +106,7 @@ Pipeline flow for u16 data:
   unchanged — it drops alpha itself, so do NOT de-interleave to RGB first.
 - `stored/` (public) — the one reader of stored values (Athenaeum issue #73): `Layout` / `SampleKind` from the FITS
   reader's one header scan (`formats::fits::plain_layout`), `Reader` (positional rows of an uncompressed primary image)
-  and `read_stored` (the whole image of any format, `f32`, XISF `bounds` not applied). `scale::of_path` and starloom's
+  and `read_stored` (the whole image of any format, `f32`, an XISF float less its lower bound). `scale::of_path` and starloom's
   band and plane readers use it; `read_raw`'s display scaling is separate and unchanged.
 - `formats/` — `fits.rs` (FITS reader: plain primary-HDU images in place; `.fits.gz`, `.fz` tile-compressed and extension-HDU images via `fitsio-pure`, then the same header parsing and sample conversion), `xisf.rs` (XISF reader with zlib/LZ4/Zstd decompression), `header/` is the crate-level module of the same name (see below)
 - `processing/` — `stretch.rs`, `debayer.rs` (super-pixel 2x2 + native-resolution green interpolation), `vng.rs` (full-resolution 8-gradient VNG demosaic, rayon over 64-row bands), `cfa.rs` (green-site mask / `G1 + G2` sum / single green phase, for measuring a raw mosaic without interpolation — Athenaeum's Analysis tab), `binning.rs`, `downscale.rs`, `color.rs`

@@ -1,9 +1,9 @@
 //! What a file holds, before any scaling: the one reader of **stored values** (Athenaeum issue #73).
 //!
 //! A *stored value* is the file's own physical number: after `BZERO` / `BSCALE` for FITS, the sample as written for
-//! XISF (integers not widened or shifted, floats not multiplied by 65535, `bounds` not applied: they are facts of
-//! [`crate::scale::Scale`]). The display reader ([`crate::ImageConverter::read_raw`]) is a step on top of the same
-//! header parse.
+//! XISF (integers not widened or shifted, floats not multiplied by 65535; a float that states `bounds` is less its lower
+//! bound, so that 0 is black and [`crate::scale::Scale`] alone says what stands for 1.0). The display reader
+//! ([`crate::ImageConverter::read_raw`]) is a step on top of the same header parse.
 //!
 //! Two ways in:
 //!
@@ -39,12 +39,13 @@ pub enum SampleKind {
         /// The FITS `BSCALE` factor; 1 when the header has none.
         bscale: f32,
     },
-    /// Signed 32-bit big-endian integers; the physical value is `stored * bscale + bzero`, computed in f64.
+    /// Signed 32-bit big-endian integers; the physical value is `stored * bscale + bzero`, computed in f64 and narrowed
+    /// last, so that unsigned counts under 2^24 are exact.
     I32Be {
         /// The FITS `BZERO` offset, in the sample's own unit (DN for raw data).
-        bzero: f32,
+        bzero: f64,
         /// The FITS `BSCALE` factor; 1 when the header has none.
-        bscale: f32,
+        bscale: f64,
     },
     /// 32-bit big-endian floats; the physical value is `stored * bscale + bzero`.
     F32Be {
@@ -71,7 +72,7 @@ impl SampleKind {
         match bitpix {
             8 => Some(SampleKind::U8 { bzero: zero, bscale: scale }),
             16 => Some(SampleKind::I16Be { bzero: zero, bscale: scale }),
-            32 => Some(SampleKind::I32Be { bzero: zero, bscale: scale }),
+            32 => Some(SampleKind::I32Be { bzero, bscale }),
             -32 => Some(SampleKind::F32Be { bzero: zero, bscale: scale }),
             -64 => Some(SampleKind::F64Be { bzero, bscale }),
             _ => None,
@@ -111,7 +112,7 @@ impl SampleKind {
             }
             SampleKind::I32Be { bzero, bscale } => {
                 let o = idx * 4;
-                int32_value(i32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]), bzero, bscale)
+                (f64::from(i32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])) * bscale + bzero) as f32
             }
             SampleKind::F32Be { bzero, bscale } => {
                 let o = idx * 4;
@@ -150,7 +151,7 @@ impl SampleKind {
             }
             SampleKind::I32Be { bzero, bscale } => {
                 for (c, d) in src.chunks_exact(4).zip(dst.iter_mut()) {
-                    *d = int32_value(i32::from_be_bytes([c[0], c[1], c[2], c[3]]), bzero, bscale);
+                    *d = (f64::from(i32::from_be_bytes([c[0], c[1], c[2], c[3]])) * bscale + bzero) as f32;
                 }
             }
             SampleKind::F32Be { bzero, bscale } => {
@@ -171,13 +172,6 @@ impl SampleKind {
             }
         }
     }
-}
-
-/// A 32-bit integer's physical value, scaled and offset before it is narrowed to f32 (as the display reader does), so
-/// that unsigned counts under 2^24 are exact.
-#[inline]
-fn int32_value(stored: i32, bzero: f32, bscale: f32) -> f32 {
-    (f64::from(stored) * f64::from(bscale) + f64::from(bzero)) as f32
 }
 
 /// Where the pixels of an uncompressed FITS primary image are and how they decode.
@@ -236,11 +230,19 @@ impl Reader {
         &self.layout
     }
 
-    /// Fills `buf` with the stored bytes of the whole rows from row `y0` of `plane`: `buf.len()` must be a whole number
-    /// of rows. A file that ends early is an `UnexpectedEof` error.
+    /// Fills `buf` with the stored bytes of the whole rows from row `y0` of `plane`. A `buf` that is not whole rows, or
+    /// rows the plane does not have, are an `InvalidInput` error; a file that ends early is an `UnexpectedEof` one.
     pub fn read_rows(&self, plane: usize, y0: usize, buf: &mut [u8]) -> std::io::Result<()> {
-        let row = (self.layout.width * self.layout.kind.bytes_per_sample()) as u64;
-        self.read_exact_at(buf, plane as u64 * self.layout.plane_bytes() + y0 as u64 * row)
+        let Layout { width, height, planes, kind, .. } = self.layout;
+        let row = width * kind.bytes_per_sample();
+        let whole = row > 0 && buf.len() % row == 0;
+        if !whole || plane >= planes || y0 > height || buf.len() / row > height - y0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} bytes from row {y0} of plane {plane} are not rows of a {width}x{height}x{planes} image", buf.len()),
+            ));
+        }
+        self.read_exact_at(buf, plane as u64 * self.layout.plane_bytes() + y0 as u64 * row as u64)
     }
 
     /// Fills `buf` with the bytes from `offset` past the start of the data.
@@ -280,7 +282,8 @@ fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> 
         while done < buf.len() {
             let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
             if n == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read while filling a band"));
+                // the text of `read_exact_at` on unix
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
             }
             done += n;
         }
@@ -297,9 +300,6 @@ pub struct Image {
     pub height: usize,
     /// 1, or 3 for planar R, G, B.
     pub channels: usize,
-    /// An XISF float's `bounds` as the file states them, NaN when they do not parse; `None` for every other file. They
-    /// are not applied to `data`.
-    pub bounds: Option<(f64, f64)>,
     /// The samples in file row order, plane after plane.
     pub data: Vec<f32>,
 }

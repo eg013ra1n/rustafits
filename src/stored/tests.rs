@@ -34,24 +34,71 @@ fn a_layout_states_the_offset_the_kind_and_the_shape() {
     assert_eq!(want.plane_bytes(), 24);
 }
 
-/// A card whose value the header parse and the column rule read differently, or that does not parse at all, is no
-/// layout: the whole-frame reader takes the file instead.
+/// A structural value that is no number as a whole gives no layout: the whole-frame reader takes the file instead.
 #[test]
-fn a_header_it_cannot_read_one_way_is_refused() {
-    for card in ["BZERO   =                1.0D0", "BSCALE  = 'one'", "NAXIS1  =                1.0E3", "NAXIS3  =                    0"] {
+fn a_header_with_a_broken_number_is_refused() {
+    for card in ["BZERO   =              32768 ADU", "BSCALE  = 'one'", "BZERO   =", "NAXIS3  =                    0"] {
         assert_eq!(layout_with(&[card]), None, "{card}");
     }
     assert_eq!(Layout::read(&mut header(&PLANE[..3]).as_slice()), None, "no axes");
     assert_eq!(Layout::read(&mut &b"XISF0100"[..]), None);
 }
 
-/// A grey XISF with one attached `Float32` image under `bounds`.
-fn write_xisf_f32(path: &Path, bounds: &str, data: &[f32]) {
+/// Numbers in every spelling the standard allows, and keywords that only begin like a structural one.
+#[test]
+fn a_header_is_read_by_whole_keywords_and_whole_numbers() {
+    let plane = layout_with(&["BZERO   =                32768"]);
+    for cards in [
+        &["BZERO   =              3.2768D4 / offset"][..],
+        &["BZERO   =             +3.2768E4"],
+        &["BZERO   =                32768", "BZERO1  =                  100", "BSCALEX =                    2"],
+        &["BZERO   =                32768", "NAXIS11 =                    9", "BITPIXEL=                    8"],
+    ] {
+        assert_eq!(layout_with(cards), plane, "{cards:?}");
+    }
+    assert_eq!(layout_with(&["NAXIS1  =                1.0E3"]).unwrap().width, 1000);
+}
+
+/// The whole-frame readers go by the same scan (Athenaeum issue #73, Codex r1).
+#[test]
+fn an_unrelated_keyword_does_not_move_the_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.fits");
+    let cards: Vec<&str> = PLANE.iter().copied().chain(["BZERO   =                32768", "BZERO1  =                  100"]).collect();
+    let mut bytes = header(&cards);
+    bytes.resize(bytes.len() + 2880, 0);
+    std::fs::write(&p, bytes).unwrap();
+    assert_eq!(read_stored(&p).unwrap().data, vec![32768.0; 12]);
+    let crate::PixelData::Uint16(display) = crate::ImageConverter::read_raw(&p).unwrap().1 else { panic!("unsigned 16-bit") };
+    assert_eq!(display, vec![32768; 12]);
+}
+
+/// Rows a plane does not have are refused, never read out of the next plane or the padding.
+#[test]
+fn rows_outside_the_plane_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.fits");
+    let cards = [PLANE[0], PLANE[1], "NAXIS   =                    3", PLANE[3], PLANE[4], "NAXIS3  =                    3"];
+    let mut bytes = header(&cards);
+    bytes.resize(bytes.len() + 2880, 0);
+    std::fs::write(&p, bytes).unwrap();
+    let reader = Reader::open(&p).unwrap();
+    let refused = |plane, y0, len: usize| {
+        reader.read_rows(plane, y0, &mut vec![0; len]).err().map(|e| e.kind()) == Some(std::io::ErrorKind::InvalidInput)
+    };
+    assert!(!refused(2, 0, 3 * 8) && !refused(0, 2, 8) && !refused(0, 3, 0), "rows of the image");
+    assert!(refused(0, 2, 2 * 8), "over the end of the plane");
+    assert!(refused(3, 0, 8), "a plane it does not have");
+    assert!(refused(0, 4, 0) && refused(0, usize::MAX, 8), "a row it does not have");
+    assert!(refused(0, 0, 9), "not whole rows");
+}
+
+/// A grey XISF with one attached image of `format` samples under `bounds`.
+fn write_xisf(path: &Path, format: &str, bounds: &str, n: usize, data: &[u8]) {
     let xml = |at: usize| {
         format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><xisf version="1.0"><Image geometry="{}:1:1" sampleFormat="Float32" colorSpace="Gray" bounds="{bounds}" location="attachment:{at:08}:{}"/></xisf>"#,
-            data.len(),
-            data.len() * 4
+            r#"<?xml version="1.0" encoding="UTF-8"?><xisf version="1.0"><Image geometry="{n}:1:1" sampleFormat="{format}" colorSpace="Gray" bounds="{bounds}" location="attachment:{at:08}:{}"/></xisf>"#,
+            data.len()
         )
     };
     let at = 16 + xml(0).len();
@@ -59,8 +106,28 @@ fn write_xisf_f32(path: &Path, bounds: &str, data: &[f32]) {
     bytes.extend((xml(at).len() as u32).to_le_bytes());
     bytes.extend([0u8; 4]);
     bytes.extend(xml(at).into_bytes());
-    bytes.extend(data.iter().flat_map(|v| v.to_le_bytes()));
+    bytes.extend(data);
     std::fs::write(path, bytes).unwrap();
+}
+
+fn write_xisf_f32(path: &Path, bounds: &str, data: &[f32]) {
+    write_xisf(path, "Float32", bounds, data.len(), &data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+}
+
+/// A float is less its lower bound before it is narrowed; an integer has no `bounds`, and a pair that is no range moves
+/// nothing (Athenaeum issue #73, Codex r1).
+#[test]
+fn only_a_float_xisf_is_less_its_lower_bound_and_in_f64() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.xisf");
+    write_xisf(&p, "Float64", "100000000:100000008", 2, &[1e8f64 + 1.0, 1e8 + 8.0].map(f64::to_le_bytes).concat());
+    assert_eq!(read_stored(&p).unwrap().data, [1.0, 8.0]);
+    write_xisf_f32(&p, "-1:1", &[-1.0, 0.5]);
+    assert_eq!(read_stored(&p).unwrap().data, [0.0, 1.5]);
+    write_xisf_f32(&p, "2:1", &[0.25, 0.5]);
+    assert_eq!(read_stored(&p).unwrap().data, [0.25, 0.5]);
+    write_xisf(&p, "UInt16", "100:65535", 2, &[100u16, 65535].map(u16::to_le_bytes).concat());
+    assert_eq!(read_stored(&p).unwrap().data, [100.0, 65535.0]);
 }
 
 /// A float XISF is read as stored. The display reader's value goes through x 65535 in f32, so brought back it stands
@@ -74,7 +141,6 @@ fn a_float_xisf_is_its_stored_f32_within_an_ulp_of_the_display_round_trip() {
     for (bounds, hi, data) in [("0:1", 1.0f64, &unit), ("0:65535", 65535.0, &counts)] {
         write_xisf_f32(&p, bounds, data);
         let image = read_stored(&p).unwrap();
-        assert_eq!(image.bounds, Some((0.0, hi)));
         assert!(image.data.iter().zip(data).all(|(a, b)| a.to_bits() == b.to_bits()), "{bounds}: the stored values");
         let crate::PixelData::Float32(display) = crate::ImageConverter::read_raw(&p).unwrap().1 else {
             panic!("the XISF reader returns float")
@@ -141,6 +207,15 @@ fn i32be_negative_stored_value() {
     assert_eq!(kind.decode(&bytes, 0), -123456.0 * 3.0 + 7.0);
     assert_eq!(kind.decode(&bytes, 1), 654321.0 * 3.0 + 7.0);
     assert_decode_and_run_agree(kind, &bytes, 2);
+}
+
+/// The offset is added before the value is narrowed: 2147483647 is no f32 (Athenaeum issue #73, Codex r1).
+#[test]
+fn i32be_keeps_an_offset_that_is_no_f32() {
+    let kind = SampleKind::for_bitpix(32, 2147483647.0, 1.0).unwrap();
+    let bytes = (-2147418112i32).to_be_bytes();
+    assert_eq!(kind.decode(&bytes, 0), 65535.0);
+    assert_decode_and_run_agree(kind, &bytes, 1);
 }
 
 #[test]
