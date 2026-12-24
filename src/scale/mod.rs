@@ -2,10 +2,10 @@
 //!
 //! [`Scale`] holds three things about one frame:
 //!
-//! - [`Scale::unit`]: what one physical sample is worth on the 0-1 scale, `value = (sample - zero) * per_sample`, and the
+//! - [`Scale::unit`]: what one physical sample is worth on the 0-1 scale, `value = sample * per_sample`, and the
 //!   [`Rule`] that decided it, or the reason it [cannot be told](Untold). A *sample* is the file's own physical value:
-//!   after `BZERO` / `BSCALE` for FITS, the stored number for XISF, as [`crate::stored`] reads it (the display reader
-//!   [`crate::ImageConverter::read_raw`] rescales some of them).
+//!   after `BZERO` / `BSCALE` for FITS, the stored number for XISF (a float less the lower bound its `bounds` state), as
+//!   [`crate::stored`] reads it (the display reader [`crate::ImageConverter::read_raw`] rescales some of them).
 //! - [`Scale::shift`]: how far a 16-bit container's values sit above the camera's, in bits.
 //! - [`Scale::ceiling`]: the raw level where the frame clips, or `None`.
 //!
@@ -131,12 +131,10 @@ pub enum Rule {
     Bounds { lo: f64, hi: f64 },
 }
 
-/// The value of one sample: `value = (sample - zero) * per_sample`.
+/// The value of one sample, as [`crate::stored`] reads it: `value = sample * per_sample`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Unit {
     pub per_sample: f64,
-    /// The sample that stands for 0: an XISF's lower bound, else 0.
-    pub zero: f64,
     pub rule: Rule,
 }
 
@@ -293,7 +291,7 @@ impl Accumulator {
     }
 
     pub fn finish(&self) -> Scale {
-        let unit = |per_sample: f64, rule: Rule| Ok(Unit { per_sample, zero: 0.0, rule });
+        let unit = |per_sample: f64, rule: Rule| Ok(Unit { per_sample, rule });
         match self.facts.encoding {
             Encoding::Integer { bits } => {
                 let counts = bits == 32
@@ -313,7 +311,7 @@ impl Accumulator {
             }
             Encoding::Float { bounds: Some((lo, hi)) } => {
                 let unit = if lo.is_finite() && hi.is_finite() && lo < hi {
-                    Ok(Unit { per_sample: 1.0 / (hi - lo), zero: lo, rule: Rule::Bounds { lo, hi } })
+                    unit(1.0 / (hi - lo), Rule::Bounds { lo, hi })
                 } else {
                     Err(Untold::BadBounds { lo, hi })
                 };

@@ -59,6 +59,23 @@ fn a_header_is_read_by_whole_keywords_and_whole_numbers() {
     assert_eq!(layout_with(&["NAXIS1  =                1.0E3"]).unwrap().width, 1000);
 }
 
+/// Dimensions whose product has no size are refused by every reader, not wrapped (Athenaeum issue #73, Codex r2).
+#[test]
+fn dimensions_that_overflow_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.fits");
+    for [w, h, planes] in [["2", "4611686018427387904", "3"], ["1.0E30", "1.0E30", "1"], ["4", "2305843009213693952", "1"]] {
+        let axes = [("NAXIS ", "3"), ("NAXIS1", w), ("NAXIS2", h), ("NAXIS3", planes)].map(|(k, v)| format!("{k}  = {v:>20}"));
+        let cards: Vec<&str> = PLANE[..2].iter().copied().chain(axes.iter().map(String::as_str)).collect();
+        let bytes = header(&cards);
+        assert_eq!(Layout::read(&mut bytes.as_slice()), None, "{axes:?}");
+        std::fs::write(&p, bytes).unwrap();
+        for refused in [read_stored(&p).map(|_| ()), crate::ImageConverter::read_raw(&p).map(|_| ())] {
+            assert!(format!("{:#}", refused.unwrap_err()).contains("too large"), "{axes:?}");
+        }
+    }
+}
+
 /// The whole-frame readers go by the same scan (Athenaeum issue #73, Codex r1).
 #[test]
 fn an_unrelated_keyword_does_not_move_the_values() {

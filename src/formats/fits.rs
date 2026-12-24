@@ -186,7 +186,7 @@ pub(crate) fn plain_layout(reader: &mut impl Read) -> Option<Layout> {
     }
     // A plain 2-D image, or a 3-D one with one or three planes (a debayered calibrated light).
     let ok_shape = (hdr.naxis == 2 && hdr.naxis3 == 1) || (hdr.naxis == 3 && matches!(hdr.naxis3, 1 | 3));
-    if !ok_shape || hdr.naxis1 == 0 || hdr.naxis2 == 0 {
+    if !ok_shape || check_dims(&hdr).is_err() {
         return None;
     }
     Some(Layout {
@@ -206,6 +206,12 @@ fn check_dims(hdr: &FitsHeader) -> Result<()> {
     }
     if hdr.naxis1 == 0 || hdr.naxis2 == 0 {
         bail!("Invalid FITS image dimensions");
+    }
+    // the bytes on disk and the decoded planes (4 bytes a sample) must both have a size
+    let sample = (hdr.bitpix.unsigned_abs() as usize / 8).max(4);
+    let size = [hdr.naxis2, hdr.naxis3.max(1), sample].iter().try_fold(hdr.naxis1, |n, &m| n.checked_mul(m));
+    if size.is_none_or(|n| n > isize::MAX as usize) {
+        bail!("FITS image dimensions {}x{}x{} are too large", hdr.naxis1, hdr.naxis2, hdr.naxis3);
     }
     Ok(())
 }

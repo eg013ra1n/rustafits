@@ -120,12 +120,17 @@ fn an_xisf_float_is_read_by_its_bounds() {
     for (bounds, hi) in [("0:1", 1.0), ("0:65535", 65535.0)] {
         write_xisf(&p, "Float32", 8, 8, Some(bounds), &counts);
         let f = of_path(&p).unwrap();
-        let want = Unit { per_sample: 1.0 / hi, zero: 0.0, rule: Rule::Bounds { lo: 0.0, hi } };
+        let want = Unit { per_sample: 1.0 / hi, rule: Rule::Bounds { lo: 0.0, hi } };
         assert_eq!(f.scale.unit, Ok(want), "{bounds}");
     }
-    write_xisf(&p, "Float32", 8, 8, Some("-1:1"), &counts);
+    // the stored reader and the record together give the 0-1 value: black is 0, whatever the lower bound
+    let signed: Vec<u8> = (0..64).flat_map(|i| (i as f32 / 31.5 - 1.0).to_le_bytes()).collect();
+    write_xisf(&p, "Float32", 8, 8, Some("-1:1"), &signed);
     let u = of_path(&p).unwrap().scale.unit.unwrap();
-    assert_eq!((u.per_sample, u.zero), (0.5, -1.0));
+    assert_eq!(u, Unit { per_sample: 0.5, rule: Rule::Bounds { lo: -1.0, hi: 1.0 } });
+    let data = crate::stored::read_stored(&p).unwrap().data;
+    let value = |i: usize| f64::from(data[i]) * u.per_sample;
+    assert_eq!((value(0), value(63)), (0.0, 1.0));
     for bad in ["1:1", "low:high"] {
         write_xisf(&p, "Float32", 8, 8, Some(bad), &counts);
         let f = of_path(&p).unwrap();
