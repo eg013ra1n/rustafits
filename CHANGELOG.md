@@ -20,7 +20,8 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   `bounds`), or why it cannot be told; `shift`, the zero low bits all samples of a 16-bit file share; and the raw level
   where the frame clips (at least 3 pixels tied at the maximum and outnumbering the 16 steps below it). The measurement
   reader takes its float scale from it. `scale::near_zero_master_is_counts` settles a float dark or bias near zero that
-  states no scale: the unit range, unless it would then scatter more than the frame it is subtracted from.
+  states no scale: the unit range, unless it would then scatter more than the frame it is subtracted from (a frame with no scatter says nothing). XISF `bounds` have one reader for the pixels and the record;
+  an `Int32` XISF, not a format of the specification, is refused instead of being read as floats.
 
 - **A raw frame's `EGAIN` is read in the file's ADU** (Athenaeum issue #54). A 12- or 14-bit camera written shifted into
   16 bits states its gain per sensor ADU (the ZWO SDK's value, as N.I.N.A. writes it); the raw measurement now reads

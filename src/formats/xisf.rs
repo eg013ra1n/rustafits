@@ -61,14 +61,10 @@ struct XisfImageInfo {
     bayer_pattern: BayerPattern,
     flip_vertical: bool,
     byte_order: XisfByteOrder,
-    /// The numeric range `[bounds_lo, bounds_hi]` the stored samples
-    /// represent (XISF 1.0 §7.2.2's `bounds` attribute on `<Image>`,
-    /// float sample formats only). Default `0:1` — the overwhelmingly
-    /// common case, and the identity mapping in `convert_to_float32`.
-    bounds_lo: f32,
-    bounds_hi: f32,
-    /// The `bounds` attribute's text, when the `<Image>` has one.
-    bounds_stated: Option<String>,
+    /// XISF 1.0 §7.2.2's `bounds` attribute on `<Image>` (float sample
+    /// formats only): `None` when the file states none, `Some(None)` when it
+    /// does not parse. The pixel reader takes `0:1` for both.
+    bounds: Option<Option<(f64, f64)>>,
 }
 
 fn parse_sample_format(s: &str) -> XisfSampleFormat {
@@ -98,30 +94,20 @@ fn parse_geometry(s: &str) -> Result<(usize, usize, usize)> {
 }
 
 /// `bounds="lo:hi"` (XISF 1.0 §7.2.2) — the value range the stored float
-/// samples represent. Malformed input falls back to the default `0:1`
-/// rather than failing the whole header parse.
-fn parse_bounds(s: &str) -> (f32, f32) {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 2 {
-        return (0.0, 1.0);
-    }
-    match (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
-        (Ok(lo), Ok(hi)) => (lo, hi),
-        _ => (0.0, 1.0),
-    }
+/// samples represent: two numbers, spaces around them allowed; `None` for
+/// anything else. The pixel reader and the scale record both read it here.
+fn parse_bounds(s: &str) -> Option<(f64, f64)> {
+    let (lo, hi) = s.split_once(':')?;
+    Some((lo.trim().parse().ok()?, hi.trim().parse().ok()?))
 }
 
-/// The `bounds` of the image [`read_xisf_image`] would read, as the file states them: `None` when it states none, NaN for
-/// a part that is not a number (the pixel reader falls back to `0:1`; the scale record does not).
+/// The `bounds` of the image [`read_xisf_image`] would read, as the file states them: `None` when it states none, NaN
+/// when they do not parse (the pixel reader falls back to `0:1`; the scale record refuses).
 pub(crate) fn read_xisf_bounds(path: &Path) -> Result<Option<(f64, f64)>> {
     let file = File::open(path).context("Failed to open XISF file")?;
     let xml = read_xml_header(&mut BufReader::new(file))?;
     let info = parse_xisf_xml(&xml, Some(path))?;
-    Ok(info.bounds_stated.as_deref().map(|text| {
-        let number = |part: Option<&str>| part.and_then(|p| p.trim().parse().ok()).unwrap_or(f64::NAN);
-        let mut parts = text.split(':');
-        (number(parts.next()), number(parts.next()))
-    }))
+    Ok(info.bounds.map(|bounds| bounds.unwrap_or((f64::NAN, f64::NAN))))
 }
 
 fn parse_location(s: &str) -> Result<(XisfLocation, u64, u64)> {
@@ -189,9 +175,7 @@ fn default_image_info() -> XisfImageInfo {
         bayer_pattern: BayerPattern::None,
         flip_vertical: false,
         byte_order: XisfByteOrder::Little,
-        bounds_lo: 0.0,
-        bounds_hi: 1.0,
-        bounds_stated: None,
+        bounds: None,
     }
 }
 
@@ -214,6 +198,10 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
                 info.channels = c;
             }
             "sampleFormat" => {
+                // not an XISF 1.0 format: its bytes must not be read as floats
+                if &*val == "Int32" {
+                    bail!("32-bit signed integer (Int32) XISF samples are not supported");
+                }
                 info.sample_format = parse_sample_format(&val);
             }
             "pixelStorage" => {
@@ -240,10 +228,7 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
                 };
             }
             "bounds" => {
-                let (lo, hi) = parse_bounds(&val);
-                info.bounds_lo = lo;
-                info.bounds_hi = hi;
-                info.bounds_stated = Some(val.to_string());
+                info.bounds = Some(parse_bounds(&val));
             }
             _ => {}
         }
@@ -547,7 +532,7 @@ fn convert_to_float32(raw_data: &[u8], info: &XisfImageInfo, units: IntegerUnits
     };
     let format = info.sample_format;
     let byte_order = info.byte_order;
-    let bounds = (info.bounds_lo, info.bounds_hi);
+    let bounds = info.bounds.flatten().map_or((0.0, 1.0), |(lo, hi)| (lo as f32, hi as f32));
     const CHUNK: usize = 65536;
     const PAR_THRESHOLD: usize = CHUNK * 2;
 

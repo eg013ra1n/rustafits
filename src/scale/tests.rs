@@ -272,3 +272,34 @@ fn a_near_zero_master_is_counts_when_it_would_out_scatter_the_light() {
     assert!(!near_zero_master_is_counts(&[0.0; 16], 1.0, &light, 65535.0));
     assert!(!near_zero_master_is_counts(&[], 1.0, &light, 65535.0));
 }
+
+/// A light whose noise is under one step has no scatter to compare with: the float rule's unit range stands.
+#[test]
+fn a_light_with_no_scatter_does_not_turn_a_master_into_counts() {
+    // 8-bit counts: 98 % of the pixels at 20
+    let light: Vec<f32> = (0..1000).map(|i| if i % 50 == 0 { 21.0 } else { 20.0 }).collect();
+    let master: Vec<f32> = (0..1000).map(|i| (1000 + i % 11) as f32 / 65535.0).collect();
+    assert!(!near_zero_master_is_counts(&master, 1.0, &light, 255.0));
+}
+
+#[test]
+fn xisf_pixels_and_record_read_one_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("b.xisf");
+    let data: Vec<u8> = [1000.0f32; 64].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let pixel = || match ImageConverter::read_raw(&p).unwrap().1 {
+        PixelData::Float32(v) => v[0],
+        PixelData::Uint16(v) => f32::from(v[0]),
+    };
+    write_xisf(&p, "Float32", 8, 8, Some("0: 65535"), &data);
+    assert_eq!(of_path(&p).unwrap().scale.unit.unwrap().rule, Rule::Bounds { lo: 0.0, hi: 65535.0 });
+    assert_eq!(pixel(), 1000.0);
+    // what does not parse is refused by the record and shown as 0:1
+    for bounds in ["0:65535:7", "low:high", "65535"] {
+        write_xisf(&p, "Float32", 8, 8, Some(bounds), &data);
+        assert!(matches!(of_path(&p).unwrap().scale.unit, Err(Untold::BadBounds { .. })), "{bounds}");
+        assert_eq!(pixel(), 1000.0 * 65535.0, "{bounds}");
+    }
+    write_xisf(&p, "Int32", 8, 8, None, &data);
+    assert!(of_path(&p).unwrap_err().to_string().contains("Int32"));
+}
