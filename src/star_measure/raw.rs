@@ -516,10 +516,18 @@ fn finite_max_full_scale(path: &Path, max: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
     use tracing_subscriber::layer::SubscriberExt;
 
-    /// Run `f`, returning its result and every WARN event as its `name=value` fields.
+    thread_local! {
+        // The WARN events of this thread while `warn_log` runs on it.
+        static WARN_LOG: std::cell::RefCell<Option<Vec<Vec<(String, String)>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `f`, returning its result and every WARN event of this thread as its `name=value` fields.
+    ///
+    /// One capturing subscriber for the whole test process, writing to a thread local (Athenaeum issue #62): with a
+    /// subscriber per thread, a test on another thread could register a warning's callsite as "never" while this one
+    /// was reading it, and the event was lost.
     fn warn_log<T>(f: impl FnOnce() -> T) -> (T, Vec<Vec<(String, String)>>) {
         struct Fields(Vec<(String, String)>);
         impl tracing::field::Visit for Fields {
@@ -528,8 +536,8 @@ mod tests {
                     .push((field.name().to_string(), format!("{value:?}")));
             }
         }
-        struct Count(Arc<Mutex<Vec<Vec<(String, String)>>>>);
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+        struct Capture;
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
             fn on_event(
                 &self,
                 e: &tracing::Event<'_>,
@@ -538,18 +546,22 @@ mod tests {
                 if *e.metadata().level() == tracing::Level::WARN {
                     let mut v = Fields(Vec::new());
                     e.record(&mut v);
-                    self.0.lock().unwrap().push(v.0);
+                    WARN_LOG.with_borrow_mut(|log| {
+                        if let Some(log) = log {
+                            log.push(v.0);
+                        }
+                    });
                 }
             }
         }
-        let n = Arc::new(Mutex::new(Vec::new()));
-        let sub = tracing_subscriber::registry().with(Count(n.clone()));
-        let out = tracing::subscriber::with_default(sub, || {
-            tracing::callsite::rebuild_interest_cache();
-            f()
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Capture))
+                .expect("no other test of this crate installs a global subscriber");
         });
-        let log = n.lock().unwrap().clone();
-        (out, log)
+        WARN_LOG.set(Some(Vec::new()));
+        let out = f();
+        (out, WARN_LOG.take().unwrap_or_default())
     }
 
     fn warns<T>(f: impl FnOnce() -> T) -> (T, usize) {
