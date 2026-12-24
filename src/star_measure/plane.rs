@@ -2836,13 +2836,9 @@ mod tests {
         assert!(with.1.is_some(), "the plane measures its c");
     }
 
-    /// Athenaeum issue #46: `beta_sample_skips_saturated_stars`. The deleted scene (70 point-sampled Moffat stars of beta 4, FWHM 4.35,
-    /// the 40 brightest clipped at 0.95 of full scale, the 30 others at a peak of 0.25 on a sky of 0.05, noise 0.002, scaled to a
-    /// 65535 ADC) read through `measure_plane`, which detects its own seeds, flags all 40 clipped stars SATURATED with no vote and
-    /// reads the frame beta from the 30 unclipped voters, 3.86 (the deleted test held it within 0.2 of 4). The 0.14 under 4 is the scene's
-    /// point sampling against the fit's pixel-integrated model: the same scene pixel-integrated (`integrated_field`) reads 4.000.
-    #[test]
-    fn the_deleted_tests_clipped_stars_do_not_vote_beside_the_frame_beta() {
+    /// The scene of 40 clipped and 30 unclipped stars (see the test below, which describes it): its plane in ADU, its size and its
+    /// stars, the clipped ones first.
+    fn clipped_scene() -> (Vec<f32>, usize, usize, Vec<MoffatStar>) {
         let stars: Vec<MoffatStar> = (0..70)
             .map(|i| MoffatStar {
                 x: 20.0 + (i % 10) as f64 * 40.3,
@@ -2859,7 +2855,17 @@ mod tests {
             *v = v.min(0.95);
         }
         add_noise(&mut d, 0.002, 6);
-        let adu: Vec<f32> = d.iter().map(|&v| (f64::from(v) * FS) as f32).collect();
+        (d.iter().map(|&v| (f64::from(v) * FS) as f32).collect(), w, h, stars)
+    }
+
+    /// Athenaeum issue #46: `beta_sample_skips_saturated_stars`. The deleted scene (70 point-sampled Moffat stars of beta 4, FWHM 4.35,
+    /// the 40 brightest clipped at 0.95 of full scale, the 30 others at a peak of 0.25 on a sky of 0.05, noise 0.002, scaled to a
+    /// 65535 ADC) read through `measure_plane`, which detects its own seeds, flags all 40 clipped stars SATURATED with no vote and
+    /// reads the frame beta from the 30 unclipped voters, 3.86 (the deleted test held it within 0.2 of 4). The 0.14 under 4 is the scene's
+    /// point sampling against the fit's pixel-integrated model: the same scene pixel-integrated (`integrated_field`) reads 4.000.
+    #[test]
+    fn the_deleted_tests_clipped_stars_do_not_vote_beside_the_frame_beta() {
+        let (adu, w, h, stars) = clipped_scene();
         let pm = measure_plane(&adu, w, h, &opts(), None);
         assert_eq!(pm.seeds, 70, "the detection finds every star");
         for (i, s) in stars.iter().enumerate() {
@@ -2886,6 +2892,33 @@ mod tests {
         assert_eq!((pm.frame.voters, pm.stars.iter().filter(|o| o.fit.flags.saturated() && o.voter()).count()), (30, 0));
         let beta = pm.frame.beta.expect("a frame beta");
         assert!((beta - 4.0).abs() < 0.05, "the pixel-integrated scene's frame beta: {beta}");
+    }
+
+    /// Athenaeum issue #58: the frame's HFR and SNR are the medians over its voters alone. In the scene of 40 clipped and 30 unclipped
+    /// stars every star is an accepted fit; the HFR is the median of the voters' stored half-flux radii, the SNR the median of the
+    /// aperture SNRs the ring pass gives the voters, and neither is the median over all 70.
+    #[test]
+    fn the_frames_hfr_and_snr_are_medians_over_the_voters_alone() {
+        let (adu, w, h, _) = clipped_scene();
+        let pm = measure_plane(&adu, w, h, &opts(), None);
+        let corrected = rerun_at(&pm, &adu, (w, h), &raw(), pm.gain.unwrap(), &pm.stars, |i, c, st| figures::corrected_voters(i, c, st, None));
+        // (votes, half-flux radius, aperture SNR) of every accepted fit
+        let fits: Vec<(bool, f64, f64)> = corrected
+            .expect("the ring pass keeps every fit")
+            .accepted
+            .iter()
+            .map(|(si, f)| (pm.stars[*si].voter(), pm.stars[*si].fit.hfr, f.snr))
+            .collect();
+        assert_eq!((fits.len(), fits.iter().filter(|f| f.0).count()), (70, 30));
+        let median_of = |mut v: Vec<f64>| crate::star_measure::robust::median_f64(&mut v);
+        let (hfr, snr) = (pm.frame.hfr_median.unwrap(), pm.frame.snr_median.unwrap());
+        let medians = |of: fn(bool) -> bool| {
+            let kept: Vec<_> = fits.iter().filter(|f| of(f.0)).collect();
+            (median_of(kept.iter().map(|f| f.1).collect()), median_of(kept.iter().map(|f| f.2).collect()))
+        };
+        let (voted, all) = (medians(|votes| votes), medians(|_| true));
+        assert_eq!((hfr.to_bits(), snr.to_bits()), (voted.0.to_bits(), voted.1.to_bits()), "{hfr}, {snr} against the voters' {voted:?}");
+        assert!(hfr != all.0 && snr != all.1, "{hfr}, {snr} against every accepted fit's {all:?}");
     }
 
     /// The near-clip scene of the deleted `the_sample_skips_near_clip_stars` (see the test that reads it): its plane in ADU, its size
