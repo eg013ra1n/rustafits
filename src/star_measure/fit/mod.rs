@@ -309,7 +309,9 @@ pub struct StarFit {
     pub beta: f64,
     /// Normalized fit residual. On the released path `sqrt(cost/n)/amplitude`; on the fit of record (`fit::one`) spec
     /// §5.3's definition, `sqrt(Σ (d − m)² / n) / A`, unweighted, over the pixels the final fit's quality step keeps
-    /// (the cost the solver minimises there is the weighted one, so it is not this number).
+    /// (the cost the solver minimises there is the weighted one, so it is not this number). NaN on a copy handed back by a
+    /// refit at given positions (`fit_stars_at`, the zero point's forced list), where nobody reads it: such a copy must not
+    /// go to registration, whose cut ([`crate::star_measure::BlockFloor::keeps`]) lets a NaN pass.
     pub residual: f64,
     /// The star's flux (F-5, Task 10): the fitted model's flux inside its FWTM ellipse
     /// ([`super::photometry::model_flux_in_fwtm`]) times the plane's aperture correction
