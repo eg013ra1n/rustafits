@@ -397,12 +397,12 @@ fn scatter(data: &[f32]) -> f64 {
 /// Whether a float dark or bias that states no scale, and that the pixel rule reads as the unit range
 /// ([`Rule::FloatUnitRange`]), is in fact in 16-bit counts. A master whose bias was subtracted stands near zero, where
 /// its values cannot tell the two. It is read as the unit range unless it would then scatter more than the frame it is
-/// subtracted from (for a flat's dark or bias, the flat), which carries the master's own noise and more. A frame with no
-/// scatter (noise under one step) says nothing: the unit range stands. `master_full`
+/// subtracted from (for a flat's dark or bias, the flat), which carries the master's own noise and more. `None` when that
+/// frame has no scatter (its noise is under one step) and the master has some: nothing tells the two apart. `master_full`
 /// and `light_full` are the samples that stand for 1.0 in each plane.
-pub fn near_zero_master_is_counts(master: &[f32], master_full: f64, light: &[f32], light_full: f64) -> bool {
-    let light = scatter(light) / light_full;
-    light > 0.0 && scatter(master) / master_full > light
+pub fn near_zero_master_is_counts(master: &[f32], master_full: f64, light: &[f32], light_full: f64) -> Option<bool> {
+    let (master, light) = (scatter(master) / master_full, scatter(light) / light_full);
+    (light > 0.0 || master == 0.0).then_some(master > light)
 }
 
 /// [`of_path`]'s result.

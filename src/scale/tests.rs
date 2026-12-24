@@ -266,20 +266,21 @@ fn a_near_zero_master_is_counts_when_it_would_out_scatter_the_light() {
     let light: Vec<f32> = (0..1000).map(|i| 1000.0 + (i % 41) as f32).collect();
     let around_zero = |step: f32| (0..1000).map(|i| ((i % 5) as f32 - 2.0) * step).collect::<Vec<f32>>();
     // half a count of noise: as the unit range it would scatter by a whole frame
-    assert!(near_zero_master_is_counts(&around_zero(0.4), 1.0, &light, 65535.0));
+    assert_eq!(near_zero_master_is_counts(&around_zero(0.4), 1.0, &light, 65535.0), Some(true));
     // the same noise written in the unit range
-    assert!(!near_zero_master_is_counts(&around_zero(0.4 / 65535.0), 1.0, &light, 65535.0));
-    assert!(!near_zero_master_is_counts(&[0.0; 16], 1.0, &light, 65535.0));
-    assert!(!near_zero_master_is_counts(&[], 1.0, &light, 65535.0));
+    assert_eq!(near_zero_master_is_counts(&around_zero(0.4 / 65535.0), 1.0, &light, 65535.0), Some(false));
+    assert_eq!(near_zero_master_is_counts(&[0.0; 16], 1.0, &light, 65535.0), Some(false));
+    assert_eq!(near_zero_master_is_counts(&[], 1.0, &light, 65535.0), Some(false));
 }
 
-/// A light whose noise is under one step has no scatter to compare with: the float rule's unit range stands.
+/// A light whose noise is under one step has no scatter to compare with: a master that has some cannot be told.
 #[test]
-fn a_light_with_no_scatter_does_not_turn_a_master_into_counts() {
+fn a_light_with_no_scatter_tells_nothing_about_a_master_that_has_some() {
     // 8-bit counts: 98 % of the pixels at 20
     let light: Vec<f32> = (0..1000).map(|i| if i % 50 == 0 { 21.0 } else { 20.0 }).collect();
     let master: Vec<f32> = (0..1000).map(|i| (1000 + i % 11) as f32 / 65535.0).collect();
-    assert!(!near_zero_master_is_counts(&master, 1.0, &light, 255.0));
+    assert_eq!(near_zero_master_is_counts(&master, 1.0, &light, 255.0), None);
+    assert_eq!(near_zero_master_is_counts(&[0.0; 16], 1.0, &light, 255.0), Some(false));
 }
 
 #[test]
