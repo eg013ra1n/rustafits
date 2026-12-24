@@ -20,6 +20,9 @@
 //!    pixels weigh by the noise alone and the star SNR says it carries no shot term. No figure stands in for a camera
 //!    nobody described.
 //!
+//! A host that has several raw lights of one night and camera setting can measure the gain on them instead
+//! ([`super::night_gain`]) and state it: one frame's cells are a weak estimate.
+//!
 //! **Known limits.** Without a header gain, a sky near zero reads a gain far too low (the variance is then read noise,
 //! not photons). A header can also be wrong where nothing in the pixels shows it: a 16-bit camera binned 2 × 2 by
 //! averaging keeps its unbinned `EGAIN`, 4 times too low for the file.
@@ -43,7 +46,7 @@ use super::domain::{Domain, NoiseModel, SkyLevel, ADU_SCALE};
 use super::fit::window::median;
 
 /// The side of a background cell, px.
-const CELL_PX: usize = 64;
+pub(super) const CELL_PX: usize = 64;
 /// The fewest cells the photon-transfer curve is read from (also the fewest that survive the cell filters).
 const MIN_CELLS: usize = 64;
 /// The level bins the cells are grouped into (equal counts).
@@ -51,9 +54,9 @@ const LEVEL_BINS: usize = 32;
 /// A bin farther than this many standard errors from the line is dropped, once.
 const DROP_SE: f64 = 4.0;
 /// A cell's pixel differences are clipped at this many σ (from their MAD) before their variance is taken.
-const DIFF_CLIP_SIGMA: f64 = 4.0;
+pub(super) const DIFF_CLIP_SIGMA: f64 = 4.0;
 /// A Gaussian's σ per MAD.
-const MAD_TO_SIGMA: f64 = 1.4826;
+pub(super) const MAD_TO_SIGMA: f64 = 1.4826;
 
 /// Which source gave a frame's gain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,10 +135,8 @@ fn present(data: &[f32], mask: Option<&[bool]>, i: usize) -> bool {
 /// The gain from the photon-transfer curve read across the frame's background cells (Janesick 2007; its spatial form,
 /// one exposure's cells at different sky and nebula levels). Per [`CELL_PX`] cell: the level (median of the present
 /// pixels below `sat`) and the pixel variance from horizontal neighbour differences (smooth structure cancels in a
-/// difference): a 4σ-clipped mean square about their median, halved. The cells are grouped into [`LEVEL_BINS`]
-/// equal-count level bins (median level and variance per bin); `var = c + level / g` by weighted least squares (weights
-/// `n / V²`), one round dropping the bins off the line by more than [`DROP_SE`] standard errors. `None` when fewer
-/// than [`MIN_CELLS`] cells remain or the slope is not positive.
+/// difference): a 4σ-clipped mean square about their median, halved. The line through them is [`line_gain`]'s; `None`
+/// when it has none.
 pub(crate) fn cell_gain(
     data: &[f32],
     mask: Option<&[bool]>,
@@ -196,10 +197,17 @@ pub(crate) fn cell_gain(
             .filter(|v| v.0.is_finite() && v.1.is_finite() && v.1 > 0.0)
             .collect()
     };
-    let mut cells = match pool {
+    line_gain(match pool {
         Some(p) => p.install(run),
         None => run(),
-    };
+    })
+}
+
+/// The gain of the photon-transfer line `var = c + level / g` through `cells` (each a level and a pixel variance): the
+/// cells grouped into [`LEVEL_BINS`] equal-count level bins (median level and variance per bin), weighted least squares
+/// (weights `n / V²`), one round dropping the bins off the line by more than [`DROP_SE`] standard errors. `None` when
+/// there are fewer than [`MIN_CELLS`] cells or the slope is not positive.
+pub(super) fn line_gain(mut cells: Vec<(f64, f64)>) -> Option<f64> {
     if cells.len() < MIN_CELLS {
         return None;
     }

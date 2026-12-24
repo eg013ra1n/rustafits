@@ -52,6 +52,7 @@ pub mod gain;
 pub mod green;
 mod limit;
 mod list;
+pub mod night_gain;
 pub mod plane;
 pub mod photometry;
 pub mod raw;
