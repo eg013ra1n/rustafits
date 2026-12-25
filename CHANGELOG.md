@@ -130,6 +130,7 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
     entries. JSON of your own that names one of the six as a `RefusalReason` no longer deserializes.
   - `RefusalCounts::not_selected` and `trimmed`, always 0, and `Outcome::NotSelected` and `Trimmed`. JSON that still has
     the keys `notSelected` and `trimmed` deserializes; they are ignored.
+  - `PhaseTimings::detect_ms` and `fit_ms`, always 0; `background_ms` and `noise_ms` stay.
   - `adapter::envelope_floor_factor`, a doc-hidden re-export.
   - The sub-step timer recorder: `SubSteps`, `Step`, and `substeps`' `Span`, `Leaf`, `span`, `leaf` and `N_STEPS`. Every call
     of the detection and the noise model passed none. `substeps::thread_cpu_ns` stays.

@@ -250,7 +250,7 @@ pub fn to_working_units<'a>(plane: &'a [f32], domain: &Domain) -> Cow<'a, [f32]>
 /// stacking Measure stage has always applied: no background model → `M* = N* = 0`; no MRS estimate → σ = `N*`,
 /// [`NoiseSource::BackgroundResidual`]. When neither measured the plane (no MRS estimate and no positive `N*`) the
 /// σ is 0 and the source [`NoiseSource::None`] (Plan A Task 6a), with its own `warn!`. Both run on `pool` when given
-/// one. The returned timings carry `background_ms` and `noise_ms` (`detect_ms` and `fit_ms` are 0).
+/// one. The returned timings carry `background_ms` and `noise_ms`.
 pub fn noise_model(
     working: &[f32],
     w: usize,
@@ -330,8 +330,6 @@ pub fn noise_model_with(
         PhaseTimings {
             background_ms,
             noise_ms,
-            detect_ms: 0,
-            fit_ms: 0,
         },
     )
 }

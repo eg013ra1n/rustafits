@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-/// Why a seed was not accepted. Serialized as its camelCase name ([`RefusalReason::name`]); the variants a later
-/// task introduces are declared now so the names never move.
+/// Why a seed was not accepted. Serialized as its camelCase name ([`RefusalReason::name`]); the order of declaration is
+/// the `Ord` order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]

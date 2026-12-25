@@ -278,15 +278,12 @@ impl SnrNoise {
 /// Plan D = 8. `AnalysisConfig::config_hash` is Plan D's.
 pub const MEASURE_VERSION: u32 = 15;
 
-/// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate); a phase
-/// that was not run reads 0.
+/// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PhaseTimings {
     pub background_ms: u64,
     pub noise_ms: u64,
-    pub detect_ms: u64,
-    pub fit_ms: u64,
 }
 
 /// The version of the aperture correction a Bayer mosaic reports from its green sites
