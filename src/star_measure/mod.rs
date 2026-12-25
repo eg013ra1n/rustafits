@@ -74,7 +74,7 @@ pub mod adapter;
 #[cfg(any(test, feature = "test-support"))]
 mod testing;
 
-pub use diagnostics::{FitDiagnostics, Outcome, RefusalCounts, RefusalReason};
+pub use diagnostics::{Outcome, RefusalCounts, RefusalReason};
 pub use domain::{
     background_residual, noise_model, noise_mrs, sky_level, to_working_units, Domain, NoiseModel,
     NoiseSource, SkyLevel, ADU_SCALE,
@@ -1126,11 +1126,6 @@ mod tests {
         let m = fit_stars_at(&data, w, h, &seeds, &FitStarsOptions::default(), None);
         assert_eq!(m.seeds, seeds.len());
         assert_eq!(m.refused.accounted(m.fits.len()), seeds.len());
-        assert_eq!(
-            m.refused.not_selected + m.refused.trimmed,
-            0,
-            "a given list has no budget outcomes"
-        );
         let mut of_seed = m.fit_seeds.clone();
         of_seed.sort_unstable();
         of_seed.dedup();

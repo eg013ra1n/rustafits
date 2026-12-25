@@ -401,7 +401,6 @@ pub(crate) fn detect_osc(
         PixelNoise::White,
         None,
         None,
-        None,
         false,
     );
     (found.iter().map(to_native).collect(), width, report)

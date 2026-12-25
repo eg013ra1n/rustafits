@@ -1289,21 +1289,15 @@ mod tests {
             assert!(!o.fit.flags.voter(), "{want:?} votes");
             made.push(want);
         }
-        // the rest of the enum: reasons of the released path, and the three this path never makes (RegionTooSmall
-        // is the record's Runaway under OY2, BetaBound needs the record's free-reject arm, Unfitted is the driver's)
+        // the rest of the enum: reasons of the clipped-star test's own pass, the duplicate drop's, and the two this path
+        // never makes (RegionTooSmall is the record's Runaway under OY2, Unfitted is the driver's)
         use RefusalReason as R;
         let elsewhere = [
             R::OutsideImage,
             R::Donut,
-            R::FitFailed,
-            R::NonFinite,
-            R::ResidualTooLarge,
             R::Duplicate,
-            R::Defocused,
             R::MostlySaturated,
-            R::Trailed,
             R::RegionTooSmall,
-            R::BetaBound,
             R::Unfitted,
             // no natural scene: a valid solve that runs out of MAX_ITER was met once in about 6000 random scenes
             // (noisy or not, faint or bright, any start), a knife-edge across libm; its test is the predicate's

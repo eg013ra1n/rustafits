@@ -381,8 +381,7 @@ pub struct SaturationVerdict {
     /// `false` = the verdict fit failed (not n ≤ p): `amplitude`, `beta`, `fwhm` NaN, `saturated` false unless a cross
     /// flag. A β at a bound is a successful fit.
     pub fit: bool,
-    /// The verdict fit's LM iterations (F-4: [`super::FitDiagnostics::iterations`]); 0 when the fitter returned
-    /// nothing.
+    /// The verdict fit's LM iterations (F-4); 0 when the fitter returned nothing.
     pub iterations: u16,
     /// The flag came from another plane. Nothing sets it any more: every plane is judged alone and
     /// [`saturation_verdict`] writes `false`. It stays so that the record's fields do not move.

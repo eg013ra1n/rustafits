@@ -489,7 +489,9 @@ fn bits_of_view(pm: &PlaneMeasurement, view: View, with_elongation: bool) -> Vec
     out.push(format!("{seeds} {found} {candidates} {visited} {whole} {lm_iters} {lm_evals} {extended_seeds}"));
     out.push(format!("{} {:?}", bits(gain.unwrap_or(f64::INFINITY)), gain_source));
     out.push(seed_extended.iter().map(|&e| if e { '1' } else { '0' }).collect());
-    out.push(format!("{refused:?}"));
+    // the pins were recorded when the counts still printed two keys that always read 0 (Athenaeum issue #75 removed them):
+    // the text keeps them, so a pin moves only when a count does
+    out.push(format!("RefusalCounts {{ by_reason: {:?}, not_selected: 0, trimmed: 0 }}", refused.by_reason));
     out.push(format!("{detection:?}"));
     out.extend([aperture_correction, aperture_se, reported_aperture_correction, reported_aperture_se].map(|v| opt_bits(*v)));
     out.push(format!("{aperture_stars:?} {reported_aperture_stars}"));

@@ -5,4 +5,4 @@
 pub use super::fit::inside_half_max;
 pub use super::frame::finite_median;
 pub use super::install_in_span;
-pub use super::seeds::{envelope_floor_factor, read_noise_correlation, NoiseCorrelation};
+pub use super::seeds::{read_noise_correlation, NoiseCorrelation};

@@ -99,8 +99,7 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   and is counted apart (`RefusalCounts::unfitted()`; `accounted()` still adds up to every seed).
 - **`MeasureOptions`** has no `noise` and no `sky`; **`PlaneMeasurement`** gains the aperture and reported aperture
   figures, `clip_floor`, `clip_evidence`, `rho`, `shot_spread` and `gain_source`, and loses `detected` (a caller reads
-  `stars[i].seed`); `seed_extended` is added; `FitDiagnostics.lm_iters` / `lm_evals` are gone; `green::native_seed` is
-  removed. `Domain` implements `Default`.
+  `stars[i].seed`); `seed_extended` is added; `green::native_seed` is removed. `Domain` implements `Default`.
 - **`analysis_mode`**: `FrameOptions { detection_threshold, max_stars }` (`psf_model` is gone; `max_stars` defaults to
   1000, `DEFAULT_STAR_LIMIT`, range 10 to 1 000 000). `FrameSummary` has no `verdict`; its figures are `Option`
   (`None` when the frame is not measured, under 10 voters) and it gains `measured`, `voters`, `whole`, `chi`, `chi_n`,
@@ -125,6 +124,15 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   (its `"blendNeighbour"` name with them), `FitOutcome::blend_refused` and `mark_blend_neighbours`. Nothing had set the
   mark since the one yardstick, so no measured number moves. Bit 16 of the flags byte is free. The blend refusal itself
   is unchanged.
+- **What the one yardstick left without a user in `star_measure`** (Athenaeum issue #75); no measured number moves:
+  - `FitDiagnostics`. The per-seed record is `SeedOutcome`.
+  - `RefusalReason::{FitFailed, NonFinite, ResidualTooLarge, Defocused, Trailed, BetaBound}`: no fit is refused for them.
+    The frame verdicts `verdict::Verdict::{Trailed, Defocused}` are another type and stay. `RefusalReason::ALL` has 21
+    entries. JSON of your own that names one of the six as a `RefusalReason` no longer deserializes.
+  - `RefusalCounts::not_selected` and `trimmed`, always 0, and `Outcome::NotSelected` and `Trimmed`. JSON that still has
+    the keys `notSelected` and `trimmed` deserializes; they are ignored.
+  - `adapter::envelope_floor_factor`, a doc-hidden re-export.
+  - Inside the crate, the detection and the noise model no longer take a `SubSteps` recorder; every call passed none.
 
 ### Fixed
 

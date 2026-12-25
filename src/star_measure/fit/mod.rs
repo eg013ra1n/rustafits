@@ -82,7 +82,7 @@ pub(super) mod one;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) mod window;
 
-/// `2√(2 ln 2)`: a Gaussian's FWHM per σ (the start width [`FitDiagnostics::width_start`] reports).
+/// `2√(2 ln 2)`: a Gaussian's FWHM per σ.
 const GAUSSIAN_FWHM_PER_SIGMA: f64 = 2.354_820_045_030_949_3;
 
 /// A detection to fit: centroid, background-subtracted peak and flux.
@@ -684,8 +684,7 @@ pub(crate) struct FitScratch {
     pub(super) verdict: Vec<PixelSample>,
 }
 
-/// What [`fit_one`] records about one seed beside its result: [`FitDiagnostics`] without the seed index and the
-/// final outcome, which only the duplicate drop settles.
+/// What [`fit_one`] records about one seed beside its result.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 struct FitTrace {
@@ -1694,8 +1693,6 @@ mod tests {
     use crate::analysis::fitting::{fit_moffat_2d_fixed_beta_conditioned, Moffat2DResult};
     #[allow(unused_imports)]
     use tracing::debug;
-    #[allow(unused_imports)]
-    use crate::star_measure::diagnostics::FitDiagnostics;
     #[allow(unused_imports)]
     use crate::star_measure::photometry::EXCLUDED_ITERATION_FACTOR;
     use super::*;

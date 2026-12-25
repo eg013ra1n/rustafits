@@ -25,8 +25,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::substeps;
-use super::{PhaseTimings, Step, SubSteps};
+use super::PhaseTimings;
 use crate::stats::{
     self, LocationScale, ScaleEstimator,
 };
@@ -274,22 +273,8 @@ pub fn noise_model_with(
     mesh: Option<&BackgroundMesh>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> (NoiseModel, PhaseTimings) {
-    noise_model_timed(working, w, h, mesh, pool, None)
-}
-
-/// [`noise_model_with`] with its two estimators timed into `sub` ([`Step::Residual`], [`Step::Mrs`]; Plan A Task 13b,
-/// 13-P). Timers only: the numbers are [`noise_model_with`]'s.
-pub(crate) fn noise_model_timed(
-    working: &[f32],
-    w: usize,
-    h: usize,
-    mesh: Option<&BackgroundMesh>,
-    pool: Option<&Arc<rayon::ThreadPool>>,
-    sub: Option<&SubSteps>,
-) -> (NoiseModel, PhaseTimings) {
     let t = Instant::now();
     let residual = || {
-        let _s = substeps::span(sub, Step::Residual);
         match mesh {
             Some(m) => m
                 .background
@@ -313,7 +298,6 @@ pub(crate) fn noise_model_timed(
     };
     let t = Instant::now();
     let mrs = super::install_in_span(pool, || {
-        let _s = substeps::span(sub, Step::Mrs);
         noise_mrs(working, w, h)
     });
     let (sigma, source) = match mrs {

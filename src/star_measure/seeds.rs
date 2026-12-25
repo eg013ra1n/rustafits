@@ -45,8 +45,7 @@ use super::domain::{self, BackgroundMesh, NoiseModel, NoiseSource};
 use super::fit::{Seed, WIDTH_START_MIN_PEAK_SNR};
 use super::photometry::SaturationPlane;
 use super::robust::median_f64;
-use super::substeps;
-use super::{PixelNoise, Step, SubSteps};
+use super::PixelNoise;
 use crate::stats::{for_each_stratified, mad_about, median_in_place, MAD_TO_SIGMA};
 
 /// `2√(2 ln 2)`: a Gaussian's FWHM per σ.
@@ -1110,7 +1109,6 @@ pub(crate) fn detect(
         pixel_noise,
         None,
         None,
-        None,
         false,
     )
 }
@@ -1138,7 +1136,6 @@ pub(crate) fn detect_with(
     pixel_noise: PixelNoise,
     mesh: Option<BackgroundMesh>,
     saturation: Option<&SaturationPlane>,
-    sub: Option<&SubSteps>,
     event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
     if plane.len() != w * h || mask.is_some_and(|m| m.len() != w * h) || w < 3 || h < 3 {
@@ -1191,7 +1188,6 @@ pub(crate) fn detect_with(
             pixel_noise,
             mesh,
             saturation,
-            sub,
             event_mask,
         )
     };
@@ -1210,10 +1206,8 @@ fn detect_on(
     pixel_noise: PixelNoise,
     mesh: BackgroundMesh,
     saturation: Option<&SaturationPlane>,
-    sub: Option<&SubSteps>,
     event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
-    let prep_span = substeps::span(sub, Step::DetectPrep);
     let present_at = |i: usize| plane[i].is_finite() && mask.map_or(true, |m| m[i]);
     let present: Option<Vec<bool>> = if (0..w * h).all(present_at) {
         None
@@ -1331,13 +1325,11 @@ fn detect_on(
         h,
         step: 1,
     };
-    drop(prep_span);
 
     // Pass 1: the 3-px kernel; its readable candidates give the field width.
     let first_filter = MatchedFilter {
         fwhm_px: FIRST_PASS_FWHM_PX,
     };
-    let pass1_span = substeps::span(sub, Step::DetectPass1);
     let first = match med {
         Some(m) => {
             // Pass 1 searches d_M; everything else reads d. d_M is dropped here, before the width reads and pass 2.
@@ -1357,11 +1349,9 @@ fn detect_on(
         }
         None => run_pass(first_filter, &full, &det, pass_noise(FIRST_PASS_FWHM_PX, 1)),
     };
-    drop(pass1_span);
     let Some(first) = first else {
         return none(FieldWidth::unmeasured());
     };
-    let widths_span = substeps::span(sub, Step::DetectWidths);
     let first_seeds = sort_and_merge(first.seeds);
     let at: Vec<(f64, f64)> = first_seeds.iter().map(|(s, _)| (s.x, s.y)).collect();
     let reads = match &overlay {
@@ -1407,13 +1397,11 @@ fn detect_on(
         WidthEnvelope::at(field.fwhm_px)
     };
     drop(reads);
-    drop(widths_span);
 
     // Pass 2: at the field width, on the 2×2 super-pixel plane from 6 px on.
     let filter = MatchedFilter {
         fwhm_px: field.fwhm_px,
     };
-    let pass2_span = substeps::span(sub, Step::DetectPass2);
     let super_pixel = field.fwhm_px >= SUPER_PIXEL_FROM_PX;
     let (second, seeds) = if super_pixel {
         let (sw, sh) = (w.div_ceil(2), h.div_ceil(2));
@@ -1463,11 +1451,8 @@ fn detect_on(
         (p, s)
     };
 
-    drop(pass2_span);
-
     // The knot tests (ruling A3) at the field width, on the full-resolution plane, z in units of σ_f there, their
     // bounds at the envelope (A2b): a structure seed is dropped and counted, an extended one kept and flagged.
-    let knots_span = substeps::span(sub, Step::DetectKnots);
     let knot_sigma = match pass_noise(field.fwhm_px, 1) {
         PassNoise::Propagated { map, gain, .. } => KnotSigma::Propagated { map, gain },
         PassNoise::Measured => KnotSigma::Measured(second.sigma_f_measured),
@@ -1476,7 +1461,6 @@ fn detect_on(
     let mut verdicts: Vec<KnotVerdict> = seeds
         .par_iter()
         .map(|(s, _)| {
-            let _leaf = substeps::leaf(sub, Step::DetectKnots);
             let sigma = knot_sigma.at(s, w, h, second.sigma_f_measured);
             let m = knot_metrics(&d, present.as_deref(), w, h, s.x, s.y, field.fwhm_px, sigma);
             knot_verdict(
@@ -1536,7 +1520,6 @@ fn detect_on(
     kept.truncate(max_stars);
     extended.truncate(max_stars);
     filter_snr.truncate(max_stars);
-    drop(knots_span);
     let report = DetectionReport {
         sigma_f: second.sigma_f,
         sigma_f_measured: second.sigma_f_measured,
@@ -2223,7 +2206,7 @@ fn read_error(nu: f64) -> f64 {
 /// The factor `1 - KNOT_Z·e(ν₁₀)` = 0.715 of the field width below which a read is no star of that width: a star at least
 /// F wide reads, at the knot tests' [`KNOT_Z`] σ, no narrower than `F·(1 - KNOT_Z·e(ν))`, and e is largest at the
 /// readability gate ν = `WIDTH_START_MIN_PEAK_SNR` ([`read_error`]). The envelope's floor ([`WidthEnvelope`]) is this one
-/// number times a width, and so is the stacking's width-hint rescue test (outside this crate).
+/// number times a width.
 #[doc(hidden)]
 pub fn envelope_floor_factor() -> f64 {
     1.0 - KNOT_Z * read_error(WIDTH_START_MIN_PEAK_SNR)
@@ -2918,7 +2901,6 @@ mod tests {
             mask,
             pixel_noise,
             mesh,
-            None,
             None,
             event_mask,
         )
