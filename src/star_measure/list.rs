@@ -8,8 +8,8 @@
 //! ([`plane::outcome_given`]) fits it here at its own place in the detection list, on the measurement's noise, gain and
 //! the star's own saturation floor, so the fit is the one a larger limit would have made, bit for bit. A position with no
 //! detection is fitted as asked, at the position: it comes after every detection, so each of them is a brighter
-//! neighbour, it carries no brightness of its own (peak 0) and it is nobody's neighbour. Every fit then goes through the post-fit steps the measure path
-//! runs on its voters ([`fit::correct_at_ring`]): the ring sky (the detected seeds, except a list star's own detection,
+//! neighbour, it carries no brightness of its own (peak 0) and it is nobody's neighbour. Every fit then goes through the
+//! post-fit steps the measure path runs on its voters ([`fit::correct_at_ring`]): the ring sky (the detected seeds, except a list star's own detection,
 //! keep their `3F` discs out), the aperture SNR and the half-flux radius, with no aperture correction measured
 //! ([`FluxCorrection::Given`] of 1, so no growth curve runs). A list star keeps production's classes (Ruling L, as the
 //! released list had them): the saturation verdict's three clauses on the star (the fitted amplitude beyond the plane's
