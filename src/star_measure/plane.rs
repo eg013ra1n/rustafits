@@ -791,6 +791,9 @@ fn given_correction<'a>(
 /// gain. `plane` is native in `opts.domain`; everything after the conversion (the fits, `full_scale`, the gain) is in
 /// working units, in this one place. `opts.sat_level` and `opts.gain_e_per_working_adu` win when the caller already has
 /// them. The saturation test's colour switch and the sky's scale estimator are `opts`', as `measure_plane`'s are.
+///
+/// `next` names the seeds to fit, round by round ([`super::fit_stars_in_rounds`]). The plane is prepared once, every seed
+/// is a neighbour in every round, and the outcome is in seed order whatever the rounds were.
 pub(crate) fn fit_at(
     plane: &[f32],
     w: usize,
@@ -798,6 +801,7 @@ pub(crate) fn fit_at(
     seeds: &[Seed],
     opts: &super::FitStarsOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
+    next: &mut dyn FnMut(&[StarFit]) -> Vec<usize>,
 ) -> super::FitOutcome {
     let mask_bad = super::mask_mismatch(opts.mask.as_deref(), w, h);
     let mask = if mask_bad { None } else { opts.mask.as_deref() };
@@ -827,31 +831,40 @@ pub(crate) fn fit_at(
         snr_noise: opts.aperture_noise,
     };
     let grid = SeedGrid::new(seeds, w, h);
-    let stars: Vec<SeedOutcome> = install_in_span(pool, || {
-        (0..seeds.len())
-            .into_par_iter()
-            .map_init(RingScratch::default, |sc, i| {
-                let mut o = outcome_given(&inp, &grid, i, sc);
-                (o.sat_clip, o.sat_floor) = (inp.sat_level, inp.sat_level);
-                o
-            })
-            .collect()
-    });
     let mut refused = RefusalCounts::default();
-    for s in &stars {
-        if let Some(r) = s.reason {
-            refused.add(r);
+    let mut named = vec![false; seeds.len()];
+    let (mut idx, mut fits): (Vec<usize>, Vec<StarFit>) = (Vec::new(), Vec::new());
+    loop {
+        // a seed is fitted once: one named again, or past the list, is dropped, so the rounds end
+        let round: Vec<usize> =
+            next(&fits).into_iter().filter(|&i| i < named.len() && !std::mem::replace(&mut named[i], true)).collect();
+        if round.is_empty() {
+            break;
+        }
+        let stars: Vec<SeedOutcome> = install_in_span(pool, || {
+            round.par_iter().map_init(RingScratch::default, |sc, &i| outcome_given(&inp, &grid, i, sc)).collect()
+        });
+        for (&i, s) in round.iter().zip(&stars) {
+            match s.reason {
+                Some(r) => refused.add(r),
+                None => {
+                    idx.push(i);
+                    fits.push(figures::production_fit(&s.fit, s.theta_solved));
+                }
+            }
         }
     }
-    let idx: Vec<usize> = (0..stars.len()).filter(|&i| stars[i].accepted()).collect();
-    let fits: Vec<StarFit> = idx.iter().map(|&i| figures::production_fit(&stars[i].fit, stars[i].theta_solved)).collect();
+    let mut order: Vec<usize> = (0..idx.len()).collect();
+    order.sort_unstable_by_key(|&k| idx[k]);
+    let fits: Vec<StarFit> = order.iter().map(|&k| fits[k]).collect();
+    let idx: Vec<usize> = order.iter().map(|&k| idx[k]).collect();
     // the width `c`'s isolation and the blend guard scale with: the caller's, else the field width of the given seeds,
     // the rule of the matched filter's own width ([`seeds::field_width_of`]) that `measure_plane` reads
     let field_fwhm = opts
         .ring_fwhm
         .filter(|f| f.is_finite() && *f > 0.0)
         .unwrap_or_else(|| seeds::field_width_of(&working, w, h, seeds, mask).fwhm_px);
-    let mut outcome = figures::blank_outcome(fits, idx, seeds.len(), field_fwhm);
+    let mut outcome = figures::blank_outcome(fits, idx, named.iter().filter(|&&n| n).count(), field_fwhm);
     outcome.refused = refused;
     let correction = given_correction(opts, Some(&stats), opts.ring_fwhm);
     fit::correct_at_ring(&working, mask, w, h, seeds, &mut outcome, &correction, pool);

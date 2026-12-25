@@ -14,6 +14,11 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Added
 
+- **`star_measure::fit_stars_in_rounds`** (Athenaeum issue #50): `fit_stars_at` on the seeds the caller names, round by
+  round. The plane is prepared once, the caller is handed the fits so far and answers with the next seeds or none, and a
+  seed that is never named is still a neighbour of the ones that are. `fit_stars_at` is this with every seed named, so no
+  measured number moves. `FitOutcome::seeds` counts the seeds fitted.
+
 - **`star_measure::night_gain`: the camera's gain from one night's raw lights** (Athenaeum issue #71). `pair_cells` gives
   the background cells (level, pixel variance) of two consecutive raw frames, stars masked and cells with a clipped pixel
   left out; `cells_gain` puts the photon-transfer line through the cells of a night's pairs, by the fit `gain` uses for

@@ -422,7 +422,7 @@ pub(crate) struct ReportedAperture {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitOutcome {
     pub fits: Vec<StarFit>,
-    /// Seeds handed in.
+    /// The seeds the call fitted: every one handed in, or those the rounds named ([`super::fit_stars_in_rounds`]).
     pub seeds: usize,
     /// The seeds not accepted, by reason (F-0): `refused.accounted(fits.len()) == seeds` (ruling F13).
     pub refused: RefusalCounts,

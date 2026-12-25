@@ -500,7 +500,27 @@ pub fn fit_stars_at(
     opts: &FitStarsOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> FitOutcome {
-    plane::fit_at(plane, w, h, seeds, opts, pool)
+    let mut all = (0..seeds.len()).collect::<Vec<_>>();
+    fit_stars_in_rounds(plane, w, h, seeds, opts, pool, &mut |_| std::mem::take(&mut all))
+}
+
+/// [`fit_stars_at`] on the seeds the caller names, round by round. The plane is prepared once; `next` is handed every
+/// fit accepted so far (none on the first call; in the order they were named, without the post-fit steps: `signal` is
+/// the model flux without the aperture correction) and answers with the indexes in `seeds` to fit next, an empty list
+/// ending the rounds. A seed that is never named is not fitted and is still a neighbour of the ones that are (their
+/// windows, their ring skies), so a star's fit does not depend on which others were named or in which round. An index
+/// named before, or past the list, is ignored. The post-fit steps run once at the end, over the fits there are, and the
+/// outcome is in seed order.
+pub fn fit_stars_in_rounds(
+    plane: &[f32],
+    w: usize,
+    h: usize,
+    seeds: &[Seed],
+    opts: &FitStarsOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+    next: &mut dyn FnMut(&[StarFit]) -> Vec<usize>,
+) -> FitOutcome {
+    plane::fit_at(plane, w, h, seeds, opts, pool, next)
 }
 
 /// Every fit of `outcome` — a [`fit_stars_at`] result on the same native `plane` with `seeds` and `opts` —
@@ -1111,6 +1131,59 @@ mod tests {
             unmasked.n_star.to_bits(),
             "the masked mesh moved N* on this fixture"
         );
+    }
+
+    /// Athenaeum issue #50: the rounds a caller names decide which seeds are fitted and nothing else. Every seed named, in
+    /// any rounds and on any pool, is [`fit_stars_at`]; a seed never named is still a neighbour, so the fits of the named
+    /// ones are the ones they have when all are fitted (a call that is not told of the others gives other fits).
+    #[test]
+    fn the_rounds_choose_the_seeds_and_move_no_fit() {
+        // pairs 8 px apart: each star of a pair is in the other's window
+        let stars: Vec<MoffatStar> = grid30(3.0)
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, s)| {
+                let near = MoffatStar { x: s.x + 8.0, y: s.y + 1.0, amp: 0.12 + 0.002 * i as f64, ..s };
+                [MoffatStar { amp: 0.2 + 0.003 * i as f64, ..s }, near]
+            })
+            .collect();
+        let (w, h) = (480, 400);
+        let mut data = moffat_field(w, h, &stars, 4.0, 0.05);
+        crate::test_support::add_noise(&mut data, 0.002, 50);
+        let mut seeds: Vec<Seed> = stars.iter().map(|s| Seed { x: s.x, y: s.y, peak: s.amp, flux: s.amp }).collect();
+        seeds.sort_by(|a, b| b.flux.total_cmp(&a.flux));
+        let opts = FitStarsOptions::default();
+        let run = |rounds: &[Vec<usize>], pool: Option<&Arc<rayon::ThreadPool>>| {
+            let mut left = rounds.iter().cloned();
+            let mut handed = Vec::new();
+            let out = fit_stars_in_rounds(&data, w, h, &seeds, &opts, pool, &mut |fits| {
+                handed.push(fits.len());
+                left.next().unwrap_or_default()
+            });
+            (out, handed)
+        };
+        let whole = fit_stars_at(&data, w, h, &seeds, &opts, None);
+        assert!(whole.fits.len() > 50, "{} of {}: {:?}", whole.fits.len(), seeds.len(), whole.refused);
+
+        // every seed, in three rounds out of order, some named twice and one that is not there
+        let split = [(40..60).collect::<Vec<_>>(), vec![7, 3, 41, 999], (0..60).rev().collect()];
+        for threads in [1, 4] {
+            let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap());
+            let (out, handed) = run(&split, Some(&pool));
+            assert_eq!(format!("{out:?}"), format!("{whole:?}"), "{threads} threads");
+            assert_eq!((handed.len(), handed[0]), (4, 0), "asked until it answers with none");
+            assert!(handed.windows(2).all(|p| p[0] <= p[1]) && handed[3] == whole.fits.len(), "{handed:?}");
+        }
+
+        // the fainter half only: the fit itself, not `signal` (its aperture correction is read over the fits there are)
+        let (part, _) = run(&[(30..60).collect()], None);
+        assert_eq!(part.seeds, 30);
+        assert_eq!(part.refused.accounted(part.fits.len()), 30);
+        let own = |f: &StarFit| [f.x, f.y, f.amplitude, f.background, f.fwhm_x, f.fwhm_y, f.beta].map(f64::to_bits);
+        let of = |o: &FitOutcome, i: usize| o.fit_seeds.iter().position(|&s| s == i).map(|k| own(&o.fits[k]));
+        assert!((30..60).all(|i| of(&part, i) == of(&whole, i)), "a neighbour that is not fitted still masks");
+        let alone = fit_stars_at(&data, w, h, &seeds[30..], &opts, None);
+        assert!((30..60).any(|i| of(&alone, i - 30) != of(&whole, i)), "the control: the brighter half does matter");
     }
 
     /// F-0 (ruling F13): every seed has exactly one outcome, and asking twice moves no number.
