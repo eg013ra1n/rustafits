@@ -220,7 +220,10 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   `ListMeasurement::refusal` is `ListRefusal::NotMeasured` (`"not_measured"`) and `fits` is empty.
 - `star_measure::verdict` (the bad-frame judge): one frame judged alone from its own signals by fixed bars, never against the night or its
   peers (Athenaeum #34). Not measured, Trailed (`TRAIL_ECC`, `TRAIL_CHI`, `TRAIL_TOP_AXIS`) and Defocused: at least `DEFOCUS_MIN_RINGS` (5)
-  ring stars and at least `DEFOCUS_RING_SHARE` (a quarter) of the testable stars, reason `RingStars` (`ring_stars`). The ring census
+  ring stars and at least `DEFOCUS_RING_SHARE` (a quarter) of the testable stars, reason `RingStars` (`ring_stars`). `top_axis` counts a
+  satellite once (Athenaeum #33): when more than half of the long seeds among its 200 lie on one straight line and the median read again
+  on the 200 brightest seeds off that line is over the bar, the second reading is the frame's, so round stars crossed by one satellite are not Trailed. No fit, voter or
+  frame figure moves. The ring census
   is `MeasureOptions::ring_census` (off by default; `analysis_mode` sets it), read from `PlaneMeasurement::ring_tested` / `rings` and
   `FrameSummary::ring_tested` / `rings` (`None` = not counted; `FrameSignals::ring_tested` / `rings`). The census (the module `ring`, crate-private)
   reads each of the plane's brightest detection seeds from its own radial profile, after Tokovinin and Heathcote (2006): a far-defocused star is

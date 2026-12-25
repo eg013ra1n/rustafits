@@ -1028,7 +1028,7 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
         shape::shape_voters(&chi_fits).into_iter().map(|i| (chi_fits[i], chi_voters[i].theta_solved)).collect();
     (f.chi, f.chi_n) = signals::mean_chi(&chi_shape);
     // a flagged star's fit is not a seed the screen read (the tie rule left it `Unfitted`, #35)
-    (f.top_axis, f.top_n) = signals::top_axis(stars.iter().filter(|s| !s.clip_flagged()).map(|s| &s.fit));
+    (f.top_axis, f.top_n) = signals::top_axis(stars.iter().filter(|s| !s.clip_flagged()));
     f
 }
 

@@ -127,8 +127,8 @@ pub struct FrameAggregates {
     pub extended_seeds: usize,
     pub extended_share: f64,
     /// The trail evidence |⟨χ⟩| over the shape voters and the voters it read (`None` under 3); the lone axis ratio
-    /// over the 200 seeds of highest pre-fit SNR and the seeds it read (Task 7v). Both are read whether or not the
-    /// frame is measured.
+    /// over the 200 seeds of highest pre-fit SNR, one satellite's line set aside, and the seeds it read (Task 7v). Both
+    /// are read whether or not the frame is measured.
     pub chi: Option<f64>,
     pub chi_n: usize,
     pub top_axis: Option<f64>,

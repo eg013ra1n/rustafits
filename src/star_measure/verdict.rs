@@ -14,8 +14,9 @@
 //!      field's anisotropy the same way). For a coherent elongation |<chi>| = (a² - b²) / (a² + b²), and a trail of length L adds L² / 12 to one
 //!      second moment, so 0.32 is a trail about 1.4 star widths long;
 //!    - the median axis ratio of the 200 brightest seeds' fits is at most [`TRAIL_TOP_AXIS`] ([`Reason::TopAxis`]): a trail longer than the fit
-//!      window is fitted as fragments, so the eccentricity and |<chi>| underread, while the brightest seeds are the streaks themselves. A satellite's
-//!      fragments on a frame of round stars read the same, and no stored signal tells the two apart.
+//!      window is fitted as fragments, so the eccentricity and |<chi>| underread, while the brightest seeds are the streaks themselves. A satellite is one
+//!      object and counts once: when its line is why the median is low, the signal is read off that line (the module `signals`), so round
+//!      stars crossed by one satellite do not fire. Two equally bright satellites still do.
 //! 3. **Defocused**, ring-shaped stars (owner, 2026-12-18): at least [`DEFOCUS_MIN_RINGS`] of the frame's testable stars are rings, and those are at
 //!    least [`DEFOCUS_RING_SHARE`] of them ([`Reason::RingStars`]). A star far out of focus is the image of the telescope's pupil: a filled
 //!    annulus whose hole is the shadow of the central obstruction (Tokovinin and Heathcote 2006). The counts are the ring census of the Analysis
@@ -43,8 +44,8 @@ pub const TRAIL_ECC: f64 = 0.88;
 /// Trailed: |<chi>| at least this: the modulus of the shape voters' mean complex ellipticity, read as it is. For a coherent elongation
 /// |<chi>| = (a² - b²) / (a² + b²), and a trail of length L adds L² / 12 to one second moment, so 0.32 is a trail about 1.4 star widths long.
 pub const TRAIL_CHI: f64 = 0.32;
-/// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this: the brightest seeds are streaks (trails, or a
-/// satellite's fragments on a frame of round stars).
+/// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this: the brightest seeds are streaks, and not
+/// because of one satellite's line. It is also the bar a seed is long at when the signal looks for that line (the module `signals`).
 pub const TRAIL_TOP_AXIS: f64 = 0.47;
 /// Defocused: at least this many of the frame's testable stars are ring stars (the owner's 2026-10-08 ruling: 5).
 pub const DEFOCUS_MIN_RINGS: u32 = 5;
@@ -65,7 +66,7 @@ pub struct FrameSignals {
     pub chi: Option<f64>,
     /// The frame eccentricity.
     pub ecc: Option<f64>,
-    /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits.
+    /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits, one satellite's line set aside.
     pub top_axis: Option<f64>,
     /// The ring census: the testable stars (at most 30) and the ring stars among them ([`crate::star_measure::PlaneMeasurement::ring_tested`]
     /// and `rings`). `None` = not counted; Defocused never fires without both.

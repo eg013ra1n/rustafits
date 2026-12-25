@@ -460,8 +460,8 @@ pub struct FrameSummary {
     /// The star limit visited every candidate (every weight is 1 and the figures are the uncapped ones).
     pub whole: bool,
     /// The trail evidence |⟨χ⟩| over the shape voters and the voters it read, the lone axis ratio over the seeds of
-    /// highest pre-fit SNR and the seeds it read, the extended seeds' share of the list (the verdict signals, spec §5.9):
-    /// read whether or not the frame is measured.
+    /// highest pre-fit SNR (one satellite's line set aside) and the seeds it read, the extended seeds' share of the list
+    /// (the verdict signals, spec §5.9): read whether or not the frame is measured.
     pub chi: Option<f64>,
     pub chi_n: usize,
     pub top_axis: Option<f64>,
