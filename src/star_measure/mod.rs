@@ -89,7 +89,6 @@ pub use photometry::{
     SaturationPlane, SaturationVerdict, SnrTerms,
 };
 pub use seeds::{DetectionReport, MatchedFilter, DEFAULT_THRESHOLD};
-pub use substeps::{Step, SubSteps};
 
 /// Run `f` on `pool` (or inline when there is none) with the CALLER's current tracing span entered on whichever thread
 /// runs it. `ThreadPool::install` runs `f` on a pool thread when the caller is not a worker of that pool, and tracing's

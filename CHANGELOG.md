@@ -115,8 +115,7 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 - **A BITPIX 32 file** whose header the catalog's parser rejects is now refused by the measurement reader (it was read
   as calibrated).
 - Moffat-profile helpers the released path alone used are removed from `photometry` (`integrated_beta`, the sibling
-  and population arguments of `aperture_correction` and `ring_skies`, `NearIndex`, the point-source screen); the
-  sub-step timers keep only the detection and noise steps.
+  and population arguments of `aperture_correction` and `ring_skies`, `NearIndex`, the point-source screen).
 
 ### Removed
 
@@ -132,7 +131,8 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   - `RefusalCounts::not_selected` and `trimmed`, always 0, and `Outcome::NotSelected` and `Trimmed`. JSON that still has
     the keys `notSelected` and `trimmed` deserializes; they are ignored.
   - `adapter::envelope_floor_factor`, a doc-hidden re-export.
-  - Inside the crate, the detection and the noise model no longer take a `SubSteps` recorder; every call passed none.
+  - The sub-step timer recorder: `SubSteps`, `Step`, and `substeps`' `Span`, `Leaf`, `span`, `leaf` and `N_STEPS`. Every call
+    of the detection and the noise model passed none. `substeps::thread_cpu_ns` stays.
 
 ### Fixed
 
