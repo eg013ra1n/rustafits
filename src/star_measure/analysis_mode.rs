@@ -417,7 +417,8 @@ pub struct FrameSummary {
     /// The voters' median aperture SNR and half-flux radius.
     pub median_snr: Option<f64>,
     pub median_hfr: Option<f64>,
-    /// Background over noise; 0 without noise or with a sky at or below zero.
+    /// `background` over `noise`; 0 without noise or with a sky at or below zero. For a calibrated plane the two are in
+    /// different units: multiply by 65535 ([`super::domain::ADU_SCALE`]).
     pub frame_snr: f64,
     /// (median flux)² / (noise² · background) over the voters, in working units.
     pub snr_weight: Option<f64>,
@@ -428,7 +429,8 @@ pub struct FrameSummary {
     pub noise: f64,
     /// Rayleigh R² of the voters' θ ([`super::trail::trail_r_squared`]) as the solver left them, at the frame's fitted (pre-pixel) width.
     pub trail_r_squared: Option<f64>,
-    /// The shape voters' median β: `None` where no shape voter has one (a Gaussian-limit frame), measured or not.
+    /// The shape voters' median β: `None` where no shape voter has one (a Gaussian-limit frame) or the frame is not
+    /// measured.
     pub median_beta: Option<f64>,
     /// The fits that ran or whose window could not be made, and were refused: the refusal reasons' sum without
     /// `Unfitted` (the seeds the star limit did not visit, the screen stopped or that were never candidates are not

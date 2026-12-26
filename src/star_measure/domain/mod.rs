@@ -641,7 +641,7 @@ mod tests {
                 ("calibrated/noise_scalars", 0x4301cfeead5d7ff6),
                 ("calibrated/sky_level", 0x0dd53b35f0f7ed92),
             ]),
-            // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2386), never computed by hand.
+            // x86_64-linux (Ubuntu 24.04, glibc 2.39): copied from the output of a CI run, never computed by hand.
             ("x86_64", "linux") => Some(&[
                 ("mono/background", 0xaaffa6d336929e6d),
                 ("mono/noise_map", 0x8b35936eca978baf),
@@ -664,7 +664,7 @@ mod tests {
                 ("calibrated/noise_scalars", 0x4301cfeead5d7ff6),
                 ("calibrated/sky_level", 0x0dd53b35f0f7ed92),
             ]),
-            // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick bb6cc89 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 548 (job 2387; rustafits rows re-printed from its binaries, pipeline 549).
+            // x86_64-windows (Windows 11, MSVC): copied from the output of a CI run, never computed by hand.
             ("x86_64", "windows") => Some(&[
                 ("mono/background", 0xaaffa6d336929e6d),
                 ("mono/noise_map", 0x8b35936eca978baf),

@@ -93,7 +93,7 @@ Fields and helpers that were reached only through a removed item are not listed 
 - **The other ways to measure in `star_measure`**: `PsfModel`, `Mode`, `SeedSpec`, `BetaSource`, `frame_beta`,
   `frame_shape`, `prepare_plane`, `finish_plane`, `plane_beta`, `PlanePrep`, `cross_plane_flags`, `sibling_seeds`,
   `point_like_sibling_seeds`, `measure_raw_frame_with`, `green::native_seed`, `CROSS_PLANE_MATCH_PX`, the modules `beta`, `budget` and
-  `population` with their types, `fit::fit_stars`, `fit_stars_with_beta` and `fit_stars_with_model`, and
+  `population` with their types (`analysis_mode::DEFAULT_STAR_LIMIT` takes the place of `budget::DEFAULT_BUDGET`), `fit::fit_stars`, `fit_stars_with_beta` and `fit_stars_with_model`, and
   `FrameAggregates::of*`. `seeds::detect`, `seeds::field_width_of` and `FieldWidth` are private.
 - **Types and fields nothing fills any more**: `FitDiagnostics` (the record of a seed is `SeedOutcome`); `Outcome` and
   `RefusalCounts` lose `NotSelected` / `not_selected` and `Trimmed` / `trimmed` (JSON that still has the two keys
@@ -148,6 +148,9 @@ Fields and helpers that were reached only through a removed item are not listed 
   when you know it. `None` is right when you do not; the crate's own readers state none. `Domain` implements
   `Default`.
 - **On a calibrated plane a fit reads the noise at the star's place**, not one noise for the plane.
+- **`star_measure::domain`**: `noise_model`, `noise_model_with`, `sky_level`, `background_residual`,
+  `background_residual_from` and `noise_mrs` take one more argument, `mask: Option<&[bool]>`, the pixels to read. `None`
+  reads them all, as before.
 - **The sky of a calibrated plane is the median of every finite pixel**, zeros and negatives included. It can be 0 or
   negative: `frame_snr` is then 0 and `snr_weight` is `None`. The sky of a raw frame is as before.
 - **The gain has a stated source and no invented value** (`GainSource`): the file's own (`SLM_GAIN`, else `EGAIN`); on a
@@ -201,7 +204,8 @@ Fields and helpers that were reached only through a removed item are not listed 
   position, for several threads) and `read_stored` (a whole image of any format as `f32`).
 - `rust-version` in the manifest, and documentation of every public module. The package on crates.io no longer carries
   tests, plans and packaging files.
-- `examples/seed_dump.rs` and `examples/star_dump.rs`: the detected and the measured stars of frames as tables.
+- `examples/seed_dump.rs` and `examples/star_dump.rs`, in the repository: the detected and the measured stars of frames
+  as tables.
 
 ### Fixed
 

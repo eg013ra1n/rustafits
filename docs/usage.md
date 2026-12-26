@@ -104,8 +104,8 @@ let pm = measure_raw_frame(&frame, &opts, Some(&pool));
 | `median_beta` | `Option<f64>` | Median exponent β of the fitted Moffat profile; `None` too when the stars are Gaussian |
 | `snr_weight` | `Option<f64>` | SNR weight for stacking; `None` when the sky is not positive |
 | `psf_signal` | `Option<f64>` | Median star amplitude over the noise |
-| `frame_snr` | `f64` | `background / noise`, 0 when the sky is not positive |
-| `background`, `noise` | `f64` | Sky level and noise σ, in ADU (a calibrated frame: times 65535) |
+| `frame_snr` | `f64` | `background / noise`, 0 when the sky is not positive. For a calibrated frame (values 0 to 1) multiply it by 65535: the two are in different units there |
+| `background`, `noise` | `f64` | Sky level and noise σ. Both in ADU for a raw frame. For a calibrated frame (values 0 to 1) `background` is in the frame's own values and `noise` is times 65535 |
 | `trail_r_squared` | `Option<f64>` | Rayleigh statistic of the voters' angles. 0 = no preferred direction, 1 = all aligned |
 | `chi`, `top_axis`, `ring_tested`, `rings`, `extended_share` | | What `star_measure::verdict::judge` reads to call a frame trailed or defocused, and the share of extended objects |
 | `gain_source` | `GainSource` | Where the gain came from: the header, the pixels, or nowhere |
