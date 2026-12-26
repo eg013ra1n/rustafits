@@ -1,7 +1,7 @@
 //! The plane's noise from its multiresolution support, and the order statistics the preparation reads.
 //!
-//! Each of these reproduces a released function's bits (`crate::analysis::background::estimate_noise_mrs`, which
-//! `ImageAnalyzer` keeps) with less work:
+//! Each of these reproduces a released function's bits (`crate::analysis::background::estimate_noise_mrs`, kept as
+//! the tests' reference) with less work:
 //!
 //! - [`b3_smooth`]: the B3-spline smoothing of a layer, a band of output rows at a time from a band-sized buffer of
 //!   horizontally smoothed rows, so the plane-sized intermediate is never written to memory. Each output is the five

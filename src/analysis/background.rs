@@ -1,4 +1,5 @@
-/// Background estimation: sigma-clipped statistics and optional mesh-grid spatial background.
+//! The background mesh and the MRS noise as rustafits 1.x released them. Tests only: `star_measure::domain` measures
+//! with a faster form of both, and its tests hold that form to these functions bit for bit.
 
 use crate::processing::stretch::find_median;
 
@@ -13,12 +14,6 @@ pub struct BackgroundResult {
     /// Per-pixel noise map (bilinear interpolation of per-cell sigma).
     /// Only present if mesh-grid mode was used.
     pub noise_map: Option<Vec<f32>>,
-}
-
-/// Compute auto-tuned mesh cell size from image dimensions.
-/// Targets ~32 cells across the longest axis, minimum 16 pixels per cell.
-pub fn auto_cell_size(width: usize, height: usize) -> usize {
-    (width.max(height) / 32).max(16)
 }
 
 /// Estimate background and noise using sigma-clipped statistics.
@@ -542,13 +537,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_auto_cell_size() {
-        assert_eq!(auto_cell_size(1024, 768), 32);
-        assert_eq!(auto_cell_size(4096, 2160), 128);
-        assert_eq!(auto_cell_size(256, 256), 16);
-    }
-
-    #[test]
     fn test_sigma_clipped_gaussian() {
         // Generate N(1000, 50) with 5% outliers at 5000
         let mut rng = 42u64;
@@ -602,7 +590,7 @@ mod tests {
             *val += noise;
         }
 
-        let cell_size = auto_cell_size(width, height);
+        let cell_size = 16;
         let result = estimate_background_mesh(&data, width, height, cell_size, true);
         assert!(
             (result.background - bg_level).abs() < 30.0,
@@ -679,7 +667,7 @@ mod tests {
             }
         }
 
-        let cell_size = auto_cell_size(width, height);
+        let cell_size = 16;
         let with_noise = estimate_background_mesh(&data, width, height, cell_size, true);
         let without_noise = estimate_background_mesh(&data, width, height, cell_size, false);
 
