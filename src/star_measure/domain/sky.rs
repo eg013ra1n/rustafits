@@ -29,16 +29,17 @@ use super::mrs;
 use crate::stats::{self, LocationScale, ScaleEstimator, AVGDEV_TO_SIGMA, MAD_TO_SIGMA, SAMPLE_STRIDE};
 
 /// [`stats::stratified_sample`]: the finite values at the 1/16 stratified indices, gathered row by row in parallel and
-/// concatenated in row order (the record's `sky_median` gather).
-pub(super) fn stratified_sample(data: &[f32], w: usize, h: usize) -> Vec<f32> {
+/// concatenated in row order (the record's `sky_median` gather). A pixel with `mask[i] == false` is left out.
+pub(super) fn stratified_sample(data: &[f32], w: usize, h: usize, mask: Option<&[bool]>) -> Vec<f32> {
     let ys: Vec<usize> = (0..h).step_by(SAMPLE_STRIDE).collect();
     ys.par_iter()
         .map(|&y| {
             let mut out = Vec::with_capacity(w / SAMPLE_STRIDE + 1);
             let mut x = (y / SAMPLE_STRIDE) % SAMPLE_STRIDE;
             while x < w {
-                let v = data[y * w + x];
-                if v.is_finite() {
+                let i = y * w + x;
+                let v = data[i];
+                if v.is_finite() && mask.map_or(true, |m| m[i]) {
                     out.push(v);
                 }
                 x += SAMPLE_STRIDE;

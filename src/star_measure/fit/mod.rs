@@ -333,8 +333,8 @@ pub struct StarFit {
     pub snr: f64,
     /// The star's light in discs of fixed radii about the fitted centre, each less the plain mean of its own ring
     /// ([`super::photometry::disc_sums`], Athenaeum issue #82), in the fit's units; NaN at a step whose ring leaves the
-    /// plane or holds a non-finite pixel. On a Bayer mosaic it is twice the green sites' (issue #83); a full plane fitted
-    /// under a host's mask has none. It carries neither `signal`'s model nor `c`: the common-set weight reads one step of
+    /// plane or holds a non-finite or absent pixel (`mask`). On a Bayer mosaic it is twice the green sites' (issue #83).
+    /// It carries neither `signal`'s model nor `c`: the common-set weight reads one step of
     /// it for a pair of frames ([`crate::stacking::common_set`]); every other reader keeps `signal`. Persisted in the
     /// `fits` artifact (version 5).
     #[cfg_attr(feature = "serde", serde(skip, default = "no_disc_sums"))]
@@ -1617,7 +1617,7 @@ pub(crate) fn no_disc_sums() -> [f64; super::photometry::DISC_STEPS] {
 /// (aperture-corrected) `signal`, at the ring width `ring_fwhm` the rings were read at (`None` = no ring anywhere:
 /// every fit reads NaN). Read AFTER the aperture correction: the half-flux target is half of `signal`. Beside it each
 /// fit's disc sums ([`StarFit::ap`]; they read neither `signal` nor the ring width): `mosaic` = the plane is a Bayer
-/// mosaic whose green sites are `mask`.
+/// mosaic whose green sites are `mask`; on any other plane a mask names the present pixels (a stack on a larger canvas).
 /// `pool` as the fit's.
 #[allow(clippy::too_many_arguments)]
 fn hfr_pass(
@@ -1636,7 +1636,8 @@ fn hfr_pass(
             f.ap = match (mosaic, mask) {
                 (false, None) => super::photometry::disc_sums(data, w, h, f.x, f.y, None),
                 (true, Some(green)) => super::photometry::disc_sums(data, w, h, f.x, f.y, Some(green)),
-                _ => no_disc_sums(),
+                (false, Some(present)) => super::photometry::disc_sums_within(data, w, h, f.x, f.y, present),
+                (true, None) => no_disc_sums(),
             };
         })
     };

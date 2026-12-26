@@ -2131,6 +2131,33 @@ pub fn disc_sums(data: &[f32], w: usize, h: usize, x: f64, y: f64, sites: Option
     out
 }
 
+/// [`disc_sums`] on a plane that is covered only where `present` is true: an absent pixel within `r_(k+2)` leaves step `k`
+/// NaN, as the plane's own edge does; the smaller steps stay. With every pixel present the sums are [`disc_sums`]' bits.
+pub(crate) fn disc_sums_within(data: &[f32], w: usize, h: usize, x: f64, y: f64, present: &[bool]) -> [f64; DISC_STEPS] {
+    let mut out = disc_sums(data, w, h, x, y, None);
+    // the smallest step is read inside the plane, or there is no step to take back
+    if !disc_inside_plane(x, y, disc_radius_sq(2).sqrt(), w, h) {
+        return out;
+    }
+    let r = disc_radius_sq(DISC_STEPS + 1).sqrt();
+    let (y0, y1) = ((y - r).ceil().max(0.0) as usize, ((y + r).floor() as usize).min(h - 1));
+    let (x0, x1) = ((x - r).ceil().max(0.0) as usize, ((x + r).floor() as usize).min(w - 1));
+    // the nearest absent pixel's squared distance
+    let mut nearest = f64::INFINITY;
+    for py in y0..=y1 {
+        let dy2 = (py as f64 - y).powi(2);
+        for (px, _) in present[py * w + x0..=py * w + x1].iter().enumerate().filter(|(_, &k)| !k) {
+            nearest = nearest.min(((x0 + px) as f64 - x).powi(2) + dy2);
+        }
+    }
+    for (k, v) in out.iter_mut().enumerate() {
+        if nearest <= disc_radius_sq(k + 2) {
+            *v = f64::NAN;
+        }
+    }
+    out
+}
+
 /// [`hfr`]'s first ordering round takes this many smallest keys (the following rounds double it).
 const HFR_FIRST_CHUNK: usize = 48;
 /// The near pixels of [`hfr`]'s first round: `d²` at most 4.5² px², a disc of about 64 pixel centres (more than the

@@ -59,6 +59,8 @@ pub mod raw;
 mod ring;
 mod sat;
 #[cfg(test)]
+mod canvas_tests;
+#[cfg(test)]
 mod clipped_cases;
 pub mod robust;
 mod shape;
@@ -737,6 +739,7 @@ mod tests {
             &data,
             w,
             h,
+            None,
             &Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
             ScaleEstimator::Bwmv,
         );
@@ -744,6 +747,7 @@ mod tests {
             &adu,
             w,
             h,
+            None,
             &Domain::RawAdu {
                 clip: 65535.0,
                 full_scale: 65535.0,
@@ -767,6 +771,7 @@ mod tests {
             &data,
             w,
             h,
+            None,
             &Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
             ScaleEstimator::Bwmv,
         );
@@ -774,6 +779,7 @@ mod tests {
             &adu,
             w,
             h,
+            None,
             &Domain::RawAdu {
                 clip: 65535.0,
                 full_scale: 65535.0,
@@ -1085,8 +1091,8 @@ mod tests {
             assert_eq!(new.noise.as_ref().map(Vec::len), Some(w * h));
         }
         let mesh = domain::background_mesh(&scaled, w, h, None, true);
-        let (own, _) = domain::noise_model(&scaled, w, h, None);
-        let (shared, _) = domain::noise_model_with(&scaled, w, h, Some(&mesh), None);
+        let (own, _) = domain::noise_model(&scaled, w, h, None, None);
+        let (shared, _) = domain::noise_model_with(&scaled, w, h, Some(&mesh), None, None);
         assert_eq!(own, shared);
         let (seeds, _, _) = seeds::detect(
             &scaled,
@@ -1116,8 +1122,8 @@ mod tests {
         let mask: Vec<bool> = (0..w * h).map(|i| (i % w) % 7 != 3).collect();
         let scaled: Vec<f32> = data.iter().map(|v| v * ADU_SCALE).collect();
         let masked_mesh = domain::background_mesh(&scaled, w, h, Some(&mask), true);
-        let (want, _) = domain::noise_model_with(&scaled, w, h, Some(&masked_mesh), None);
-        let (unmasked, _) = domain::noise_model(&scaled, w, h, None);
+        let (want, _) = domain::noise_model_with(&scaled, w, h, Some(&masked_mesh), Some(&mask), None);
+        let (unmasked, _) = domain::noise_model(&scaled, w, h, None, None);
         let m = measure_plane(
             &data,
             w,
@@ -1269,7 +1275,7 @@ mod tests {
         use crate::test_support::nan_border_field;
         let data = nan_border_field(240, 240, 6, true); // 40 Gaussian stars at FWHM 3.5, a 6-px NaN border
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, 240, 240, None);
+        let (noise, _) = domain::noise_model(&scaled, 240, 240, None, None);
         let (seeds, _, _) = seeds::detect(
             &scaled,
             240,
@@ -1372,7 +1378,7 @@ mod tests {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
         let mask: Vec<bool> = (0..w * h).map(|i| (i % w + i / w) % 2 == 0).collect(); // a checkerboard
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, _, _) = seeds::detect(
             &scaled,
             w,
@@ -2094,12 +2100,9 @@ mod tests {
             let (snr_clean, ap_clean) = fit(&clean, None);
             let (snr_masked, ap_masked) = fit(&hot, Some(&mask));
             let (snr_clean_masked, _) = fit(&clean, Some(&mask));
-            // not to the bit: the plane's noise estimate reads the plane as it is (ruling Q4), the hot pixel included
-            assert!(
-                ((snr_masked - snr_clean_masked) / snr_clean_masked).abs() < 1e-4,
-                "{snr_masked} vs {snr_clean_masked}"
-            );
-            assert!(ap_masked.is_nan(), "a masked full plane has no sums: {ap_masked}");
+            // to the bit: nothing reads the masked pixel, the plane's noise neither (Athenaeum issue #129)
+            assert_eq!(snr_masked.to_bits(), snr_clean_masked.to_bits(), "{snr_masked} vs {snr_clean_masked}");
+            assert!(ap_masked.is_nan(), "an absent pixel inside the disc leaves no sum: {ap_masked}");
             let (snr_open, ap_open) = fit(&hot, None);
             assert!(
                 ((snr_open - snr_clean) / snr_clean).abs() > 0.01,
@@ -2112,7 +2115,7 @@ mod tests {
         }
 
         /// Athenaeum issue #82: an accepted fit of a full plane keeps the disc sums about its own centre; the SNR stays the
-        /// SNR call's; a fit under a host's mask keeps no sum.
+        /// SNR call's; a mask with every pixel present moves no bit of them.
         #[test]
         fn a_fits_disc_sums_are_read_about_its_own_centre() {
             let (data, seeds) = one_star_plane();
@@ -2127,7 +2130,7 @@ mod tests {
             assert_eq!(f.ap.map(f64::to_bits), want.map(f64::to_bits));
             let (snr, _) = star_snr(&data, 64, 64, &f, Some(GAIN), None, &ApertureNoise::WHITE);
             assert_eq!(f.snr.to_bits(), snr.to_bits());
-            assert!(one(Some(vec![true; 64 * 64])).ap.iter().all(|v| v.is_nan()));
+            assert_eq!(one(Some(vec![true; 64 * 64])).ap.map(f64::to_bits), want.map(f64::to_bits));
         }
     }
 
@@ -2150,8 +2153,8 @@ mod tests {
         fn measured(data: &[f32], w: usize, h: usize, seeds: &[Seed]) -> Vec<SaturationVerdict> {
             let domain = Domain::default();
             let work = domain::to_working_units(data, &domain);
-            let (noise, _) = domain::noise_model(&work, w, h, None);
-            let sky = domain::sky_level(data, w, h, &domain, ScaleEstimator::Bwmv);
+            let (noise, _) = domain::noise_model(&work, w, h, None, None);
+            let sky = domain::sky_level(data, w, h, None, &domain, ScaleEstimator::Bwmv);
             let saturation = saturation_plane(&work, None, &noise, &sky, &domain, false);
             let (_, passes) = fit::verdict_pass(&work, w, h, seeds, &fit::FitParams::default(), None, None, &saturation, None);
             passes

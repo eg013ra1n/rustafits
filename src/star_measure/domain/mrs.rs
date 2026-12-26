@@ -15,6 +15,8 @@
 //! - [`kth`], [`median_exact`]: an exact order statistic by a histogram on the top 16 bits of the ordered key, then a
 //!   selection inside the one bin that holds it: the element the released selection returns (`total_cmp` order, so a
 //!   `-0.0` sorts before a `+0.0` as in [`crate::stats::median_in_place`]).
+//! - A plane with absent pixels (a stack on a canvas larger than its frames) is read through a mask: see
+//!   [`estimate_noise_mrs`]. Without a mask no copy is made and every bit is the released one.
 //! - [`residual`]: the large-scale background residual `R = {L - v}` with its median and MAD, gathered row by row in
 //!   parallel and read by the exact medians.
 //!
@@ -134,9 +136,15 @@ pub(super) fn median_exact(values: &[f32]) -> f32 {
 }
 
 /// `M*` and `N*` of the large-scale background residual: `R = {L - v : v finite and not 0, L finite, v < L}` over the
-/// stratified sample, `M* = median(R)`, `N* = N_STAR_FROM_MAD * MAD(R)`; `None` below 100 residuals. `data` and
-/// `model` are `w * h` long (the caller checks).
-pub(super) fn residual(data: &[f32], w: usize, h: usize, model: &[f32]) -> Option<(f64, f64)> {
+/// stratified sample, `M* = median(R)`, `N* = N_STAR_FROM_MAD * MAD(R)`; `None` below 100 residuals. A pixel with
+/// `mask[i] == false` is absent, like a non-finite one. `data`, `model` and a mask are `w * h` long (the caller checks).
+pub(super) fn residual(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    model: &[f32],
+    mask: Option<&[bool]>,
+) -> Option<(f64, f64)> {
     let ys: Vec<usize> = (0..h).step_by(stats::SAMPLE_STRIDE).collect();
     let parts: Vec<Vec<f32>> = ys
         .par_iter()
@@ -146,7 +154,7 @@ pub(super) fn residual(data: &[f32], w: usize, h: usize, model: &[f32]) -> Optio
             while x < w {
                 let i = y * w + x;
                 let (v, l) = (data[i], model[i]);
-                if v.is_finite() && l.is_finite() && v != 0.0 && v < l {
+                if v.is_finite() && l.is_finite() && v != 0.0 && v < l && mask.map_or(true, |m| m[i]) {
                     out.push(l - v);
                 }
                 x += stats::SAMPLE_STRIDE;
@@ -207,25 +215,42 @@ fn mad_of(samples: &[f32]) -> f32 {
     kth(&abs_devs, abs_devs.len() / 2)
 }
 
-/// The plane's noise by the iterated multiresolution-support estimate (`noise_layers` 1..=6, clamped).
+/// The plane's noise by the iterated multiresolution-support estimate (`noise_layers` 1..=6, clamped), over the present
+/// pixels of `mask` (`None` = all).
+///
+/// A coefficient counts only where every pixel it is made of is present: an absent pixel enters as NaN, which the
+/// smoothing carries to every output with a tap on it, layer after layer, so the absent region grows by exactly each
+/// layer's support. A NaN finest coefficient is no sample. A NaN coarser one judges nothing: near the coverage's edge a
+/// pixel is judged significant by the layers that are read there. The sample grid's stride follows the count of present
+/// pixels, so a small covered area on a large canvas is sampled as densely as the same area alone. Under 100 samples the
+/// estimate stays at its floor, as on a constant plane, and the caller says so.
 pub(super) fn estimate_noise_mrs(
     data: &[f32],
     width: usize,
     height: usize,
     noise_layers: usize,
+    mask: Option<&[bool]>,
 ) -> f32 {
     if data.is_empty() {
         return 0.001;
     }
 
     let total = width * height;
+    let covered: Option<Vec<f32>> = mask.map(|m| {
+        data.par_iter()
+            .zip(m.par_iter())
+            .map(|(&v, &k)| if k { v } else { f32::NAN })
+            .collect()
+    });
+    let sampled = mask.map_or(total, |m| m.par_iter().filter(|&&k| k).count());
+    let data: &[f32] = covered.as_deref().unwrap_or(data);
     let noise_layers = noise_layers.clamp(1, 6);
 
     let mut s1 = vec![0.0_f32; total];
     b3_smooth(data, width, height, &mut s1, 1, false);
 
     let target_samples = 500_000usize;
-    let stride = ((total as f64 / target_samples as f64).sqrt() as usize).max(1);
+    let stride = ((sampled as f64 / target_samples as f64).sqrt() as usize).max(1);
 
     // The finest layer's coefficient is `data - s1`, read at the grid points.
     let sigma1 = {

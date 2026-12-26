@@ -2889,7 +2889,7 @@ mod tests {
         pixel_noise: PixelNoise,
         event_mask: bool,
     ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
-        let (noise, _) = domain::noise_model(scaled, w, h, None);
+        let (noise, _) = domain::noise_model(scaled, w, h, None, None);
         let mesh = domain::background_mesh(scaled, w, h, mask, true);
         detect_on(
             scaled,
@@ -3681,7 +3681,7 @@ mod tests {
     fn matched_filter_finds_every_star_of_the_fixture_and_no_noise_peak() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002); // 150 stars, σ 1.8 px (FWHM 4.24)
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, fw, _) = seeds::detect(
             &scaled,
             w,
@@ -3740,7 +3740,7 @@ mod tests {
             passed, 20,
             "a FWHM-8 star at Fisher SNR 20 is a star, not a hot pixel"
         );
-        let (noise_model, _) = domain::noise_model(&data, w, h, None);
+        let (noise_model, _) = domain::noise_model(&data, w, h, None, None);
         let (seeds, _, _) = seeds::detect(
             &data,
             w,
@@ -3768,7 +3768,7 @@ mod tests {
         let (mut data, w, h) = fixture_field(3, 0.0, 0.002); // the noise field without stars
         data[100 * w + 100] = 0.9;
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, _, _) = seeds::detect(
             &scaled,
             w,
@@ -3953,7 +3953,7 @@ mod tests {
     fn every_seed_carries_its_filtered_snr_above_the_threshold() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, _, rep) = seeds::detect(
             &scaled,
             w,
@@ -3984,7 +3984,7 @@ mod tests {
     fn propagated_detection_noise_is_the_true_noise_on_a_clean_field() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, _, rep) = seeds::detect(
             &scaled,
             w,
@@ -4124,7 +4124,7 @@ mod tests {
         let (data, w, h, stars, clipped) = clipped_brightest_field();
         let scaled = working(&data);
         let own = stars_own_width(&scaled, w, h, &stars, &clipped);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (_, field, _) = seeds::detect(
             &scaled,
             w,
@@ -4150,7 +4150,7 @@ mod tests {
         let (data, w, h, sources, is_bump) = bumpy_sky_field();
         let scaled = working(&data);
         let own = stars_own_width(&scaled, w, h, &sources, &is_bump);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (_, field, _) = seeds::detect(
             &scaled,
             w,
@@ -4187,7 +4187,7 @@ mod tests {
                 })
                 .collect();
             let fw = seeds::field_width_of(&scaled, w, h, &given, None);
-            let (noise, _) = domain::noise_model(&scaled, w, h, None);
+            let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
             let (_, detected, _) = seeds::detect(
                 &scaled,
                 w,
@@ -4252,7 +4252,7 @@ mod tests {
         for kind in [PixelNoise::White, PixelNoise::Unknown] {
             let run = |data: &[f32]| {
                 let scaled = working(data);
-                let (noise, _) = domain::noise_model(&scaled, w, h, None);
+                let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
                 let (_, fw, report) = seeds::detect(
                     &scaled,
                     w,
@@ -4392,7 +4392,7 @@ mod tests {
         let (scaled, w, h, at) = textured_white_noise_field(7.0);
         let n = seeds::detection_noise(&scaled, w, h, None, 3.0, PixelNoise::White);
         assert_eq!(n.gain, 1.0);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (found, _, rep) = seeds::detect(
             &scaled,
             w,
@@ -4425,7 +4425,7 @@ mod tests {
             "premise: gain {}",
             n.gain
         );
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (found, _, rep) = seeds::detect(
             &scaled,
             w,
@@ -4473,7 +4473,7 @@ mod tests {
     }
 
     fn false_seeds(plane: &[f32], w: usize, h: usize, pn: PixelNoise) -> (usize, f64) {
-        let (noise, _) = domain::noise_model(plane, w, h, None);
+        let (noise, _) = domain::noise_model(plane, w, h, None, None);
         let (found, _, rep) = seeds::detect(
             plane,
             w,

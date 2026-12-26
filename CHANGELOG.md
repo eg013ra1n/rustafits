@@ -144,6 +144,9 @@ Fields and helpers that were reached only through a removed item are not listed 
 - A FITS keyword that begins with `BZERO` (`BZERO1`) was read as `BZERO`, and a number with a Fortran `D` exponent was
   cut at the `D`.
 - A crowded star whose sky ring was covered by its neighbours is measured on the part it owns.
+- A plane measured under `MeasureOptions::mask` or `FitStarsOptions::mask` reads its noise and its sky from the present
+  pixels only; before, a plane mostly absent took the noise of the fill, and no star was found. A star's disc sums
+  (`StarFit::ap`) are read under a mask too, out to the first absent pixel. Without a mask no bit moves.
 
 ## [1.10.0] — 2026-11-24
 

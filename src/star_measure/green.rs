@@ -85,9 +85,9 @@ pub(crate) fn measure_green_sites_by(
 ) -> PlaneMeasurement {
     assert_eq!(mosaic.len(), w * h, "mosaic does not match its geometry");
     let (phase, pw, ph) = green_phase(mosaic, w, h, pattern);
-    let sky = install_in_span(pool, || domain::sky_level(&phase, pw, ph, &opts.domain, opts.scale_estimator));
+    let sky = install_in_span(pool, || domain::sky_level(&phase, pw, ph, None, &opts.domain, opts.scale_estimator));
     let phase_working = domain::to_working_units(&phase, &opts.domain);
-    let (noise, _) = domain::noise_model(&phase_working, pw, ph, pool);
+    let (noise, _) = domain::noise_model(&phase_working, pw, ph, None, pool);
     if noise.source == NoiseSource::None {
         error!(width = w, height = h, "cfa green sites: no noise estimate on the green phase");
     }
@@ -986,9 +986,9 @@ mod tests {
     /// OSC zero point), so the reporting can be held against it.
     fn measure_green_unreported(m: &[f32], w: usize, h: usize, pattern: BayerPattern, opts: &MeasureOptions) -> PlaneMeasurement {
         let (phase, pw, ph) = green_phase(m, w, h, pattern);
-        let sky = domain::sky_level(&phase, pw, ph, &opts.domain, opts.scale_estimator);
+        let sky = domain::sky_level(&phase, pw, ph, None, &opts.domain, opts.scale_estimator);
         let phase_working = domain::to_working_units(&phase, &opts.domain);
-        let (noise, _) = domain::noise_model(&phase_working, pw, ph, None);
+        let (noise, _) = domain::noise_model(&phase_working, pw, ph, None, None);
         let (gain, gain_source) = frame_gain(&phase_working, pw, ph, None, f64::INFINITY, &opts.domain, &sky, &noise, None);
         let position_noise =
             plane::position_noise_of(&phase_working, None, None, pw, ph, &opts.domain, &noise, 2.0, SUPERPIXEL_CENTRE_OFFSET, None);

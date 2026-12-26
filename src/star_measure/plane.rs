@@ -751,8 +751,8 @@ fn given_stats(
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> GivenStats {
     let mesh = install_in_span(pool, || domain::background_mesh(working, w, h, mask, true));
-    let noise = domain::noise_model_with(working, w, h, Some(&mesh), pool).0;
-    let sky = install_in_span(pool, || domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator));
+    let noise = domain::noise_model_with(working, w, h, Some(&mesh), mask, pool).0;
+    let sky = install_in_span(pool, || domain::sky_level(plane, w, h, mask, &opts.domain, opts.scale_estimator));
     let saturation = install_in_span(pool, || saturation_plane(working, mask, &noise, &sky, &opts.domain, opts.colour));
     let sat_level = opts.sat_level.unwrap_or_else(|| sat::tie_level(&saturation));
     let gain = match opts.gain_e_per_working_adu.filter(|g| g.is_finite() && *g > 0.0) {
@@ -1229,8 +1229,8 @@ pub(crate) fn measure_plane_by(
     let mut mesh = (!mask_bad).then(|| {
         install_in_span(pool, || domain::background_mesh(&working, w, h, mask, true))
     });
-    let noise = domain::noise_model_with(&working, w, h, mesh.as_ref(), pool).0;
-    let sky = install_in_span(pool, || domain::sky_level(plane, w, h, &opts.domain, opts.scale_estimator));
+    let noise = domain::noise_model_with(&working, w, h, mesh.as_ref(), mask, pool).0;
+    let sky = install_in_span(pool, || domain::sky_level(plane, w, h, mask, &opts.domain, opts.scale_estimator));
     let saturation = install_in_span(pool, || saturation_plane(&working, mask, &noise, &sky, &opts.domain, opts.colour));
     let (found, field_fwhm, extended, detection) = if mask_bad {
         (Vec::new(), f64::NAN, Vec::new(), None)

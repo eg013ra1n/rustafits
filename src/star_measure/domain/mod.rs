@@ -187,50 +187,63 @@ pub fn background_mesh(
 /// `M*`, `N*` of the large-scale background residual (math reference
 /// §1.3): the model `L` is the mesh background (cell 128 px);
 /// `R = {L − v : v ≠ 0, v < L}` over the stratified sample;
-/// `M* = median(R)`, `N* = 2.48308·MAD(R)`. `None` below 100 residuals.
-pub fn background_residual(data: &[f32], w: usize, h: usize) -> Option<(f64, f64)> {
-    if data.len() != w * h {
+/// `M* = median(R)`, `N* = 2.48308·MAD(R)`. `None` below 100 residuals. A pixel with `mask[i] == false` is absent from
+/// the model and the sample.
+pub fn background_residual(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    mask: Option<&[bool]>,
+) -> Option<(f64, f64)> {
+    if data.len() != w * h || mask.is_some_and(|m| m.len() != w * h) {
         tracing::warn!(
             len = data.len(),
             width = w,
             height = h,
-            "background residual: plane length does not match the geometry"
+            "background residual: plane (or mask) length does not match the geometry"
         );
         return None;
     }
     // Only the background map is read — the per-pixel noise map would cost a second bicubic interpolation pass for
     // nothing.
-    let mesh = background_mesh(data, w, h, None, false);
-    background_residual_from(data, w, h, mesh.background.as_deref()?)
+    let mesh = background_mesh(data, w, h, mask, false);
+    background_residual_from(data, w, h, mesh.background.as_deref()?, mask)
 }
 
 /// [`background_residual`] against a model `L` already computed — the plane's one [`BackgroundMesh`]. `None` below
-/// 100 residuals, or when `data` or `model` does not match the geometry.
+/// 100 residuals, or when `data`, `model` or `mask` does not match the geometry.
 pub fn background_residual_from(
     data: &[f32],
     w: usize,
     h: usize,
     model: &[f32],
+    mask: Option<&[bool]>,
 ) -> Option<(f64, f64)> {
-    if data.len() != w * h || model.len() != w * h {
+    if data.len() != w * h || model.len() != w * h || mask.is_some_and(|m| m.len() != w * h) {
         tracing::warn!(
             len = data.len(),
             width = w,
             height = h,
-            "background residual: plane or model length does not match the geometry"
+            "background residual: plane, model or mask length does not match the geometry"
         );
         return None;
     }
-    mrs::residual(data, w, h, model)
+    mrs::residual(data, w, h, model, mask)
 }
 
 /// MRS noise (`estimate_noise_mrs`, 4 layers). The estimator carries an
 /// absolute floor tuned for 16-bit ADU data, so callers feed it ADU-scaled
 /// values ([`ADU_SCALE`]); `None` when the result sits on that
 /// floor (a constant or near-constant plane). The raw estimate is divided by
-/// `MRS_LAYER1_GAIN` to recover σ from the first layer's coefficients (§2.2).
-pub fn noise_mrs(data: &[f32], w: usize, h: usize) -> Option<f32> {
-    let raw = mrs::estimate_noise_mrs(data, w, h, MRS_LAYERS);
+/// `MRS_LAYER1_GAIN` to recover σ from the first layer's coefficients (§2.2). With a `mask` the estimate reads the
+/// present pixels only, a coefficient only where its whole support is present; `None` too when they leave under 100
+/// samples.
+pub fn noise_mrs(data: &[f32], w: usize, h: usize, mask: Option<&[bool]>) -> Option<f32> {
+    if data.len() != w * h || mask.is_some_and(|m| m.len() != w * h) {
+        warn!(len = data.len(), width = w, height = h, "mrs noise: plane (or mask) length does not match the geometry");
+        return None;
+    }
+    let raw = mrs::estimate_noise_mrs(data, w, h, MRS_LAYERS, mask);
     if raw.is_finite() && raw > 0.002 {
         Some(raw / MRS_LAYER1_GAIN)
     } else {
@@ -251,13 +264,17 @@ pub fn to_working_units<'a>(plane: &'a [f32], domain: &Domain) -> Cow<'a, [f32]>
 /// [`NoiseSource::BackgroundResidual`]. When neither measured the plane (no MRS estimate and no positive `N*`) the
 /// σ is 0 and the source [`NoiseSource::None`] (Plan A Task 6a), with its own `warn!`. Both run on `pool` when given
 /// one. The returned timings carry `background_ms` and `noise_ms`.
+///
+/// `mask` names the plane's present pixels (`None` = all): a stack on a canvas larger than its frames is 0 outside them,
+/// and those zeros are no sky and no noise. Both estimates read the present pixels only.
 pub fn noise_model(
     working: &[f32],
     w: usize,
     h: usize,
+    mask: Option<&[bool]>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> (NoiseModel, PhaseTimings) {
-    noise_model_with(working, w, h, None, pool)
+    noise_model_with(working, w, h, None, mask, pool)
 }
 
 /// [`noise_model`] with `N*` read against the plane's one [`BackgroundMesh`] when the caller already computed it
@@ -265,12 +282,13 @@ pub fn noise_model(
 /// [`noise_model`] does. `background_ms` then covers the residual alone (the mesh is the caller's phase).
 ///
 /// On a masked plane the shared mesh leaves the absent pixels out, so `N*` reads the masked mesh (ruling D-1): an
-/// absent pixel is not sky. [`noise_model`] builds its own mesh over the whole plane, so the two differ there.
+/// absent pixel is not sky. `mask` is the mask the mesh was built with.
 pub fn noise_model_with(
     working: &[f32],
     w: usize,
     h: usize,
     mesh: Option<&BackgroundMesh>,
+    mask: Option<&[bool]>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> (NoiseModel, PhaseTimings) {
     let t = Instant::now();
@@ -279,8 +297,8 @@ pub fn noise_model_with(
             Some(m) => m
                 .background
                 .as_deref()
-                .and_then(|model| background_residual_from(working, w, h, model)),
-            None => background_residual(working, w, h),
+                .and_then(|model| background_residual_from(working, w, h, model, mask)),
+            None => background_residual(working, w, h, mask),
         }
     };
     let bg = super::install_in_span(pool, residual);
@@ -298,7 +316,7 @@ pub fn noise_model_with(
     };
     let t = Instant::now();
     let mrs = super::install_in_span(pool, || {
-        noise_mrs(working, w, h)
+        noise_mrs(working, w, h, mask)
     });
     let (sigma, source) = match mrs {
         Some(n) => (n as f64, NoiseSource::Mrs),
@@ -358,14 +376,23 @@ pub struct SkyLevel {
 /// The `stats` chain's numbers by the record's way of reading them (`sky`): the sample and its filters gathered in
 /// parallel in order, every median by the exact histogram select, every sum the released serial sum, the independent
 /// ones side by side. It runs on the caller's rayon pool.
+///
+/// A pixel with `mask[i] == false` is no sample (the empty canvas around a stack is no sky). A mask of another length
+/// than the plane is no mask of it: nothing is sampled.
 pub fn sky_level(
     native: &[f32],
     w: usize,
     h: usize,
+    mask: Option<&[bool]>,
     domain: &Domain,
     est: ScaleEstimator,
 ) -> SkyLevel {
-    let sample = sky::stratified_sample(native, w, h);
+    let sample = if mask.is_some_and(|m| m.len() != w * h) {
+        warn!(width = w, height = h, "sky level: mask length does not match the geometry");
+        Vec::new()
+    } else {
+        sky::stratified_sample(native, w, h, mask)
+    };
     let (lo, hi, noise_lo, noise_hi) = match domain {
         Domain::Calibrated { .. } => (f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY),
         Domain::RawAdu { clip, .. } => (1.0, (clip - 1.0) as f32, 2.0, (clip - 2.0) as f32),
@@ -422,10 +449,10 @@ mod tests {
             }
         }
         add_noise(&mut data, 0.01, 21);
-        let (m, n) = background_residual(&data, w, h).unwrap();
+        let (m, n) = background_residual(&data, w, h, None).unwrap();
         assert!((m - 0.006745).abs() < 0.15 * 0.006745, "M* {m}");
         assert!((n - 0.01).abs() < 0.10 * 0.01, "N* {n}");
-        assert!(background_residual(&[0.5; 64], 8, 8).is_none());
+        assert!(background_residual(&[0.5; 64], 8, 8, None).is_none());
     }
 
     #[test]
@@ -433,7 +460,7 @@ mod tests {
         // A length that would read out of bounds without the guard — the
         // stratified sample over 512x512 touches indices near `w * h - 1`,
         // so a caller-supplied buffer one short of `w * h` used to panic.
-        assert!(background_residual(&vec![0.0f32; 512 * 512 - 1], 512, 512).is_none());
+        assert!(background_residual(&vec![0.0f32; 512 * 512 - 1], 512, 512, None).is_none());
     }
 
     #[test]
@@ -441,7 +468,7 @@ mod tests {
         let (w, h) = (512, 512);
         let mut plain = vec![1000.0f32; w * h]; // ADU-scaled units, 20 ADU of noise
         add_noise(&mut plain, 20.0, 31);
-        let n = noise_mrs(&plain, w, h).unwrap();
+        let n = noise_mrs(&plain, w, h, None).unwrap();
         assert!((n - 20.0).abs() < 0.05 * 20.0, "pure noise: {n}");
         let stars: Vec<(f64, f64, f64)> = (0..200)
             .map(|i| {
@@ -454,9 +481,9 @@ mod tests {
             .collect();
         let mut field = gaussian_field(w, h, &stars, 2.0, 1000.0);
         add_noise(&mut field, 20.0, 32);
-        let n = noise_mrs(&field, w, h).unwrap();
+        let n = noise_mrs(&field, w, h, None).unwrap();
         assert!((n - 20.0).abs() < 0.08 * 20.0, "star field: {n}");
-        assert!(noise_mrs(&[5.0; 256], 16, 16).is_none());
+        assert!(noise_mrs(&[5.0; 256], 16, 16, None).is_none());
     }
 
     // ---- the preparation's pinned bits (Task 1, E8c) ----------------------------------------------------------
@@ -532,21 +559,21 @@ mod tests {
         ));
         let mut scalars = 0xcbf2_9ce4_8422_2325u64;
         for (nm, _) in [
-            noise_model_with(working, w, h, Some(&mesh), None),
-            noise_model(working, w, h, None),
+            noise_model_with(working, w, h, Some(&mesh), None, None),
+            noise_model(working, w, h, None, None),
         ] {
             fnv(&mut scalars, &nm.sigma.to_bits().to_le_bytes());
             fnv(&mut scalars, &[nm.source as u8]);
             fnv(&mut scalars, &nm.m_star.to_bits().to_le_bytes());
             fnv(&mut scalars, &nm.n_star.to_bits().to_le_bytes());
         }
-        let mrs = noise_mrs(working, w, h);
+        let mrs = noise_mrs(working, w, h, None);
         fnv(
             &mut scalars,
             &mrs.map_or(u32::MAX, f32::to_bits).to_le_bytes(),
         );
         rows.push((format!("{case}/noise_scalars"), scalars));
-        let sky = sky_level(native, w, h, domain, ScaleEstimator::Bwmv);
+        let sky = sky_level(native, w, h, None, domain, ScaleEstimator::Bwmv);
         let mut s = 0xcbf2_9ce4_8422_2325u64;
         for v in [
             sky.median,
@@ -965,13 +992,13 @@ mod tests {
             );
             let raw = crate::analysis::background::estimate_noise_mrs(&d, w, h, MRS_LAYERS);
             assert_eq!(
-                mrs::estimate_noise_mrs(&d, w, h, MRS_LAYERS).to_bits(),
+                mrs::estimate_noise_mrs(&d, w, h, MRS_LAYERS, None).to_bits(),
                 raw.to_bits(),
                 "mrs {w}x{h}"
             );
             for layers in [1usize, 2, 6] {
                 assert_eq!(
-                    mrs::estimate_noise_mrs(&d, w, h, layers).to_bits(),
+                    mrs::estimate_noise_mrs(&d, w, h, layers, None).to_bits(),
                     crate::analysis::background::estimate_noise_mrs(&d, w, h, layers).to_bits(),
                     "mrs {w}x{h} layers {layers}"
                 );
@@ -989,7 +1016,7 @@ mod tests {
                 let m = stats::median_in_place(&mut r);
                 (m as f64, N_STAR_FROM_MAD * stats::mad_about(&r, m) as f64)
             });
-            let got = background_residual_from(&d, w, h, model);
+            let got = background_residual_from(&d, w, h, model, None);
             assert_eq!(
                 got.map(|(a, b)| (a.to_bits(), b.to_bits())),
                 want.map(|(a, b)| (a.to_bits(), b.to_bits())),
@@ -1017,7 +1044,7 @@ mod tests {
                 Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
             ),
         ] {
-            let sky = sky_level(plane, w, h, &domain, ScaleEstimator::Bwmv);
+            let sky = sky_level(plane, w, h, None, &domain, ScaleEstimator::Bwmv);
             let (lo, hi) = match domain {
                 Domain::Calibrated { .. } => (f32::NEG_INFINITY, f32::INFINITY),
                 Domain::RawAdu { clip, .. } => (1.0, (clip - 1.0) as f32),
@@ -1041,7 +1068,7 @@ mod tests {
             add_noise(&mut d, 10.0 / 65535.0, 7);
             d[0] = 0.0;
             d[1] = f32::NAN;
-            let sky = sky_level(&d, w, h, &cal, ScaleEstimator::Bwmv);
+            let sky = sky_level(&d, w, h, None, &cal, ScaleEstimator::Bwmv);
             assert_eq!(sky.median, stats::median_of(&stats::stratified_sample(&d, w, h)) as f64);
             assert!((sky.median * 65535.0 - f64::from(adu)).abs() < 0.3, "sky {} ADU for {adu}", sky.median * 65535.0);
             assert!(sky.location == sky.median && sky.scale > 0.0 && sky.noise_scale_low > 0.0);
@@ -1119,7 +1146,7 @@ mod tests {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             for (what, plane, w, h, domain) in cases {
                 for est in [ScaleEstimator::Bwmv, ScaleEstimator::Mad, ScaleEstimator::AvgDev] {
-                    let fast = pool.install(|| sky_level(plane, w, h, domain, est));
+                    let fast = pool.install(|| sky_level(plane, w, h, None, domain, est));
                     let released = sky_level_released(plane, w, h, domain, est);
                     assert_eq!(sky_bits(&fast), sky_bits(&released), "{what} {est:?} on {threads} threads: {fast:?} vs {released:?}");
                 }

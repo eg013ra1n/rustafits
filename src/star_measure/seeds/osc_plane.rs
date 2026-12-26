@@ -387,7 +387,7 @@ pub(crate) fn detect_osc(
     let (mut sum, sw, sh) = super_sum(working, w, h);
     patch_super_sum(&mut sum, sw, sh, &events, working, w);
     drop(events);
-    let (noise, _) = domain::noise_model(&sum, sw, sh, pool);
+    let (noise, _) = domain::noise_model(&sum, sw, sh, None, pool);
     // `event_mask` false: the mono mask is not run on the sum, whose events the native mask has already taken out.
     let (found, width, report) = detect_with(
         &sum,
