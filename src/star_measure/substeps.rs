@@ -1,7 +1,4 @@
-//! The calling thread's CPU time, for debug timers (Plan A Task 13b). Pool queueing inflates a phase's wall 1.2-5.8x, so
-//! thread CPU is the ranking signal. Timers only: no number, `.athf`, `metrics` or `.athm` byte depends on it.
-//!
-//! **Thread CPU** is `CLOCK_THREAD_CPUTIME_ID` (Unix; 0 elsewhere).
+//! The CPU time of the calling thread, for timing measurements. 0 on systems other than Unix.
 
 #[cfg(unix)]
 use std::sync::Once;

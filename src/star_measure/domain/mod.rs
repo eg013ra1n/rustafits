@@ -1,14 +1,8 @@
-//! The plane's domain (spec 2026-10-07 §2.1 `domain`): a calibrated float plane in `[0, 1]` or a raw ADU plane, the
-//! module's working units, the plane's noise (MRS, with the large-scale background residual as its fallback) and the
-//! stratified-sample sky statistic. `ADU_SCALE`, `NoiseSource`, `background_residual`, `noise_mrs` and their
-//! constants, the stacking Measure stage's two noise blocks (→ [`noise_model`]) and its sample-statistics block (→
-//! [`sky_level`], ruling F4 / PA-21) moved here verbatim in Plan A Task 2.
+//! A plane's units, its noise and its sky.
 //!
-//! The preparation runs on the record's fast implementation (one-yardstick port, Task 1): [`mesh`] (the background
-//! mesh and its interpolation, with an optional mask) and [`mrs`] (banded B3 smoothing, the significance judged where
-//! read, exact histogram order statistics, the residual) and `sky` (the stratified-sample sky statistic, its sample and
-//! filters gathered in parallel). Their numbers are the released bits of
-//! `crate::analysis::background` (kept as the tests' reference), pinned by this module's tests.
+//! [`Domain`] states whether a plane is calibrated (0 to 1) or raw (the camera's ADU). [`noise_model`] estimates the pixel
+//! noise from the finest layers of a wavelet transform (multiresolution support), and falls back on the residual of the
+//! large-scale background. [`sky_level`] reads the sky from a stratified sample of the pixels.
 
 mod mesh;
 mod mrs;
@@ -30,55 +24,36 @@ use crate::stats::{
     self, LocationScale, ScaleEstimator,
 };
 
-/// Calibrated frames are float32 in `[0, 1]`; the detector and the MRS
-/// estimator carry absolute floors tuned for 16-bit ADU data, so they see a
-/// copy scaled by this factor. Every estimator this module reports is
-/// scale-invariant (PSF Signal Weight, PSF SNR) or divided back into
-/// native units.
+/// What a calibrated plane (0 to 1) is multiplied by to reach the working units.
 pub const ADU_SCALE: f32 = 65535.0;
 
+/// Which estimate the noise comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum NoiseSource {
     #[default]
     Mrs,
-    /// MRS was unavailable; `noise` is `N*`.
+    /// The large-scale background residual, because the wavelet estimate was not available.
     BackgroundResidual,
-    /// Neither estimate measured the plane (MRS at its floor on a constant or near-constant plane, and `N*` missing
-    /// or zero): `sigma` is 0, the matched filter has no threshold and seeds nothing (Review Focus 4, Plan A Task 6a).
-    /// Serialized `none` in the stacking `metrics` payload (ruling F43).
+    /// Neither estimate measured the plane (a constant or nearly constant one): `sigma` is 0 and no star can be detected.
     None,
 }
 
-/// What the plane handed to the module is.
+/// What the numbers of a plane are.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Domain {
-    /// A calibrated float plane in [0, 1]; the module multiplies by `ADU_SCALE` exactly where the adapter did. Its full
-    /// scale is one unit, or the stated `ceiling`: a plane above it is censored there (the saturation test's `norm`,
-    /// Athenaeum #48, #47). A file in ADU is divided by its full scale by the reader (`raw::read_measurement_frame`,
-    /// `raw::float_scale`), not guessed here; a HOST that states a plane as calibrated states its unit range (stacking's
-    /// in-place float light in ADU is censored at one unit, Athenaeum issue #60).
+    /// A calibrated plane, in 0 to 1. Its full scale is 1, or the stated `ceiling`; values above it count as clipped. Divide a
+    /// plane in ADU by its full scale first, as [`super::raw::read_measurement_frame`] does.
     Calibrated {
         gain_e_per_unit: Option<f64>,
-        /// The camera's ceiling in the plane's own unit (Athenaeum issue #47): the level a clipped pixel of this frame
-        /// stood at before the flat divided it, when the host knows it (a 12- or 14-bit camera written unscaled clips
-        /// far under one unit). It takes the place of one unit as the saturation test's full scale and of nothing else:
-        /// pixels, fluxes, gain and noise keep their unit. `None`, or a value that is not finite in `(0, 1]`, is one
-        /// unit.
+        /// The level at which the camera clipped, in the plane's own units, when you know it: a 12- or 14-bit camera written
+        /// unscaled clips far below 1. Only the test for clipped stars reads it. `None`, or a value outside `(0, 1]`, stands for 1.
         ceiling: Option<f64>,
     },
-    /// A raw ADU plane; `clip` = the sensor's clip level in the plane's own units (BITPIX/BZERO or DATAMAX).
-    /// `full_scale` = what the reader states for the plane's type: `2^bits − 1` from BITPIX/BZERO for an unsigned
-    /// integer of 16 bits or fewer (65535 for unsigned 16-bit, 255 for 8-bit; never DATAMAX; 32767 for a BITPIX 16 file with no BZERO,
-    /// whose values are signed), and, where no type states it, the reader's own: an integer plane wider than
-    /// 16 bits (BITPIX 32, XISF UInt32) takes 65535 or, above it, the smallest `2^k − 1` at or above its finite maximum
-    /// (`raw::finite_max_full_scale`: counts are bounded by the ADC); a float plane read as raw (`read_raw_frame`) takes
-    /// the full scale its pixels state (`raw::float_scale`, Athenaeum #48: 65535 × the unit rung for a unit-range file,
-    /// the ADU rung for one in ADU), never its maximum (a cold flat pixel reads 1e6). The saturation test reads it as
-    /// `norm` (F-3, Task 8, Q2) up to 65535, and above that as the smallest `2^k − 1` at or above it
-    /// (`saturation_plane`; #35 A9, idempotent on the reader's values; it still guards a host that states a full scale
-    /// of its own): an inferred maximum is no independent evidence of a clip. `clip` keeps its own readers.
+    /// A raw plane in the camera's ADU. `clip` is the level at which the sensor clips. `full_scale` is the largest value the
+    /// file's type can hold: 65535 for unsigned 16 bits, 255 for 8 bits, 32767 for signed 16 bits. For a wider type use the
+    /// smallest `2^k − 1` that holds the data, never the brightest pixel itself: a maximum alone is no evidence of a clip.
     RawAdu {
         clip: f64,
         full_scale: f64,
@@ -104,10 +79,8 @@ pub(crate) fn noise_by_position(domain: &Domain) -> bool {
 }
 
 impl Domain {
-    /// The domain's gain in e- per ADU of the WORKING-unit plane (Task 11, ruling R11-6): a calibrated plane's
-    /// `gain_e_per_unit` (e- per calibrated unit, `EGAIN x ATH_CSCL`) over [`ADU_SCALE`], a raw plane's
-    /// `gain_e_per_adu` as is. `None` when the domain states none, or one that is not a positive number (the SNR then
-    /// omits its shot term and says so; no camera table is consulted).
+    /// The stated gain in electrons per working unit: a calibrated plane's `gain_e_per_unit` over [`ADU_SCALE`], a raw plane's
+    /// `gain_e_per_adu` as it is. `None` when none is stated or it is not a positive number.
     pub fn gain_e_per_working_adu(&self) -> Option<f64> {
         let g = match *self {
             Domain::Calibrated { gain_e_per_unit, .. } => gain_e_per_unit.map(|g| g / ADU_SCALE as f64),
@@ -117,10 +90,9 @@ impl Domain {
     }
 }
 
-/// The plane's noise in the module's working units (ADU-scaled for a `Calibrated` plane, the plane's own ADU for
-/// `RawAdu`): `sigma` is the MRS σ, or `n_star` when MRS refused the plane (`source` says which); `m_star`, `n_star`
-/// are `M*`, `N*` of the large-scale background residual (math reference §1.3), zero when the background model was
-/// unavailable.
+/// The noise of a plane, in working units. `sigma` is the wavelet estimate ([`noise_mrs`]), or `n_star` when that one could
+/// not measure the plane; `source` says which. `m_star` and `n_star` are the median and the scatter of the large-scale
+/// background residual ([`background_residual`]), 0 when there was no background model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct NoiseModel {
@@ -136,17 +108,13 @@ pub struct NoiseModel {
 pub const N_STAR_FROM_MAD: f64 = 2.48308;
 /// Mesh cell of the large-scale background model (model scale ≈ 256 px).
 pub const BACKGROUND_MODEL_CELL_PX: usize = 128;
+/// Wavelet layers of the noise estimate.
 pub const MRS_LAYERS: usize = 4;
-/// Gaussian noise-propagation factor of the first B3-spline à-trous layer
-/// (math reference §2.1): the estimator reports layer-1 coefficients, which
-/// carry this fraction of the pixel noise σ.
+/// The share of Gaussian pixel noise that the first layer of the B3-spline à trous transform carries.
 pub const MRS_LAYER1_GAIN: f32 = 0.8907;
 
-/// The plane's one background mesh (Plan A Task 10b, rulings A2 and Q4): the 128-px mesh model over the plane's
-/// PRESENT pixels (finite and, when a mask is given, `mask[i] == true`). It is the large-scale background residual's
-/// model `L` (`N*`, [`background_residual_from`]), the matched filter's background and — with `noise` — the per-cell
-/// clipped σ the detection noise σ_f propagates (its noise map, [`super::seeds`]). [`super::measure_plane`] computes it
-/// ONCE per plane and hands it to both; nothing builds a second one.
+/// The large-scale background of a plane, on a mesh of 128 px cells over its present pixels (finite and not masked out), and
+/// with it the noise of each cell when it was asked for. The noise fallback and the star detection share one mesh.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BackgroundMesh {
     /// The per-pixel background model; `None` when the mesh model was unavailable.
@@ -184,11 +152,9 @@ pub fn background_mesh(
     }
 }
 
-/// `M*`, `N*` of the large-scale background residual (math reference
-/// §1.3): the model `L` is the mesh background (cell 128 px);
-/// `R = {L − v : v ≠ 0, v < L}` over the stratified sample;
-/// `M* = median(R)`, `N* = 2.48308·MAD(R)`. `None` below 100 residuals. A pixel with `mask[i] == false` is absent from
-/// the model and the sample.
+/// The median `M*` and the scatter `N*` of the large-scale background residual: over a stratified sample, the values
+/// `R = {L − v : v ≠ 0, v < L}` under the background model `L`; `M* = median(R)`, `N* = 2.48308·MAD(R)`. `None` below 100
+/// such values. Pixels with `mask[i] == false` are left out.
 pub fn background_residual(
     data: &[f32],
     w: usize,
@@ -231,12 +197,8 @@ pub fn background_residual_from(
     mrs::residual(data, w, h, model, mask)
 }
 
-/// MRS noise (`estimate_noise_mrs`, 4 layers). The estimator carries an
-/// absolute floor tuned for 16-bit ADU data, so callers feed it ADU-scaled
-/// values ([`ADU_SCALE`]); `None` when the result sits on that
-/// floor (a constant or near-constant plane). The raw estimate is divided by
-/// `MRS_LAYER1_GAIN` to recover σ from the first layer's coefficients (§2.2). With a `mask` the estimate reads the
-/// present pixels only, a coefficient only where its whole support is present; `None` too when they leave under 100
+/// The pixel noise from the finest layer of a wavelet transform, away from structure (multiresolution support). Give it values
+/// on the working scale ([`ADU_SCALE`]). `None` for a constant or nearly constant plane, and when a `mask` leaves under 100
 /// samples.
 pub fn noise_mrs(data: &[f32], w: usize, h: usize, mask: Option<&[bool]>) -> Option<f32> {
     if data.len() != w * h || mask.is_some_and(|m| m.len() != w * h) {
@@ -259,14 +221,12 @@ pub fn to_working_units<'a>(plane: &'a [f32], domain: &Domain) -> Cow<'a, [f32]>
     }
 }
 
-/// `background_residual` + `noise_mrs` on the working-unit plane, in that order, with the fallbacks and `warn!`s the
-/// stacking Measure stage has always applied: no background model → `M* = N* = 0`; no MRS estimate → σ = `N*`,
-/// [`NoiseSource::BackgroundResidual`]. When neither measured the plane (no MRS estimate and no positive `N*`) the
-/// σ is 0 and the source [`NoiseSource::None`] (Plan A Task 6a), with its own `warn!`. Both run on `pool` when given
-/// one. The returned timings carry `background_ms` and `noise_ms`.
+/// The noise of a plane in working units, by [`noise_mrs`], with the background residual ([`background_residual`]) as the
+/// fallback ([`NoiseSource::BackgroundResidual`]). When neither can measure the plane, σ is 0 and the source is
+/// [`NoiseSource::None`]. Each fallback is logged as a warning.
 ///
-/// `mask` names the plane's present pixels (`None` = all): a stack on a canvas larger than its frames is 0 outside them,
-/// and those zeros are no sky and no noise. Both estimates read the present pixels only.
+/// `mask` names the present pixels (`None`: all of them). Use it for a stack that does not fill its canvas: the empty border
+/// is neither sky nor noise.
 pub fn noise_model(
     working: &[f32],
     w: usize,
@@ -277,12 +237,8 @@ pub fn noise_model(
     noise_model_with(working, w, h, None, mask, pool)
 }
 
-/// [`noise_model`] with `N*` read against the plane's one [`BackgroundMesh`] when the caller already computed it
-/// ([`super::measure_plane`], ruling Q4), so the mesh is not built a second time; `None` = built here, as
-/// [`noise_model`] does. `background_ms` then covers the residual alone (the mesh is the caller's phase).
-///
-/// On a masked plane the shared mesh leaves the absent pixels out, so `N*` reads the masked mesh (ruling D-1): an
-/// absent pixel is not sky. `mask` is the mask the mesh was built with.
+/// [`noise_model`] with a [`BackgroundMesh`] the caller already has, so that it is not built twice. `mask` is the mask the
+/// mesh was built with. The background time then covers the residual alone.
 pub fn noise_model_with(
     working: &[f32],
     w: usize,
@@ -352,8 +308,8 @@ pub fn noise_model_with(
     )
 }
 
-/// The stratified-sample sky statistic (I-8, PA-21) in the plane's NATIVE units: the median, MAD and mean absolute
-/// deviation of the clipped sample, the normalization location and two-sided scale, and the noise-scale factors.
+/// The sky statistic of a plane in its native units: median, MAD and mean absolute deviation of the clipped sample, the
+/// location and the two-sided scale used to normalize frames, and the noise-scale factors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SkyLevel {
@@ -366,19 +322,14 @@ pub struct SkyLevel {
     pub noise_scale_high: f64,
 }
 
-/// The stratified-sample sky statistic (`stats::stratified_sample` → median / MAD / avg-dev / `location_scale` /
-/// `noise_scale_factors`) on the NATIVE plane, moved from the stacking Measure stage so every consumer reads one value
-/// (I-8, PA-21). A `Calibrated` plane's sample is every finite pixel of it, zeros and negatives included: a dark sky
-/// stands around 0, and a sample cut there reads it high. A `RawAdu { clip }` plane is clipped to `[1, clip − 1]`, with
-/// the noise-scale factors on `[2, clip − 2]`, in the plane's own ADU: a raw sample at 0 or at the clip is no sky.
-/// The median, and with it `location`, can be 0 or negative; a consumer that divides by it states no figure then.
+/// The sky statistic of a plane, from a stratified sample of its pixels, in its native units.
 ///
-/// The `stats` chain's numbers by the record's way of reading them (`sky`): the sample and its filters gathered in
-/// parallel in order, every median by the exact histogram select, every sum the released serial sum, the independent
-/// ones side by side. It runs on the caller's rayon pool.
+/// A calibrated plane's sample is every finite value, zeros and negatives included: a dark sky stands around 0, and cutting
+/// the sample there would read it too high. A raw plane's sample is cut to `[1, clip − 1]`. The median can be 0 or negative;
+/// a figure that divides by it is then not stated.
 ///
-/// A pixel with `mask[i] == false` is no sample (the empty canvas around a stack is no sky). A mask of another length
-/// than the plane is no mask of it: nothing is sampled.
+/// Pixels with `mask[i] == false` are left out. With a mask of another length than the plane nothing is sampled. The work runs
+/// on the caller's rayon pool.
 pub fn sky_level(
     native: &[f32],
     w: usize,

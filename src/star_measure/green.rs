@@ -1,34 +1,20 @@
-//! The CFA green-site path of the one star path (Plan C, Task C3, ruling PC-4).
+//! Measure a Bayer mosaic without debayering it.
 //!
-//! A Bayer mosaic is measured on its green sites. Detection runs on the 2x2 sum of the four sites of each block
-//! (R + G1 + G2 + B, spec §4.2 rule O, plane 2: the sum's noise is white and it keeps all of a star's light), after
-//! the event mask has run on the native mosaic (`seeds::osc_plane`); the fit reads green only, so R / B sky, chromatic
-//! focus and the fit's own pixels are unchanged (ruling R-PC-3 still holds for the fit). Every seed is mapped to
-//! native pixels, and those the matched filter flagged
-//! extended (knots, R-PC-8) are handed to the fit flagged: fitted, and kept out of the frame statistic as on the mono
-//! path; the fit runs on the native mosaic with the green-site mask; the plane's sky and noise are read from one
-//! green phase. A star's disc sums are twice its light on the green sites
-//! (`photometry::disc_sums`, Athenaeum issues #82 and #83). `c` is not applied here (Analysis star fluxes on an OSC frame stay uncorrected, PC-4); since the OSC zero point it is
-//! measured on the green sites and reported apart (`PlaneMeasurement::reported_aperture_correction`).
+//! Stars are detected on the sum of each 2x2 cell, which keeps all of a star's light and leaves the noise independent. They
+//! are then fitted on the mosaic itself, at its full resolution, on the green sites only. The sky and the noise are read from
+//! one of the two green sites of each cell, and the clip level from the green sites alone.
 //!
-//! Positions are in FILE row order (the pattern addresses that order, see `raw::RawPlanes`): the caller flips them
-//! for display.
+//! A star's disc sums ([`super::StarFit::ap`]) are twice its light on the green sites. The aperture correction is measured on the
+//! green sites and reported ([`super::PlaneMeasurement::reported_aperture_correction`]), but not applied.
 //!
-//! The mosaic's clipped stars (Athenaeum #35) are judged by the per-star test (`sat`) on the green sites: the tie at the
-//! green sites' maximum and the clipped cores certified on green-site pixels only (the mask), so the green clip is read
-//! alone and the red and blue sites' clips (another flat scale, often another clip level) never mix with it. A seed
-//! whose rounded centre is not a green site has no `pixel0`, so no plateau; the amplitude and near-clip clauses still
-//! judge it. The gain, read on the green phase plane, takes no level (as before).
+//! Positions are in the row order of the file, the order the Bayer pattern refers to; flip them for a display yourself.
 //!
 //! # References
 //!
 //! - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics
 //!   Supplement Series*, 117, 393. (A saturation flag per object against a level in the image's units.)
-//! - Siril `src/algos/star_finder.c` at 2a724774d (read only, GPL; no code taken): a colour plane's plateau needs all 8
+//! - Siril, `src/algos/star_finder.c` at 2a724774d (read only, GPL; no code taken): a colour plane's plateau needs all 8
 //!   neighbours, the clip read per channel.
-//!
-//! **In rustafits** (port plan phase 4, `docs/superpowers/plans/2026-11-04-star-measure-port-phase-4.md`): copied from
-//! Athenaeum's `analysis/cfa.rs` at e6344ddd, paths only. The rulings the docs cite (`PC-…`, `R-PC-…`) are Athenaeum's.
 
 // Athenaeum's test helper `site` as copied (port plan G-3): the clippy style lint it trips is allowed, not "fixed".
 #![allow(clippy::manual_is_multiple_of)]
@@ -45,22 +31,15 @@ use crate::star_measure::plane::{self, Inputs, MeasureOptions, PlaneMeasurement}
 use crate::star_measure::sat;
 use crate::star_measure::{domain, install_in_span, seeds, NoiseSource, PixelNoise};
 
-/// Native-pixel offset of a super-pixel seed. The module's pixel-centre convention puts a pixel's centre at its integer
-/// coordinate, so super-pixel `i` (native columns `2i`, `2i + 1`) is centred at native `2i + 0.5`: a seed at `s` on the
-/// super-pixel plane is at `2s + SUPERPIXEL_CENTRE_OFFSET` natively. Pinned at seed level by
-/// `the_super_pixel_offset_is_half_a_pixel_at_seed_level` (the fit's position test cannot: the fitted centre is free).
+/// Where the centre of a 2x2 cell lies on the mosaic: cell `i` covers columns `2i` and `2i + 1` and is centred at
+/// `2i + 0.5`, so a position `s` on the plane of cells is `2s + SUPERPIXEL_CENTRE_OFFSET` on the mosaic.
 pub const SUPERPIXEL_CENTRE_OFFSET: f64 = 0.5;
 
-/// Measure a Bayer mosaic on its green sites by the one path (spec §4, §4.6): the same driver as
-/// [`star_measure::measure_plane`](super::measure_plane), run on the mosaic's native pixels with the green sites as the
-/// mask. The sky and the noise are the green phase's (one green site per 2 x 2 cell); the frame's gain is read on that
-/// phase plane too, with no mask and no saturation level (3aaab3a `oy.rs` 1269-1276), while the mosaic's own saturation
-/// level and the green mask go to the fits. The detection is the R + G1 + G2 + B super-pixel sum after the native event
-/// mask, its seeds in native pixels with their extended flag. `opts.mask`, `opts.colour` and `opts.pixel_noise` are
-/// not read (a mosaic's are its own).
+/// Measure a Bayer mosaic on its green sites, as [`measure_plane`](super::measure_plane) measures a mono plane. Positions
+/// and widths are in the mosaic's own pixels. `opts.mask`, `opts.colour` and `opts.pixel_noise` are not read.
 ///
 /// # Panics
-/// When `mosaic.len() != w * h` (the reader guarantees it).
+/// When `mosaic.len() != w * h`.
 pub fn measure_green_sites(
     mosaic: &[f32],
     w: usize,

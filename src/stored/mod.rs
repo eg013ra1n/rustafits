@@ -1,15 +1,15 @@
-//! What a file holds, before any scaling: the one reader of **stored values** (Athenaeum issue #73).
+//! The values a file holds, before any scaling for display.
 //!
 //! A *stored value* is the file's own physical number: after `BZERO` / `BSCALE` for FITS, the sample as written for
 //! XISF (integers not widened or shifted, floats not multiplied by 65535; a float that states `bounds` is less its lower
-//! bound, so that 0 is black and [`crate::scale::Scale`] alone says what stands for 1.0). The display reader
-//! ([`crate::ImageConverter::read_raw`]) is a step on top of the same header parse.
+//! bound, so that 0 is black). [`crate::scale::Scale`] says what such a number is worth.
+//! [`crate::ImageConverter::read_raw`] gives values scaled for display instead.
 //!
 //! Two ways in:
 //!
-//! - [`Reader`]: an uncompressed FITS image in the primary HDU, read in bands of rows by positional reads, so that
-//!   several threads may share one open file. Its [`Layout`] also comes from header bytes alone ([`Layout::read`]).
 //! - [`read_stored`]: the whole image of any file this crate reads, in `f32`.
+//! - [`Reader`]: an uncompressed FITS image in the primary HDU, read in bands of rows by position, so that
+//!   several threads may share one open file. Its [`Layout`] also comes from header bytes alone ([`Layout::read`]).
 
 use std::fs::File;
 use std::io::Read;

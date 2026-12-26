@@ -4,10 +4,8 @@
 carries no star catalogue, does no catalogue I/O, and has no orchestration loop:
 you bring detected image stars and catalogue stars, and this module gives you
 quad matching, outlier rejection, transform fitting and a WCS you can write to a
-FITS header. Athenaeum's solver, `solvemyastro`, does its own matching and uses
-rustafits only to decode frames and detect stars (`ImageAnalyzer::detect_fast`).
-Athenaeum itself uses this module's types (`WcsSolution`, `SipCoefficients`,
-`SolveHints`, `ProperMotionCorrector`).
+FITS header. For a complete solver built on this crate's star detection, see
+[solvemyastro](https://github.com/eg013ra1n/solvemyastro).
 
 Everything here is `f64`. RA/Dec are degrees; tangent-plane coordinates (xi, eta)
 are radians; pixel coordinates are pixels.
@@ -50,11 +48,12 @@ let ratio = if a > b { b / a } else { a / b };
 if ratio < 1.0 - tolerance { /* reject */ }
 ```
 
-Each surviving pair yields a **center correspondence** — the quad's own star, not
-one of the four in some order — so there is no star-ordering ambiguity to resolve.
+Each surviving pair yields a **center correspondence**: the centres of the two quads,
+each the mean of its four stars, so there is no star-ordering ambiguity to resolve.
 `QuadMatch` also carries `scale_ratio` (catalogue longest distance over image
 longest distance), which is the plate-scale estimate that falls out of the match
-for free.
+for free. When three or more pairs match, those whose `scale_ratio` is 20 % or more
+away from the median are dropped.
 
 Three or more center correspondences are enough for
 `fit_affine_from_centers` to produce a coarse `AffineTransform`
@@ -160,18 +159,13 @@ epoch are years apart.
 | Field | Default | Meaning |
 | ---- | ---- | ---- |
 | `max_stars` | `100` | Stars considered when building quads |
-| `hash_tolerance` | `0.01` | Ratio tolerance in `match_quads` |
-| `scale_hint` | `None` | Expected arcsec/px — "reject quads whose scale differs >20%" |
-| `multi_probe` | `true` | "Check adjacent hash bins (+-1 in each dimension)" |
+| `hash_tolerance` | `0.01` | Tolerance on the distance ratios |
+| `scale_hint` | `None` | Expected scale, arcsec per pixel |
+| `multi_probe` | `true` | For a matcher with a hash table: look in the neighbouring bins too |
 
-**`PatternMatcherConfig` is a carrier, not a knob this crate reads.** Only
-`hash_tolerance` and `max_stars` have counterparts here, and even those are passed
-to `match_quads`/`build_quads` explicitly as arguments rather than read from the
-struct. `scale_hint` and `multi_probe` are referenced nowhere in
-`src/platesolving/` — and `multi_probe`'s own description mentions hash bins,
-which this matcher does not have at all: `match_quads` is the brute-force ratio
-comparison described above. Treat both fields as a contract with the consumer
-(`solvemyastro`), not as documentation of behaviour implemented here.
+**Nothing in this crate reads `PatternMatcherConfig`.** It is there for a matcher you
+write yourself. `build_quads` and `match_quads` take the star count and the tolerance
+as arguments.
 
 `SolveHints` carries what the caller already knows — `ra`, `dec`, `fov_deg`,
 `rotation`, `pixel_scale_arcsec`, all `Option` — and narrowing them is the

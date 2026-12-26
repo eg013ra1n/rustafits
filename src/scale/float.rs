@@ -1,25 +1,18 @@
-//! The float half of the scale record: the full scale a float plane's stored values state (Athenaeum #48; moved here from
-//! the measurement reader, #70). One rule for the measurement and for [`super::Scale`]: the counts it needs are taken in
-//! one pass over any blocks ([`FloatCounts`]), so no rung needs a second look at the plane.
+//! The full scale of a floating-point image, told from its own values: files are written in 0 to 1, in 0 to 65535 and in
+//! other ranges, and few headers say which.
 //!
-//! The full scale a float plane's STORED values state, and the family they are in (Athenaeum #48; #35 A6-A7, moved from
-//! the saturation test to the reader). A FITS float is read as written; an XISF float as the display reader gives it
-//! divided by 65535 (after its `bounds` normalization). Counts are exact, over the finite values.
+//! One rule, over the finite values. An XISF float with no `bounds` and a FITS float are read alike.
 //!
-//! - **Family.** `Adu` when more than [`BEYOND_SHARE`] of the present values stand above [`BEYOND_FACTOR`] units; else
-//!   `Unit`. No lone pixel moves it.
-//! - **Scale.** The first rung `S` of the family's ladder at which the plane is neither beyond `2 S` (more than
-//!   [`BEYOND_SHARE`] of the present values above it) nor under its sky ([`ABOVE_SHARE`] or more above `S`). `Unit`
-//!   ladder: 1, 2, 4, ... `Adu` ladder: 65535, 131071, 262143, ... (`2^k - 1` as `f32` values, as
-//!   `raw_full_scale_norm` reads them). No present value: `Unit`, 1.
+//! - **Family.** The image is in counts (ADU) when more than 1 in 1000 of its values stand above 2; else it is in the unit
+//!   range. One hot pixel does not decide it.
+//! - **Scale.** The first step `S` of the family's ladder that fits: no more than 1 in 1000 values above `2 S`, and less
+//!   than half of them above `S`. The unit ladder is 1, 2, 4, ...; the ladder of counts is 65535, 131071, 262143, ...
 //!
-//! The values counted are the samples the measurement reads, not the whole frame (Codex r1): a mono plane all of it, a
-//! mosaic its green sites, a three-plane file its G plane ([`measured_float_scale`]); a red or blue site on a pedestal
-//! of its own does not move the scale of the green sites that are measured. The rung found divides the whole frame.
+//! The values counted are the ones a measurement reads: all of a mono image, the green sites of a Bayer mosaic, the green
+//! plane of a colour image. The step found holds for the whole image.
 //!
-//! What the rule cannot tell, kept as limits: a unit-range plane with more than 1 in 1000 pixels above two units reads
-//! as ADU; a plane in ADU with no more than 1 in 1000 pixels above 2 ADU (a sky at 0, under 1 ADU of noise) reads as unit
-//! range.
+//! What the rule cannot tell: a unit-range image with more than 1 in 1000 pixels above 2 reads as counts, and an image in
+//! counts with no more than 1 in 1000 pixels above 2 (a sky at 0 with very little noise) reads as unit range.
 
 use rayon::prelude::*;
 

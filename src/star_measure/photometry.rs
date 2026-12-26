@@ -1,42 +1,17 @@
-//! Photometry (spec 2026-10-07 §2.1 `photometry`): the star's own sky annulus σ (PA-11 radii; owned here, I-2, and
-//! reused by Task 11's `star_snr`) and the per-seed saturation test (F-3, spec §2.1 as revised 2026-10-09, PA-23,
-//! ruling R-OSP-5).
+//! The light of a star: aperture sums, sky rings, SNR, half-flux radius, and the test for a clipped core.
 //!
-//! The saturation test is an established stacking program's method, adopted as is (owner ruling 2026-10-09); its
-//! constants are that method's, not measured here. Per plane ([`SaturationPlane`], working units): `bg` = the module's
-//! sky median, `σ` = the noise model's σ, `threshold = bg + 5σ`, `norm` = the plane's full scale and
-//! `range = min(plane max, norm) − bg`. Per seed, on the seed's own region (F-1):
-//! 1. **The plateau test at the seed pixel** ([`plateau_level`]): of pixel0's 8 neighbours, those at or above the
-//!    threshold must number at least 3 (mono) or all 8 (a debayered colour plane), with `meanhigh − bg ≥ 0.7·range`
-//!    and `pixel0 − minhigh ≤ 0.1·range`. The level is then `min(pixel0, norm) − 0.1·range`, else `norm`.
-//! 2. **The verdict fit** ([`saturation_verdict`]): a free-β Moffat on the region's pixels below the level, the
-//!    iteration limit ×3 when any pixel is excluded; no more pixels than the fit's 8 parameters refuses the seed
-//!    [`RefusalReason::MostlySaturated`]. From Task 9 (F-4, ruling R-OSP-6) it is rustafits' bounded fit
-//!    (`fit_moffat_2d_bounded`: ln β in [`BETA_BOUNDS`], start β [`BETA_START`], the corrected θ column), a point
-//!    model. Its β is the verdict's alone: the frame β is read from the voters' own fits (`super::shape`).
-//! 3. **The flag**: the verdict fit's amplitude above the range, or (plateau-clip clause, owner 2026-10-09) a passed
-//!    plateau test with `pixel0 − bg ≥ 0.9·range`, whatever the fitted amplitude and even when the fit failed.
+//! **Clipped cores.** A star is flagged when its fitted amplitude goes over the range of the plane, when its seed sits on a
+//! plateau at the top of that range, or when an undersampled star's brightest pixel is as high as pixels known to be clipped.
+//! [`SaturationPlane`] holds the levels, [`SaturationVerdict`] one star's answer.
 //!
-//! The order on the measure path is seeds and field width → verdicts (`super::sat`, each seed on its own local clip) →
-//! fits (`super::plane`). Every plane is judged alone: no flag is carried from one plane to another. An unflagged star
-//! is fitted with a free β; a flagged one stays in the list with its flag, fitted without its pixels ≥ its level and
-//! with β held at 4, and never votes.
+//! **Flux.** [`model_flux_in_fwtm`] is the fitted model's flux inside its own ellipse at a tenth of the maximum. The
+//! aperture correction `c` scales it to the star's measured light: the median, over at most 64 bright, isolated, unsaturated
+//! stars, of the light within `5F` over the model's flux, with `F` the frame's FWHM.
 //!
-//! The star flux (F-5, Task 10, ruling R-OSP-7): a fit's `signal` is [`model_flux_in_fwtm`] (the fitted model's
-//! analytic flux inside its own FWTM ellipse) times the plane's [`aperture_correction`] `c`, the median ratio of the
-//! [`growth_curve_in`] flux at `5F` to the model flux over the 64 brightest isolated unsaturated fits — so the flux no
-//! longer depends on how much of a profile its FWTM ellipse holds. The growth curve's sky is the star's stored B_i,
-//! and a candidate whose fitted amplitude tops the plane's range is screened out (F-3's amplitude clause, on every
-//! path; owner ruling R6, 2026-10-11). Round 4: off the measure path the screen's full scale is the caller's
-//! ([`super::FitStarsOptions::full_scale`]), and a caller's footprint ([`super::FitStarsOptions::footprint`], LN's
-//! `allowed` region) must hold a candidate's whole `12F` disc.
+//! **Sky.** Every accepted star has its own: the mean and the scatter of the pixels between `10F` and `12F` from it,
+//! outside a disc of `3F` around every seed. [`star_snr`], [`hfr`] and the aperture correction all read that one.
 //!
-//! One aperture-scale sky and noise per star (Task 10b, F-10, rulings B1–B4): every accepted fit carries B_i, the plain
-//! mean of its present pixels at `10F ≤ d ≤ 12F` outside every seed's `3F` disc (R6's ring, [`ring_sky`], measured
-//! once per fit after the duplicate drop, [`ring_skies`]), σ_i, the RMS of `v − B_i` over the same pixels, and n_i.
-//! Every aperture consumer reads them and none re-estimates them: `c` now, Task 11's SNR and HFR later. The fit's own
-//! local `b` stays free (B1): it is the model's scale, B_i the aperture's; `b − B_i` is the stored near/far diagnostic
-//! ([`super::StarFit::sky_offset`]).
+//! **Fixed discs.** [`disc_sums`] adds up a star's light in discs whose radii are the same in every frame.
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -60,10 +35,10 @@ pub const ANNULUS_INNER_MIN_PX: f64 = 6.0;
 /// … and its width `max(FWHM, 3)` px.
 #[cfg(test)]
 pub const ANNULUS_WIDTH_MIN_PX: f64 = 3.0;
-/// [`annulus_sigma`] reads nothing from fewer present pixels than this.
+/// The fewest present pixels a star's own sky annulus is read from.
 pub const ANNULUS_MIN_PIXELS: usize = 8;
 
-/// The saturation test's detection threshold, `bg + THRESHOLD_SIGMA·σ` (spec §2.1).
+/// A pixel is high when it stands this many σ above the sky.
 pub const THRESHOLD_SIGMA: f64 = 5.0;
 /// A plateau's neighbours stand at least this fraction of the range above `bg` on average (`meanhigh`).
 pub const PLATEAU_MIN_LEVEL: f64 = 0.7;
@@ -142,16 +117,15 @@ pub fn annulus_sigma(
     Some(((MAD_TO_SIGMA * mad) as f64, n))
 }
 
-/// The plane-level inputs of the saturation test (spec §2.1, PA-23), once per plane, in working units.
+/// The levels of the test for clipped cores, one set per plane, in working units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SaturationPlane {
-    /// The sky median (the module's sampled, clipped `SkyLevel::median`, PA-21), in working units.
+    /// The sky median.
     pub bg: f64,
     /// `bg + 5·σ`, σ the noise model's.
     pub threshold: f64,
-    /// The plane's full scale: a calibrated plane's own (`ADU_SCALE` in the unit range, × 65535 for a float file in
-    /// ADU, infinite beyond that; `saturation_plane`, #35 A6), the stored integer type's for raw ADU.
+    /// The plane's full scale.
     pub norm: f64,
     /// `min(plane max, norm) − bg`.
     pub range: f64,
@@ -161,19 +135,15 @@ pub struct SaturationPlane {
     pub plane_max: f64,
     /// How many present pixels equal [`SaturationPlane::plane_max`]: two or more is an exact clip.
     pub max_count: usize,
-    /// The plane's near-clip floor (Task 10c, R10c-10), working units: derived once per plane after the verdict pass
-    /// ([`derive_clip_floor`]); `None` until then and whenever the plane shows no clipped evidence, which leaves the
-    /// near-clip clause with nothing to flag.
+    /// The lowest value at which the plane's own clipped stars show a clip. `None` when it shows none; no star is then flagged
+    /// for a high brightest pixel alone.
     pub clip_floor: Option<f64>,
     /// How many pieces of evidence set [`SaturationPlane::clip_floor`]: the tie (one) plus the certified cores.
     pub clip_evidence: usize,
 }
 
 impl SaturationPlane {
-    /// No saturation test (F-4, Q7): every threshold, level and range infinite, so no seed has a plateau, no pixel is
-    /// excluded and nothing is flagged. [`saturation_verdict`] on it is the bare bounded free-β fit from the verdict
-    /// fit's own starts (a caller that ran no verdict takes its frame β from the pixel-integrated re-fit instead,
-    /// `super::beta::frame_beta` via `integrated_beta_on_region`).
+    /// No test: every level is infinite, so no pixel is left out and no star is flagged.
     pub const UNTESTED: SaturationPlane = SaturationPlane {
         bg: 0.0,
         threshold: f64::INFINITY,
@@ -341,8 +311,7 @@ pub(crate) fn plateau_test(
     Some((pixel0.min(plane.norm) - PLATEAU_RANGE * plane.range, pixel0))
 }
 
-/// One seed's saturation verdict (spec §2.1, PA-23). `saturated` is the flag the fit copies; `level` is the exclusion
-/// the fit at β applies (Q6).
+/// Whether one seed is clipped (`saturated`), why, and the level from which its pixels are left out of its fit (`level`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct SaturationVerdict {
@@ -354,41 +323,30 @@ pub struct SaturationVerdict {
     pub excluded: u32,
     /// The verdict fit's A (working units).
     pub amplitude: f64,
-    /// Its free β, inside [`BETA_BOUNDS`]: the point model's, which reads an undersampled star's β high. Reported only;
-    /// no frame figure reads it.
+    /// β of the test's own fit.
     pub beta: f64,
-    /// Its FWHM, `√(fwhm_x·fwhm_y)` (the payoff reads it, C-d).
+    /// Its FWHM, `√(fwhm_x·fwhm_y)`.
     pub fwhm: f64,
-    /// The star's own flag or a cross flag: `by_amplitude || by_plateau_clip || by_near_clip || cross`.
+    /// The star is clipped: `by_amplitude || by_plateau_clip || by_near_clip`.
     pub saturated: bool,
-    /// Clause 1: the verdict fit succeeded and `amplitude > range`.
+    /// Flagged because the test's own fit has an amplitude above the range of the plane.
     pub by_amplitude: bool,
-    /// Clause 2 (plateau-clip, owner 2026-10-09): the plateau test passed and `pixel0 − bg ≥ 0.9·range` (pixel0 within the
-    /// test's own 0.1·range band of the clip), whatever the fitted amplitude. It needs no fit: a verdict whose fit
-    /// failed (`fit = false`) with a passed plateau at the clip is flagged.
+    /// Flagged because the seed sits on a plateau within a tenth of the range below the clip.
     pub by_plateau_clip: bool,
-    /// Clause 3 (near-clip, Task 10c): the plateau test did NOT pass and the 3x3 maximum about the seed pixel stands
-    /// within the plateau band of the clip ([`SaturationPlane::near_clip`]). An undersampled star clipped on about one
-    /// pixel has no plateau (its neighbours are not high), so clause 2 cannot see it; its clipped pixel stays in the
-    /// fit (level and fit unchanged) and the point model's beta rises instead of the amplitude passing the range.
-    /// Like clause 2 it needs no fit: it holds when the verdict fit failed.
+    /// Flagged because the brightest of the 3x3 pixels around the seed is as high as the plane's clipped cores, though there is
+    /// no plateau: an undersampled star that is clipped on about one pixel.
     pub by_near_clip: bool,
     /// The region's pixel at the rounded seed centre (working units), NaN when the region lacks it.
     pub pixel0: f64,
-    /// The maximum of the region's finite pixels within the 3x3 about the seed pixel (working units); negative
-    /// infinity when there are none. Clause 3 reads it against the plane's floor.
+    /// The highest finite pixel of the 3x3 around the seed (working units); negative infinity when there is none.
     pub top3x3: f64,
-    /// `false` = the verdict fit failed (not n ≤ p): `amplitude`, `beta`, `fwhm` NaN, `saturated` false unless a cross
-    /// flag. A β at a bound is a successful fit.
+    /// The test's own fit succeeded. When `false`, `amplitude`, `beta` and `fwhm` are NaN.
     pub fit: bool,
-    /// The verdict fit's LM iterations (F-4); 0 when the fitter returned nothing.
+    /// Iterations of the test's own fit; 0 when there was none.
     pub iterations: u16,
-    /// The flag came from another plane. Nothing sets it any more: every plane is judged alone and
-    /// [`saturation_verdict`] writes `false`. It stays so that the record's fields do not move.
+    /// Always `false`: each plane is judged alone.
     pub cross: bool,
-    /// The verdict fit passed the fit's own centre and region tests (Task 10b ruling A4; `CentreMoved`,
-    /// `CentreAtRim`, `RegionTooSmall`, [`super::fit`]'s `placement`, on the seed's region). Reported only. `false` when
-    /// the fit failed (`fit = false`).
+    /// The test's own fit is centred on the seed and inside its region. For information only.
     pub centred: bool,
 }
 
@@ -558,51 +516,41 @@ fn verdict_max_iter(excluded: u32, params: &FitParams) -> usize {
     }
 }
 
-/// F-5 (Task 10, ruling R-OSP-7): the growth-curve aperture's radius per frame FWHM `F` — a star's growth-curve flux
-/// is the sum over the pixels whose centres lie within `5F` of its fitted centre.
+/// Radius of the disc a star's light is summed in for the aperture correction, in frame FWHMs.
 pub const GROWTH_RADIUS_PER_FWHM: f64 = 5.0;
-/// The growth-curve aperture's local sky (owner ruling R6, 2026-10-11; from Task 10b every accepted star's B_i,
-/// ruling B2, [`ring_sky`]): the plain mean of the present pixels at `10F ≤ d ≤ 12F` from the same centre that lie
-/// outside every seed's [`GROWTH_RIM_SEED_MASK_PER_FWHM`] disc. Far enough out that a star's own wing barely reaches
-/// it; the mask keeps the neighbours' cores out of it.
+/// Inner radius of a star's sky ring, in frame FWHMs.
 pub const GROWTH_RIM_INNER_PER_FWHM: f64 = 10.0;
+/// Outer radius of a star's sky ring, in frame FWHMs.
 pub const GROWTH_RIM_OUTER_PER_FWHM: f64 = 12.0;
-/// The radius, per frame FWHM, of the disc about every seed of the call (the star's own included, by its seed
-/// position) whose pixels the ring sky B_i leaves out (R6).
+/// Radius of the disc around every seed that sky rings leave out, in frame FWHMs.
 pub const GROWTH_RIM_SEED_MASK_PER_FWHM: f64 = 3.0;
-/// A fit whose centre lies within this many FIELD widths (`FitOutcome::field_width`) of another seed handed to the
-/// fitter, accepted or not, is not isolated and does not enter the aperture correction.
+/// A star within this many frame FWHMs of another seed is not isolated and does not count for the aperture correction.
 pub const CORRECTION_ISOLATION_PER_FIELD_FWHM: f64 = 6.0;
 /// The aperture correction is the median over at most this many qualifying fits, the brightest by model flux.
 pub const CORRECTION_STARS: usize = 64;
 /// Fewer ratios than this: no correction (`c = 1`, `aperture_correction: None`, one `warn!` per plane).
 pub const CORRECTION_MIN_RATIOS: usize = 5;
-/// A candidate whose [`StarFit::snr`] is below this (or NaN) does not enter the aperture correction's sample (Plan B B4,
-/// PB-13'): the faint end's growth / model ratio departs from the bright end's by an additive growth bias and by the fit
-/// bias of a β-bound plane, neither of which is the aperture's captured fraction.
+/// A star with a lower [`StarFit::snr`] (or none) does not count for the aperture correction: the ratio of measured to
+/// modelled light is biased for faint stars.
 pub const CORRECTION_MIN_SNR: f64 = 20.0;
-/// One growth / model ratio of the aperture correction's sample: the candidate's [`model_flux_in_fwtm`] (the sort key)
-/// and its [`growth_curve_in`] flux over it. Reported (the probe's `--dump-ratios`), never read.
+/// One star of the aperture correction's sample: its [`model_flux_in_fwtm`] and its measured light over it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApertureRatio {
     pub model: f64,
     pub ratio: f64,
 }
 
-/// What [`aperture_correction`] left out of its candidates and the ratios it took the median over, brightest first
-/// (Plan B B4, PB-13'). `below_snr` counts the clip-screened candidates under [`CORRECTION_MIN_SNR`]. The ratios are
-/// those of floor (i) too (1 to 4 of them); empty where no ratio was read. Reported, not persisted.
+/// The stars the aperture correction left out as fainter than [`CORRECTION_MIN_SNR`], and the ratios it is the median of,
+/// brightest star first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApertureScreens {
     pub below_snr: usize,
     pub ratios: Vec<ApertureRatio>,
 }
 
-/// The fitted Moffat's flux inside its own FWTM ellipse (F-5): the analytic integral
-/// `A·π·αx·αy/(β−1)·(1 − 10^{(1−β)/β})` of the model, no pixel read — the same fraction `1 − 10^{(1−β)/β}` of the
-/// model's total at every star of one β, which [`aperture_correction`] then scales to the star's measured light. The
-/// α are the fitted FWHMs' (`α = FWHM / (2√(2^{1/β} − 1))`); at β = 1 the limit `ln 10` stands for
-/// `(1 − 10^{(1−β)/β})/(β − 1)`.
+/// The flux of the fitted Moffat inside its own ellipse at a tenth of the maximum, analytically:
+/// `A·π·αx·αy/(β−1)·(1 − 10^{(1−β)/β})`, with `α = FWHM / (2√(2^{1/β} − 1))`. No pixel is read. At β = 1 the limit `ln 10`
+/// stands for `(1 − 10^{(1−β)/β})/(β − 1)`.
 pub fn model_flux_in_fwtm(f: &StarFit) -> f64 {
     let per_alpha = 2.0 * (2f64.powf(1.0 / f.beta) - 1.0).sqrt();
     let (ax, ay) = (f.fwhm_x / per_alpha, f.fwhm_y / per_alpha);
@@ -732,15 +680,14 @@ impl WindowMask {
     }
 }
 
-/// One star's aperture-scale sky and noise (Task 10b, F-10, rulings B2 and B4), in the plane's units: what
-/// [`ring_sky`] reads over R6's ring.
+/// One star's sky and its noise, from the ring around it, in the plane's units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RingSky {
-    /// B_i: the plain mean of the ring's present pixels.
+    /// The mean of the ring's present pixels.
     pub mean: f64,
-    /// σ_i: the RMS of `v − B_i` over the same pixels.
+    /// The scatter of those pixels about it.
     pub sigma: f64,
-    /// n_i: the present ring pixels read.
+    /// How many pixels were read.
     pub n: u32,
 }
 
@@ -1712,10 +1659,9 @@ pub(crate) fn aperture_correction(
     (Some(c), n, Some(se), screens)
 }
 
-/// The aperture SNR's radius per star FWHM (PA-11's aperture, unchanged): `r_ap = max(1.5 * fwhm, 3)` px about the
-/// fitted centre, the pixels whose centres lie within it.
+/// Radius of the SNR's aperture per FWHM of the star: `max(1.5 * fwhm, 3)` px about the fitted centre.
 pub const SNR_APERTURE_PER_FWHM: f64 = 1.5;
-/// … and its floor, px.
+/// The smallest radius of the SNR's aperture, px.
 pub const SNR_APERTURE_MIN_PX: f64 = 3.0;
 
 const _: () = assert!(
@@ -1723,20 +1669,15 @@ const _: () = assert!(
     "ApertureNoise::rho is the noise read's 5 x 5"
 );
 
-/// What the aperture SNR needs to know about the plane's pixel noise beyond the star's own ring (Task 11, ruling
-/// R11-1).
+/// What the star SNR needs to know about the pixel noise of the plane.
 ///
-/// `rho` is the plane's noise correlation `rho(L) = C(L) / C(0)` (`rho[dy + 2][dx + 2]`), read ONCE per plane by the
-/// matched filter's own noise read (Task 10b A1c; this module never reads or fits it): the variance of a sum over the
-/// aperture's pixels is `sigma^2 * sum_{i,j} rho(i - j)` and not `N * sigma^2` once neighbouring pixels share noise
-/// (a debayered, resampled or integrated plane; Casertano, S., et al. 2000, The Astronomical Journal, 120, 2747). `None` = the pixels are white (a sensor plane the caller stated
-/// white: `kappa` is 1, derived, nothing read) or the read failed (then `kappa` is 1 too and the frame line says so,
-/// [`super::SnrNoise`]).
+/// `rho` is the correlation of the noise between neighbouring pixels, `rho(L) = C(L) / C(0)` at `rho[dy + 2][dx + 2]`: once
+/// neighbours share noise, the variance of a sum of pixels is `sigma^2 * sum_{i,j} rho(i - j)` and not `N * sigma^2`
+/// (Casertano, S., et al. 2000, The Astronomical Journal, 120, 2747). `None`: independent pixels, or a correlation that
+/// could not be read ([`super::SnrNoise`] tells which).
 ///
-/// `shot_spread` is `s`: a flux-preserving interpolation (the debayer) spreads each CFA site's shot noise over
-/// `1 / share` pixels, so an aperture's shot variance is `s` times the white `S / g` (R 4, G 2, B 4 on an RGGB
-/// plane's `share` 0.25 / 0.5 / 0.25; 1 on every plane whose pixels are sites). Both are facts of the plane's
-/// provenance, which the caller states.
+/// `shot_spread` allows for a debayer that spread the photon noise of each sensor pixel over several output pixels: 4 for the
+/// red and blue planes of a Bayer sensor, 2 for the green one, 1 for a plane that was not interpolated.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApertureNoise {
     pub rho: Option<[[f64; 5]; 5]>,
@@ -1744,7 +1685,7 @@ pub struct ApertureNoise {
 }
 
 impl ApertureNoise {
-    /// White pixels, one site per pixel: `kappa = 1`, `s = 1`.
+    /// Independent pixels, not interpolated.
     pub const WHITE: ApertureNoise = ApertureNoise {
         rho: None,
         shot_spread: 1.0,
@@ -1757,10 +1698,10 @@ impl Default for ApertureNoise {
     }
 }
 
-/// The terms of one star's SNR variance (Task 11, ruling R11-1):
+/// The terms of one star's SNR:
 /// `sigma_S^2 = shot_spread * S / g + kappa * n_ap * sigma_sky^2 * (1 + n_ap / n_sky)`, the first term only with a gain
-/// (`shot_term`). `s` is the aperture sum `S = sum (v - B_i)`, `n_ap` its present pixels, `(sigma_sky, n_sky)` the
-/// star's own stored `(sky_ring_sigma, sky_ring_n)`.
+/// (`shot_term`). `s` is the light in the aperture, `n_ap` its present pixels, and `sigma_sky` and `n_sky` belong to the
+/// star's sky ring.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SnrTerms {
     pub s: f64,
@@ -1809,24 +1750,19 @@ pub(crate) fn aperture_kappa(pix: &[(i64, i64)], rho: &[[f64; 5]; 5]) -> f64 {
     sum / pix.len() as f64
 }
 
-/// A star's aperture SNR (F-6, Task 11, rulings R11-1 and R11-5): `S / sigma_S` over the pixels whose centres lie
-/// within `max(1.5 * fwhm, 3)` px of the fitted centre that are present (finite and unmasked), `S = sum (v - B_i)`.
+/// A star's aperture SNR, `S / sigma_S`: its light above the sky within `max(1.5 * fwhm, 3)` px of the centre, over the
+/// error of that sum.
 ///
-/// The sky and its noise are the star's own stored ring (`sky_ring`, `sky_ring_sigma`, `sky_ring_n`; Task 10b): this
-/// function estimates neither. `sigma_S^2 = shot_spread * max(S, 0) / g + kappa(A) * N_ap * sigma_i^2 * (1 + N_ap /
-/// n_i)`: the star's shot noise (`g` in e- per ADU of the plane's working units; without `gain`, or one that is not a
-/// positive number, the term is omitted and [`SnrTerms::shot_term`] says so) and the sky's, the second factor being the
-/// uncertainty of B_i itself. `kappa(A)` carries the correlation of the noise inside the aperture
-/// ([`ApertureNoise::rho`]; 1 on a white plane); `shot_spread` the interpolation's spreading of the shot noise.
+/// `sigma_S^2 = shot_spread * max(S, 0) / g + kappa * N_ap * sigma_sky^2 * (1 + N_ap / N_sky)`: the star's photon noise (`g`
+/// in electrons per working unit; without a gain the term is left out and [`SnrTerms::shot_term`] says so) and the noise of
+/// the sky under it and of the sky estimate itself. `kappa` carries the correlation of the pixel noise
+/// ([`ApertureNoise::rho`]; 1 for independent pixels). The sky and its scatter are the star's own ring.
 ///
-/// Recorded limits. (R11-2) the noise read under-reads the correlation on a debayered plane's R and B by 12 to 21 %.
-/// (R11-3) on structured sky (nebula) the real flux error is 3.6 to 6 times this noise value: the annulus method's own
-/// limit, the structure term was measured out of F-6. (R11-6) a gain from a header that is wrong moves the median
-/// star's SNR 4 to 10 %, bright stars up to 64 %.
+/// NaN where the star has no ring, no present pixel in the aperture, or a variance that is not positive. A saturated star
+/// reads the sum of its clipped pixels.
 ///
-/// NaN (counted by the caller as `snr_missing`) where the star has no ring (`sky_ring` or its sigma not finite, no
-/// ring pixel), no present aperture pixel, or a variance that is not positive. A saturated or extended star reads
-/// like any other (R11-5): its `S` is the clipped pixels' sum.
+/// On structured sky, such as a nebula, the true error of the flux is several times larger than this noise: the ring does not
+/// see the structure under the star.
 pub fn star_snr(
     data: &[f32],
     w: usize,
@@ -1904,18 +1840,13 @@ pub fn star_snr(
     }
 }
 
-/// A star's half-flux radius (F-6, Task 11, ruling R11-5): the distance about the fitted centre inside which the
-/// background-subtracted cumulative sum reaches half of the star's `signal` (F-5's corrected flux). The present pixels
-/// whose centres lie within `5 * ring_fwhm` ([`GROWTH_RADIUS_PER_FWHM`], the growth curve's aperture) are taken in order
-/// of distance (ties in row-major order), summed as `v - B_i` (the star's stored ring sky), and the radius is
-/// interpolated linearly between the two bracketing pixels' distances by the share of the last pixel's value it takes.
+/// A star's half-flux radius: the distance from the centre within which half of its `signal` lies.
 ///
-/// NaN where it is not defined: no ring sky, a `signal` that is not a positive number, no ring width, or the `5F`
-/// circle holding less than half of the signal. By construction the value is at most `5 * ring_fwhm`. A saturated
-/// star's pixels are clipped while its `signal` is the unclipped model's, so its HFR reads wide; an extended one's
-/// reads what its pixels hold (R11-5: reported on every accepted fit, the frame median leaves both out).
+/// The present pixels within `5 * ring_fwhm` ([`GROWTH_RADIUS_PER_FWHM`]) are added up in order of distance, each less the
+/// star's sky, and the radius is interpolated between the two pixels where the sum passes one half.
 ///
-/// Bit-equal to the full stable sort's (`hfr_is_bit_equal_to_the_full_sort`).
+/// NaN without a sky ring, a positive `signal` or a ring width, or when the disc holds less than half of the signal. A
+/// saturated star reads too wide: its pixels are clipped and its `signal`, the model's, is not.
 pub fn hfr(
     data: &[f32],
     w: usize,
@@ -2065,24 +1996,20 @@ fn disc_inside_plane(x: f64, y: f64, r: f64, w: usize, h: usize) -> bool {
         && (h as f64 - y).powi(2) + fx * fx > r2
 }
 
-/// A star's light in discs of fixed radii about `(x, y)` ([`StarFit::ap`], Athenaeum issue #82): for each step `k` of
-/// [`disc_radius_sq`], the sum of the pixels whose centres lie within `r_k`, less their count times the plain mean of the
-/// pixels between `r_(k+1)` and `r_(k+2)` (the ring of the next two steps: twice the disc's area, so the sky adds half the
-/// disc's own noise variance). No mask and no clipping: the same pixels of two frames hold the same neighbours. `sites`
-/// marks the pixels of a Bayer mosaic that hold the star's colour (the green ones, a checkerboard, so each stands for
-/// itself and one absent site): no other pixel is read and the sum is twice theirs.
+/// A star's light in discs of fixed radii about `(x, y)` ([`StarFit::ap`]). For each step `k` of [`disc_radius_sq`]: the sum
+/// of the pixels whose centres lie within `r_k`, less their count times the mean of the pixels between `r_(k+1)` and
+/// `r_(k+2)`. Neighbours are not masked: the same pixels of two frames hold the same neighbours.
 ///
-/// On a mosaic the error against the full plane is `sum (-1)^(x + y) f` over the disc, the star's Fourier transform at half
-/// a cycle per pixel both ways: it grows as the star sharpens under 2 px FWHM, its sign follows where the centre falls on
-/// the checkerboard, so it leaves a median over stars and stays in one sharp star.
+/// `sites` marks the pixels of a Bayer mosaic to read (the green ones); the sum is then twice theirs. On stars sharper than
+/// 2 px FWHM that has an error which depends on where the centre falls on the checkerboard: it averages out over many stars
+/// and stays in a single one.
 ///
-/// Step `k` is NaN when a pixel within `r_(k+2)` is outside the plane or (of the pixels read) not finite; the smaller steps
-/// stay.
+/// Step `k` is NaN when a pixel within `r_(k+2)` is outside the plane or not finite; the smaller steps stay.
 ///
 /// # References
 ///
-/// - Peter B. Stetson, "On the growth-curve method for calibrating stellar photometry with CCDs", Publications of the
-///   Astronomical Society of the Pacific 102, 932 (1990): a ladder of concentric apertures.
+/// - Stetson, P. B. (1990). On the growth-curve method for calibrating stellar photometry with CCDs. *Publications of the
+///   Astronomical Society of the Pacific*, 102, 932. (A ladder of concentric apertures.)
 pub fn disc_sums(data: &[f32], w: usize, h: usize, x: f64, y: f64, sites: Option<&[bool]>) -> [f64; DISC_STEPS] {
     let mut out = [f64::NAN; DISC_STEPS];
     let steps = (0..DISC_STEPS).take_while(|&k| disc_inside_plane(x, y, disc_radius_sq(k + 2).sqrt(), w, h)).count();

@@ -1,6 +1,6 @@
 //! Batch showcase: measure many frames in parallel with `star_measure::analysis_mode` and print one line per file.
 //!
-//!     cargo run -p rustafits --example analyze_batch --release -- tests/mono.fits tests/osc.fits
+//!     cargo run --example analyze_batch --release -- tests/mono.fits tests/osc.fits
 //!
 //! With no paths it reads every `.fits` in `tests/no_trails`. Two files are measured at a time (a large frame is
 //! hundreds of MB); each measurement runs on one shared pool, as `rustafits analyze` does.

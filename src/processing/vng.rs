@@ -1,38 +1,11 @@
-//! Full-resolution gradient-based (VNG) demosaic.
+//! Full-resolution debayering by the variable number of gradients method (VNG).
 //!
-//! Classic eight-direction "variable number of gradients" interpolation over a
-//! 5×5 window. Around every interior CFA site eight directional gradients are
-//! measured; the directions whose gradient falls under an adaptive threshold are
-//! kept, and the missing colours are estimated from those directions only — so
-//! interpolation follows edges instead of averaging across them. The count of
-//! kept directions varies per pixel, which is what the name refers to.
+//! Around every pixel eight directional gradients are measured over a 5×5 window. The directions whose gradient falls under
+//! an adaptive threshold are kept, and the two missing colours are estimated from those only, so the interpolation follows
+//! edges instead of averaging across them.
 //!
-//! Each kept direction contributes one full colour triple, read at its immediate
-//! neighbour: that neighbour holds a real sample of exactly one colour, so the
-//! other two come from the bilinear estimate there, while the centre's own colour
-//! is the mean of the centre and the sample two steps out. The estimate is then
-//! `centre + (mean of colour c) − (mean of the centre's colour)`, a difference of
-//! means that cancels the interpolation bias common to both.
-//!
-//! An earlier form averaged a fixed arm of offsets per direction. It is provably
-//! identical to the above at red and blue sites — each arm reduces to exactly
-//! these samples — so it is not a cheaper spelling of the same thing: it differs
-//! only at green sites, and there it measured worse against the external
-//! reference (plane 0 corr 0.9947 vs 0.9968, p99.9 2.9e-3 vs 1.2e-3).
-//!
-//! Unlike [`super::debayer::super_pixel_debayer_f32`] this keeps the native
-//! pixel grid: the output is a full-resolution planar RGB buffer.
-//!
-//! Validated against an external reference implementation's VNG output for the
-//! same calibrated CFA frame by `vng_matches_reference_debayer` below.
-//!
-//! The interior pass (this module's hot loop) is parallelized with rayon over
-//! horizontal row bands, each computed by [`interior_pixel_rgb`] — the single
-//! per-pixel function both the parallel loop and the `#[cfg(test)]` serial
-//! reference call, so splitting rows across threads changes only which core
-//! writes a pixel, never the arithmetic that produces its value, keeping the
-//! output bit-identical to a fully serial run; the O(width+height) border pass
-//! ([`bilinear_border`]) stays serial.
+//! Unlike [`super::debayer::super_pixel_debayer_f32`] it keeps the size of the mosaic. The rows are computed in parallel; the
+//! result does not depend on the number of threads.
 
 use crate::types::BayerPattern;
 use rayon::prelude::*;

@@ -1,62 +1,80 @@
 # rustafits
 
-High-performance FITS/XISF to JPEG/PNG converter for astronomical images with auto-stretch, Bayer debayering, and SIMD acceleration.
+Turn FITS and XISF astronomical images into stretched JPEG or PNG, list their headers, and measure their stars. A
+command-line program and a Rust library, written in pure Rust: no C compiler, no system libraries.
 
-## Features
+```bash
+rustafits light.fits                      # writes light.jpg next to it
+rustafits night1/ -r -o previews/         # a whole folder tree
+rustafits info night1/                    # exposure, filter, gain, temperature per file
+rustafits analyze night1/ --sort fwhm     # star count, FWHM, HFR, eccentricity; sharpest first
+```
 
-- **FITS & XISF Support**: Native readers for both formats (no external libraries)
-- **Auto-Stretch**: Median-based statistical stretching (STF-compatible midtones transfer)
-- **Bayer Debayering**: two paths for two jobs — super-pixel 2x2 block averaging for fast display (halves both axes), and **full-resolution VNG** (8-gradient, variable number of gradients) when the output feeds stacking or pixel-level inspection rather than a screen. All four patterns (RGGB, BGGR, GBRG, GRBG)
-- **Preview Mode**: 2x2 binning for fast previews
-- **SIMD Optimized**: SSE2/AVX2 (x86_64) and NEON (aarch64) with automatic detection
-- **RGBA Output**: Optional RGBA pixel data for canvas/web display
-- **In-Memory API**: Get raw pixel data without file I/O — ideal for GUI apps
-- **Header Reader**: `astroimage::header` reads a FITS or XISF file's header text and key map and the facts of a frame (`read_frame_facts` → `FrameFacts`: size, frame type, exposure, filter, Bayer pattern and offsets, …) by Athenaeum's catalog rules, so a program that catalogs files and rustafits agree on every value; `rustafits info --facts` prints them as JSON
-- **Star Measurement**: the measurement behind Athenaeum's Analysis tab (`star_measure`) — one path: a matched filter lists the stars, rule D's star limit picks the voters, each gets the fit of record (an elliptical Moffat, a Gaussian where the data say so), and the frame figures (FWHM, HFR, eccentricity, SNR, background, noise) are medians over the voters. `rustafits analyze` and `--annotate` run it. (`ImageAnalyzer::analyze*`, the analyzer of 1.x, is gone in 2.0)
-- **Plate-Solving Blocks**: quad pattern matching, RANSAC outlier rejection, gnomonic projection, affine/SIP transform fitting and a WCS you can write to a FITS header — building blocks, no catalogue and no orchestration (see [docs/platesolving.md](docs/platesolving.md))
-- **Fast Star Detection**: Lean single-pass detector that skips PSF fitting, SNR photometry, and trail detection — intended for pipelines that only need `(x, y, flux)` centroids (blind plate solving, quick previews). Runs in ~300–500 ms on a full-frame image
-- **Pure-Rust JPEG Encoder**: SIMD-accelerated JPEG encoding (NEON on aarch64, AVX2/SSE2 on x86_64, scalar fallback elsewhere) — baseline 4:2:0, no C toolchain, no cmake/nasm
-- **Star Annotation**: Color-coded ellipse overlay showing PSF shape, elongation direction, and quality grading, drawn from the same measurement `analyze` prints (or from any star list you build)
+What it does:
 
-## Supported Formats
+- **Reads** FITS (also gzipped and tile-compressed) and XISF.
+- **Renders** an auto-stretched image, with debayering for one-shot-colour cameras.
+- **Lists headers** of many files at once, without reading the pixels.
+- **Measures stars**: FWHM, HFR, eccentricity and SNR of a frame, to sort out bad subs.
+- **Marks the stars** on the image, coloured by their shape.
+- **As a library**, also: fast star detection and the building blocks of a plate solver.
 
-| Format | Extensions | Data Types |
-|--------|-----------|------------|
-| FITS | `.fits`, `.fit`, `.fts`; gzipped `.fits.gz`; tile-compressed `.fz` (RICE_1, GZIP_1, GZIP_2, HCOMPRESS_1, PLIO_1) | 8/16/32-bit int, 32/64-bit float |
-| XISF | `.xisf` | All sample formats, zlib/LZ4/Zstd compression |
+Coming from 1.x? See [Upgrading from 1.x](CHANGELOG.md#upgrading-from-1x) in the changelog.
 
 ## Installation
 
-### Cargo (Recommended)
+### Cargo
 
 ```bash
 cargo install rustafits
 ```
 
-**Build requirements:** none beyond the Rust toolchain. Every dependency is pure
-Rust, so `cargo install` and cross-compilation work on x86_64 and aarch64 without
-cmake, nasm, or a C compiler.
+This needs Rust 1.90 or newer and nothing else.
 
-### From Source
-
-```bash
-git clone https://github.com/eg013ra1n/rustafits
-cd rustafits
-cargo build --release
-sudo cp target/release/rustafits /usr/local/bin/
-```
-
-### Homebrew (macOS/Linux)
+### Homebrew (macOS and Linux)
 
 ```bash
 brew tap eg013ra1n/rustafits
 brew install rustafits
 ```
 
-## CLI Usage
+Homebrew builds the program from source.
+
+### Linux x86_64: archive or Debian package
+
+Every [release](https://github.com/eg013ra1n/rustafits/releases) carries `rustafits-linux-x86_64.tar.gz` (the program,
+with a `.sha256` beside it) and `rustafits-<version>-amd64.deb`:
 
 ```bash
-# One file — the classic form still works
+tar xzf rustafits-linux-x86_64.tar.gz && sudo cp rustafits /usr/local/bin/
+# or
+sudo dpkg -i rustafits-<version>-amd64.deb
+```
+
+### From source
+
+```bash
+git clone https://github.com/eg013ra1n/rustafits
+cd rustafits
+cargo build --release
+# the program is target/release/rustafits
+```
+
+[BUILD_MACOS.md](BUILD_MACOS.md) covers building for the other Mac architecture.
+
+## Supported files
+
+| Format | Files | Samples |
+| ---- | ---- | ---- |
+| FITS | `.fits`, `.fit`, `.fts`; gzipped `.fits.gz`; tile-compressed `.fz` (RICE_1, GZIP_1, GZIP_2, HCOMPRESS_1, PLIO_1) | 8, 16 and 32-bit integer, 32 and 64-bit float |
+| XISF | `.xisf`, plain or compressed with zlib, LZ4, LZ4-HC or Zstandard | UInt8, UInt16, UInt32, Float32, Float64 |
+
+## The command line
+
+### Convert
+
+```bash
+# One file: input, output
 rustafits image.fits output.jpg
 rustafits image.xisf output.png
 
@@ -64,133 +82,125 @@ rustafits image.xisf output.png
 rustafits light.fits
 rustafits light.fits -f png
 
-# Batch: many files or directories into one output directory
+# Many files or folders into one output folder
 rustafits *.fits -o previews/
-rustafits night1/ -r -o out/ -n      # recurse, mirror the tree, skip existing
+rustafits night1/ -r -o out/ -n      # recurse, mirror the tree, skip what exists
 
-# Pipe: JPEG on stdout
+# JPEG on stdout
 rustafits m31.xisf -o - > m31.jpg
 
-# Fast preview, downscale, annotation, native-resolution OSC
-rustafits large.fits -p                       # 2x2 binning
-rustafits large.fits -d 4
-rustafits image.fits annotated.jpg -a -v
-rustafits osc.fits full.jpg --vng
+# Smaller, annotated, full resolution
+rustafits large.fits -p                       # 2x2 binning (mono)
+rustafits large.fits -d 4                     # a quarter of the width and height
+rustafits image.fits annotated.jpg -a -v      # ellipses on the stars, with details
+rustafits osc.fits full.jpg --vng             # colour at the full size of the sensor
 ```
 
-Inputs are `.fits` `.fit` `.fts` `.fz` `.xisf` files or directories (a `.fits.gz`
-is read when named, not picked up from a directory). With exactly
-two paths, the second is the output if it is `-`, ends in `.jpg`/`.jpeg`/`.png`,
-or does not exist yet. A batch shows a progress bar and a summary on stderr; a
-failing file is reported and the others carry on (exit code 1 if any failed).
-Output names are checked before any work starts — an unsupported extension,
-two inputs mapping to one output, or `-` with several inputs is an error.
-Files are written through a temporary file and renamed, so an interrupted run
-leaves no truncated images behind.
+Inputs are `.fits`, `.fit`, `.fts`, `.fz` and `.xisf` files, or folders holding them. A `.fits.gz` is read when you name
+it, but not picked up from a folder. With exactly two paths, the second is the output if it is `-`, ends in `.jpg`,
+`.jpeg` or `.png`, or does not exist yet.
 
-| Option | Default | |
-|---|---|---|
-| `-o, --output <PATH>` | next to input | Output file (one input; `-` = stdout) or directory (several inputs, existing dir, or trailing `/`) |
-| `-f, --format jpg\|png` | jpg | Format for derived names and stdout; an explicit file name decides its own |
-| `-r, --recursive` | off | Descend into subdirectories (mirrored under `-o DIR`) |
+A batch shows a progress bar and a summary on stderr. A file that fails is reported and the others carry on; the exit
+code is 1 if any failed. Output names are checked before any work starts: an unsupported extension, two inputs with the
+same output, or `-` with several inputs is an error. Each output is written under a temporary name and renamed, so an
+interrupted run leaves no half-written image under the final name.
+
+| Option | Default | Meaning |
+| ---- | ---- | ---- |
+| `-o, --output <PATH>` | next to the input | Output file (one input; `-` is stdout) or folder (several inputs, an existing folder, or a path ending in `/`) |
+| `-f, --format jpg\|png` | jpg | Format for derived names and stdout. A file name you give decides its own |
+| `-r, --recursive` | off | Descend into subfolders (mirrored under `-o DIR`) |
 | `-n, --skip-existing` | off | Skip inputs whose output already exists |
-| `-j, --jobs <N>` | min(4, cores); 2 with `-a` | Files converted concurrently |
-| `--threads <N>` | all cores | Threads for pixel processing, shared by all jobs |
-| `-q, --quality <Q>` | 95 | JPEG quality 1–100 |
-| `--png-compression <L>` | fast | `none` \| `fast` \| `balanced` \| `high`. Astro frames barely compress at fast; none is ~2.5x faster, balanced ~2.5x smaller but ~30x slower |
-| `-d, --downscale <N>` | 1 | Integer factor. Bayer/OSC: the super-pixel debayer already halves, so 2 = debayer only, 4 = debayer + 2x |
+| `-j, --jobs <N>` | min(4, cores, files); 2 with `-a` | Files converted at once |
+| `--threads <N>` | all cores | Threads for pixel work, shared by all jobs |
+| `-q, --quality <Q>` | 95 | JPEG quality, 1 to 100 |
+| `--png-compression <LEVEL>` | fast | `none`, `fast`, `balanced` or `high`. `balanced` makes files less than half the size of `fast`, but takes many times longer |
+| `-d, --downscale <N>` | 1 | Whole-number factor. For a Bayer image the 2x2 debayer already counts as 2: `2` is the debayer only, `4` the debayer and another 2 |
 | `-p, --preview` | off | 2x2 binning for mono images |
-| `--no-debayer` | off | Keep the raw Bayer mosaic |
-| `--vng` | off | Debayer at native resolution (VNG) instead of 2x2 super-pixel |
-| `-a, --annotate` | off | Overlay ellipses on the stars `analyze` measures (same numbers, same stars) |
-| `--max-stars <N>` | 1000 | Star limit for `-a`: the voters the frame figures are read from, 10–1 000 000 |
-| `-v, --verbose` | off | Per-file details and timings on stderr (`--log` is an alias) |
+| `--no-debayer` | off | Keep the raw Bayer mosaic, as a grey image |
+| `--vng` | off | Debayer at full resolution (VNG) instead of 2x2 blocks; slower |
+| `-a, --annotate` | off | Draw ellipses on the stars that `analyze` measures |
+| `--max-stars <N>` | 1000 | Star limit for `-a`, see [below](#measure-stars-rustafits-analyze); 10 to 1 000 000 |
+| `-v, --verbose` | off | Details and timings per file, on stderr (`--log` is another name) |
 | `--quiet` | off | Errors only |
 
-Batch throughput: 9 real 26 MP frames on 4 cores take 0.9 s in one call,
-versus 2.5 s for a shell loop over single-file calls.
+Converting is the default command. `rustafits convert …` spells it out, for an input file that is really named `info`,
+`analyze` or `completions`.
 
-`convert` is the default command; `rustafits convert …` spells it out (for an
-input file literally named `info`, `analyze` or `completions`).
+### List headers: `rustafits info`
 
-### Headers: `rustafits info`
+Reads only the header, so a whole night takes a moment:
 
-Reads only the header (a few KB per file), so it is instant on a whole night:
-
-```bash
+```console
 $ rustafits info tests/
 FILE             SIZE       TYPE  BAYER    EXP  FILTER  GAIN   TEMP  DATE-OBS                 OBJECT
 tests/mono.fits  6252x4176  u16   -       30.0  L         56   -9.5  2025-10-25T16:22:10.582  C/2025 A6 (Lemmon)
 tests/osc.fits   6248x4176  u16   RGGB    15.0  -        100  -10.4  2025-10-25T15:53:47.995  C/2025 A6 (Lemmon)
 tests/test.xisf  6224x4168  u16   RGGB   120.0  -        101  -10.0  2025-09-26T17:25:21.185  Ghost Nebula
-
-rustafits info night1/ -r -k FOCALLEN -k AIRMASS   # extra keyword columns
-rustafits info light.fits --all                    # every keyword
-rustafits info night1/ --json | --csv
-rustafits info night1/ --facts                     # one JSON object per file: its frame facts
 ```
 
-Columns come from the FITS cards N.I.N.A., SharpCap, ASIAIR etc. write, with
-XISF property ids as fallback (`Instrument:ExposureTime`, …); they list the
-file's own keywords. `--facts` prints each file's `file` (as given) and its
-`FrameFacts` (size, frame type, exposure, gain, filter, Bayer pattern and
-offsets, sub-frame origin, …) as Athenaeum's catalog reads them (the first card
-of a repeated FITS keyword, the last `<FITSKeyword>` of a repeated XISF one); a
-file that cannot be read gives a `{"file": …, "error": …}` line.
+| Option | Meaning |
+| ---- | ---- |
+| `-k, --keyword <KEY>` | One more column from a header keyword; repeat it for more (`-k FOCALLEN -k AIRMASS`) |
+| `--all` | Every keyword of every file |
+| `--json` | One object per file, with every keyword |
+| `--csv` | The table as CSV |
+| `--facts` | One JSON object per line and file: size, frame type, exposure, gain, filter, Bayer pattern and offsets, and more, with the usual alternative keywords resolved. An unreadable file gives `{"file": …, "error": …}` |
+| `-r, --recursive` | Descend into subfolders |
 
-### Star metrics: `rustafits analyze`
+The columns come from the FITS keywords that capture programs write, with the XISF property of the same meaning as a
+fallback.
 
-Per-frame quality for culling subs. `analyze` measures a frame the way
-Athenaeum's Analysis tab does (`star_measure::analysis_mode`): a matched filter
-lists the stars at 6.0 σ, each gets the fit of record, and the figures are
-medians over the voters (the limit rule's block, the brightest half of the limit
-(500 at the default 1000), and a spread sample of the rest). A file reads the same here as in the tab. Only the
-flags you give change that.
+### Measure stars: `rustafits analyze`
+
+One line per frame, for picking out the bad ones:
+
+```console
+$ rustafits analyze tests/mono.fits tests/osc.fits tests/test.xisf --sort fwhm
+FILE             STARS  FWHM   HFR    ECC   SNR  WEIGHT    BG  NOISE  VERDICT
+tests/mono.fits   4746  1.99  1.17  0.470  45.8   205.2   850   33.5  -
+tests/osc.fits     651  2.41  2.53  0.301  42.0   151.3  1272   61.8  -
+tests/test.xisf  37672  2.76  2.67  0.560  43.4    2369   291   11.7  -
+```
 
 ```bash
-$ rustafits analyze tests/mono.fits tests/osc.fits tests/test.xisf --sort fwhm
-rustafits analyze night1/ --csv > night1.csv              # full precision
-rustafits analyze night1/ --focal-length 448 --pixel-size 3.76   # + arcsec
-rustafits analyze night1/ --detection-threshold 4 --max-stars 9000
+rustafits analyze night1/ --csv > night1.csv                     # full precision
+rustafits analyze night1/ --focal-length 448 --pixel-size 3.76   # sizes in arcseconds too
+rustafits analyze night1/ --detection-threshold 4                # fainter stars
 ```
 
-What the columns mean:
+| Column | Meaning |
+| ---- | ---- |
+| `STARS` | Stars found. Extended objects are left out |
+| `FWHM`, `HFR` | Star size in pixels: full width at half maximum, half-flux radius |
+| `ECC` | Eccentricity: 0 is round, towards 1 is elongated |
+| `SNR` | Signal-to-noise ratio of the middle star |
+| `WEIGHT` | A weight for stacking, from the signal and noise of the frame |
+| `BG`, `NOISE` | Sky level and noise. In the camera's units (ADU) for a raw frame |
+| `VERDICT` | `no stars` when there are too few stars to measure, else `-` |
 
-- `STARS` is the number of stars the detector listed (extended objects left out).
-  The figures come from the voters among them, at most `--max-stars` of them.
-- `FWHM` and `HFR` are in pixels (with `--focal-length` and `--pixel-size`, two
-  more columns give arcseconds). `ECC` is 0 for round stars. `SNR` is the
-  median star SNR, `WEIGHT` the SNR weight for stacking, `BG` and `NOISE` are
-  in ADU.
-- A frame with fewer than 10 voters is not measured: its row reads `no_stars`
-  and every figure is empty, never 0. `--sort` by a metric puts it after all
-  the others.
+How the numbers are made: the program finds the stars, fits a profile to them, and takes the median over the good ones.
+`--max-stars` limits how many good stars are collected: the brightest first, then a sample of the rest. With fewer than 10 good stars a
+frame is not measured. Its figures are then shown as `-` (empty in CSV, `null` in JSON), never as 0, and `--sort` by a
+figure puts it last. A one-shot-colour frame is measured on its green pixels, without debayering.
 
-Options:
-
-| Option | Default | |
-|---|---|---|
-| `--detection-threshold <SIGMA>` | 6.0 | Detection threshold in σ above the noise, 2–20 |
-| `--max-stars <N>` | 1000 | The star limit: how many voters the figures are read from, 10–1 000 000 |
-| `--focal-length <MM>`, `--pixel-size <UM>` | none | Both together add FWHM and HFR in arcseconds |
-| `-s, --sort stars\|fwhm\|hfr\|ecc\|snr\|weight\|name` | input order | Best first; `--reverse` for worst first |
-| `--json`, `--csv` | table | One object or row per frame, full precision |
-| `-j, --jobs <N>` | min(2, cores, files) | Frames analyzed at once. Analysis already uses every core |
+| Option | Default | Meaning |
+| ---- | ---- | ---- |
+| `--detection-threshold <SIGMA>` | 6.0 | How far above the noise a star must stand, 2 to 20 |
+| `--max-stars <N>` | 1000 | Star limit: how many good stars the figures are read from, 10 to 1 000 000 |
+| `--focal-length <MM>`, `--pixel-size <UM>` | none | Together they add FWHM and HFR in arcseconds. Give the binned pixel size |
+| `-s, --sort <METRIC>` | input order | `stars`, `fwhm`, `hfr`, `ecc`, `snr`, `weight` (best first) or `name` |
+| `--reverse` | off | Turn the order round |
+| `--json`, `--csv` | table | One object or row per frame, 23 fields, full precision |
+| `-j, --jobs <N>` | min(2, cores, files) | Frames measured at once. One frame already uses every core |
 | `--threads <N>` | all cores | Threads for pixel work, shared by all jobs |
-| `-r, --recursive`, `--quiet` | off | Descend into directories; errors only |
+| `-r, --recursive` | off | Descend into subfolders |
+| `--quiet` | off | Errors only |
 
-The CSV and JSON have 23 columns (CLI 2.0; the `possibly_trailed` and
-`psf_model` columns are gone: the one path has no per-frame verdict and one
-profile fit). `median_beta` is the voters' median profile exponent, empty on a
-frame whose stars are Gaussian.
+A file that cannot be read is reported on stderr, the others carry on, and the exit code is 1.
 
-A file the measurement cannot read is reported on stderr with its path, the
-other files carry on, and the exit code is 1.
-
-**Removed or ignored flags.** `--psf-model` is hidden and ignored with a warning
-(there is one fit). `--sigma` (now `--detection-threshold`), `--measure-cap` (no
-effect: the limit is `--max-stars`) and `--no-debayer` (no effect: a mosaic is
-measured on its green sites) print a warning and go in the next major release.
+Old options that are still accepted, with a warning: `--sigma` is now `--detection-threshold`; `--measure-cap`,
+`--no-debayer` and `--psf-model` do nothing here.
 
 ### Shell completion
 
@@ -200,18 +210,23 @@ rustafits completions bash > ~/.local/share/bash-completion/completions/rustafit
 rustafits completions fish > ~/.config/fish/completions/rustafits.fish
 ```
 
-## Library Usage
+`elvish` and `powershell` work too.
 
-Add to your `Cargo.toml`:
+## The library
+
+The package is `rustafits`; in code it is called `astroimage`.
 
 ```toml
 [dependencies]
 rustafits = "2"
-# Library only, without the CLI's clap/indicatif dependencies:
+# without the command-line program and its dependencies:
 # rustafits = { version = "2", default-features = false }
 ```
 
-### File output
+The full reference is on [docs.rs](https://docs.rs/rustafits). The examples below use `?`, so they belong in a function
+that returns a `Result`, for example `anyhow::Result<()>`.
+
+### Convert a file
 
 ```rust
 use astroimage::ImageConverter;
@@ -222,9 +237,9 @@ ImageConverter::new()
     .convert("input.fits", "output.jpg")?;
 ```
 
-### In-memory processing
+### Pixels in memory
 
-Get raw RGB pixel data without writing to disk — useful for GUI viewers, web backends, and Tauri apps:
+For a viewer or a web server: the rendered image without a file.
 
 ```rust
 use astroimage::{ImageConverter, ProcessedImage};
@@ -233,138 +248,89 @@ let image: ProcessedImage = ImageConverter::new()
     .with_downscale(2)
     .process("input.fits")?;
 
-// image.data     - Vec<u8>, interleaved RGB or RGBA bytes
-// image.width    - pixel width
-// image.height   - pixel height
-// image.channels - 3 (RGB) or 4 (RGBA)
-// image.is_color - true if debayered/RGB, false if mono (gray replicated to RGB)
+// image.data                 Vec<u8>, interleaved RGB (or RGBA) bytes
+// image.width, image.height  size in pixels
+// image.channels             3, or 4 after with_rgba_output()
+// image.is_color             false for a mono image (its grey is in all three channels)
 ```
 
-### Full-resolution debayer (VNG)
+| Method of `ImageConverter` | Effect |
+| ---- | ---- |
+| `with_downscale(n)` | Smaller by a whole factor, by taking every n-th pixel. For a Bayer image the 2x2 debayer counts as 2 |
+| `with_preview_mode()` | 2x2 binning (mono images) |
+| `with_quality(q)` | JPEG quality, 1 to 100 |
+| `with_png_compression(level)` | PNG compression: `PngCompression::None`, `Fast` (default), `Balanced` or `High` |
+| `without_debayer()` | Keep the Bayer mosaic |
+| `with_vng_debayer()` | Debayer at full resolution instead of 2x2 blocks |
+| `with_rgba_output()` | RGBA instead of RGB |
+| `with_thread_pool(pool)` | Run on your own rayon pool |
 
-`ImageConverter` debayers with the super-pixel path, which averages each 2x2 CFA
-block and so returns half the width and half the height. When you need the native
-pixel grid — stacking input, or inspecting stars at 1:1 — call the VNG demosaic
-directly:
+`ImageConverter::read_raw(path)` gives the pixels before any stretch, `ImageConverter::read_header(path)` the header, and
+`ImageConverter::save_processed(&image, path, quality)` writes an image you have changed. The extension decides the
+format: `.png` is PNG; `.jpg`, `.jpeg` or none is JPEG; any other is an error.
+
+### Debayer at full resolution
+
+The default debayer averages each 2x2 block, so the colour image has half the width and half the height. The VNG
+debayer (variable number of gradients) keeps every pixel. It takes much longer: use it for pixel-level work, not for
+previews. `with_vng_debayer()` renders with it; to work on the numbers, call it yourself:
 
 ```rust
 use astroimage::processing::vng::vng_debayer_f32;
 use astroimage::BayerPattern;
 
-// `mosaic` is one f32 sample per pixel, width * height long.
+// `mosaic`: one f32 per pixel, width * height long.
 let rgb: Vec<f32> = vng_debayer_f32(&mosaic, width, height, BayerPattern::Rggb);
-
-// Planar RGB at the INPUT geometry: [R plane][G plane][B plane],
-// each width * height long — 3 * width * height in total.
+// The red plane, then the green, then the blue, each width * height long.
 ```
 
-It is the more expensive of the two by a wide margin: on a 26 MP (6248x4176)
-frame, super-pixel takes ~3.6 ms and returns 6 MP, while VNG takes ~0.7 s and
-returns 26 MP — roughly 48x the cost per output pixel, for 4x the pixels, plus
-~313 MB for the planar f32 result. Use it deliberately, not as the default for
-previews or thumbnails.
+### Measure stars
 
-The interior pass is parallelised over 64-row bands via rayon. The split is by
-output row and every band reads the same immutable mosaic, so the result does not
-depend on the thread count or on where a band boundary falls.
-
-### Scale of a frame
-
-What the stored numbers mean, in one place: `value = (sample - zero) * per_sample`, how far a 16-bit file's values sit
-above the camera's (`shift`) and the level where the frame clips. A *sample* is the file's own physical value; `read_raw_unit` is the same unit for the samples
-`ImageConverter::read_raw` returns. The rules and their limits are in the `astroimage::scale` module documentation.
-
-```rust
-use astroimage::scale;
-
-let file = scale::of_path("light.fits".as_ref())?;
-let unit = file.scale.unit?; // or the reason it cannot be told
-println!("{} per sample, shifted {} bits, clips at {:?}", unit.per_sample, file.scale.shift, file.scale.ceiling);
-```
-
-A caller that decodes the pixels itself states the header facts (`scale::Facts`) and feeds a `scale::Accumulator` block
-by block, each block with the index of its first sample; accumulators of several threads `merge`.
-
-A header's `EGAIN` counts the sensor's ADU. For the gain per ADU of a raw file (divided by `2^shift` on a 12- or 14-bit
-camera written shifted into 16 bits), call `star_measure::raw::raw_file_gain(path)`; calibration writes that figure down
-for the frames it makes. A `BITPIX` 16 file with no `BZERO` holds signed values and is read as written; one whose `BZERO` card states 0 is stored less 32768 and is read as unsigned 16-bit.
-
-### Image analysis
-
-Measure a frame the way Athenaeum's Analysis tab does. Three calls: read the
-file as a measurement frame, measure it, summarise the result.
+The numbers of `rustafits analyze`, in three calls:
 
 ```rust
 use std::path::Path;
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
 use astroimage::star_measure::raw::read_measurement_frame;
 
-// 1. Read: the file's own ADU values and facts (gain, saturation), in file row order; a float file states its own
-//    full scale and is read in units of it. A Bayer mosaic stays a mosaic.
 let mut frame = read_measurement_frame(Path::new("light.fits"))?;
-frame.drop_unmeasured_planes();   // frees the R and B planes of a debayered file
+frame.drop_unmeasured_planes();                     // a colour file is measured on green: free the rest
 
-// 2. Measure. The defaults are the Analysis tab's: 6.0 σ, 1000 voters.
-let opts = FrameOptions::default();
-let pm = measure_raw_frame(&frame, &opts, None);   // None: rayon's global pool
+let opts = FrameOptions::default();                 // 6.0 sigma, 1000 stars
+let pm = measure_raw_frame(&frame, &opts, None);    // None: rayon's global pool
 
-// 3. Summarise: the frame figures the Analysis tab shows.
 let s = FrameSummary::from_measurement(&pm, &opts);
-if s.measured {
-    println!("Stars: {}  FWHM: {:.2} px  HFR: {:.2} px", s.stars_detected,
-        s.median_fwhm.unwrap(), s.median_hfr.unwrap());
+if let (Some(fwhm), Some(hfr)) = (s.median_fwhm, s.median_hfr) {
+    println!("{} stars, FWHM {fwhm:.2} px, HFR {hfr:.2} px", s.stars_detected);
 }
 ```
 
-`FrameOptions` has two settings. It is `#[non_exhaustive]`, so you set the
-fields on the default:
+The figures of a frame with too few stars are `None`, not 0. `pm` also holds the star list. The
+[usage guide](docs/usage.md) explains the options, every figure, the star list, and how to measure many files at once.
+
+`star_measure::raw` and `star_measure::analysis_mode` are the stable entry. The rest of `star_measure` is public, but may
+change in a minor release.
+
+### Draw the stars
 
 ```rust
-let mut opts = FrameOptions::default();
-opts.detection_threshold = 4.0;      // σ above the noise; Athenaeum accepts 2 to 20
-opts.max_stars = 9000;               // the star limit: how many voters (10 to 1 000 000)
+use astroimage::{annotate_image_with, AnnotationConfig, ImageConverter, StarOverlay};
+
+// `frame`, `pm` and `s` are from the example above.
+let mut image = ImageConverter::new().process("light.fits")?;
+let overlay = StarOverlay::from_measurement(frame.w, frame.h, &pm, &s);
+annotate_image_with(&mut image, &overlay, &AnnotationConfig::default());
+ImageConverter::save_processed(&image, "annotated.jpg", 95)?;
 ```
 
-`FrameSummary` holds the frame figures. Sizes are in pixels, `background` and
-`noise` in ADU. Every figure is an `Option`: `None` when the frame is not
-measured (fewer than 10 voters), never a 0 standing for "unknown".
+By default green is a round star, yellow a slightly elongated one, red an elongated one. You can also get the ellipses as
+a transparent layer or as plain numbers, colour them by size, and draw your own star list: see
+[annotation.md](docs/annotation.md).
 
-| Field | Meaning |
-|-------|---------|
-| `measured`, `voters`, `whole` | At least 10 voters; how many; the limit visited every candidate |
-| `stars_detected` | Stars the matched filter listed (extended objects left out) |
-| `median_fwhm`, `median_hfr`, `median_eccentricity`, `median_snr` | The frame figures over the voters |
-| `median_beta` | The voters' median profile exponent; `None` for a Gaussian-limit frame |
-| `snr_weight`, `psf_signal`, `frame_snr` | SNR weight for stacking, median amplitude over noise, background over noise |
-| `background`, `noise` | Sky level and noise σ |
-| `trail_r_squared` | Rayleigh statistic of the voters' angles: 0 = no direction, 1 = all aligned |
-| `chi`, `top_axis`, `extended_share`, `gain_source` | The verdict signals a judge over many frames reads, and where the gain came from |
-| `stars_refused` | Stars the fit refused (the reasons are in the measurement) |
+### Find stars quickly
 
-The sky of a calibrated (float) frame is the median of every finite pixel, so it can be 0 or negative; `frame_snr` is
-then 0 and `snr_weight` is `None`. The gain behind the star SNR and the fit's weights is, in order: the file's own
-(`SLM_GAIN`, else `EGAIN`); on a raw frame the photon-transfer slope of its background; `sky / noise²` when the sky is
-positive; else none, and the figures carry no photon term (`gain_source`).
-
-The measurement `pm` ([`PlaneMeasurement`](https://docs.rs/rustafits)) also holds the
-star list (`pm.stars`), in flux order. `frame.flip_vertical` says whether a
-display must flip it. A Bayer mosaic is measured at its native size, on its
-green sites. `raw` and `analysis_mode` are the stable entry of `star_measure`:
-`FrameOptions` and `FrameSummary` are `#[non_exhaustive]`. The rest of
-`star_measure` is public but outside that promise. `fit_stars_at` fits given
-positions with the same fit (outside the screen and the limit), `measure_plane`
-measures a plane, `measure_green_sites` a mosaic.
-
-For many frames, run one measurement per file on your own workers and pass one
-shared pool to each (`Some(&pool)`). `examples/analyze_batch.rs` does it.
-
-### Fast star detection
-
-When you only need rough `(x, y, flux)` centroids — e.g. for blind plate solving, quick
-previews, or any quad-hash matching pipeline — `detect_fast` does one detection and stops:
-no PSF fit, no SNR photometry, no verdicts. A full-frame (~26 Mpx) image takes
-~300–500 ms in release builds. Centroid accuracy is pass-1 (intensity-weighted, typically
-~0.3–0.5 px) — fine for quad matching, insufficient for stacking registration.
+`ImageAnalyzer::detect_fast` gives rough positions and fluxes, brightest first, which is what a plate solver needs. It
+fits no profiles.
 
 ```rust
 use astroimage::ImageAnalyzer;
@@ -373,345 +339,124 @@ let result = ImageAnalyzer::new()
     .with_max_stars(500)
     .detect_fast("light.fits")?;
 
-println!("{} stars in {:.0} ms ({}x{})",
-    result.stars.len(),
-    result.timing.total_ms,
-    result.width,
-    result.height);
-
-for s in result.stars.iter().take(10) {
-    println!("  ({:.2}, {:.2}) flux={:.0}", s.x, s.y, s.flux);
+for star in result.stars.iter().take(10) {
+    println!("{:.2} {:.2} flux {:.0}", star.x, star.y, star.flux);
 }
 ```
 
-There are three entry points:
+| Method of `ImageAnalyzer` | Effect |
+| ---- | ---- |
+| `with_max_stars(n)` | Keep the n brightest stars (default 200) |
+| `with_centroid_refine(true)` | Fit each star for a better position and a FWHM |
+| `with_detection_levels(levels)` | How the detection levels are chosen |
+| `without_debayer()` | Take a Bayer mosaic as it is, without filling in the green pixels |
+| `with_thread_pool(pool)` | Run on your own rayon pool |
 
-| Method | Input | Use case |
-|--------|-------|----------|
-| `detect_fast(path)` | FITS / XISF file | Most common entry point |
-| `detect_fast_data(&[f32], w, h, channels)` | Pre-loaded planar f32 | You already decoded pixels elsewhere |
-| `detect_fast_raw(&ImageMetadata, &PixelData)` | Read-but-not-converted | Skip file I/O while keeping u16→f32 + debayer internal |
+`detect_fast_data` takes pixels you already have as `f32`, `detect_fast_raw` what `read_raw` returned. How the detector
+works: [detection.md](docs/detection.md).
 
-All three read the same builder settings (see
-[ImageAnalyzer builder methods](#imageanalyzer-builder-methods)).
-
-What it does:
-
-1. OSC green interpolation (for Bayer frames, unless `without_debayer()`)
-2. Luminance extraction if `channels == 3`
-3. Background (histogram mode) and noise (3σ-clipped RMS)
-4. The adaptive multi-level detector, with a shape for every star ([docs/detection.md](docs/detection.md))
-5. Sort by flux descending, truncate to `max_stars`, pack into `FastStar`
-
-**When to use which**: if you need FWHM, eccentricity, SNR, HFR, per-star fit quality,
-or trail detection, use `star_measure::analysis_mode` (see Image analysis). If you only
-need positions and brightness ordering (quad matching, hash lookup, quick counts), use
-`detect_fast`: it skips the PSF fits, SNR and verdicts and returns first-pass centroids.
-On a 26 MP frame the two take comparable wall time (see Performance), so choose by what
-you need, not by speed.
-
-### Star annotation overlay
-
-Draw color-coded ellipses showing PSF shape and quality. The stars come from a
-`StarOverlay`: build one from an `analysis_mode` measurement, as the CLI does for
-`--annotate`.
+### Read headers and stored values
 
 ```rust
 use std::path::Path;
-use astroimage::{annotate_image_with, AnnotationConfig, ColorScheme, ImageConverter, StarOverlay};
-use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
-use astroimage::star_measure::raw::read_measurement_frame;
+use astroimage::{header, scale, stored};
 
-// Measure (see Image analysis), then render the same file.
-let mut frame = read_measurement_frame(Path::new("light.fits"))?;
-frame.drop_unmeasured_planes();
-let opts = FrameOptions::default();
-let pm = measure_raw_frame(&frame, &opts, None);
-let summary = FrameSummary::from_measurement(&pm, &opts);
-let mut image = ImageConverter::new().process("light.fits")?;
+let path = Path::new("light.fits");
 
-// The star list, in the pixels the frame was measured on. A mosaic is measured at
-// its native size and rendered at half size; the overlay scales for you.
-let overlay = StarOverlay::from_measurement(frame.w, frame.h, &pm, &summary);
+// The facts of a frame, whichever of the usual keywords the capture program wrote.
+let facts = header::read_frame_facts(path)?;
+println!("{:?} s, filter {:?}, Bayer {:?}", facts.exptime_s, facts.filter, facts.bayerpat);
 
-// Burn annotations with default settings (eccentricity color coding)
-annotate_image_with(&mut image, &overlay, &AnnotationConfig::default());
+// The pixels as the file states them, without any scaling for display.
+let image = stored::read_stored(path)?;
+println!("{} x {} x {}", image.width, image.height, image.channels);
 
-// Or customize thresholds and color scheme instead
-let config = AnnotationConfig {
-    color_scheme: ColorScheme::Eccentricity,
-    ecc_good: 0.5,   // ≤ 0.5 → green
-    ecc_warn: 0.6,   // 0.51–0.6 → yellow, > 0.6 → red
-    ..AnnotationConfig::default()
-};
-annotate_image_with(&mut image, &overlay, &config);
-
-ImageConverter::save_processed(&image, "annotated.jpg", 95)?;
+// What the numbers mean.
+let file = scale::of_path(path)?;
+let unit = file.scale.unit?;          // or the reason why it cannot be told
+println!("one sample is {} of the full range; the frame clips at {:?}", unit.per_sample, file.scale.ceiling);
 ```
 
-A `StarOverlay` is a plain struct, so you can fill one from your own star list:
+`scale` also says how many low bits of a 16-bit file are unused, as with a 12- or 14-bit camera whose values were
+shifted up (`file.scale.shift`).
 
-| Field | Meaning |
-|-------|---------|
-| `stars` | `Vec<OverlayStar>`: `x`, `y` (source pixels, file row order), `fwhm_x` (major axis), `fwhm_y` (minor axis), `theta` (major axis angle, radians, counter-clockwise from +X), `eccentricity`, `fwhm` |
-| `width`, `height` | Size of the pixel grid the stars were measured on |
-| `median_fwhm` | The frame's median FWHM, for `ColorScheme::Fwhm` (0.0 colors every star green) |
+### Solve plates
 
-Three API tiers for different integration needs:
+`astroimage::platesolving` has the parts of a plate solver: matching star patterns, rejecting outliers, fitting the
+transform, and a WCS you can write to a FITS header. It has no star catalogue and is not a solver by itself. See
+[platesolving.md](docs/platesolving.md).
 
-| Function | Returns | Use Case |
-|----------|---------|----------|
-| `compute_overlay()` | `Vec<StarAnnotation>` | Raw geometry for custom rendering (Canvas2D, SwiftUI, SVG) |
-| `create_overlay_layer()` | `Vec<u8>` (RGBA) | Transparent overlay for toggleable layer compositing |
-| `annotate_image_with()` | modifies `ProcessedImage` | Burn-in for CLI or one-shot use |
+### Many images at once
 
-**`compute_overlay(overlay, width, height, flip_vertical, config)`** — Transforms star positions from the measured grid to output image coordinates (handling debayer scaling, downscale, and vertical flip), computes ellipse semi-axes from `fwhm_x`/`fwhm_y`, and assigns colors. Returns `Vec<StarAnnotation>` where each entry contains `x`, `y`, `semi_major`, `semi_minor`, `theta`, `eccentricity`, `fwhm`, and `color` — everything needed to draw the ellipse in any rendering system.
-
-**`create_overlay_layer(overlay, width, height, flip_vertical, config)`** — Calls `compute_overlay()` internally, then rasterizes all ellipses and direction ticks onto a transparent RGBA buffer (same dimensions as the output image). Use as a compositable layer that can be toggled on/off without re-rendering the base image.
-
-**`annotate_image_with(image, overlay, config)`** — Calls `compute_overlay()` internally, then draws directly onto the `ProcessedImage.data` buffer (RGB or RGBA). Reads `image.flip_vertical` automatically. Simplest path — one call, image modified in place.
-
-**`ImageConverter::save_processed(image, path, quality)`** — Saves a `ProcessedImage` to disk as JPEG or PNG. Use after `annotate_image_with()` or any other post-processing on the pixel buffer. The format follows the extension: `.png` → PNG; `.jpg`, `.jpeg` or none → JPEG; anything else is an error. `save_processed_with(image, path, quality, PngCompression::None)` picks the PNG compression level (`ImageConverter::with_png_compression` does the same for `convert()`).
-
-#### AnnotationConfig fields
-
-| Field | Default | Description |
-|-------|---------|-------------|
-| `color_scheme` | `Eccentricity` | `Eccentricity` (tracking/optics), `Fwhm` (focus), or `Uniform` (all green) |
-| `show_direction_tick` | `true` | Draw ticks along elongation axis (visible when ecc > 0.15) |
-| `ellipse_scale` | `1.2` | Semi-axis as a multiple of FWHM. Was a hardcoded 2.5, which drew lassos wide enough to cover neighbouring stars on oversampled frames |
-| `min_radius` | `6.0` | Minimum ellipse semi-axis in output pixels |
-| `max_radius` | `60.0` | Maximum ellipse semi-axis in output pixels |
-| `line_width` | `2` | Line thickness: `1` = 1px, `2` = 3px cross, `3` = 5px diamond |
-| `ecc_good` | `0.5` | Eccentricity at or below this is green (good) |
-| `ecc_warn` | `0.6` | Eccentricity between good and warn is yellow; above is red |
-| `fwhm_good` | `1.3` | FWHM ratio (star/median) below this is green |
-| `fwhm_warn` | `2.0` | FWHM ratio between good and warn is yellow; above is red |
-
-See [Annotation Documentation](docs/annotation.md) for full API reference, integration examples, and coordinate transform details.
-
-### ImageConverter builder methods
-
-| Method | Description |
-|--------|-------------|
-| `with_downscale(n)` | Downscale by factor n (Bayer images: debayer counts as 2x, extra downscale applied for n > 2) |
-| `with_quality(q)` | JPEG quality 1-100 |
-| `without_debayer()` | Skip Bayer debayering |
-| `with_preview_mode()` | 2x2 binning for fast previews |
-| `with_rgba_output()` | Output RGBA instead of RGB (adds alpha=255 channel) |
-| `with_thread_pool(pool)` | Use a custom rayon thread pool (see below) |
-
-### ImageAnalyzer builder methods
-
-What `detect_fast*` reads.
-
-| Method | Description |
-|--------|-------------|
-| `with_max_stars(usize)` | Keep only the brightest N stars (default 200) |
-| `without_debayer()` | Skip green-channel interpolation for OSC images |
-| `with_centroid_refine(bool)` | Run the Moffat LM per detection to refine the pass-1 centroid and fill `sx`/`sy`/`fwhm` (default off, so `detect_fast` output is unchanged unless asked) |
-| `with_detection_levels(DetectionLevels)` | How the detector picks its levels: by a star-count budget (default), relative to the noise, or absolute |
-| `with_thread_pool(pool)` | Use a custom rayon thread pool |
-
-`with_detection_sigma`, `with_min_star_area`, `with_max_star_area` and `with_saturation_fraction` still exist and do
-nothing: only the analyzer removed in 2.0 read them.
-
-### FastAnalysisResult fields
-
-Returned by `ImageAnalyzer::detect_fast*`. Lean result type — only what blind plate
-solving and similar pipelines need.
-
-| Field | Type | Unit | Description |
-|-------|------|------|-------------|
-| `width`, `height` | usize | pixels | Image dimensions (after debayer if applicable) |
-| `stars` | Vec\<FastStar\> | — | Stars sorted by flux descending, capped at `max_stars` |
-| `background` | f32 | ADU | Global background level (histogram mode) |
-| `noise` | f32 | ADU | Background noise sigma (3σ-clipped RMS) |
-| `timing` | FastDetectTiming | ms | Per-stage timing breakdown |
-
-### FastStar fields
-
-| Field | Type | Unit | Description |
-|-------|------|------|-------------|
-| `x`, `y` | f32 | pixels | Subpixel centroid — pass-1 intensity-weighted, or PSF-refined when `with_centroid_refine(true)` |
-| `raw_x`, `raw_y` | f32 | pixels | Always the unrefined pass-1 centroid; equals `x`/`y` when refinement is off or the per-star fit was rejected |
-| `peak` | f32 | ADU | Background-subtracted peak value |
-| `flux` | f32 | ADU | Background-subtracted total flux |
-| `snr` | f32 | — | Aperture-photometry SNR, `flux / sqrt(flux + pi r^2 sigma^2)`. Separates compact sources from extended structure that carries high flux at low SNR |
-| `eccentricity` | f32 | — | Shape from stamp moments: 0 = round, →1 = a streak; measured for every star |
-| `sx`, `sy` | f32 | pixels | Per-axis Gaussian sigma from the Moffat fit (`FWHM / 2.3548`). `0.0` when refinement is off |
-| `fwhm` | f32 | pixels | Mean fitted FWHM, `0.5 * (FWHM_x + FWHM_y)`. `0.0` when refinement is off |
-
-### FastDetectTiming fields
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `read_ms` | f64 | File I/O (0.0 for `detect_fast_data` / `detect_fast_raw`) |
-| `prep_ms` | f64 | f32 conversion + OSC green interpolation + luminance extraction |
-| `background_ms` | f64 | Background and noise estimation |
-| `detection_ms` | f64 | Star detection |
-| `total_ms` | f64 | Wall clock from entry to return |
-
-### Multi-image concurrent processing
-
-By default, all parallel work (debayering, stretch, binning, byte conversion) runs on rayon's global thread pool. This works well for single-image processing, but when processing multiple images concurrently from separate threads, they all compete for the same pool — causing thread oversubscription and degraded throughput.
-
-Use `with_thread_pool()` to route all parallel work to a dedicated or shared pool:
+All pixel work runs on rayon's global thread pool. If you process images from several threads of your own, give them all
+one pool, so that they do not compete for the cores:
 
 ```rust
 use std::sync::Arc;
 use astroimage::{ImageConverter, ThreadPoolBuilder};
 
-// Create a shared pool once at startup
-let pool = Arc::new(
-    ThreadPoolBuilder::new()
-        .num_threads(num_cpus::get())
-        .build()
-        .unwrap()
-);
+let threads = std::thread::available_parallelism()?.get();
+let pool = Arc::new(ThreadPoolBuilder::new().num_threads(threads).build()?);
 
-// Process multiple images concurrently
-let handles: Vec<_> = paths.iter().map(|path| {
-    let pool = Arc::clone(&pool);
-    let path = path.clone();
-    std::thread::spawn(move || {
-        ImageConverter::new()
-            .with_thread_pool(pool)
-            .process(&path)
+let workers: Vec<_> = paths
+    .into_iter()
+    .map(|path| {
+        let pool = Arc::clone(&pool);
+        std::thread::spawn(move || ImageConverter::new().with_thread_pool(pool).process(&path))
     })
-}).collect();
-
-let results: Vec<_> = handles.into_iter()
-    .map(|h| h.join().unwrap())
     .collect();
+
+for worker in workers {
+    let image = worker.join().unwrap()?;
+    println!("{} x {}", image.width, image.height);
+}
 ```
 
-**Recommendations by concurrency level:**
+This starts one thread per image, and each holds its image in memory. For more than a few images, limit how many run at
+the same time.
 
-| Concurrent images | Strategy |
-|-------------------|----------|
-| 1-3 | Default global pool is fine |
-| 4-8 | Shared pool via `with_thread_pool()` with `num_cpus` threads |
-| 8+ | Shared pool + limit concurrency with a semaphore or channel |
+### Cargo features
 
-**Memory budget:** Each full-resolution image (e.g. 4096x3072 16-bit) uses ~150 MB peak. For 10 concurrent images, budget ~1.5 GB. Use `with_preview_mode()` or `with_downscale()` to reduce memory usage.
+| Feature | Default | Effect |
+| ---- | ---- | ---- |
+| `cli` | on | The `rustafits` program. Turns on `serde` |
+| `serde` | with `cli` | `Serialize` and `Deserialize` on the types of `header`, `star_measure` and `stats` |
+| `lm-counters` | off | Counters of the star fit's solver, for debugging |
+| `test-support` | off | Helpers for the tests of other crates. Not covered by semantic versioning |
 
-## Performance
+## Speed
 
-Benchmarks on Apple M4 (6252x4176 16-bit images), wall time of one CLI call, warm cache:
+One call of the program on a 26-megapixel, 16-bit frame, with the file already in the disk cache. Middle of several runs
+on a 10-core Intel Core i9-10900 with Linux that was doing other work too, so take them as a rough guide:
 
-| Mode | Time |
-|------|------|
-| Mono FITS → JPEG | ~107ms |
-| OSC FITS → JPEG | ~67ms |
-| XISF → JPEG | ~106ms |
-| Mono FITS + annotate | ~480ms |
-| `rustafits analyze`, one frame | ~260-390ms |
+| Task | Time | Peak memory |
+| ---- | ---- | ---- |
+| Mono FITS to JPEG | 0.17 s | 0.13 GB |
+| One-shot-colour FITS to JPEG | 0.08 s | 0.15 GB |
+| One-shot-colour FITS to JPEG, `--vng` | 1.3 s | 0.41 GB |
+| XISF to JPEG | 0.16 s | 0.22 GB |
+| Mono FITS to JPEG, `--annotate` | 0.9 s | 0.79 GB |
+| `rustafits analyze`, one frame | 0.4 to 0.7 s | 0.3 to 0.8 GB |
 
-### SIMD Acceleration
+The hot loops use SSE2, SSSE3 or AVX2 on x86_64 (chosen when the program runs) and NEON on aarch64, with plain Rust code
+elsewhere.
 
-SIMD is used across the processing pipeline with automatic runtime dispatch:
+## When something looks wrong
 
-| Operation | SSE2 | AVX2 | NEON |
-|-----------|------|------|------|
-| Stretch | 4 px/iter | 8 px/iter | 4 px/iter |
-| Binning | yes | yes | yes |
-| u16 to f32 | yes | yes | yes |
-| Gray to RGB | SSSE3 pshufb | AVX2 pshufb | yes |
-| Debayer (f32) | yes | — | yes |
-| JPEG encode | — | AVX2 DCT | NEON DCT |
-
-## Architecture
-
-```
-rustafits/
-├── src/
-│   ├── lib.rs              # Library entry + public API
-│   ├── types.rs            # Core types (PixelData, ProcessedImage, etc.)
-│   ├── annotate.rs         # Star annotation overlay (3-tier API over a StarOverlay)
-│   ├── converter.rs        # ImageConverter builder
-│   ├── pipeline.rs         # Processing pipeline
-│   ├── output.rs           # JPEG/PNG file output
-│   ├── bin/rustafits.rs    # CLI tool
-│   ├── formats/
-│   │   ├── mod.rs          # Format dispatch
-│   │   ├── fits.rs         # FITS reader
-│   │   └── xisf.rs         # XISF reader (zlib/LZ4/Zstd)
-│   ├── star_measure/       # Athenaeum's star measurement (analysis_mode, raw: the Analysis numbers)
-│   ├── analysis/
-│   │   ├── mod.rs                 # ImageAnalyzer: detect_fast
-│   │   ├── adaptive_detection.rs  # The plate-solving detector
-│   │   ├── detection.rs           # A detected star's shape from stamp moments
-│   │   └── fitting.rs             # LM Moffat fits
-│   ├── processing/
-│   │   ├── mod.rs           # Processing module
-│   │   ├── stretch.rs       # Auto-stretch (SIMD)
-│   │   ├── debayer.rs       # Super-pixel debayer + green interpolation (SIMD)
-│   │   ├── vng.rs           # Full-resolution 8-gradient VNG demosaic (rayon)
-│   │   ├── binning.rs       # 2x2 binning (SIMD)
-│   │   ├── downscale.rs     # Integer downscaling
-│   │   └── color.rs         # Color conversions (SIMD)
-│   └── platesolving/        # Quad pattern matching, RANSAC, WCS, gnomonic
-│       │                    # projection, proper motion, transform fitting.
-│       │                    # See docs/platesolving.md
-│       └── ...
-```
-
-**Dependencies**: anyhow, flate2 (rust_backend), lz4_flex, ruzstd, image (PNG only), libjpeg-turbo-rs (pure-Rust JPEG encoder), quick-xml, base64, rayon, nalgebra, tracing
-
-## Troubleshooting
-
-**Slow conversion**: Use `--preview` for mono images or `--downscale 2`
-
-**Black/white output**: the auto-stretch is computed from the frame's median and MAD, so a blank, fully saturated or heavily clipped frame stretches to flat black or white. (`--log` shows the conversion settings, not the stretch parameters.)
-
-**Downscale + Bayer/OSC**: The super-pixel debayer already halves resolution (2x). A `--downscale 2` on a Bayer image produces debayer-only output with no extra downscale. Use `--downscale 4` or higher for additional reduction beyond debayering.
+- **The image is all black or all white.** The stretch is computed from the median and the scatter of the frame. A blank
+  or fully saturated frame has nothing to stretch.
+- **`--downscale 2` changes nothing on a colour camera's file.** The 2x2 debayer already halves the image. Use `4` or
+  more.
+- **`analyze` shows `-` for a frame.** Fewer than 10 good stars were found. Look at the image; a lower
+  `--detection-threshold` may help.
 
 ## References
 
-- [FITS Standard](https://fits.gsfc.nasa.gov/)
-- [XISF Specification](https://pixinsight.com/xisf/)
-- Stetson, P.B. (1987) — DAOFIND star detection algorithm
-- SExtractor — Background estimation methodology
-- The star measurement (`star_measure`) cites these papers and books (each algorithm's module documents its own):
-  - Abramowitz, M., & Stegun, I. A. (1964). *Handbook of Mathematical Functions with Formulas, Graphs, and Mathematical Tables*. National Bureau of Standards, Applied Mathematics Series 55.
-  - Anderson, J., & King, I. R. (2000). Toward High-Precision Astrometry with WFPC2. I. Deriving an Accurate Point-Spread Function. *Publications of the Astronomical Society of the Pacific*, 112, 1360. doi:10.1086/316632
-  - Bernstein, G. M., & Jarvis, M. (2002). Shapes and Shears, Stars and Smears: Optimal Measurements for Weak Lensing. *The Astronomical Journal*, 123, 583.
-  - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics Supplement Series*, 117, 393. doi:10.1051/aas:1996164
-  - Bosch, J., Armstrong, R., Bickerton, S., Furusawa, H., et al. (2018). The Hyper Suprime-Cam software pipeline. *Publications of the Astronomical Society of Japan*, 70, S5. doi:10.1093/pasj/psx080
-  - Chernoff, H. (1954). On the Distribution of the Likelihood Ratio. *Annals of Mathematical Statistics*, 25, 573.
-  - Cramér, H. (1946). *Mathematical Methods of Statistics*. Princeton University Press.
-  - Haldane, J. B. S. (1945). On a method of estimating frequencies. *Biometrika*, 33, 222–225.
-  - Hoare, C. A. R. (1961). Algorithm 65: Find. *Communications of the ACM*, 4(7), 321.
-  - Holland, P. W., & Welsch, R. E. (1977). Robust regression using iteratively reweighted least-squares. *Communications in Statistics - Theory and Methods*, 6, 813. doi:10.1080/03610927708827533
-  - Holschneider, M., Kronland-Martinet, R., Morlet, J., & Tchamitchian, P. (1989). A real-time algorithm for signal analysis with the help of the wavelet transform. In J.-M. Combes, A. Grossmann, & P. Tchamitchian (Eds.), *Wavelets: Time-Frequency Methods and Phase Space* (pp. 286–297). Springer.
-  - Horvitz, D. G., & Thompson, D. J. (1952). A generalization of sampling without replacement from a finite universe. *Journal of the American Statistical Association*, 47, 663–685.
-  - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616. doi:10.1086/132477
-  - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press.
-  - Kanzow, C., Yamashita, N., & Fukushima, M. (2004). Levenberg–Marquardt methods with strong local convergence properties for solving nonlinear equations with convex constraints. *Journal of Computational and Applied Mathematics*, 172, 375.
-  - Keys, R. G. (1981). Cubic convolution interpolation for digital image processing. *IEEE Transactions on Acoustics, Speech, and Signal Processing*, 29(6), 1153–1160.
-  - Kuk, A. Y. C. (1988). Estimation of distribution functions and medians under sampling with unequal probabilities. *Biometrika*, 75, 97–103.
-  - Lauer, T. R. (1999). The Photometry of Undersampled Point-Spread Functions. *Publications of the Astronomical Society of the Pacific*, 111, 1434. doi:10.1086/316460
-  - Lindeberg, T. (1998). Feature Detection with Automatic Scale Selection. *International Journal of Computer Vision*, 30, 79. doi:10.1023/A:1008045108935
-  - Madsen, K., Nielsen, H. B., & Tingleff, O. (2004). *Methods for Non-Linear Least Squares Problems* (2nd ed.). Informatics and Mathematical Modelling, Technical University of Denmark. (§3.2; not checked.)
-  - Mardia, K. V., & Jupp, P. E. (2000). *Directional Statistics*. Wiley. (Axial data and the doubled angle: why the mean of exp(2 theta) is the right average of orientations, in `signals.rs`, which cites its section 6.3; the book and the section are as the code gives them, not checked in this pass (controller, 2026-12-13, SPEC7).)
-  - Marquardt, D. W. (1963). An Algorithm for Least-Squares Estimation of Nonlinear Parameters. *Journal of the Society for Industrial and Applied Mathematics*, 11, 431. doi:10.1137/0111030
-  - Melchior, P., & Viola, M. (2012). Means of confusion: how pixel noise affects shear estimates for weak gravitational lensing. *Monthly Notices of the Royal Astronomical Society*, 424, 2757.
-  - Merline, W. J., & Howell, S. B. (1995). A realistic model for point-sources imaged on array detectors: The model and initial results. *Experimental Astronomy*, 6, 163.
-  - Moffat, A. F. J. (1969). A Theoretical Investigation of Focal Stellar Images in the Photographic Emulsion and Application to Photographic Photometry. *Astronomy and Astrophysics*, 3, 455. (No DOI; R3 lists it as to be verified.)
-  - Nielsen, H. B. (1999). *Damping Parameter in Marquardt's Method*. Technical Report IMM-REP-1999-05, Technical University of Denmark.
-  - Rao, C. R. (1945). Information and the accuracy attainable in the estimation of statistical parameters. *Bulletin of the Calcutta Mathematical Society*, 37, 81–91. (Volume and pages unverified: the original is not in Crossref. The title is verified through the 1992 reprint in *Breakthroughs in Statistics*, 235–247, doi:10.1007/978-1-4612-0919-5_16; controller, 2026-12-11, F2 #13.)
-  - Refregier, A., Kacprzak, T., Amara, A., Bridle, S., & Rowe, B. (2012). Noise bias in weak lensing shape measurements. *Monthly Notices of the Royal Astronomical Society*, 425, 1951.
-  - Rice, S. O. (1944–45). Mathematical Analysis of Random Noise. *Bell System Technical Journal*, 23, 282 and 24, 46.
-  - Rousseeuw, P. J., & Croux, C. (1993). Alternatives to the Median Absolute Deviation. *Journal of the American Statistical Association*, 88, 1273–1283.
-  - Self, S. G., & Liang, K.-Y. (1987). Asymptotic Properties of Maximum Likelihood Estimators and Likelihood Ratio Tests Under Nonstandard Conditions. *Journal of the American Statistical Association*, 82, 605.
-  - Simmons, J. F. L., & Stewart, B. G. (1985). Point and interval estimation of the true unbiased degree of linear polarization in the presence of low signal-to-noise ratios. *Astronomy and Astrophysics*, 142(1), 100–106. (Verified from the bibliographic record (controller, 2026-12-11); F2 #13.) They recommend the maximum-likelihood estimator at low SNR and the "maximum" estimator at high SNR; shape voters sit at SNR ≥ 90, where the estimators converge.
-  - Starck, J.-L., & Murtagh, F. (1998). Automatic Noise Estimation from the Multiresolution Support. *Publications of the Astronomical Society of the Pacific*, 110, 193–199.
-  - Stetson, P. B. (1990). On the growth-curve method for calibrating stellar photometry with CCDs. *Publications of the Astronomical Society of the Pacific*, 102, 932. doi:10.1086/132719
-  - Trujillo, I., Aguerri, J. A. L., Cepa, J., & Gutiérrez, C. M. (2001). The effects of seeing on Sérsic profiles - II. The Moffat PSF. *Monthly Notices of the Royal Astronomical Society*, 328, 977. doi:10.1046/j.1365-8711.2001.04937.x
-  - Wardle, J. F. C., & Kronberg, P. P. (1974). The linear polarization of quasi-stellar radio sources at 3.71 and 11.1 centimeters. *The Astrophysical Journal*, 194, 249.
-  - Wilks, S. S. (1938). The Large-Sample Distribution of the Likelihood Ratio for Testing Composite Hypotheses. *Annals of Mathematical Statistics*, 9, 60.
+- [The FITS standard](https://fits.gsfc.nasa.gov/fits_standard.html)
+- [The XISF specification](https://pixinsight.com/xisf/)
+
+Each module that implements a published method names the papers in its documentation, under *References*.
 
 ## License
 
-Apache-2.0
+Apache-2.0. See [LICENSE](LICENSE).

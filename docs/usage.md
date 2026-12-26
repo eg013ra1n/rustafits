@@ -1,14 +1,14 @@
-# Analysis API Usage Guide
+# Measuring stars from Rust
 
-`star_measure::analysis_mode` is the measurement behind Athenaeum's Analysis tab, and the
-one `rustafits analyze` and `rustafits convert -a` run. `ImageAnalyzer::detect_fast*` only
-lists positions and fluxes, for plate solving. (`ImageAnalyzer::analyze*`, the analyzer of
-1.x, is gone in 2.0.)
+`star_measure::analysis_mode` measures the stars of a frame. `rustafits analyze` and
+`rustafits convert -a` run it. For positions and fluxes only, use
+`ImageAnalyzer::detect_fast` ([below](#fast-detection)).
 
-## Star measurement: `analysis_mode`
+Reading a file, measuring it and reading the figures are three calls. `FrameOptions` has
+two settings.
 
-Reading a file, measuring it and reading the figures are three calls. Nothing is
-configured by a builder: `FrameOptions` has two settings.
+A **voter** is a star that counts for the figures of the frame: found by the detector,
+fitted well, not clipped. A blended, clipped or extended object does not vote.
 
 ```rust
 use std::path::Path;
@@ -32,34 +32,33 @@ if s.measured {
 
 `raw` and `analysis_mode` are the stable entry of `star_measure`. `FrameOptions` and
 `FrameSummary` are `#[non_exhaustive]`, so a minor release can add fields to them. The rest of
-`star_measure` is public but outside that promise.
+`star_measure` is public but may change in a minor release.
 
-### 1. Read: `raw::read_measurement_frame`
+## 1. Read: `raw::read_measurement_frame`
 
-`read_measurement_frame(path)` reads a FITS or XISF light as a `RawFrame` and states its domain by the file's sample
-format: an integer file (FITS BITPIX 8, 16, 32; XISF UInt8, UInt16, UInt32) is the camera's own ADU
-(`Domain::RawAdu`, the clip from `DATAMAX` and the gain from `EGAIN`), a float file (BITPIX -32, -64; XISF Float32,
-Float64) is calibrated in the unit range (`Domain::Calibrated`, with the gain `EGAIN` states). A file of three
-planes (an RGB master, an externally debayered file) takes the same rule and comes back as `RawPlanes::Rgb`, measured on
-its G plane; any other channel count is an error. (`read_raw_frame` is the lower reader the integer case is
-built on; a host that measures calls `read_measurement_frame`.)
+`read_measurement_frame(path)` reads a FITS or XISF light as a `RawFrame`. The sample format decides how the numbers are
+taken:
 
-- `planes`: one plane for a mono file, the mosaic plus its Bayer pattern for a one-shot-color file, or three planes for a colour file. Values have no
-  stretch and no debayer.
+- an integer file (FITS `BITPIX` 8, 16, 32; XISF UInt8, UInt16, UInt32) is a raw frame in the camera's units
+  (`Domain::RawAdu`);
+- a float file (FITS `BITPIX` -32, -64; XISF Float32, Float64) is a calibrated frame (`Domain::Calibrated`).
+
+A file must have one plane or three; any other count is an error. The fields of `RawFrame`:
+
+- `planes`: one plane for a mono file, the mosaic and its Bayer pattern for a one-shot-colour file, or three planes for a
+  colour file. The values are neither stretched nor debayered.
 - `w`, `h`: the size of the stored image. A mosaic keeps its full size.
 - `flip_vertical`: the file is bottom-up. The rows are still in file order.
-- `domain`: as above.
+- `domain`: raw or calibrated, as above.
 - `channels`: 1, or 3 for a colour file.
 
-The header facts are read by Athenaeum's own rules, so a malformed value gives the
-same number here as in the Analysis tab. A file that cannot be read is an error that
-names the file.
+A file that cannot be read is an error that names the file.
 
 `frame.drop_unmeasured_planes()` frees the red and blue planes of a debayered file
 (about two thirds of its memory). The measurement uses the green plane only. It does
 nothing for mono and mosaic frames.
 
-### 2. Measure: `measure_raw_frame`
+## 2. Measure: `measure_raw_frame`
 
 `measure_raw_frame(&frame, &opts, pool)` returns a `PlaneMeasurement`: the star list
 (`pm.stars`), the sky, the noise and the frame statistics. Mono frames are measured as
@@ -68,8 +67,8 @@ interpolation. A debayered file is measured on its green plane.
 
 | `FrameOptions` field | Default | Meaning |
 |----------------------|---------|---------|
-| `detection_threshold` | 6.0 | Matched-filter threshold, σ above the noise. Athenaeum accepts 2 to 20 |
-| `max_stars` | 1000 | The star limit: how many voters (stars the frame figures are read from) are collected, 10 to 1 000 000 |
+| `detection_threshold` | 6.0 | Detection threshold, σ above the noise. Useful from 2 to 20 |
+| `max_stars` | 1000 | The star limit: how many voters are collected. Useful from 10 to 1 000 000. The brightest stars are taken first, then a sample of the rest |
 
 The struct is `#[non_exhaustive]`, so set fields on the default:
 
@@ -84,43 +83,48 @@ To keep several frames from fighting over the cores, pass one shared pool:
 
 ```rust
 use std::sync::Arc;
+use astroimage::star_measure::analysis_mode::measure_raw_frame;
 use astroimage::ThreadPoolBuilder;
 
 let pool = Arc::new(ThreadPoolBuilder::new().num_threads(4).build()?);
 let pm = measure_raw_frame(&frame, &opts, Some(&pool));
 ```
 
-### 3. Summarize: `FrameSummary`
+## 3. Summarize: `FrameSummary`
 
 `FrameSummary::from_measurement(&pm, &opts)` gives the frame figures:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `stars_detected` | `usize` | Stars the matched filter found, extended objects left out |
-| `measured`, `voters`, `whole` | `bool`, `usize`, `bool` | At least 10 voters; how many; the limit visited every candidate |
+| `stars_detected` | `usize` | Stars the detector found, extended objects left out |
+| `measured`, `voters`, `whole` | `bool`, `usize`, `bool` | There were at least 10 voters; how many; the star limit left no star out |
 | `median_fwhm`, `median_hfr` | `Option<f64>` | Medians in pixels |
 | `median_eccentricity` | `Option<f64>` | 0 = round |
 | `median_snr` | `Option<f64>` | Median per-star SNR |
-| `median_beta` | `Option<f64>` | The voters' median profile exponent; `None` for a Gaussian-limit frame too |
+| `median_beta` | `Option<f64>` | Median exponent β of the fitted Moffat profile; `None` too when the stars are Gaussian |
 | `snr_weight` | `Option<f64>` | SNR weight for stacking; `None` when the sky is not positive |
 | `psf_signal` | `Option<f64>` | Median star amplitude over the noise |
 | `frame_snr` | `f64` | `background / noise`, 0 when the sky is not positive |
-| `background`, `noise` | `f64` | Sky median and noise σ, in ADU |
+| `background`, `noise` | `f64` | Sky level and noise σ, in ADU (a calibrated frame: times 65535) |
 | `trail_r_squared` | `Option<f64>` | Rayleigh statistic of the voters' angles. 0 = no preferred direction, 1 = all aligned |
-| `chi`, `top_axis`, `ring_tested`, `rings`, `extended_share` | | The signals `star_measure::verdict::judge` reads, and the share of extended objects |
-| `gain_source` | `GainSource` | Where the gain came from |
-| `stars_refused` | `usize` | Stars the fit refused |
+| `chi`, `top_axis`, `ring_tested`, `rings`, `extended_share` | | What `star_measure::verdict::judge` reads to call a frame trailed or defocused, and the share of extended objects |
+| `gain_source` | `GainSource` | Where the gain came from: the header, the pixels, or nowhere |
+| `stars_refused` | `usize` | Stars whose fit was refused |
 
-A frame with fewer than 10 voters is not measured: its figures are `None`, and
-`rustafits analyze` leaves them empty.
+A frame with fewer than 10 voters is not measured: its star figures are `None`.
 
-### The star list and the overlay
+The gain matters for the star SNR and the weights of the fit. It is the first of these that exists: the header's
+`SLM_GAIN`, else `EGAIN`; for a raw frame, the slope of noise against level in its background; the sky level over the
+noise squared, when the sky is positive. With none of them the figures leave the photon noise out.
+
+## The star list and the overlay
 
 `pm.stars` holds one `SeedOutcome` per detected star, `pm.accepted()` those with an accepted fit, in file row order (not flipped). A display
 flips them when `frame.flip_vertical` is true. To draw them on a rendered image, build
 a `StarOverlay`:
 
 ```rust
+use astroimage::star_measure::analysis_mode::FrameSummary;
 use astroimage::{annotate_image_with, AnnotationConfig, ImageConverter, StarOverlay};
 
 let summary = FrameSummary::from_measurement(&pm, &opts);
@@ -138,16 +142,16 @@ it. See the [Annotation Documentation](annotation.md) for the three tiers
 (`compute_overlay`, `create_overlay_layer`, `annotate_image_with`) and for building a
 `StarOverlay` from your own star list.
 
-### Many frames
+## Many frames
 
 There is no batch call. Run one read, one measurement and one summary per file on your
 own workers, and pass the same shared pool to every `measure_raw_frame`. Keep the
 `FrameSummary` and the star list of each frame, not the `RawFrame`: a 26 MP frame is
-hundreds of MB. On 26 MP frames the CLI peaks near 0.9 GB with one frame at a time and
-near 1.5 GB with two, which is why its `-j` default is 2.
+hundreds of MB. Measuring a 26 MP frame peaked at 0.8 GB on a 10-core machine, so measure only a
+few at a time; the command line does two.
 `examples/analyze_batch.rs` shows the pattern.
 
-### Fast detection
+## Fast detection
 
-When you need only `(x, y, flux)` centroids, `ImageAnalyzer::detect_fast*` does less work
-(no PSF fits, no verdicts). See the README's "Fast star detection".
+When you need only positions and fluxes, use `ImageAnalyzer::detect_fast`. It fits no
+profiles. See [Find stars quickly](../README.md#find-stars-quickly) in the README.

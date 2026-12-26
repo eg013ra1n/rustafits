@@ -1,17 +1,19 @@
-/// Quad-based plate solving: nearest-neighbour quad matching with center correspondences.
-///
-/// Algorithm:
-/// 1. For each star, find 3 nearest neighbors → 1 quad per star
-/// 2. Compute 6 pairwise distances, sort, normalize by longest → scale-invariant ratios
-/// 3. Brute-force compare ratios with tolerance (early exit on first mismatch)
-/// 4. Each match gives a center correspondence (no star ordering ambiguity)
-/// 5. Fit affine from 3+ center correspondences
+//! Quad-based plate solving: nearest-neighbour quad matching with center correspondences.
+//!
+//! Algorithm:
+//! 1. For each star, find 3 nearest neighbors → 1 quad per star
+//! 2. Compute 6 pairwise distances, sort, normalize by longest → scale-invariant ratios
+//! 3. Brute-force compare ratios with tolerance (early exit on first mismatch)
+//! 4. Each match gives a center correspondence (no star ordering ambiguity)
+//! 5. Fit affine from 3+ center correspondences
 
 use std::collections::HashSet;
 
 use nalgebra::{DMatrix, DVector};
 
+/// Stars in a quad.
 pub const QUAD_SIZE: usize = 4;
+/// Distances between the stars of a quad: 6, the pairs of 4.
 pub const NUM_EDGES: usize = 6; // C(4,2)
 
 /// A quad: one star + its 3 nearest neighbors.
@@ -43,18 +45,22 @@ pub struct AffineTransform {
 }
 
 impl AffineTransform {
+    /// Length of the first row's linear part, `sqrt(a1² + b1²)`: output units per input unit.
     pub fn pixel_scale_x(&self) -> f64 {
         (self.a1 * self.a1 + self.b1 * self.b1).sqrt()
     }
 
+    /// Length of the second row's linear part, `sqrt(a2² + b2²)`: output units per input unit.
     pub fn pixel_scale_y(&self) -> f64 {
         (self.a2 * self.a2 + self.b2 * self.b2).sqrt()
     }
 
+    /// Rotation angle, radians: `atan2(-b1, a1)`.
     pub fn rotation_rad(&self) -> f64 {
         (-self.b1).atan2(self.a1)
     }
 
+    /// The transformed point: `(a1·x + b1·y + c1, a2·x + b2·y + c2)`.
     pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
         (
             self.a1 * x + self.b1 * y + self.c1,
@@ -67,10 +73,7 @@ fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
 
-/// Build quads using nearest-neighbor selection (1 quad per star: the star
-/// plus its 3 nearest neighbors). Thin wrapper over [`build_quads_multi`]
-/// with `group_size = QUAD_SIZE`; behaviour is byte-for-byte identical to the
-/// original implementation so dense-field solving is unaffected.
+/// One quad per star: the star and its 3 nearest neighbours, for the `max_stars` brightest stars.
 pub fn build_quads(stars: &[(f64, f64)], max_stars: usize) -> Vec<Quad> {
     build_quads_multi(stars, max_stars, QUAD_SIZE)
 }
@@ -133,18 +136,11 @@ fn push_quad_from_indices(
     });
 }
 
-/// Quad construction with a tunable per-star group size.
+/// Several quads per star, for sparse fields.
 ///
-/// For each of the `max_stars` brightest stars, take its `group_size - 1`
-/// nearest neighbors to form a local group of `group_size` stars, then emit
-/// every C(group_size, 4) sub-quad. `group_size == 4` reproduces the classic
-/// "1 quad per star" behaviour exactly; larger groups (6 → 15 quads/star,
-/// 5 → 5 quads/star) massively densify the quad pool for sparse,
-/// long-focal-length fields where only a handful of catalog-depth stars are
-/// present — without which a correct quad almost never forms. Quads are
-/// deduplicated globally by their sorted star-index set (and, for
-/// `group_size == 4`, additionally by center to stay identical to the
-/// original).
+/// Each of the `max_stars` brightest stars forms a group with its `group_size - 1` nearest neighbours, and every four stars
+/// of the group give a quad: 1 per star for a group of 4, 5 for a group of 5, 15 for a group of 6. With few stars in common
+/// between an image and a catalogue, one quad per star seldom finds a match. Repeated quads are dropped.
 pub fn build_quads_multi(
     stars: &[(f64, f64)],
     max_stars: usize,

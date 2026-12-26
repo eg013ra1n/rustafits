@@ -1,10 +1,4 @@
-//! Trail R²: the Rayleigh statistic of the measured stars' canonical angles.
-//!
-//! Stored for wire / sync compatibility (PC-6); nothing reads it since C7 removed the plate-solve gate pair (PC-12).
-//! The legacy flag rule and its suppressions are not ported.
-//!
-//! **In rustafits** (port plan phase 4, `docs/superpowers/plans/2026-11-04-star-measure-port-phase-4.md`): copied from
-//! Athenaeum's `analysis/trail.rs` at e6344ddd, unchanged. The rulings the docs cite (`PC-…`, `C7`) are Athenaeum's.
+//! Trail R²: the Rayleigh statistic of the stars' orientations. 0 means no common direction, 1 that all point the same way.
 
 /// Fewer measured angles than this read 0.0.
 const MIN_ANGLES: usize = 20;

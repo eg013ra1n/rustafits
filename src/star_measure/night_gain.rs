@@ -1,37 +1,33 @@
-//! The camera's gain from the raw lights of one night, for lights whose header states none (Athenaeum issue #71).
+//! Measure a camera's gain from the raw frames of one night, for cameras whose files state none.
 //!
-//! No bias, dark or flat is needed. Photon noise grows with the level: over the background of a camera's raw frames a
-//! pixel's variance is `c + level / g`, with the gain `g` in e⁻ per ADU of the file. The bias offset, the read noise and
-//! the dark all sit in the constant `c`, so none of them has to be known; the slope alone gives the gain. The night's
-//! frames give the range of levels the line needs (twilight, the Moon, the altitude, one filter against another).
+//! No bias, dark or flat is needed. Photon noise grows with the level: over the background of raw frames a pixel's variance
+//! is `c + level / g`, with the gain `g` in electrons per ADU of the file. The bias offset, the read noise and the dark
+//! signal all sit in the constant `c`; the slope alone gives the gain. The frames of a night give the range of levels the
+//! line needs.
 //!
 //! A pair of consecutive frames ([`pair_cells`]) is read in 64 px cells:
 //!
-//! 1. Stars are masked: the pixels where the pair's mean, smoothed 3 x 3, stands over the cell's median by more than
-//!    [`MASK_SIGMA`] of its scatter, grown by [`MASK_GROW`] px. In a dense field the stars' own slopes are otherwise
-//!    read as noise (0.6 to 0.75 of the gain at 352 mm).
-//! 2. The level is the median of the other pixels, the mean of the two frames.
-//! 3. The variance is the frames' difference's, from horizontal neighbours: the fixed pattern of the pixels cancels in
-//!    the first difference, a gradient or a change of the sky in the second.
-//! 4. A cell with a clipped pixel outside the mask has no noise to read and is left out: so an overexposed twilight frame
-//!    drops out whole, and a star's clipped core, which is under the mask, costs nothing.
+//! 1. Stars are masked, with a margin around them.
+//! 2. The level is the median of the other pixels in the mean of the two frames.
+//! 3. The variance is that of the frames' difference, taken between horizontal neighbours: the fixed pattern of the pixels
+//!    cancels in the first difference, a gradient or a change of the sky in the second.
+//! 4. A cell with a clipped pixel outside the mask is left out, so an overexposed twilight frame drops out whole.
 //!
-//! [`cells_gain`] puts one line through the cells of all pairs ([`super::gain`]'s fit of one frame's cells).
+//! [`cells_gain`] puts one line through the cells of all pairs.
 //!
-//! Measured on 139 nights of 9 cameras against photon transfer on flats: 0.96 of it in the median, within 20 % on 136
-//! nights with four pairs. One pair alone is within 20 % on about five nights in six.
+//! Compared with photon transfer on flats over 139 nights of 9 cameras, it gave 0.96 of that gain in the median, and was
+//! within 20 % on 136 nights with four pairs. One pair alone is within 20 % on about five nights in six.
 //!
-//! One night and one camera setting at a time: a camera's gain can change with nothing in the header to say so (another
-//! driver or camera under the same name and setting; seen as a factor of 2 between two months).
+//! Use the frames of one night and one camera setting: a camera's gain can change with nothing in the header to say so.
 //!
 //! # References
 //!
 //! - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press.
 //! - Foi, A., Trimeche, M., Katkovnik, V., & Egiazarian, K. (2008). Practical Poissonian-Gaussian noise modeling and
-//!   fitting for single-image raw-data. *IEEE Transactions on Image Processing*, 17(10), 1737–1754. The gain from the
-//!   image itself, with an unknown pedestal in the constant term.
-//! - The night's frames, differences of consecutive ones and a star mask are how SHOBS-P measures it (its public issue
-//!   104, idea of M. Fitzgerald); only the issue's text was read, none of its code.
+//!   fitting for single-image raw-data. *IEEE Transactions on Image Processing*, 17(10), 1737–1754. (The gain from the
+//!   image itself, with an unknown pedestal in the constant term.)
+//! - The SHOBS-P project's public issue 104 (idea of M. Fitzgerald): a night's frames, differences of consecutive ones and a
+//!   star mask. Only the issue's text was read, none of its code.
 
 use std::borrow::Cow;
 use std::sync::Arc;

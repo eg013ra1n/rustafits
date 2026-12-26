@@ -7,11 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-A breaking release. Star measurement (`star_measure`) is one path now: a matched filter lists the stars, a star limit
-picks the stars that vote, one kind of fit runs on each, and the frame's figures are read from the voters.
-`MEASURE_VERSION` goes from 8 to 16: every number a fit, a star or a frame carries is recomputed. The analyzer
-deprecated in 1.8.0 (`ImageAnalyzer::analyze*`) is removed. Fast detection (`detect_fast*`) lists the same stars,
-bit for bit, on the same pixels; a file whose reading changed (see `BITPIX` 16 without `BZERO` below) gives other pixels.
+**What you gain**
+
+- Star figures you can compare between frames. Every star is found, fitted and judged in one way, and FWHM, HFR,
+  eccentricity and SNR are medians over at least 10 good stars. A frame with fewer has no figures instead of doubtful
+  ones.
+- Clipped, blended and extended objects no longer count towards the figures, also when a camera clips below the top of
+  its range or a flat has raised the corners.
+- Files read more reliably: a float file written in 0 to 65535, a 16-bit FITS file without `BZERO`, a 12- or 14-bit
+  camera whose values are stored shifted up.
+- New for library users: `verdict` (is this frame trailed or defocused?), `scale` (what do the numbers of a file
+  mean?) and `stored` (the pixels exactly as the file states them).
+- A documented library: every module on docs.rs says what it is for, and the README starts with first use.
+
+**What breaks**
+
+- `ImageAnalyzer::analyze` and its relatives, deprecated in 1.8.0, are gone, and so is a large part of the lower-level
+  `star_measure` API.
+- Every star figure is computed anew (`MEASURE_VERSION` goes from 8 to 16). Do not compare figures of 1.x with those of
+  2.0: measure the frames again.
+- The CSV and JSON of `rustafits analyze` have two columns fewer, and figures can be empty.
+- The oldest supported Rust version is 1.90.
+
+Converting images (`ImageConverter`), reading headers and fast detection (`detect_fast*`) keep their API. Fast detection
+finds the same stars on the same pixels.
+
+### Upgrading from 1.x
+
+**On the command line**
+
+| 1.x | 2.0 |
+| ---- | ---- |
+| `analyze` CSV and JSON with `possibly_trailed` and `psf_model` | Both are gone and later columns move: read columns by name |
+| A number in every figure | Empty in CSV and `null` in JSON when the frame has fewer than 10 good stars |
+| `--max-stars`: default 500, 10 to 2000 | Default 1000, 10 to 1 000 000 |
+| `--psf-model` | Accepted with a warning, does nothing. Remove it |
+| `rustafits-debug` | Gone |
+
+**In Rust**
+
+| 1.x | 2.0 |
+| ---- | ---- |
+| `ImageAnalyzer::analyze(path)` | `raw::read_measurement_frame(path)`, then `analysis_mode::measure_raw_frame`, then `FrameSummary::from_measurement` |
+| `ImageAnalyzer::analyze_batch` | The same three calls per file, on your own threads: `examples/analyze_batch.rs` |
+| `AnalysisResult` | `FrameSummary` for the figures of the frame, `PlaneMeasurement` for the stars |
+| `StarMetrics` | `SeedOutcome` and its `fit` (`PlaneMeasurement::accepted()`) |
+| `compute_annotations`, `create_annotation_layer`, `annotate_image` | `compute_overlay`, `create_overlay_layer`, `annotate_image_with`, on a `StarOverlay::from_measurement` |
+| `FrameSummary::median_fwhm` and other figures as `f64` | `Option<f64>`: `None` when the frame is not measured |
+| `FrameSummary::verdict` | `measured`, and `star_measure::verdict::judge` for trailed and defocused frames |
+| `FrameOptions::psf_model` | Nothing: the profile is always chosen by the data |
+| `MeasureOptions::default()` | `MeasureOptions::with_limit(n)` |
+| `Domain::Calibrated { .. }` built by hand | Add `ceiling: None`, or the level at which the camera clipped |
+| `with_detection_sigma`, `with_min_star_area`, `with_max_star_area`, `with_saturation_fraction` | Still compile and do nothing. Remove them |
+
+A measurement in 2.0:
+
+```rust
+use std::path::Path;
+use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
+use astroimage::star_measure::raw::read_measurement_frame;
+
+let frame = read_measurement_frame(Path::new("light.fits"))?;
+let opts = FrameOptions::default();
+let measurement = measure_raw_frame(&frame, &opts, None);
+let summary = FrameSummary::from_measurement(&measurement, &opts);
+```
 
 ### Removed
 
@@ -61,8 +121,9 @@ Fields and helpers that were reached only through a removed item are not listed 
   `sub_steps`; the verdict fields `trailed`, `trail_share`, `defocused`, `defocus_donuts`, `verdict_fit_failed`; and the
   counters `cross_flags`, `snr_missing`, `snr_noise`, `point_source_screened`, `aperture_below_snr`, `aperture_rescued`,
   `aperture_ratios`, `ring_sky_missing`. `snr_gain` is now `gain`; `aperture_stars` is `Option<usize>`.
-- **`FrameAggregates`** loses `stars_fitted`, `stars_unsaturated`, `tflux`, `tmean_flux` and `mean_flux_rejected`: a host
-  sums them over the stars it takes. `ListMeasurement::beta` is `Option<f64>`.
+- **`FrameAggregates`** loses `stars_fitted`, `stars_unsaturated`, `tflux`, `tmean_flux` and `mean_flux_rejected`: sum
+  them over the stars you take. It gains `voters`, `beta`, `elongation_px`, `shape_n`, `shape_cov`, `flux_median`,
+  `peak_median`, `snr_weight`, `psf_signal`, `fwhm_prepixel_px`, the extended-object counts, `chi`, `top_axis` and `measured()`. `ListMeasurement::beta` is `Option<f64>`.
 - **`fit_stars_at` and `correct_at_ring` take the plane in its own units**, stated by `FitStarsOptions::domain`
   (`[0, 1]` for `Domain::Calibrated`, ADU for `Domain::RawAdu`), and `full_scale` in the same units; the gain is in
   working units. Before, the two calls read `full_scale` in different units. A caller that handed `correct_at_ring` a
@@ -84,7 +145,7 @@ Fields and helpers that were reached only through a removed item are not listed 
   range, or a flat that raised the corners, no longer hides clipped stars. A core with too few pixels under the level is
   refused `MostlySaturated`.
 - **`Domain::Calibrated` has a second field, `ceiling`**: the level at which the camera clipped, in the plane's units,
-  when the host knows it. `None` is right when it does not; the crate's own readers state none. `Domain` implements
+  when you know it. `None` is right when you do not; the crate's own readers state none. `Domain` implements
   `Default`.
 - **On a calibrated plane a fit reads the noise at the star's place**, not one noise for the plane.
 - **The sky of a calibrated plane is the median of every finite pixel**, zeros and negatives included. It can be 0 or
@@ -101,7 +162,7 @@ Fields and helpers that were reached only through a removed item are not listed 
   kept, as `PixelData::Float32`. With a `BZERO` card that states 0 it is unsigned data stored less 32768. `BZERO` 32768
   is read as before.
 - **An XISF of `Int32` samples is refused**: it is not a format of the specification, and was read as floats.
-- **`OverlayStar`s come from every accepted fit** (`StarOverlay::from_measurement`), more stars than the budget drew.
+- **`OverlayStar`s come from every accepted fit** (`StarOverlay::from_measurement`), more stars than before.
 - **Command line.** `analyze` prints 23 columns (`possibly_trailed` and `psf_model` are gone, so columns after them move);
   a figure a frame does not have is an empty cell, `null` in JSON; a frame with fewer than 10 voters reads `no_stars`.
   It no longer says that a frame is trailed or defocused (`frame_verdict` in CSV and JSON, the table's verdict): a library
@@ -126,17 +187,20 @@ Fields and helpers that were reached only through a removed item are not listed 
   `photometry::disc_sums` reads it. New too: `fwhm_eff`, `pre_snr`, `sigma_d`, `weight` and the flags `VOTER`,
   `GAUSSIAN` and `BLOCK`.
 - **`fit_stars_in_rounds`**: `fit_stars_at` where the caller sees the fits so far and names the next stars.
-- **`MeasureOptions::block_floor`** (`BlockFloor`): a host that needs a number of good stars for registration states it,
-  and the brightest stars are fitted until it is met.
+- **`MeasureOptions::block_floor`** (`BlockFloor`): for a caller that needs a number of good stars, to
+  register frames say: the brightest stars are fitted until it is met.
 - **`ListFit::stands`** and `ListRefusal::NotMeasured` in the list entry (`measure_raw_frame_and_list`). A listed
   position on a detected star takes that star's own fit, so it does not depend on the star limit.
 - **`star_measure::night_gain`**: a camera's gain from pairs of raw frames of one night, for cameras that write no
   `EGAIN`. The measurement does not use it.
 - **`astroimage::scale`**: what the numbers of a file mean: the value of one sample on the 0 to 1 scale and the rule that
   told it, the unused low bits of a 16-bit file, the level at which the frame clips. `near_zero_master_is_counts`
-  settles a float dark or bias near zero; `file_gain` gives the gain per ADU of the file.
+  settles a float dark or bias near zero; `file_gain` gives the gain per ADU of the file, and
+  `star_measure::raw::raw_file_gain` reads it from a raw file.
 - **`astroimage::stored`**: the values as the file stores them, without the display scaling: `Layout`, `Reader` (rows by
   position, for several threads) and `read_stored` (a whole image of any format as `f32`).
+- `rust-version` in the manifest, and documentation of every public module. The package on crates.io no longer carries
+  tests, plans and packaging files.
 - `examples/seed_dump.rs` and `examples/star_dump.rs`: the detected and the measured stars of frames as tables.
 
 ### Fixed

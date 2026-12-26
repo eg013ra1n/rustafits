@@ -1,58 +1,17 @@
-//! The per-star fit (math reference §1.4; spec 2026-10-07 §2.1 `fit`): elliptical Moffat fits on the seeds, the
-//! per-star sampling region, the acceptance rules, each fit's star flux (from F-5, the model's flux in its FWTM
-//! ellipse times the plane's aperture correction) and the ±1 px duplicate drop. Moved verbatim from `psf_signal`
-//! (Plan A Task 2); the `Auto` β search lives in `super::beta`. Coordinates are 0-based pixel centres.
+//! The fit of one star: an elliptical Moffat profile over the pixels around a seed.
 //!
-//! F-0 (Plan A Task 4): every seed gets exactly one outcome — an accepted fit or a counted
-//! [`RefusalReason`] — collected in seed order from the same parallel chain, so the accepted fits, their order and
-//! every number are what they were before the outcomes were recorded.
+//! The pixels are taken from a window that grows until it holds the star. Pixels that belong to a brighter neighbour, that are
+//! masked, or that are clipped are left out. β, the exponent of the profile, is fitted with the widths; where it runs to its
+//! upper bound the star is fitted again as a Gaussian, the limit of a Moffat for a large β. The profile is integrated over
+//! each pixel, so a narrow star reads its true width.
 //!
-//! F-2 (Plan A Task 5): the fitter sees a stamp-centred, amplitude-normalised problem (every parameter O(1), so its
-//! step-size convergence test means the same on every star), through rustafits' conditioned entry point, whose
-//! Jacobian carries the θ column with its correct sign (ruling R-OSP-3); and every accepted fit reports canonical
-//! axes — the major axis on `fwhm_x`, `theta` on it, in `[-π/2, π/2)`.
+//! Every seed ends as an accepted [`StarFit`] or as a counted [`RefusalReason`]. A fit reports its major axis first
+//! (`fwhm_x >= fwhm_y`, with `theta` along it). [`StarFlags`] say what is special about it: clipped, extended, a voter.
 //!
-//! F-1 seeds (Plan A Task 6a, no fit change — ruling F16): a pixel mask makes a pixel absent, exactly like a
-//! non-finite one, in the region's growth, its pixels and the aperture; the field width is reported as
-//! `FitOutcome::field_width`.
+//! After the fits, each star gets the sky of its own ring, its SNR, its half-flux radius, and its flux
+//! ([`StarFit::signal`]): the model's flux times the aperture correction of the plane ([`super::photometry`]).
 //!
-//! F-1 with F-7, the fit (Plan A Task 6b, ruling R-OSP-4 as amended by round 1, ruling R1): every star starts from
-//! its own half-maximum width where readable (its peak ≥ 10 σ above the rim of a box of radius `⌈2·F_field⌉`, which
-//! is also the admission test, PA-18), else from the field width; its region
-//! grows from `max(3, ⌈1.5·F_start⌉)` up to `clamp(⌈6·F_start⌉, 6, 96)` px while the region's median stands above its
-//! rim's by more than 1 % of the peak (PA-12); the fit's background starts from that rim's median, and its start shape
-//! from the moments of the region's starting square (round 3, R9). An annular star is refused `Donut` before any fit
-//! (its core about a local iterated centre against a ring at the box moments' radius about it, round 3, R7/R8), and a
-//! fit narrower than 0.8 px `NarrowerThanPixel`. The field σ0 from the seeds' flux/peak and the field-level nominal
-//! stamp are retired.
-//!
-//! F-3 (Plan A Task 8, ruling R-OSP-5): on the measure path every seed whose region is gathered gets ONE saturation
-//! verdict ([`super::photometry::saturation_verdict`]: the plateau test at the seed pixel, then a censored free-β
-//! verdict fit, flagged when its amplitude tops the plane's range), after the field width and before the β sample:
-//! seeds → field width → verdicts ([`verdict_pass`]; on a multi-plane image every plane's, then the cross-plane rule)
-//! → β sample → fits at β (`fit_after_passes`). The `Auto` β sample is the 64 brightest seeds whose verdict fit
-//! succeeded unflagged (from Task 10b also centred, and not flagged extended by the knot test); every star is fitted at β and carries its flag in [`StarFlags::SATURATED`], a flagged one
-//! (own or cross-plane) without its pixels ≥ its level, ×3 iterations (Q6 as revised 2026-10-09). A seed whose verdict
-//! fit keeps no more pixels than its 8 parameters is refused [`RefusalReason::MostlySaturated`].
-//!
-//! F-4 (Plan A Task 9, ruling R-OSP-6, revised by the owner's E5): the released `Auto` frame β is continuous — the median
-//! of the sample's PIXEL-INTEGRATED bounded free-β fits (`super::beta`: on the measure path the sample is the
-//! unflagged successful verdicts, each re-fitted on its verdict fit's own pixels, `sample_fits`; a caller that ran
-//! no verdict fits its own sample, `own_sample_fits`), clamped to `super::beta::BETA_BOUNDS`; a frame β at a
-//! bound flags every star fitted at it [`StarFlags::BETA_AT_CAP`]. The verdict fit and the fits at β stay the point
-//! model.
-//!
-//! F-5 (Plan A Task 10, ruling R-OSP-7): a fit's `signal` is no longer the pixel sum inside its FWTM ellipse (the
-//! fraction of a star's light that ellipse holds is 0.75 of a Moffat-2.5's and 0.94 of a Gaussian's): it is
-//! [`super::photometry::model_flux_in_fwtm`] times the plane's aperture correction `c`
-//! ([`super::photometry::aperture_correction`], measured after the duplicate drop, or the caller's
-//! [`super::FluxCorrection::Given`]). No fit, refusal or acceptance rule reads `signal`: every fit is what it was.
-//!
-//! F-10 (Plan A Task 10b, rulings B1–B4): after the duplicate drop every kept fit carries its aperture-scale sky B_i,
-//! noise σ_i and pixel count n_i ([`super::photometry::ring_skies`]: R6's ring at the plane's frame FWHM, or the
-//! caller's [`super::FitStarsOptions::ring_fwhm`]), and `c` reads the stored B_i; the fit's own `b` stays free (B1).
-//! [`FitOutcome::fit_seeds`] lets a caller re-read both at another ring width without a second fit
-//! ([`super::correct_at_ring`], LN's pair-common arm).
+//! Coordinates are 0-based; a whole number is the centre of a pixel.
 
 use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
@@ -95,6 +54,7 @@ pub struct Seed {
     pub flux: f64,
 }
 
+/// The limits of the clipped-star test's own fit and of the region it runs on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FitParams {
     /// Aperture growth `k`: the ellipse semi-axes are `k·FWTM/2`.
@@ -105,17 +65,12 @@ pub struct FitParams {
     /// A fit whose RMS residual reaches this fraction of its amplitude
     /// explains nothing and is dropped.
     pub max_fit_residual: f64,
-    /// The fitted centre must lie inside the sampling region shrunk by this
-    /// fraction per side: `|x0 − cx| ≤ (1 − 2·inner_margin)·r` (math
-    /// reference §1.4). A fit that walked out towards the region's rim is
-    /// measuring something the region only half covers.
+    /// The fitted centre must lie inside the region shrunk by this fraction per side: `|x0 − cx| ≤ (1 − 2·inner_margin)·r`.
     pub inner_margin: f64,
     /// Growth step of the sampling region, in pixels.
     pub region_growth_step_px: usize,
-    /// The region grows while its median stands above the median of its own
-    /// outer rim by more than this fraction of its peak above that rim —
-    /// `(m_r − s_r) > 0.01·(max − s_r)` (PA-12, Plan A Task 6b): a region whose
-    /// median still holds the star's light has not yet left the star.
+    /// The region grows while its median stands above the median of its outer rim by more than this fraction of its peak above
+    /// that rim: such a region still holds the star's light.
     pub region_growth_contrast: f64,
 }
 
@@ -134,116 +89,93 @@ impl Default for FitParams {
     }
 }
 
-/// Per-accepted-fit flags (spec 2026-10-07 §3 F-0), persisted as the `.athf` record's flags byte
-/// (`stacking::fits_artifact`). `SATURATED` is set from Task 8 (the measure path's saturation verdict), `BETA_AT_CAP`
-/// from Task 9, `EXTENDED` from Task 10b (the matched filter's knot test), `SIBLING_POINT` from Plan D D2c (PD-30).
-/// A bit this build does not name is kept as it is (a newer writer's flag survives a round trip).
-/// Bit 16 was `BLEND_NEIGHBOUR` (measure version 8): no longer set or read, free, but not to be given another meaning
-/// lightly.
+/// What is special about a fit, one bit each. A bit this version does not know is kept as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct StarFlags(pub u8);
 
 impl StarFlags {
-    /// The star's core is clipped (F-3).
+    /// The star's core is clipped.
     pub const SATURATED: StarFlags = StarFlags(1);
-    /// The star's β sits at a bound of `super::beta::BETA_BOUNDS`. On the released path (F-4, Task 9) it is set on every
-    /// star fitted at a frame β that sits at a bound, never under a caller's fixed β; on the fit of record (`fit::one`)
-    /// it is set per star, when that star's own free β ended at a bound.
+    /// The star's fitted β ended at a bound of its range.
     pub const BETA_AT_CAP: StarFlags = StarFlags(2);
-    /// The star's seed is not a point source (F-10, Task 10b ruling A3: the knot test's zero-sum ratio): it is fitted
-    /// and kept. On the released path it also leaves the β sample, `c`'s qualifiers and the frame statistic, as a
-    /// saturated star does (P3). On the fit of record it leaves `c`'s qualifiers and the ring width only: an extended
-    /// seed that is accepted votes by the ordinary rule and is in the β, shape and frame figures (spec §4.5, R6 is
-    /// reverted).
+    /// The seed is not a point source: a knot of a nebula or a galaxy. It is fitted and kept. It does not count for the aperture
+    /// correction, but it can vote.
     pub const EXTENDED: StarFlags = StarFlags(4);
-    /// Set on an [`StarFlags::EXTENDED`] fit of a three-plane image that has a point-like seed of another plane within the
-    /// point-source screen's radius (Plan D D2c, PD-30; PD-9's test, run on every extended kept fit): the knot flag took a
-    /// star the colour image's other planes see as a point. `c`'s sample takes such a fit back (PD-9) and the frame-common
-    /// star set may read it ([`StarFlags::in_common_set`]); the frame statistic, the β sample and [`StarFlags::in_statistic`]
-    /// still leave it out. Never set without `EXTENDED`.
+    /// The star looks extended on its own plane and like a point on another plane of the same colour image. The measurement never
+    /// sets it; a program that measures the planes of an image one by one can.
     pub const SIBLING_POINT: StarFlags = StarFlags(8);
-    /// The fit of record accepted the star and it votes for the frame figure (spec §4.5): its aperture SNR is at least
-    /// ν₀ and it carries none of saturated, faint, β fixed, Gaussian-limit refused or weak, β at the upper bound.
-    /// Set by `fit::one`; the released path never sets it.
+    /// The star counts in the figures of the frame: it is bright enough, not saturated, and its profile is well determined.
     pub const VOTER: StarFlags = StarFlags(32);
-    /// The fit is one every frame of a field shares (spec §4.6): the driver sets it on every fit that RAN in the star
-    /// limit's block (a visited seed the screen or the window refused has none), at weight 1, voter or not, and on the
-    /// clipped stars fitted apart (SATURATED, Athenaeum #35; their test reads the detection's data only, so they are the
-    /// same stars in every frame; Athenaeum #37). A fit of the rest, a per-frame sample, never has it, whatever else it
-    /// carries (a rest fit whose window meets a clipped pixel is SATURATED and has no BLOCK). Only the block's fits vote;
-    /// the clipped stars fitted apart never do. Set by the driver, never by one star's fit.
+    /// The star is one of the brightest, fitted before the star limit starts to sample; or it is a clipped star, fitted apart
+    /// from the limit. The same bright stars carry it in every frame of a field, so it marks the stars to compare frames by.
     pub const BLOCK: StarFlags = StarFlags(64);
-    /// The fit of record refit the star as a Gaussian, the Moffat's β → ∞ limit (spec §4.4): its β sat at the upper
-    /// bound and the Gaussian limit was fitted (the flag is set at the switch, so it stays on a refit that is refused
-    /// or does not vote). Its [`StarFit::beta`] is NaN.
+    /// The star was fitted as a Gaussian, because its β sat at the upper bound. Its [`StarFit::beta`] is NaN.
     pub const GAUSSIAN: StarFlags = StarFlags(128);
 
+    /// The flags as a byte.
     pub const fn bits(self) -> u8 {
         self.0
     }
 
+    /// Whether every flag of `other` is set.
     pub const fn contains(self, other: StarFlags) -> bool {
         self.0 & other.0 == other.0
     }
 
+    /// Whether no flag is set.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    /// [`StarFlags::SATURATED`] is set (F-3): the β sample and the frame statistic skip the star.
+    /// [`StarFlags::SATURATED`] is set.
     pub const fn saturated(self) -> bool {
         self.contains(StarFlags::SATURATED)
     }
 
-    /// [`StarFlags::BETA_AT_CAP`] is set (F-4): the star was fitted at a frame β that sits at a bound of
-    /// `super::beta::BETA_BOUNDS`.
+    /// [`StarFlags::BETA_AT_CAP`] is set.
     pub const fn beta_at_cap(self) -> bool {
         self.contains(StarFlags::BETA_AT_CAP)
     }
 
-    /// [`StarFlags::EXTENDED`] is set (F-10): `c`'s qualifiers skip the star. The frame figures do not: an extended
-    /// voter counts in them.
+    /// [`StarFlags::EXTENDED`] is set.
     pub const fn extended(self) -> bool {
         self.contains(StarFlags::EXTENDED)
     }
 
-    /// [`StarFlags::SIBLING_POINT`] is set (Plan D D2c, PD-30): the fit is extended on its own plane and a point-like seed
-    /// of another plane lies at its position.
+    /// [`StarFlags::SIBLING_POINT`] is set.
     pub const fn sibling_point(self) -> bool {
         self.contains(StarFlags::SIBLING_POINT)
     }
 
-    /// [`StarFlags::VOTER`] is set: the fit of record counts the star in the frame figure.
+    /// [`StarFlags::VOTER`] is set.
     pub const fn voter(self) -> bool {
         self.contains(StarFlags::VOTER)
     }
 
-    /// [`StarFlags::BLOCK`] is set: the star is one every frame of a field shares (the star limit's block or a clipped
-    /// star fitted apart).
+    /// [`StarFlags::BLOCK`] is set.
     pub const fn block(self) -> bool {
         self.contains(StarFlags::BLOCK)
     }
 
-    /// [`StarFlags::GAUSSIAN`] is set: the fit is the Gaussian limit.
+    /// [`StarFlags::GAUSSIAN`] is set.
     pub const fn gaussian(self) -> bool {
         self.contains(StarFlags::GAUSSIAN)
     }
 
-    /// The star is one the frame statistic and `c`'s qualifiers read: neither saturated (F-3) nor extended (F-10, P3).
+    /// Neither saturated nor extended: a star the aperture correction can use.
     pub const fn in_statistic(self) -> bool {
         !self.saturated() && !self.extended()
     }
 
-    /// The star is one the frame-common star set may read (Plan D D2c, PD-30): not saturated, and not extended unless a
-    /// point-like seed of another plane rescues it ([`StarFlags::SIBLING_POINT`]). `in_statistic()` is unchanged.
+    /// Not saturated, and not extended unless [`StarFlags::SIBLING_POINT`] is set: a star two frames can be compared by.
     pub const fn in_common_set(self) -> bool {
         !self.saturated() && (!self.extended() || self.sibling_point())
     }
 
-    /// The named flags set, in bit order, as the probe's star lines write them (`"saturated"`, `"betaAtCap"`,
-    /// `"extended"`, `"siblingPoint"`, `"voter"`, `"block"`, `"gaussian"`).
+    /// The names of the flags that are set, in bit order: `saturated`, `betaAtCap`, `extended`, `siblingPoint`, `voter`,
+    /// `block`, `gaussian`.
     pub fn names(self) -> Vec<&'static str> {
         [
             (StarFlags::SATURATED, "saturated"),
@@ -274,6 +206,7 @@ impl BitOrAssign for StarFlags {
     }
 }
 
+/// One star's fit. Fluxes, sky and amplitude are in working units, lengths in pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
@@ -282,90 +215,68 @@ pub struct StarFit {
     pub y: f64,
     pub background: f64,
     pub amplitude: f64,
-    /// The MAJOR axis's FWHM: `fwhm_x >= fwhm_y` on every accepted fit (F-2, canonical axes).
+    /// The FWHM of the major axis: `fwhm_x >= fwhm_y`.
     pub fwhm_x: f64,
     pub fwhm_y: f64,
     /// The FWTMs follow the FWHMs: `fwtm_x` is the major axis's.
     pub fwtm_x: f64,
     pub fwtm_y: f64,
-    /// Angle of the major (`fwhm_x`) axis from the image x axis, radians, in `[-π/2, π/2)` (F-2). A fit decoded from
-    /// a `fits` artifact written before Plan A keeps the fitter's own axis order; such a file is stale by
-    /// `MEASURE_VERSION`.
+    /// Angle of the major axis from the image x axis, radians. [`super::measure_plane`] folds it into `[-π/2, π/2)`;
+    /// [`super::fit_stars_at`] leaves it as the solver found it.
     pub theta: f64,
     pub beta: f64,
-    /// Normalized fit residual. On the released path `sqrt(cost/n)/amplitude`; on the fit of record (`fit::one`) spec
-    /// §5.3's definition, `sqrt(Σ (d − m)² / n) / A`, unweighted, over the pixels the final fit's quality step keeps
-    /// (the cost the solver minimises there is the weighted one, so it is not this number). NaN on a copy handed back by a
-    /// refit at given positions (`fit_stars_at`, the zero point's forced list), where nobody reads it: such a copy must not
-    /// go to registration, whose cut ([`crate::star_measure::BlockFloor::keeps`]) lets a NaN pass.
+    /// The scatter of the pixels about the model over the amplitude, `sqrt(Σ (d − m)² / n) / A`, over the pixels the fit kept.
+    /// NaN where a fit was taken over from another call and not computed again.
     pub residual: f64,
-    /// The star's flux (F-5, Task 10): the fitted model's flux inside its FWTM ellipse
+    /// The star's flux: the model's flux inside its ellipse at a tenth of the maximum
     /// ([`super::photometry::model_flux_in_fwtm`]) times the plane's aperture correction
-    /// ([`FitOutcome::aperture_correction`]; 1 when it is `None`). Before Plan A Task 10, the background-subtracted
-    /// pixel sum inside that ellipse.
+    /// ([`FitOutcome::aperture_correction`]; 1 when it is `None`).
     pub signal: f64,
     /// Analytic area of that ellipse, `π·(k/2)²·fwtm_x·fwtm_y`.
     pub area: f64,
-    /// Mean of the five brightest finite pixels in the fit's sampling
-    /// region (spec 2026-10-04 L-12) — the peak the LN star selection
-    /// judges SNR on. Not persisted: NaN on a fit decoded from the `fits`
-    /// artifact.
+    /// Mean of the five brightest finite pixels of the fitted region.
     #[cfg_attr(feature = "serde", serde(skip, default = "not_measured"))]
     pub peak5: f64,
-    /// B_i (Task 10b, F-10, ruling B2): the star's aperture-scale sky, the plain mean of its present pixels at
-    /// `10F ≤ d ≤ 12F` from the fitted centre outside every seed's `3F` disc (R6's ring,
-    /// [`super::photometry::ring_sky`]), in the fit's units; `c` reads it, Task 11's SNR and HFR will. Not persisted:
-    /// NaN on a decoded fit, and where the ring holds fewer than 8 present pixels.
+    /// The star's sky: the mean of the present pixels between `10F` and `12F` from its centre, outside a disc of `3F` around
+    /// every seed (`F` is the frame's FWHM). NaN where the ring holds fewer than 8 such pixels.
     #[cfg_attr(feature = "serde", serde(skip, default = "not_measured"))]
     pub sky_ring: f64,
-    /// σ_i (ruling B4): the RMS of `v − B_i` over B_i's own pixels. Not persisted: NaN where `sky_ring` is.
+    /// The scatter of those pixels about [`Self::sky_ring`]. NaN where that is.
     #[cfg_attr(feature = "serde", serde(skip, default = "not_measured"))]
     pub sky_ring_sigma: f64,
-    /// n_i: the ring pixels B_i and σ_i read; 0 where the ring is missing. Not persisted.
+    /// How many pixels [`Self::sky_ring`] was read from; 0 without a ring.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub sky_ring_n: u32,
-    /// The star's aperture SNR (F-6, Task 11, [`super::photometry::star_snr`]): `S / sigma_S` over the star's own ring
-    /// sky and noise. It reads neither `signal` nor `c` and is read BEFORE `c` (the SNR floor of the correction's sample:
-    /// `snr_pass` runs before `aperture_correction` inside `ring_and_correction`), and again when a ring is re-read
-    /// ([`super::correct_at_ring`]). Every accepted fit carries one, saturated and extended included (R11-5); NaN
-    /// without a ring. Not persisted (NaN on a decoded fit), like `peak5`.
+    /// The star's aperture SNR ([`super::photometry::star_snr`]), over its own sky and noise. NaN without a ring.
     #[cfg_attr(feature = "serde", serde(skip, default = "not_measured"))]
     pub snr: f64,
-    /// The star's light in discs of fixed radii about the fitted centre, each less the plain mean of its own ring
-    /// ([`super::photometry::disc_sums`], Athenaeum issue #82), in the fit's units; NaN at a step whose ring leaves the
-    /// plane or holds a non-finite or absent pixel (`mask`). On a Bayer mosaic it is twice the green sites' (issue #83).
-    /// It carries neither `signal`'s model nor `c`: the common-set weight reads one step of
-    /// it for a pair of frames ([`crate::stacking::common_set`]); every other reader keeps `signal`. Persisted in the
-    /// `fits` artifact (version 5).
+    /// The star's light in discs of fixed radii about its centre, each less the mean of its own ring of sky
+    /// ([`super::photometry::disc_sums`]): the same star can be compared between two frames of different sharpness. NaN at a step
+    /// whose ring leaves the plane or holds an absent pixel. On a Bayer mosaic it is twice the light on the green sites. No
+    /// aperture correction is applied.
     #[cfg_attr(feature = "serde", serde(skip, default = "no_disc_sums"))]
     pub ap: [f64; super::photometry::DISC_STEPS],
-    /// The star's half-flux radius, px (F-6, Task 11, [`super::photometry::hfr`]): NaN without a ring, or when the `5F`
-    /// circle holds less than half of `signal`. Not persisted.
+    /// The star's half-flux radius, px ([`super::photometry::hfr`]). NaN without a ring, or when the disc of `5F` holds less
+    /// than half of `signal`.
     #[cfg_attr(feature = "serde", serde(skip, default = "not_measured"))]
     pub hfr: f64,
-    /// [`StarFlags`]: written and read as the `.athf` flags byte; a fit decoded from a file written before Plan A
-    /// Task 4 (whose byte is 0) reads none.
+    /// What is special about the star.
     #[cfg_attr(feature = "serde", serde(default))]
     pub flags: StarFlags,
-    /// The effective FWHM of the fit's PSF: the model convolved with the 1 × 1 px box, the half maximum read along both
-    /// axes, their geometric mean (Anderson & King 2000; the fit of record, `fit::one`). `None` (not measured) unless the
-    /// star votes, and on every fit of the released path (the record writes NaN there; `None` keeps `StarFit`'s equality,
-    /// a NaN is not equal to itself, and leaves no number that could be taken for a width). Not persisted.
+    /// The effective FWHM: the fitted profile convolved with the 1 × 1 px pixel, the geometric mean of both axes (Anderson &
+    /// King 2000). This is the width an image shows. `None` unless the star votes.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub fwhm_eff: Option<f64>,
-    /// The aperture SNR the star's seed had before its fit (the screen's, spec §4.6); `None` (not measured) where no
-    /// screen ran. A measured value can be 0, negative or NaN (a screen with no sky or ring estimate, or a saturated start window), which is why it is no sentinel.
-    /// Not persisted.
+    /// The aperture SNR of the star's pixels before the fit. `None` where it was not computed; a computed one can be 0, negative
+    /// or NaN.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub pre_snr: Option<f64>,
-    /// σ_d, the noise of one component of the star's ellipticity χ = d·e^{2iθ}, from the fit's own covariance at its
-    /// solution (spec §4.5; `fit::one::sigma_of_matrix`). Set for a voter; `None` where the matrix cannot give one
-    /// (a diagonal not finite or not positive, a failed Cholesky pivot, a variance not finite or not positive) and
-    /// for every fit that does not vote or was not fitted by the fit of record. Not persisted.
+    /// The error of one component of the star's ellipticity, from the fit's covariance. `None` where the covariance gives none,
+    /// and for a star that does not vote.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub sigma_d: Option<f64>,
-    /// The star's weight in the frame figure under the star limit (spec §4.6): 1 until the driver sets it (`plane`: 1 in the block, R / visited in the rest, 0 for a seed the limit did not visit).
-    /// Not persisted.
+    /// The weight of the star in the figures of the frame when the star limit sampled the fainter stars: 1 for the brightest
+    /// stars, more for a sampled one, 0 for a seed that was not reached.
     #[cfg_attr(feature = "serde", serde(skip, default = "unit_weight"))]
     pub weight: f64,
 }
@@ -381,17 +292,20 @@ fn unit_weight() -> f64 {
 }
 
 impl StarFit {
-    /// The near/far sky difference `b − B_i` (Task 10b, ruling B1: the fit's free local background against its
-    /// aperture-scale ring sky): the structured-sky diagnostic. NaN where the ring is missing.
+    /// The fit's own background less the ring's sky ([`Self::sky_ring`]): how far the sky under the star differs from the sky
+    /// around it. NaN without a ring.
     pub fn sky_offset(&self) -> f64 {
         self.background - self.sky_ring
     }
+    /// The flux over the area of its ellipse.
     pub fn mean_flux(&self) -> f64 {
         self.signal / self.area
     }
+    /// The geometric mean of the two widths.
     pub fn fwhm(&self) -> f64 {
         (self.fwhm_x * self.fwhm_y).sqrt()
     }
+    /// `sqrt(1 − (minor / major)²)`: 0 is round.
     pub fn eccentricity(&self) -> f64 {
         eccentricity_of(self.fwhm_x, self.fwhm_y)
     }
@@ -418,41 +332,36 @@ pub(crate) struct ReportedAperture {
     pub(crate) se: Option<f64>,
 }
 
+/// The result of [`super::fit_stars_at`]: the accepted fits and what became of the other seeds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitOutcome {
     pub fits: Vec<StarFit>,
     /// The seeds the call fitted: every one handed in, or those the rounds named ([`super::fit_stars_in_rounds`]).
     pub seeds: usize,
-    /// The seeds not accepted, by reason (F-0): `refused.accounted(fits.len()) == seeds` (ruling F13).
+    /// The seeds that were not accepted, by reason. `refused.accounted(fits.len())` is the number of seeds.
     pub refused: RefusalCounts,
-    /// The width (FWHM, px) the aperture correction's radius scales with and the point-source screen reads: the
-    /// measurement's frame figure (the ring width when the caller gives none).
+    /// The frame FWHM, px, the aperture correction was measured with (the caller's `ring_fwhm` when there is one).
     pub field_fwhm: f64,
-    /// The aperture correction `c` every fit's `signal` carries (F-5, Task 10): the plane's own
-    /// ([`super::FluxCorrection::FromPlane`]) or the caller's ([`super::FluxCorrection::Given`]). `None` = `c = 1`:
-    /// no fit, or fewer than 5 isolated unsaturated stars qualified.
+    /// The aperture correction `c` that every fit's `signal` carries: the plane's own ([`super::FluxCorrection::FromPlane`]) or
+    /// the caller's ([`super::FluxCorrection::Given`]). `None` stands for 1: fewer than 5 isolated unsaturated stars qualified.
     pub aperture_correction: Option<f64>,
     /// The qualifying stars the plane's own `aperture_correction` is the median over (at most 64); 0 for a caller's.
     pub aperture_stars: usize,
     /// The standard error of the median `aperture_correction` is, from the ratios' MAD (`1.2533 * 1.4826 * MAD /
     /// sqrt(n)`); `None` where `c` was not measured on the plane's own ratios.
     pub aperture_se: Option<f64>,
-    /// What the plane's own `aperture_correction` screened out (the point-source and SNR counts) and the ratios it took
-    /// its median over (Plan B B4, PB-12' / PB-13'); empty for a caller's `c` and where no ratio was read.
+    /// The stars the aperture correction left out as too faint and the ratios it is the median of. Empty for a caller's `c`.
     pub aperture_screens: super::photometry::ApertureScreens,
     /// The aperture correction measured on a mosaic's green sites and reported, never applied (OSC zero point, spec
     /// §5.1); empty on every path that did not ask for it ([`Correction::report_aperture`]). Crate-private: the
     /// public surface is `PlaneMeasurement`'s reported aperture correction.
     pub(crate) reported_aperture: ReportedAperture,
-    /// The accepted fits without a ring sky B_i (Task 10b, F-10: fewer than 8 present ring pixels, or no ring width on
-    /// the plane); their `sky_ring` and `sky_ring_sigma` are NaN and `sky_ring_n` 0.
+    /// The accepted fits without a sky ring: `sky_ring` and `sky_ring_sigma` are NaN and `sky_ring_n` is 0.
     pub ring_sky_missing: usize,
-    /// The seed each fit came from, in `fits` order (`fits[k]` is seed `fit_seeds[k]`'s): what a later re-read of the
-    /// ring sky and `c` at another ring width needs (LN's pair-common arm, [`super::correct_at_ring`]; no second fit).
+    /// The seed each fit came from: `fits[k]` is the fit of seed `fit_seeds[k]`.
     pub fit_seeds: Vec<usize>,
-    /// The ring width F the fits' ring skies B_i and `c` were read at ([`super::photometry::ring_skies`]: the caller's
-    /// `ring_fwhm`, else the plane's frame FWHM over the kept fits neither saturated nor extended); `None` when no ring
-    /// width existed (no fit in the statistic). The one owner of that width: LN's pair-common arm reads it here.
+    /// The width `F` the sky rings and `c` were read at: the caller's `ring_fwhm`, else the plane's frame FWHM. `None` when there
+    /// was none.
     pub ring_fwhm: Option<f64>,
 }
 
@@ -1255,8 +1164,7 @@ fn canonical_theta(theta: f64) -> f64 {
     }
 }
 
-/// The blend rule's guard (Plan C R-PC-10), in field widths: a seed closer than `BLEND_SEED_GUARD · F_field` to the
-/// fit's own seed is a second local maximum of the same core, never a second star.
+/// A seed closer than this many frame FWHMs to a fit's own seed is a second maximum of the same core, not a second star.
 pub const BLEND_SEED_GUARD: f64 = 0.5;
 
 /// The blend refusal (Plan C R-PC-10), run on the accepted fits before the duplicate drop: a fit is refused

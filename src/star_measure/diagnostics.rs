@@ -1,6 +1,4 @@
-//! Every seed's outcome (spec 2026-10-07 §3 F-0, ruling F13): a seed is either accepted as a star or refused for a
-//! counted reason, never silently dropped. [`RefusalCounts`] is the always-on summary every plane carries
-//! (`stars_refused` and its per-reason counts in the stacking adapter's `ChannelMeasurement`).
+//! What became of every seed: accepted as a star, or refused for a reason that is counted ([`RefusalCounts`]).
 
 use std::collections::BTreeMap;
 
@@ -13,40 +11,28 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
 pub enum RefusalReason {
-    /// The width-start box (radius `⌈2·F_field⌉`, Task 6b) leaves the image. The saturation test's verdict pass alone
-    /// reads it (such a seed gets no verdict fit); no star is refused for it any more (`Border` is that refusal now),
-    /// and it stays so that the names and the order do not move.
+    /// The box the star's width is first read in leaves the image. Only the clipped-star test uses it; a star near the edge is
+    /// refused as `Border`.
     OutsideImage,
     /// Fewer than 10 finite pixels in the region.
     TooFewPixels,
-    /// The core is darker than the ring (Task 6b's donut test). The saturation test's verdict pass alone reads it (such
-    /// a seed gets no verdict fit); no star is refused for it any more, and it stays so that the names and the order do
-    /// not move.
+    /// The core is darker than the ring around it. Only the clipped-star test uses it; no star is refused for it.
     Donut,
-    /// The seed lies outside the fitted star's own half-maximum contour (Task 10b ruling A4-2): the fit is not the seed's star.
+    /// The seed lies outside the fitted star's own half-maximum contour: the fit is not the seed's star.
     CentreMoved,
-    /// The fitted centre lies outside the sampling region shrunk by `FitParams::inner_margin` per side.
+    /// The fitted centre lies too near the rim of the fitted region.
     CentreAtRim,
-    /// The sampling region cannot hold the aperture: `0.5·k·max(FWTM) > r`. The verdict fit's placement test alone reads
-    /// it ([`super::photometry::SaturationVerdict::centred`] is then `false`); no star is refused for it any more
-    /// (`Runaway` is that refusal now), and it stays so that the names and the order do not move.
+    /// The fitted region cannot hold the star. Only the clipped-star test uses it; such a star is refused as `Runaway`.
     RegionTooSmall,
-    /// `min(fwhm_x, fwhm_y) < 0.8` px (Task 6b; a hot pixel that got a seed).
+    /// The narrower width is under 0.8 px: a hot pixel, not a star.
     NarrowerThanPixel,
     /// A brighter accepted fit lies within ±1 px (the duplicate drop).
     Duplicate,
-    /// The saturation test's verdict fit has no more pixels below the star's level than its 8 parameters (F-3, Task 8;
-    /// spec §2.1: n ≤ p). Declared after every earlier reason so each keeps its `Ord` position.
+    /// The clipped star has no more pixels below its clip level than the 8 parameters of the fit.
     MostlySaturated,
-    /// Another seed of the plane's detection (any seed the detector produced or the caller gave, fitted or not, other
-    /// than the fit's own) lies inside the fit's half-maximum ellipse: the fit is two stars (Plan C R-PC-10). Both fits
-    /// of a merged pair are refused. Not a containment refusal, so no streak ([`super::streak::STREAK_REASONS`]). The fit
-    /// of record makes it on every path, and the star list's entry (`super::list`), which also wants the seed at least
-    /// [`super::fit::BLEND_SEED_GUARD`] `· F_field` from the fit's own.
+    /// Another seed lies inside the fit's half-maximum ellipse: the fit is of two stars. Both fits of a merged pair are refused.
     Blend,
-    /// The solve ended without settling: it ran out of iterations, or a parameter is not finite (the fit of record,
-    /// `fit::one`). The one-yardstick port's reasons from here on, declared last so every earlier reason keeps its
-    /// `Ord` position.
+    /// The fit did not settle: it ran out of iterations, or a parameter is not finite.
     NoConverge,
     /// The fitted amplitude is not positive, or the seed's 3 × 3 block does not rise above the window's sky.
     Amp,
@@ -68,7 +54,7 @@ pub enum RefusalReason {
     Border,
     /// The seed's growth curve holds no flux above its sky.
     NoFlux,
-    /// A seed the screen skipped, or one the star limit did not visit (spec §4.6); set by the driver, never by the fit.
+    /// Not fitted: the star limit did not reach the seed, or its pixels said that it is too faint to vote.
     Unfitted,
 }
 
@@ -98,8 +84,7 @@ impl RefusalReason {
         RefusalReason::Unfitted,
     ];
 
-    /// The serialized (camelCase) name: the key of `ChannelMeasurement::refused_by_reason` and the `reason` of a
-    /// probe `refused` line.
+    /// The reason's name in camelCase, as `serde` writes it.
     pub fn name(self) -> &'static str {
         match self {
             RefusalReason::OutsideImage => "outsideImage",
@@ -127,7 +112,7 @@ impl RefusalReason {
     }
 }
 
-/// Every seed's outcome (ruling F13).
+/// What became of one seed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Outcome {
     /// Accepted: `star` indexes the plane's accepted fits (`PlaneMeasurement::stars`).
@@ -146,9 +131,8 @@ pub struct RefusalCounts {
 }
 
 impl RefusalCounts {
-    /// Refused seeds only (the F-0 count): the seeds whose fit ran or whose window could not be made, and were refused.
-    /// A seed that was never fitted ([`RefusalReason::Unfitted`]: not visited by the star limit, not a candidate, or
-    /// stopped by the screen) is not a refusal and is counted apart ([`Self::unfitted`]).
+    /// The refused seeds. A seed that was never fitted ([`RefusalReason::Unfitted`]) is not a refusal and is counted apart
+    /// ([`Self::unfitted`]).
     pub fn total(&self) -> usize {
         self.by_reason.iter().filter(|(r, _)| **r != RefusalReason::Unfitted).map(|(_, n)| n).sum()
     }
@@ -158,16 +142,17 @@ impl RefusalCounts {
         self.by_reason.get(&RefusalReason::Unfitted).copied().unwrap_or(0)
     }
 
+    /// Count one more seed under `r`.
     pub fn add(&mut self, r: RefusalReason) {
         *self.by_reason.entry(r).or_insert(0) += 1;
     }
 
-    /// `accepted + refused + unfitted` — the identity's left-hand side (ruling F13).
+    /// `accepted + refused + unfitted`: the number of seeds, when `accepted` is that of the accepted fits.
     pub fn accounted(&self, accepted: usize) -> usize {
         accepted + self.total() + self.unfitted()
     }
 
-    /// `by_reason` keyed by [`RefusalReason::name`] (the stacking adapter's `refused_by_reason`).
+    /// The counts keyed by [`RefusalReason::name`].
     pub fn by_name(&self) -> BTreeMap<String, usize> {
         self.by_reason
             .iter()

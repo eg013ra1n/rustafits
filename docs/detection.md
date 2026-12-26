@@ -1,8 +1,8 @@
 # Star Detection (the plate-solving detector)
 
-`ImageAnalyzer::detect_fast` / `_data` / `_raw` use one detector,
-`detect_stars_adaptive` in `analysis/adaptive_detection.rs`. The stars of a measurement
-(`star_measure`) come from another one, documented in `star_measure/seeds.rs`.
+This is how `ImageAnalyzer::detect_fast`, `detect_fast_data` and `detect_fast_raw` find
+stars. The measurement (`star_measure`, `rustafits analyze`) has a detector of its own,
+described in the documentation of `star_measure::seeds`.
 
 A single global threshold behaves badly on exactly the frames a solver most needs: it
 either drowns in the diffuse light of a bright nebula or galaxy, or thresholds
@@ -35,14 +35,10 @@ chases the bright extended light of a nebula, the mode does not. Noise is a
 whole-frame scan before the between-level count check, bounded only by a safety
 budget of `max(64 * max_stars, 8192)` detections.
 
-This matters more than it sounds. `scan_region` used to return the moment
-`max_stars` detections had accumulated — and the scan is row-major, so on a dense
-frame the fast path only ever saw a horizontal stripe of the image: on
-`cocoon.fits`, all 500 stars sat above y = 1470 of 4176. A solver then received a spatially degenerate star set,
-and registration fitted a transform on one stripe and extrapolated it across the
-whole frame.
+So the stars of a dense frame come from the whole image. Stopping at `max_stars` would
+return only the stars of its first rows, which is a poor basis for a plate solution.
 
-### What the fast path reports
+### What it reports
 
 `FastStar` carries `x`/`y` (pass-1 intensity-weighted, or PSF-refined under
 `with_centroid_refine`), `raw_x`/`raw_y` (always the unrefined pass-1 value),

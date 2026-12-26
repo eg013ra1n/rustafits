@@ -1,21 +1,48 @@
-//! One star-measurement path (spec `docs/superpowers/specs/2026-10-07-one-star-measurement-path-design.md` §2.1):
-//! the stacking Measure stage's per-star fit, per-frame β, frame aggregates, noise and sky statistic as ONE module the
-//! stacking adapter (`stacking::measure`), local normalization's refit and — from Plan C — the Analysis tab call.
-//! `render`-gated like `analysis`; nothing here depends on `stacking` (the stacking-only seed sources, the peak and
-//! structure detectors and the median prefilter, stay adapter-side and hand their seeds in as `SeedSpec::Given`).
+//! Measure the stars of an image: positions, widths, shapes, brightness, and the figures of the whole frame.
 //!
-//! Plan A Task 2 moved the code here verbatim (no arithmetic changed, no operation reordered); the later tasks fix it
-//! defect by defect against the synthetic truth lab.
+//! Most callers need three calls, in [`raw`] and [`analysis_mode`]: read a file, measure it, summarise it.
 //!
-//! **In rustafits** (port plan `docs/superpowers/plans/2026-11-03-star-measure-port.md`, phase 2): copied from
-//! Athenaeum's `athenaeum-core` at 0b6fb183 with paths, serde gates (feature `serde`) and the visibility of the
-//! [`adapter`] helpers changed, nothing else. Its numbers are Athenaeum's stacking and Analysis numbers. The specs,
-//! plans, rulings and modules the docs cite (`stacking::…`, `analysis::…`, `R-…`, `PC-…`) are Athenaeum's.
+//! ```no_run
+//! use std::path::Path;
+//! use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
+//! use astroimage::star_measure::raw::read_measurement_frame;
 //!
-//! Phase 4 of that plan adds the Analysis tab's entry: [`raw`] (a FITS / XISF file read as a raw frame), [`green`] (a
-//! Bayer mosaic measured on its green sites), [`trail`] (trail R²) and [`analysis_mode`] (the measurement and the frame
-//! figures), copied from Athenaeum's `analysis/{input,cfa,trail,analyzer}.rs` at e6344ddd. `raw` and `analysis_mode` are
-//! the stable entry.
+//! # fn main() -> anyhow::Result<()> {
+//! let frame = read_measurement_frame(Path::new("light.fits"))?;
+//! let opts = FrameOptions::default();
+//! let measurement = measure_raw_frame(&frame, &opts, None);
+//! let summary = FrameSummary::from_measurement(&measurement, &opts);
+//! println!("{:?} px over {} stars", summary.median_fwhm, summary.voters);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # How a frame is measured
+//!
+//! 1. A matched filter lists the stars ([`seeds`]). A *seed* is one entry of that list, brightest first.
+//! 2. The star limit decides how many are fitted. It counts *voters*: stars good enough for the figures of the frame. The
+//!    brighter half of the limit comes from the brightest stars, the rest is a sample spread over the others.
+//! 3. Each star that is visited gets one fit: an elliptical Moffat profile, or a Gaussian where the data ask for it
+//!    ([`fit`]). A star that cannot be measured is refused for a stated reason ([`RefusalReason`]).
+//! 4. The figures of the frame are medians over the voters ([`FrameAggregates`]). Under [`MIN_VOTERS`] voters the frame is
+//!    not measured, and has none.
+//!
+//! # The parts
+//!
+//! - [`raw`] reads a file; [`analysis_mode`] measures it. These two are the stable entry.
+//! - [`measure_plane`] measures one plane of pixels you already have, and [`green::measure_green_sites`] a Bayer mosaic.
+//! - [`fit_stars_at`] fits the positions you give.
+//! - [`verdict`] says whether a frame is trailed or defocused; [`streak`] how much of it is covered by streaks.
+//! - [`gain`] and [`night_gain`] estimate the camera's gain.
+//!
+//! The items outside [`raw`] and [`analysis_mode`] are public for programs that need more control, and can change in a minor
+//! release.
+//!
+//! # Units
+//!
+//! The fits work on a scale of 0 to 65535, the *working units*: a raw plane as it is, a calibrated plane (0 to 1) times
+//! [`ADU_SCALE`]. *Native* units are those of the plane the caller hands over. Pixel positions are 0-based, a whole number
+//! at the centre of a pixel.
 
 // Athenaeum's code as copied (port plan G-3): the clippy style lints it trips are allowed, never "fixed" in a way
 // that could move a bit.
@@ -113,25 +140,24 @@ pub fn install_in_span<R: Send>(
     }
 }
 
-/// The spatial correlation of a plane's pixel noise (Task 10b A1c, ruling C-10): a fact of the pixels' provenance, so
-/// the caller states it. Sensor pixels (raw or calibrated, Plan C's CFA super-pixel plane) carry white noise: every
-/// lag-≠0 covariance is 0 and the detection noise's gain is 1 by derivation, nothing read from the plane. A debayered,
-/// resampled, warped or integrated plane mixed its neighbours: the gain is read from the plane's own noise
-/// correlation. `Unknown` is read too: the failure of g := 1 on a mixed plane is a false-seed flood, the failure of
-/// reading on a white plane only A1's lower nebula recall, so the safe side is the read.
+/// Whether a plane's neighbouring pixels share noise. It depends on where the pixels come from, so the caller states it.
+///
+/// Sensor pixels, raw or calibrated, have independent noise. Debayering, resampling and stacking mix neighbours, and the
+/// detection threshold must then allow for it: the correlation is read from the plane. When in doubt say `Unknown`, which is
+/// read too: calling a mixed plane white floods the list with false stars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PixelNoise {
-    /// Sensor pixels, never spatially mixed: the gain is 1, not read.
+    /// Pixels straight from the sensor: independent noise, nothing is read.
     White,
-    /// Pixels mixed by debayering, resampling or integration: the gain is read.
+    /// Pixels mixed by debayering, resampling or stacking: the correlation is read.
     Mixed,
-    /// The caller does not know: the gain is read.
+    /// Not known: the correlation is read.
     #[default]
     Unknown,
 }
 
 impl PixelNoise {
-    /// The value the probe and its flags use: `white` | `mixed` | `unknown`.
+    /// `white`, `mixed` or `unknown`.
     pub fn as_str(self) -> &'static str {
         match self {
             PixelNoise::White => "white",
@@ -150,8 +176,8 @@ impl PixelNoise {
         }
     }
 
-    /// The statement with the debayered-colour fact folded in: a debayered plane is `Mixed`; `White` together with
-    /// `colour` is a contradiction (one `warn!`, the gain is read).
+    /// The statement for one plane of a debayered colour image: `Mixed`, whatever was stated (`White` is logged as a
+    /// contradiction). Unchanged when `colour` is false.
     pub fn with_colour(self, colour: bool) -> PixelNoise {
         match (self, colour) {
             (PixelNoise::White, true) => {
@@ -166,23 +192,20 @@ impl PixelNoise {
     }
 }
 
-/// How a plane's aperture SNR read the correlation of its pixel noise (Task 11, ruling R11-1): the probe's
-/// `snrNoise`.
+/// How the star SNR took the correlation of the pixel noise into account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum SnrNoise {
-    /// The caller stated the pixels white: `kappa` is 1 by derivation, nothing was read.
+    /// The caller stated independent pixels; nothing was read.
     White,
-    /// The plane's noise correlation was read (the matched filter's own read, or the same read once for given seeds)
-    /// and `kappa(A)` sums it over each aperture.
+    /// The correlation was read from the plane and each star's SNR allows for it.
     Read,
-    /// A mixed or unknown plane whose correlation could not be read (or which has no seed): `kappa` is 1, the SNR is
-    /// the white-pixel value and over-reads on a really correlated plane.
+    /// The correlation could not be read. The SNR is that of independent pixels, too high on a mixed plane.
     Unread,
 }
 
 impl SnrNoise {
-    /// The value the probe writes: `white` | `read` | `unread`.
+    /// `white`, `read` or `unread`.
     pub fn as_str(self) -> &'static str {
         match self {
             SnrNoise::White => "white",
@@ -192,98 +215,14 @@ impl SnrNoise {
     }
 }
 
-/// Version of the measurement path's own behaviour — bumped whenever
-/// `star_measure::fit`'s `fit_one`, `accept` or the aperture (or anything else in this module) change what a
-/// fit accepts or measures; folded as `"measureVersion"` into every artifact hash that stores
-/// fit-derived numbers (`measurement_subtree`, `registration_subtree`, `normalization_subtree`).
+/// The version of the measurement: it grows whenever the same pixels would give other numbers.
 ///
-/// Without it a cached artifact cannot tell that the code which produced it
-/// has changed: the config it was keyed on is untouched, but the numbers
-/// would come out different today. M4a Task 2 is exactly that case — the
-/// adaptive sampling region and the inner-region rule moved which stars are
-/// accepted, for the quality measurement AND for local normalization's
-/// PSF-flux scale, which fits through the same `fit_stars` with
-/// `FitParams::default()` (ruling R-M4a-15).
+/// Store it beside the numbers you keep. Numbers of two versions are not comparable: measure the frame again.
 ///
-/// 1 = the fixed `5σ` stamp with the `0.85·r` centre rule (M1-M3).
-/// 2 = the adaptive sampling region + `inner_margin` (M4a Task 2).
-/// 3 = no change to what a fit accepts — bumped so every cached `metrics`
-/// artifact is treated as stale until it comes with a sibling `fits`
-/// artifact (Tier C Task 1, spec §2.2.7): the two are written together from
-/// this version on, and a document from before it never carries `fits` at
-/// all. (Versions 1-3 were `PSF_FIT_VERSION`, formerly in `stacking::psf_signal`.)
-/// 4 = Plan A, the one star-measurement path (this module, F-0…F-7; ruling
-/// R-OSP-1, spec §4.4).
-/// 5 = Plan B, the aperture correction `c` kept per plane (B0) and measured on
-/// point sources of SNR 20 and over only (B4: the cross-plane point-source
-/// screen PB-12' and the SNR floor PB-13' on the `c` candidates, every fit's
-/// SNR read before `c`); `c` and so every flux, weight and LN scale built on it
-/// moves, hence every stage hash that reads a fit.
-/// 6 = Plan C, the `Blend` refusal (R-PC-10: an accepted fit with another
-/// seed of the plane inside its half-maximum contour, at least 0.5 F from its
-/// own seed, is refused) on every path (16c0a2ec): burnt, its stacking
-/// artifacts carry Blend numbers.
-/// 7 = Plan C final: the `Blend` refusal on the Analysis path only (R-PC-10b:
-/// the budget mode; the stacking Measure, LN's refits and registration fit as
-/// at 5): what the Analysis path accepts moves, so every Analysis row and every
-/// stage hash that reads a fit recomputes.
-/// 8 = Plan D D2 (`c`'s colour sample, PD-9): on a 3-plane image an extended `c`
-/// candidate re-enters `c`'s list when a seed of another plane that is not
-/// extended on its own plane lies within the point-source screen's radius, so
-/// `c` and every flux, weight and LN scale built on it moves on colour planes;
-/// mono and 2-plane images are untouched. Plan D D3 (PD-10): the `Blend`
-/// refusal runs on every `measure_plane` path (the stacking Measure's subs,
-/// the master and both SNR-gain crops under every released mode, as the budget mode has since 7); LN's refits and every
-/// `fit_stars_at` caller still fit without it. (The mark it put on a refused
-/// fit's neighbours, `BLEND_NEIGHBOUR`, is gone: Athenaeum issue #56.) What the stacking Measure
-/// accepts moves, so every stage hash that reads a fit recomputes under this
-/// same number (one bump per plan).
-/// 9 = the one yardstick (starloom #4 / #5): ONE star-measurement path, [`measure_plane`] (the matched filter's list,
-/// rule D's star limit, the fit of record on every seed, the voters' frame figures, the Analysis layer on top).
-/// The released path (the frame β and its sample, the plane-level defocus and trail verdicts, the budget and
-/// population modes, the cross-plane rule) is gone, so every number a fit, a frame or a list star carries is
-/// recomputed: every stage hash that reads one, every Analysis row.
-/// 10 = the growth curve's sky (issue #24): a star whose neighbours' masks and the frame's edge leave no pixel in the
-/// outer 30 % of its curve's rings reads its curve back at half the rings (`fit::window::growth`) instead of being
-/// refused `NoFlux`. A fit that was refused `NoFlux` for it is now measured (the window, its fit and every figure
-/// built on them); a curve that was finite is not moved.
-/// Issue #25: a Gaussian-limit fit whose window grew after the switch gets its Moffat at β's bound refit there, so its
-/// Δχ² is measured and it can vote.
-/// Issue #34: the Analysis entry also counts the plane's ring stars ([`PlaneMeasurement::rings`] of [`PlaneMeasurement::ring_tested`], the
-/// radial-profile test of [`ring`]) beside the fit; no measured number moves, and the stacking Measure does not count.
-/// Issue #35: the saturation verdict is per star ([`sat`]: the local clip of the nearest certified cores), a flagged
-/// star is fitted apart and listed; on a raw frame a clip that is not the ADC tie (a full well under it) now flags its
-/// stars out of every frame figure, and a tied raw plane's flagged stars join the list (the accepted count and
-/// `stars_refused` move; its voters and frame figures do not, on the fixtures).
-/// 11 = issue #35's per-star clipped-star test ([`sat`]): the measurement's list and refusal counts changed (a clipped
-/// star is an accepted list entry flagged `SATURATED`, and a clipped core with too few pixels under its level is refused
-/// `MostlySaturated`), and `FrameSummary::stars_refused`, which an Analysis row stores, rises on a raw frame with clipped
-/// stars (the stars the tie rule left `Unfitted`, uncounted, are now listed or refused). Every Analysis row and every
-/// stage hash that reads the list recomputes.
-/// 12 = Athenaeum issue #42: the noise a fit reads on a calibrated plane follows the position ([`domain::noise_by_position`]):
-/// a star's window, pre-screen, fit weights, χ² and vote SNR read the plane's noise times the local noise shape at the star
-/// (`domain/noise_shape.rs`), where they read one noise for the plane. Raw-plane figures do not move. Analysis measures an
-/// externally calibrated float file on this path, so its rows recompute, as does every stage hash that reads a calibrated
-/// plane's fits.
-///
-/// 13 = never released (used in lab catalogs by an image-based clip search that was dropped, Athenaeum issue #47).
-/// 14 = Athenaeum issue #47: a calibrated plane whose camera ceiling is stated (`Domain::Calibrated { ceiling }`) reads it
-/// as its full scale in the clipped-star test. A plane with no stated ceiling measures bit for bit as at 12; Analysis
-/// states none.
-/// 15 = Athenaeum issue #57: the star SNR (the fit's own, which the vote and the fit's SNR thresholds read, and the
-/// voters' figure) reads the plane's noise correlation `kappa(A)` and the debayer's shot spreading again. Planes stated
-/// `Mixed` or `Unknown` move (debayered colour files and integrated masters); a mono light and a Bayer mosaic, stated
-/// white, measure bit for bit as at 14.
-/// 16 = Athenaeum issues #82 and #83: the 3 FWHM aperture sum is gone; every accepted fit carries its light in discs of
-/// fixed radii, each with its own ring sky ([`StarFit::ap`], `photometry::disc_sums`), a star of a Bayer mosaic too
-/// (twice its green sites'). Nothing else moves: every other figure of a fit and of a frame measures bit for bit as at 15.
-///
-/// Policy: ONE bump per merged plan that changes what a fit accepts or
-/// measures, never one per task; Plan C = 7 (6 is burnt, never released),
-/// Plan D = 8. `AnalysisConfig::config_hash` is Plan D's.
+/// Releases 1.7 to 1.10 have version 8, release 2.0 has version 16. The versions between were never released.
 pub const MEASURE_VERSION: u32 = 16;
 
-/// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate).
+/// Wall time of the two phases [`domain::noise_model`] runs: the background and the noise estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PhaseTimings {
@@ -292,75 +231,59 @@ pub struct PhaseTimings {
 }
 
 /// The version of the aperture correction a Bayer mosaic reports from its green sites
-/// ([`PlaneMeasurement::reported_aperture_correction`], OSC zero point): bumped when only that number changes, so
-/// [`MEASURE_VERSION`] and every stored star keep their meaning. 1 = the green-site growth at `5F` divided by
-/// the green lattice density 0.5, the median over up to 64 bright isolated stars. 2 = each star's growth is
-/// phase-matched to its own fitted model: the green-site sum is scaled by the model's all-sites over green-sites sum
-/// within `5F` (the model point-sampled at the pixel centres, as the fit evaluated it) in place of the constant 0.5,
-/// so the dependence of a green sum on where the star's centre falls on the checkerboard cancels (it was ±10 % per
-/// star at FWHM 1.25 px); a star whose model's green share is outside 0.35 to 0.65 is refused.
+/// ([`PlaneMeasurement::reported_aperture_correction`]). It grows when only that number changes, so
+/// [`MEASURE_VERSION`] keeps its meaning.
+///
+/// At version 2 the light on a star's green sites is scaled to all sites by the star's own fitted model, so the result does
+/// not depend on where the star's centre falls on the checkerboard. A star whose model has a green share outside 0.35 to
+/// 0.65 is left out.
 pub const CFA_APERTURE_VERSION: u32 = 2;
 
-/// What [`fit_stars_at`] and [`correct_at_ring`] fit with besides the plane and the seeds (Task 6a; Tasks 9-11 add
-/// fields, so a caller writes `..Default::default()`, ruling F14). The plane is native in [`Self::domain`]; `full_scale`
-/// is native too and the gain is in working units: the pair converts the plane and `full_scale` in one place, so the
-/// same options read one unit system in both calls. `'a` is the borrowed [`Self::footprint`]'s (F-5 round 4).
+/// What [`fit_stars_at`] and [`correct_at_ring`] need besides the plane and the positions. Fields can be added, so write
+/// `..Default::default()`.
+///
+/// The plane and [`Self::full_scale`] are in the units [`Self::domain`] states; the gain and [`Self::sat_level`] are in
+/// working units. Both calls read the same options the same way.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FitStarsOptions<'a> {
-    /// What the plane handed to [`fit_stars_at`] is (its native units and its stated gain): the call prepares the plane as
-    /// [`measure_plane`] does, so the noise, the sky, the saturation level and the gain are the ones the measure path
-    /// would have read on it.
+    /// What the numbers of the plane are.
     pub domain: Domain,
-    /// The plane is one of a debayered colour image's: the saturation test reads a plateau, as
-    /// [`MeasureOptions::colour`] does.
+    /// The plane is one of a debayered colour image.
     pub colour: bool,
-    /// The scale estimator the plane's sky statistic uses, as [`MeasureOptions::scale_estimator`].
+    /// The scale estimator of the sky statistic.
     pub scale_estimator: crate::stats::ScaleEstimator,
-    /// The level from which a pixel is saturated, in the working units: `None` = [`measure_plane`]'s tie rule (the
-    /// plane's maximum when at least two pixels sit at it, else none). A calibrated plane's clip floor
-    /// (`plane::saturation_level`, Athenaeum #35) needs the detection's seeds and field width, which given positions do
-    /// not carry, so `None` never takes one. A caller that already has the measurement's level (a refit on a plane this
-    /// module measured: [`PlaneMeasurement::sat_level`]) passes it.
+    /// The level from which a pixel is saturated, in working units. `None`: the plane's maximum when at least two pixels sit at
+    /// it, else no level. After [`measure_plane`] on the same plane, pass its [`PlaneMeasurement::sat_level`].
     pub sat_level: Option<f64>,
-    /// `mask[i] == false` makes pixel `i` absent, like a non-finite one, in the fit's region and aperture (Plan C's
-    /// CFA green sites); `None` = every pixel present.
+    /// `mask[i] == false` makes pixel `i` absent, like a non-finite one. `None`: every pixel is present.
     pub mask: Option<Vec<bool>>,
-    /// Where the fits' aperture correction comes from (F-5, Task 10): measured on the plane being fitted (the
-    /// default, so LN's two sides each get their own), or the caller's.
+    /// Where the aperture correction of the fits comes from: measured on this plane (the default), or given.
     pub flux_correction: FluxCorrection,
-    /// The fitted plane's full scale in its NATIVE units, those of [`Self::domain`] (F-5 round 4): the aperture
-    /// correction's clip screen caps the plane max at it, `range = min(plane max, full_scale) − sky median` (F-3's
-    /// amplitude clause), both read in working units after one conversion (`full_scale × ` the domain's scale); `None` =
-    /// the plane's own [`SaturationPlane`] decides. LN passes its native [0, 1] planes' `1.0` with
-    /// `Domain::Calibrated`; the measure path keeps its own saturation plane and never reads this.
+    /// The plane's full scale, in the units of [`Self::domain`]. The aperture correction leaves out stars whose fitted peak goes
+    /// over it. `None`: the plane's own ([`SaturationPlane`]).
     pub full_scale: Option<f64>,
-    /// The aperture correction's footprint (F-5 round 4): a star qualifies only when every pixel centre within `12F` of
-    /// it has `footprint[i] == true` — LN passes its `allowed` region (the eroded coverage or overlap), outside which
-    /// the plane holds zero fill and stars it never seeded. Read by the correction and (Task 10b) the ring sky B_i, a
-    /// pixel outside it being absent from the ring, and by the noise by position's shape (Athenaeum issue #42), a pixel outside it being absent there too, never by a fit (that is `mask`'s); borrowed, never copied; `None` =
-    /// the whole plane.
+    /// The part of the plane that holds data, for an image that does not fill its canvas. A star counts for the aperture
+    /// correction only when everything within 12 FWHM of it has `footprint[i] == true`; the sky around a star and the local
+    /// noise leave the pixels outside it out. The fit itself does not read it (use [`Self::mask`] for that). `None`: the whole
+    /// plane.
     pub footprint: Option<&'a [bool]>,
-    /// The ring width `F` (px) every accepted fit's ring sky B_i is read at (`[10F, 12F]` outside every seed's `3F`
-    /// disc) and the aperture correction's growth radius `5F` scales with (Task 10b, ruling B3's arm: LN's pair-common
-    /// geometry hands both sides `max(F_R, F_T)`); `None` = the plane's own frame FWHM. Never read by a fit.
+    /// The width `F`, px, that sets the apertures: a star's sky is read between `10F` and `12F` from it, outside a disc of `3F`
+    /// around every position, and the aperture correction sums its light within `5F`. Give two frames the same width to compare
+    /// their stars. `None`: the plane's own frame FWHM. The fit does not read it.
     pub ring_fwhm: Option<f64>,
-    /// The plane's gain in e- per ADU of the working-unit plane ([`Domain::gain_e_per_working_adu`]): the fit's shot
-    /// term and the SNR's. Both [`fit_stars_at`] and [`correct_at_ring`] read the frame's gain as [`measure_plane`] does
-    /// (`gain::frame_gain`) unless the caller already has it (a gain the Measure stage stated, say); a frame with no gain
-    /// source has no photon term, and the pair reads the same.
+    /// The gain in electrons per working unit, when you have it already. `None`: found as [`measure_plane`] finds it
+    /// ([`gain`]).
     pub gain_e_per_working_adu: Option<f64>,
-    /// The plane's pixel-noise correlation and shot spreading the SNR's aperture noise reads (F-6, Task 11): the
-    /// returned fits' SNR, and the fit's own SNR (its vote and its SNR thresholds). The default is white (`kappa` 1, no
-    /// spreading), which is what LN's and every refit's SNR is.
+    /// The correlation of the plane's pixel noise, for the star SNR. The default is independent noise.
     pub aperture_noise: ApertureNoise,
 }
 
-/// The aperture correction `c` a fit call multiplies every accepted fit's model flux by (F-5, Task 10, ruling
-/// R-OSP-7): `StarFit::signal = model_flux_in_fwtm × c`.
+/// The aperture correction `c`: a fit's flux ([`StarFit::signal`]) is the model's flux inside the ellipse at a tenth of the
+/// maximum, times `c`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum FluxCorrection {
-    /// Measure `c` on the plane the call fits ([`photometry::aperture_correction`]); `c = 1` (and
-    /// `aperture_correction: None`) when fewer than 5 isolated unsaturated stars qualify.
+    /// Measure `c` on the plane that is fitted; 1 (and `aperture_correction: None`) when fewer than 5 isolated unsaturated stars
+    /// qualify.
     #[default]
     FromPlane,
     /// The caller's `c`, applied as is and reported as `FitOutcome::aperture_correction`. One that is not a positive
@@ -485,18 +408,14 @@ fn saturation_plane(
     SaturationPlane::new(bg, noise.sigma, s.max, norm, colour).with_max_count(s.count)
 }
 
-/// Fit the given positions by the one path's fit (spec §4.8, §4.9): each seed is fitted as asked (its own window, the fit
-/// of record), outside the screen and outside the star limit, and then run through the post-fit steps the measure path
-/// runs on its voters ([`correct_at_ring`]: ring sky, aperture SNR, aperture correction, half-flux radius). The
-/// plane is native, in `opts.domain`, and is prepared as [`measure_plane`] prepares one: its background mesh, noise
-/// model, sky, saturation level (`opts.sat_level` when the caller has it) and gain (`opts.gain_e_per_working_adu` when
-/// the caller has it, else the frame's own). The fits are in working units; `opts.full_scale`, a native figure, is
-/// converted with the plane (the same options give [`correct_at_ring`] the same figures). The seeds come in flux order, the
-/// brightest first (a debug build checks it): a seed's place says which of two neighbours is the brighter, whose pixels
-/// are left out of the fainter one's window. `opts.mask` makes pixels
-/// absent; `opts.flux_correction`, `full_scale`, `footprint`, `ring_fwhm` and `aperture_noise` are the aperture
-/// correction's inputs (`full_scale`, when given, replaces the plane's own saturation plane in `c`'s clip screen).
-/// Every fit's `theta` is the angle as the solver left it, as the voters' of [`measure_plane`].
+/// Fit the stars at the given positions, with the same fit [`measure_plane`] makes, whatever their brightness and without a
+/// star limit. Each accepted fit then gets its sky, SNR, aperture correction and half-flux radius ([`correct_at_ring`]).
+///
+/// The plane is in the units `opts.domain` states; its background, noise, sky, saturation level and gain are measured as
+/// [`measure_plane`] measures them, unless `opts` states the last two. The fits come back in working units.
+///
+/// Hand the seeds over brightest first (a debug build checks it): of two neighbours, the brighter one's pixels are left out
+/// of the fainter one's fit.
 pub fn fit_stars_at(
     plane: &[f32],
     w: usize,
@@ -528,15 +447,13 @@ pub fn fit_stars_in_rounds(
     plane::fit_at(plane, w, h, seeds, opts, pool, next)
 }
 
-/// Every fit of `outcome` — a [`fit_stars_at`] result on the same native `plane` with `seeds` and `opts` —
-/// re-reads its ring sky B_i, σ_i at the ring width `ring_fwhm`, and the plane's aperture correction is measured again
-/// from them, as the call would have measured them with `opts.ring_fwhm = Some(ring_fwhm)` (Task 10b, ruling B3: LN's
-/// pair-common geometry knows `max(F_R, F_T)` only once both sides are fitted, and fits nothing twice). Every fit's
-/// `signal` becomes its model flux in its FWTM times the new `c`; `aperture_correction`, `aperture_stars` and
-/// `ring_sky_missing` are the new ones; no centre, width, β or flag moves. `plane` is native in `opts.domain` and is
-/// converted, with `opts.full_scale` and the gain, exactly as [`fit_stars_at`] converts them: the gain is the caller's or
-/// the frame's own, never "none", and a call without `full_scale` reads the plane's own saturation plane as the fit
-/// call did (the plane's statistics are read again unless the options state both a `full_scale` and a gain).
+/// Read the sky, SNR, half-flux radius and aperture correction of `outcome` again with another aperture width `ring_fwhm`,
+/// without a second fit.
+///
+/// `outcome` is a [`fit_stars_at`] result on the same `plane`, `seeds` and `opts`. The result is what that call would have
+/// given with `opts.ring_fwhm = Some(ring_fwhm)`: `signal`, `aperture_correction`, `aperture_stars` and `ring_sky_missing`
+/// change; no centre, width, β or flag does. It serves two frames whose stars are compared at one common width, which is
+/// known only when both are fitted.
 pub fn correct_at_ring(
     plane: &[f32],
     w: usize,

@@ -152,26 +152,14 @@ pub(crate) fn background_and_noise(
     (backgr, sd.max(1e-6))
 }
 
-/// How the two detection levels the falling-threshold ladder starts from
-/// are chosen. `RankBudget` is the historical rule (levels at the
-/// intensities below which `6·max_stars` and `24·max_stars` brightest
-/// pixels lie — a fixed bright-pixel budget, blind to sky brightness);
-/// `NoiseRelative` puts them at `background + k·noise`, with `noise`
-/// measured on the data this detector was handed; `Absolute` takes the two
-/// levels from the caller verbatim, in ADU above background.
+/// How the fast detector picks the levels it looks for stars at.
 ///
-/// The three are not just different numbers: `RankBudget` keeps the full
-/// four-arm ladder (both budget levels, then a fixed `30·noise` peak level,
-/// then a per-tile adaptive pass), which descends until `max_stars` stars
-/// are found. The two caller-chosen variants run ONLY the two requested
-/// levels — the deeper arms would refill the population up to the cap and
-/// undo the caller's threshold choice.
-///
-/// `Absolute` exists for a caller that pre-filters the image it hands in:
-/// a filter that attenuates stars usually attenuates the noise as well, so
-/// a level derived from the FILTERED data moves with the stars and the
-/// filter cancels itself. Such a caller measures the noise on the original
-/// and passes the levels it wants.
+/// - `RankBudget` (the default) starts at the levels above which the `6·max_stars` and `24·max_stars` brightest pixels lie,
+///   and goes deeper, down to a local threshold per tile, until `max_stars` stars are found. It pays no regard to the noise.
+/// - `NoiseRelative` uses two levels, `background + k·noise`, and stops there. The threshold decides how many stars there
+///   are.
+/// - `Absolute` uses two levels the caller gives, in ADU above the background, and stops there. It serves a caller that
+///   filtered the image first and measured the noise before that.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum DetectionLevels {
     #[default]

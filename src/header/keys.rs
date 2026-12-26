@@ -39,7 +39,7 @@ pub fn normalize_keyword(raw: &str) -> Option<String> {
     }
 }
 
-/// Normalised keyword -> raw value of one header, and the format it was read from.
+/// The keywords of one header with their values as text, and the format it was read from.
 #[derive(Debug, Clone)]
 pub struct HeaderKeyMap {
     map: HashMap<String, String>,
@@ -65,24 +65,17 @@ impl HeaderKeyMap {
         self.format
     }
 
-    /// A keyword's value as a number, by the catalog's number rule (`parse_fits_f64`, which `FitsHeader::get_f64`
-    /// and the field resolver use): the value trimmed, a Fortran `D` exponent read as `E`. `NaN` and infinities are
-    /// returned as written; a value that is not a number, or an absent keyword, is `None`.
+    /// A keyword's value as a number; a Fortran `D` exponent is read as `E`. `NaN` and infinities are returned as written. `None`
+    /// for an absent keyword or a value that is not a number.
     pub fn number(&self, key: &str) -> Option<f64> {
         self.get(key).and_then(|v| parse_fits_f64(v.trim()))
     }
 
-    /// A keyword's value as an integer, by the rule of the catalog's scanner line for the map's format, over the
-    /// NORMALISED lookup of [`HeaderKeyMap::get`]. It is not what the catalog's `xbayroff` / `ybayroff` columns hold:
-    /// those read the name as written, in FITS (`FitsHeader::get_i32`, so `HIERARCH xbayroff` is not `XBAYROFF`) and
-    /// in XISF (the element's `name`, last wins), and are [`FrameFacts::xbayroff`](super::FrameFacts::xbayroff) /
-    /// [`FrameFacts::ybayroff`](super::FrameFacts::ybayroff) (from [`read_frame_facts`](super::read_frame_facts)).
-    /// The rule per format:
+    /// A keyword's value as an integer; a fraction is cut off (`0.6` is 0). `None` for an absent keyword or a value that is not a
+    /// number. FITS values may have a Fortran `D` exponent, XISF values may not.
     ///
-    /// - FITS: `FitsHeader::get_i32` (an `i64` cut to 32 bits, else a `parse_fits_f64` number truncated to `i32`),
-    ///   widened to `i64`. `'1'` is 1 (the card rule unquotes it), `0.6` is 0, `1D0` is 1.
-    /// - XISF: the scanner's `parse_offset` (an `i64`, else an `f64` truncated to `i64`; no `D` exponent). `0.6` is
-    ///   0, `1D0` is `None`.
+    /// For the Bayer offsets use [`FrameFacts::xbayroff`](super::FrameFacts::xbayroff) and
+    /// [`FrameFacts::ybayroff`](super::FrameFacts::ybayroff): they ask for the keyword exactly as written, this method does not.
     pub fn integer(&self, key: &str) -> Option<i64> {
         let s = self.get(key)?.trim();
         match self.format {
@@ -96,8 +89,7 @@ impl HeaderKeyMap {
         }
     }
 
-    /// The map the older readers returned: UPPERCASE keys, no `COMMENT` / `HISTORY`, values
-    /// trimmed and blank ones dropped.
+    /// A plain map: upper-case keys, no `COMMENT` or `HISTORY`, values trimmed, blank ones dropped.
     pub fn into_legacy_map(self) -> HashMap<String, String> {
         self.map
             .into_iter()
@@ -148,8 +140,7 @@ impl HeaderKeyMap {
     }
 }
 
-/// The key map of a stored header text of the given format: the text [`super::header_text`] returns, which is the
-/// text Athenaeum stores in its catalog (`fits_header.header`) for the file.
+/// The key map of a header text that [`super::header_text`] returned, of the given format.
 pub fn header_key_map(format: HeaderFormat, text: &str) -> HeaderKeyMap {
     stored_header_key_map(format, text).with_format(format)
 }

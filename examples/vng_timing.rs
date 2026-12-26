@@ -1,6 +1,5 @@
 //! Timing harness for `vng_debayer_f32` — measures a single call against a
-//! synthetic 26 MP (6248x4176) RGGB mosaic, matching the code review's
-//! baseline benchmark so before/after numbers are directly comparable.
+//! synthetic 26 MP (6248x4176) RGGB mosaic.
 //!
 //! Release only (the serial code is unusably slow in debug):
 //!   cargo run --release --example vng_timing

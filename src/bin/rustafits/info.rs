@@ -36,7 +36,7 @@ pub struct InfoArgs {
     #[arg(long, conflicts_with = "facts")]
     csv: bool,
 
-    /// One JSON object per line, per file: its `file` (as given) and its frame facts as Athenaeum's catalog reads them
+    /// One JSON object per line, per file: its `file` (as given) and its frame facts
     /// (size, type, exposure, gain, filter, Bayer pattern and offsets, sub-frame origin, ...). A file that cannot be
     /// read gives `{"file": ..., "error": ...}` (and the error on stderr)
     #[arg(long)]

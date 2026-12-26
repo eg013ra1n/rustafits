@@ -1,50 +1,22 @@
-//! The one path's per-star dump: one table per mono or Bayer frame, one row per seed of the detection list in the list's
-//! order (flux rank, brightest first), in the format, precision and row order of the pinned probe's `--dump-stars`
-//! files with `--dump-exact` (`oy_probe-3aaab3a`; `port/seed-dump-format-3aaab3a.txt`). The port's identity proof reads
-//! them against the probe's (`port/tools/cmp_port.py --contract`, plan one-yardstick Task 7a, ruling 7a-IDENTITY).
+//! Every detected star with its fit, as a table per frame, brightest first. For comparing two versions of the measurement.
 //!
-//!     cargo run -p rustafits --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]
-//!     cargo run -p rustafits --example star_dump --release -- --judge IN.tsv > OUT.tsv
+//!     cargo run --example star_dump --release -- LIST OUTDIR --max-stars N [--config NAME] [--cfa-only] [--figures FILE] [--runs N]
+//!     cargo run --example star_dump --release -- --judge IN.tsv > OUT.tsv
 //!
-//! `--judge IN.tsv` measures nothing: it judges each row of a table of per-frame signals alone (`star_measure::verdict::judge`; no row is
-//! compared with another). The table's columns are read by name: `label`, `measured`, `chi`, `ecc` and `top_axis`; any other column is ignored.
-//! `none`, `nan`, `-` or an empty cell is a missing value. It prints `label`, `verdict` (the first verdict, `-` for none), `reason` (its reasons
-//! joined by `+`), the three signals, and `verdicts`, which lists all of them as `verdict[reason+reason];verdict[reason]`
-//! (`trailed[eccentricity+chi+top_axis]`).
+//! `LIST` is a text file with one frame per line: `label<TAB>path`, or a path alone, which is then also the label. An
+//! optional third column is the level at which the camera clipped, for a calibrated frame, in the frame's own units. An
+//! integer file is read as a raw frame, a float file as a calibrated one; a colour file is skipped with a line on stderr.
 //!
-//! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path), with an optional third column
-//! `<TAB>ceiling`: the camera's ceiling of a calibrated frame in its own unit (`Domain::Calibrated { ceiling }`); a file's domain is decided by
-//! the library (`astroimage::star_measure::raw::read_measurement_frame`, DOMAIN RULING r2) on the file's sample format: an
-//! integer format (FITS BITPIX 8, 16 and 32, XISF UInt8, UInt16 and UInt32) is a raw frame in its ADU, a float format (FITS
-//! -32 and -64, XISF Float32 and Float64, divided back by 65535) a calibrated light; a colour file is skipped with a line on stderr. `--max-stars N` is required (no default): the host's star limit, counted in voters.
-//! `OUTDIR/<config>__<safe label>__<plane>.tsv`, `config` defaulting to `cli`, the label with every character that is
-//! not a letter, a digit, `-` or `_` replaced by `_`, the plane `mono` or `cfa-green`.
+//! A frame's table is `OUTDIR/<config>__<label>__<plane>.tsv`: `config` is `cli` unless `--config` names it, `plane` is
+//! `mono` or `cfa-green`, and every character of the label that is not a letter, a digit, `-` or `_` becomes `_`.
+//! `--max-stars` is the star limit. `theta` is the angle as the solver left it, not folded. The bits of `flags` are 1 for a
+//! saturated star, 16 for a voter and 512 for a star fitted as a Gaussian.
 //!
-//! `theta` is the angle as the solver left it (`SeedOutcome::theta_solved`, not folded), as the probe writes it.
-//! `sig_cov` (the probe's last column under `--shape 1`) is the star's σ_d from the fit's covariance
-//! (`StarFit::sigma_d`) in `{:e}`, full precision, `NaN` where the fit gave none; the contract compares it on the accepted
-//! voter rows. The extra last column `block` is the port's BLOCK flag (the probe has no such bit; the contract compares it
-//! with the reference's visited-at-weight-1 rows).
+//! `--figures FILE` also writes a table with the figures of every frame, one row each. With `--runs N` each frame is measured
+//! N times and the column `oy_ms` holds the median time in ms.
 //!
-//! `--figures FILE` also writes the frame table, one row per frame, in the probe's summary TSV's columns, in its order and its
-//! spelling (`cmp_port.py --cols` reads it against the reference's): the key `config label plane` (the label as the list gives
-//! it), `w h`, the frame figures `oy_frame` (the pre-pixel FWHM, `5` decimals, `none` when absent) and `oy_frame_eff` (the
-//! effective one), the voting / accepted / fitted / seeds / found counts, `oy_beta oy_ecc` (`3` decimals, `none` for an
-//! absent figure), `lm_iters lm_evals`, `gain gain_src` (`header`, `cells`, `sky-ratio` or `fallback`), every refusal count
-//! `r_<Reason>` in the probe's order, `oy_shape_n oy_shape_cov`, the voter figures `oy_hfr oy_snr oy_snr_weight
-//! oy_psf_signal`, `oy_stars_detected oy_trail_r2 oy_whole oy_s6_voters oy_s6_ext_voters oy_s6_c`, and every `v1_*` column
-//! (`v1_measured v1_voters`, the verdict signals `v1_chi v1_chi_n v1_top_axis v1_top_n v1_ext_seeds v1_ext_share
-//! v1_ext_withdrawn v1_stars v1_bg v1_fwhm v1_ecc`, `v1_domain v1_gain` and the header's time and site `v1_dateobs v1_exptime
-//! v1_lat v1_lon v1_elev`; the probe's `{:e}` spelling, `none` for an absent value). No timing column and no `prod_*` column is
-//! written unless `--runs N` is given: the measurement is then run N times (N >= 1; the table and dumps are the last run's)
-//! and the column `oy_ms` (after `oy_ecc`, where the probe writes it) carries the median wall time of one run in ms. The probe's `oy_trail_r2w` and `oy_s6_hfr_n` are
-//! not written (`oy_trail_r2` is: the voters' trail R^2, Task 8; the weighted one is the probe's own variant), the port keeps no count of the voters with a finite HFR, and the probe's
-//! per-stage times and its production-path columns (`prod_*`) have no counterpart on the one path. `v1_ext_withdrawn` is `0`
-//! on every frame: the port withdraws no extended seed's vote (the record's `--v1-ext-vote 1`).
-//!
-//! The `flags` column carries the probe's bits for what the port knows: 1 saturated start window, 16 voter, 512 Gaussian limit; the probe's
-//! diagnostic bits (grown, β fixed, the two sky tests, the Gaussian-limit refusals) are not reproduced, and neither
-//! is the probe's `s_half` / `half` on a refused row's later windows (they are not part of the contract).
+//! `--judge IN.tsv` measures nothing. It reads the columns `label`, `measured`, `chi`, `ecc` and `top_axis` of a table and
+//! prints the verdict on each row (`star_measure::verdict::judge`). `none`, `nan`, `-` or an empty cell is a missing value.
 
 use std::path::{Path, PathBuf};
 

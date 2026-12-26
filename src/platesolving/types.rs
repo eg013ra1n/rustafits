@@ -1,3 +1,5 @@
+//! The types the plate-solving modules share.
+
 /// A star from a reference catalog, with epoch-corrected coordinates.
 #[derive(Clone, Debug)]
 pub struct CatalogStar {
@@ -47,16 +49,18 @@ pub struct SolveHints {
     pub pixel_scale_arcsec: Option<f64>,
 }
 
-/// Configuration for the pattern matcher.
+/// Settings for a matcher you write yourself. Nothing in this crate reads them:
+/// [`build_quads`](super::pattern_matcher::build_quads) and [`match_quads`](super::pattern_matcher::match_quads) take their
+/// settings as arguments.
 #[derive(Clone, Debug)]
 pub struct PatternMatcherConfig {
     /// Maximum number of brightest stars to use.
     pub max_stars: usize,
-    /// Quantization bin size for hash keys.
+    /// Tolerance on the distance ratios.
     pub hash_tolerance: f64,
-    /// Expected arcsec/px — reject quads whose scale differs >20%.
+    /// Expected scale, arcsec per pixel.
     pub scale_hint: Option<f64>,
-    /// Check adjacent hash bins (±1 in each dimension).
+    /// Look in the neighbouring hash bins too, for a matcher that uses a hash table.
     pub multi_probe: bool,
 }
 
@@ -111,6 +115,10 @@ pub struct SipCoefficients {
 }
 
 impl SipCoefficients {
+    /// All-zero coefficients.
+    ///
+    /// # Panics
+    /// When `order` is above 5.
     pub fn new(order: u8) -> Self {
         assert!(order <= 5, "SIP order must be <= 5");
         Self {
@@ -119,6 +127,7 @@ impl SipCoefficients {
         }
     }
 
+    /// The polynomial at `(u, v)`: the sum of `coeffs[i][j]·u^i·v^j` over `2 <= i + j <= order`.
     pub fn evaluate(&self, u: f64, v: f64) -> f64 {
         let mut result = 0.0;
         for i in 0..=(self.order as usize) {
@@ -132,9 +141,7 @@ impl SipCoefficients {
     }
 }
 
-/// A detected star in image pixel coordinates, used as input to the pattern matcher.
-/// This mirrors the fields needed from the analysis::DetectedStar struct
-/// but uses f64 for numerical precision in plate solving math.
+/// A star detected in an image, in pixels.
 #[derive(Clone, Debug)]
 pub struct ImageStar {
     /// Centroid X in pixels (subpixel).

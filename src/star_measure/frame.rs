@@ -1,12 +1,12 @@
-//! Frame aggregates over the accepted fits (math reference §1.1; spec 2026-10-07 §2.1 `frame`): the PSF-signal totals
-//! `TFlux` / `TMeanFlux` and the one path's frame figures ([`FrameAggregates`], spec §4.5), with the median helper they
-//! share.
+//! The figures of a frame from its accepted fits: [`FrameAggregates`] over the voters, and the flux totals
+//! ([`signal_totals`]).
 
 use super::fit::StarFit;
 
 /// Chauvenet's criterion, the rejection limit for the mean-flux vector.
 pub const RCR_LIMIT: f64 = 0.5;
 
+/// The summed fluxes of a frame's stars.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SignalTotals {
     /// `Σ signal_i` over every accepted fit.
@@ -28,8 +28,8 @@ fn kahan_sum(it: impl Iterator<Item = f64>) -> f64 {
     s
 }
 
-/// `TFlux` and `TMeanFlux` (math reference §1.1): the mean-flux vector is
-/// cleaned by RCR (limit 0.5) and Winsorized so nothing leaves the sum.
+/// The summed flux of the fits and the summed mean flux. Outliers among the mean fluxes are found by [`super::robust::rcr`]
+/// and replaced by the nearest value kept, so no star leaves the sum.
 pub fn signal_totals(fits: &[StarFit]) -> SignalTotals {
     if fits.is_empty() {
         return SignalTotals {
@@ -74,61 +74,51 @@ pub fn finite_median(it: impl Iterator<Item = f64>) -> Option<f64> {
     })
 }
 
-/// The fewest voters a frame needs for any of its figures (spec §4.5): under this the frame is *not measured*, and each
-/// figure is absent, never 0.
+/// The fewest voters a frame needs for any of its figures. Under this the frame is *not measured*, and each figure is
+/// absent, never 0.
 pub const MIN_VOTERS: usize = 10;
 
-/// The frame figures of the one path (spec §4.5), read off the voters of one plane's star list. Every `Option` is `None`
-/// under [`MIN_VOTERS`] ([`FrameAggregates::measured`]). A voter is a fit carrying [`super::StarFlags::VOTER`]; extended
-/// seeds vote (R6 is reverted), so the voters are selected by that bit and never by
-/// [`super::StarFlags::in_statistic`], which drops [`super::StarFlags::EXTENDED`].
-///
-/// Task 7a fills `voters`, `fwhm_px`, `fwhm_prepixel_px`, `extended_seeds` and `extended_share`, Task 7s the shape
-/// figures, Task 7v the voter figures and the verdict signals.
+/// The figures of a frame, read from its voters: the fits that carry [`super::StarFlags::VOTER`]. The figures of the voters
+/// are `None` under [`MIN_VOTERS`] of them ([`FrameAggregates::measured`]).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FrameAggregates {
     /// The fits that vote.
     pub voters: usize,
-    /// The frame's FWHM, px: the median over the voters of each one's effective FWHM (the fitted profile convolved with
-    /// the 1 x 1 px box; Anderson & King 2000), the weighted median when the star limit binds (Task 7b).
+    /// The frame's FWHM, px: the median of the voters' effective widths, the fitted profile convolved with the 1 x 1 px pixel
+    /// (Anderson & King 2000). A weighted median when the star limit left stars out.
     pub fwhm_px: Option<f64>,
-    /// The median of the voters' fitted geometric FWHM before the pixel's box: a diagnostic, never a figure.
+    /// The median of the voters' fitted widths without the pixel's own width. For diagnosis; [`Self::fwhm_px`] is the frame's
+    /// FWHM.
     pub fwhm_prepixel_px: Option<f64>,
-    /// The median β of the shape voters (Task 7s).
+    /// The median β of the shape voters.
     pub beta: Option<f64>,
-    /// The median debiased eccentricity of the shape voters (Task 7s).
+    /// The median eccentricity of the shape voters, with the bias that noise adds taken off.
     pub eccentricity: Option<f64>,
-    /// The elongation, px: the median over the shape voters of each star's long-axis FWHM less its short-axis FWHM, the
-    /// geometric FWHM before the pixel's box, in image pixels. It is read from the same paired axes, the same shape
-    /// voters and the same plain median (never weighted, as the eccentricity's) as [`Self::eccentricity`], and the short
-    /// axis is debiased by the star's own debiased eccentricity (b = a·√(1 − e²)), so a round star reads 0 exactly where
-    /// its eccentricity does. `None` exactly where `eccentricity` is `None`.
+    /// How much longer than wide the stars are, px: the median over the shape voters of the long FWHM less the short one, with
+    /// the bias that noise adds taken off. A round star reads 0. `None` exactly where `eccentricity` is.
     pub elongation_px: Option<f64>,
-    /// The shape voters, and how many of them took the covariance's σ_d (Task 7s).
+    /// The number of shape voters (the voters bright enough for shapes), and how many of them had an error estimate from their
+    /// own fit.
     pub shape_n: usize,
     pub shape_cov: usize,
-    /// The median half-flux radius, aperture SNR and flux, and the median peak, of the voters (Task 7v). Each is `None`
-    /// where no voter has a finite value (and always on a frame that is not measured): a figure that cannot be computed
-    /// is not measured, never `0` (controller ruling 2026-12-13, task 7y; the record writes `0` there, the port does not).
+    /// The medians over the voters of the half-flux radius, the aperture SNR, the flux and the peak. Each is `None` where no
+    /// voter has a finite value.
     pub hfr_median: Option<f64>,
     pub snr_median: Option<f64>,
     pub flux_median: Option<f64>,
     pub peak_median: Option<f64>,
-    /// `snr_weight` = (median flux)² / (noise² · background) and `psf_signal` = median peak / noise, in the plane's
-    /// working units throughout (Task 7v); `None` where the flux or peak is absent or the noise or background is not
-    /// a positive number: a measured frame whose noise or sky median is 0 or negative (a calibrated light with its sky
-    /// subtracted) carries `None`, where the record's `finite_or_zero` wrote `0`. A value that cannot be computed is "not
-    /// measured", and a `0` would read as the worst frame and weigh it out silently (controller ruling 2026-12-13, task
-    /// 7y; spec §5.2). A host must treat `None` here as not measured (Tasks 11a, 18, 19).
+    /// `snr_weight` is (median flux)² / (noise² · background), `psf_signal` the median peak over the noise, both in working
+    /// units. `None` where a term is absent or the noise or the background is not positive, as on a calibrated frame whose sky
+    /// was subtracted. `None` means not measured: do not read it as a weight of 0.
     pub snr_weight: Option<f64>,
     pub psf_signal: Option<f64>,
     /// How many of the plane's seeds the detection flagged extended, and their share of all its seeds (a verdict
     /// signal, not a vote rule).
     pub extended_seeds: usize,
     pub extended_share: f64,
-    /// The trail evidence |⟨χ⟩| over the shape voters and the voters it read (`None` under 3); the lone axis ratio
-    /// over the 200 seeds of highest pre-fit SNR, one satellite's line set aside, and the seeds it read (Task 7v). Both
-    /// are read whether or not the frame is measured.
+    /// Evidence of a trail: the modulus of the mean ellipticity over the shape voters, with their count (`None` under 3); and
+    /// the median axis ratio of the 200 brightest seeds, a single satellite's line set aside, with theirs. Read whether or not
+    /// the frame is measured.
     pub chi: Option<f64>,
     pub chi_n: usize,
     pub top_axis: Option<f64>,

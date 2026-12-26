@@ -18,7 +18,7 @@ Examples:
   rustafits night1/ -r -o out/ -n           # a tree, mirrored; skip existing
   rustafits m31.xisf -o - | viewer -        # JPEG on stdout
   rustafits info night1/                    # exposure, filter, gain, temp per file
-  rustafits analyze night1/ --sort fwhm     # Analysis-tab star metrics, sharpest first
+  rustafits analyze night1/ --sort fwhm     # star metrics, sharpest first
   rustafits completions zsh > ~/.zfunc/_rustafits";
 
 #[derive(Parser, Debug)]
@@ -45,7 +45,7 @@ enum Command {
     Convert(convert::ConvertArgs),
     /// Header summary without reading pixels: size, type, exposure, filter, gain, temperature
     Info(info::InfoArgs),
-    /// Star metrics per frame: stars, FWHM, HFR, eccentricity, SNR (Athenaeum's Analysis numbers)
+    /// Star metrics per frame: stars, FWHM, HFR, eccentricity, SNR
     Analyze(analyze::AnalyzeArgs),
     /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
     Completions {

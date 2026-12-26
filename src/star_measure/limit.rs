@@ -48,31 +48,26 @@ use super::{Seed, StarFit};
 pub(crate) const MIN_HALF_PX: i64 = 5;
 const _: () = assert!(MIN_HALF_PX == super::fit::window::HALF_MIN as i64, "the candidate's border is the window's least half");
 
-/// A host's floor on rule D's block (Athenaeum #37): registration reads the block, so a limit N under twice its budget
-/// must still leave it that many stars it keeps. The block is visited brightest first until it holds ⌈N / 2⌉ voters and
-/// [`BlockFloor::stars`] fits [`BlockFloor::keeps`] says the host keeps, or the candidates end, whatever `stars` is
-/// against ⌈N / 2⌉ (a voter need not pass the host's cuts). The default asks nothing (`stars` 0): the block is ⌈N / 2⌉
-/// voters, every bit as the limit alone gives it.
+/// Ask for a minimum of good bright stars, for example to register frames on them.
+///
+/// The star limit N first visits the brightest stars until ⌈N / 2⌉ of them vote. With a floor it goes on until
+/// [`BlockFloor::stars`] accepted fits also pass [`BlockFloor::keeps`], or no star is left. The default asks for nothing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase", default))]
 pub struct BlockFloor {
-    /// The fits the block must hold that the host keeps (a registration's `maxStars`); 0 asks nothing.
+    /// How many good stars to ask for; 0 asks for nothing.
     pub stars: usize,
-    /// The host's cut on `1 / residual`, the fit's amplitude-to-noise: a fit under it is not kept (a residual of 0 or
-    /// less is never cut).
+    /// A fit is good enough when `1 / residual`, its amplitude over its scatter, is at least this.
     pub min_fit_snr: f64,
 }
 
 impl BlockFloor {
-    /// No floor: the block is ⌈N / 2⌉ voters.
+    /// No floor.
     pub const NONE: BlockFloor = BlockFloor { stars: 0, min_fit_snr: 0.0 };
 
-    /// Whether the host keeps the accepted fit `fit`: its `1 / residual` is at least `min_fit_snr` (a residual of 0 or less
-    /// passes), read at the precision a stored list holds it (`residual` rounded to `f32`, as the `.athf` artifact writes
-    /// it), so a fit this counts is a fit registration keeps after it reads the list back. The star's shape is not asked: a
-    /// frame's own trailing is common to its stars and moves none against the others (Athenaeum #86). The one predicate
-    /// starloom's registration cut and this floor's count share, so the two cannot differ.
+    /// Whether the fit is good enough to count: `1 / residual` is at least `min_fit_snr` (a residual of 0 or less passes). The
+    /// residual is read in `f32` precision, so a list stored in `f32` gives the same answer. The star's shape is not asked.
     pub fn keeps(&self, fit: &StarFit) -> bool {
         let residual = f64::from(fit.residual as f32);
         let snr = if residual > 0.0 { 1.0 / residual } else { f64::INFINITY };

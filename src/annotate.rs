@@ -29,10 +29,9 @@ pub struct AnnotationConfig {
     pub max_radius: f32,
     /// Line thickness: 1 = single pixel, 2 = 3px cross kernel, 3 = 5px diamond.
     pub line_width: u8,
-    /// Eccentricity threshold: below this is green (good).
+    /// Eccentricity threshold: up to this is green (good).
     pub ecc_good: f32,
-    /// Eccentricity threshold: between `ecc_good` and this is yellow (warning).
-    /// At or above this is red (problem).
+    /// Eccentricity threshold: above `ecc_good` and up to this is yellow (warning), more is red (problem).
     pub ecc_warn: f32,
     /// FWHM ratio threshold: below this is green (good). Ratio = star FWHM / median FWHM.
     pub fwhm_good: f32,
@@ -69,7 +68,7 @@ pub struct StarAnnotation {
     pub semi_major: f32,
     /// Semi-minor axis in output pixels.
     pub semi_minor: f32,
-    /// Rotation angle (radians), counter-clockwise from +X axis.
+    /// Rotation angle (radians), from +X towards +Y.
     pub theta: f32,
     /// Original eccentricity value.
     pub eccentricity: f32,
@@ -85,7 +84,7 @@ pub struct StarAnnotation {
 ///
 /// Positions are in the file's row order (unflipped; [`compute_overlay`] flips when the render does). `fwhm_x` is the
 /// MAJOR axis's FWHM, `fwhm_y` the minor's, and `theta` is the major axis's angle from the image x axis, radians
-/// (counter-clockwise from +X): the convention of `star_measure::StarFit`.
+/// (from +X towards +Y): the convention of `star_measure::StarFit`.
 ///
 /// A plain, all-public struct on purpose: a caller can build one from its own measurements. Its field set is frozen
 /// within a major version (no `#[non_exhaustive]`).
@@ -99,7 +98,7 @@ pub struct OverlayStar {
     pub fwhm_x: f32,
     /// FWHM along the minor axis, source pixels.
     pub fwhm_y: f32,
-    /// Position angle of the major axis, radians, counter-clockwise from +X.
+    /// Position angle of the major axis, radians, from +X towards +Y.
     pub theta: f32,
     /// Eccentricity: 0 = round, approaching 1 = elongated.
     pub eccentricity: f32,
@@ -128,10 +127,9 @@ pub struct StarOverlay {
 }
 
 impl StarOverlay {
-    /// The overlay of an Analysis-mode measurement: one [`OverlayStar`] per accepted fit of `pm` (saturated and
-    /// extended fits included; the voters are among them), converted from f64, and `summary.median_fwhm` as the frame
-    /// median (0.0 when the frame is not measured). `frame_w` and `frame_h` are the measured frame's size
-    /// (`RawFrame::w`, `RawFrame::h`), also for a mosaic measured on its green sites.
+    /// The overlay of a measured frame: every accepted star of `pm`, saturated and extended ones included, and the median FWHM of
+    /// `summary` (0.0 when the frame is not measured). `frame_w` and `frame_h` are the size of the frame that was measured
+    /// (`RawFrame::w`, `RawFrame::h`), also for a Bayer mosaic.
     pub fn from_measurement(
         frame_w: usize,
         frame_h: usize,

@@ -8,6 +8,19 @@ use crate::output::{self, PngCompression};
 use crate::pipeline;
 use crate::types::{ImageHeader, ImageMetadata, PixelData, ProcessConfig, ProcessedImage};
 
+/// Converts a FITS or XISF file to a stretched 8-bit image: JPEG, PNG or pixels in memory.
+///
+/// A builder: set what you need, then call [`convert`](Self::convert) (file to file), [`process`](Self::process) (file to
+/// memory) or [`process_data`](Self::process_data) (pixels you already have).
+///
+/// ```no_run
+/// use astroimage::ImageConverter;
+///
+/// # fn main() -> anyhow::Result<()> {
+/// ImageConverter::new().with_downscale(2).with_quality(90).convert("light.fits", "light.jpg")?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct ImageConverter {
     downscale: usize,
     quality: u8,
@@ -20,6 +33,7 @@ pub struct ImageConverter {
 }
 
 impl ImageConverter {
+    /// The defaults: full size, JPEG quality 95, super-pixel debayering of Bayer images, RGB output.
     pub fn new() -> Self {
         ImageConverter {
             downscale: 1,
@@ -33,22 +47,27 @@ impl ImageConverter {
         }
     }
 
+    /// Shrink by an integer factor (1 = full size; 0 counts as 1). The super-pixel debayer already halves a Bayer image, so for
+    /// one 2 means the debayer alone and 4 the debayer and a further factor 2.
     pub fn with_downscale(mut self, factor: usize) -> Self {
         // Factor 0 would divide-by-zero in the downscale kernels.
         self.downscale = factor.max(1);
         self
     }
 
+    /// JPEG quality, 1 to 100 (values outside are clamped).
     pub fn with_quality(mut self, quality: u8) -> Self {
         self.quality = quality.clamp(1, 100);
         self
     }
 
+    /// Render a Bayer mosaic as a gray image.
     pub fn without_debayer(mut self) -> Self {
         self.apply_debayer = false;
         self
     }
 
+    /// Bin a mono image 2x2: half the size, faster.
     pub fn with_preview_mode(mut self) -> Self {
         self.preview_mode = true;
         self
@@ -60,9 +79,9 @@ impl ImageConverter {
         self
     }
 
-    /// Debayer CFA input at native resolution with the gradient method
-    /// instead of folding 2x2 tiles into single pixels. See
-    /// [`ProcessConfig::vng_debayer`].
+    /// Debayer at the file's own resolution with the variable number of gradients method ([`crate::processing::vng`]) instead
+    /// of folding each 2x2 cell into one pixel. Four times the pixels and much slower: meant for one frame somebody is looking
+    /// at.
     pub fn with_vng_debayer(mut self) -> Self {
         self.vng_debayer = true;
         self
@@ -75,12 +94,16 @@ impl ImageConverter {
         self
     }
 
+    /// Run the parallel work on this thread pool instead of rayon's global one.
     pub fn with_thread_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.thread_pool = Some(pool);
         self
     }
 
-    /// Read raw pixel data from a FITS/XISF file without any processing.
+    /// Read the pixels of a FITS or XISF file, without stretch or debayering.
+    ///
+    /// FITS values are the physical ones (`BZERO` and `BSCALE` applied). XISF floats are scaled to 0 to 65535, so that both
+    /// formats can be displayed alike; for the values as the file states them use [`crate::stored::read_stored`].
     pub fn read_raw<P: AsRef<Path>>(path: P) -> Result<(ImageMetadata, PixelData)> {
         formats::read_image(path.as_ref()).context("Failed to read image")
     }

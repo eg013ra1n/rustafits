@@ -1,53 +1,44 @@
-//! Frame verdicts with reasons (spec §5.9): a frame judged alone from its own signals, each verdict with the reasons that fired and the signals it
-//! read. A pure function of one frame's signals: nothing here reads pixels or a catalog, and no rule compares a frame with other frames (the
-//! night, its peers or the setup's history; owner, 2026-12-18, Athenaeum #34). The caller measures the signals.
+//! Is a frame usable? A verdict on one frame from its own figures, with the reasons.
 //!
-//! **The verdicts** ([`judge`]; Not measured, Trailed and Defocused are the only ones, listed in this order):
-//! 1. **Not measured**: the measurement gave the frame no figures (fewer than ten voters, [`Reason::FewerThanTenVoters`]). Trailed is not read
-//!    on such a frame (its signals are the voters'); Defocused is, because its evidence does not depend on the voters.
-//! 2. **Trailed**, any of the three bars, each a fixed number on one signal of the frame (a missing or non-finite signal never fires; the reasons
-//!    come in this order):
-//!    - the frame eccentricity is at least [`TRAIL_ECC`] ([`Reason::Eccentricity`]): a trail 2.7 star widths long;
-//!    - |<chi>| is at least [`TRAIL_CHI`] ([`Reason::Chi`]): the modulus of the mean complex ellipticity over the shape voters, read as it is
-//!      (Bernstein and Jarvis 2002). A trail is one direction across the whole field, so it survives the mean, while a field's aberrations
-//!      (coma, tilt, astigmatism turning with the field angle) and ring-shaped stars average out (Kaiser, Squires and Broadhurst 1995 read a
-//!      field's anisotropy the same way). For a coherent elongation |<chi>| = (a² - b²) / (a² + b²), and a trail of length L adds L² / 12 to one
-//!      second moment, so 0.32 is a trail about 1.4 star widths long;
-//!    - the median axis ratio of the 200 brightest seeds' fits is at most [`TRAIL_TOP_AXIS`] ([`Reason::TopAxis`]): a trail longer than the fit
-//!      window is fitted as fragments, so the eccentricity and |<chi>| underread, while the brightest seeds are the streaks themselves. A satellite is one
-//!      object and counts once: when its line is why the median is low, the signal is read off that line (the module `signals`), so round
-//!      stars crossed by one satellite do not fire. Two equally bright satellites still do.
-//! 3. **Defocused**, ring-shaped stars (owner, 2026-12-18): at least [`DEFOCUS_MIN_RINGS`] of the frame's testable stars are rings, and those are at
-//!    least [`DEFOCUS_RING_SHARE`] of them ([`Reason::RingStars`]). A star far out of focus is the image of the telescope's pupil: a filled
-//!    annulus whose hole is the shadow of the central obstruction (Tokovinin and Heathcote 2006). The counts are the ring census of the Analysis
-//!    measurement ([`crate::star_measure::PlaneMeasurement::rings`] of [`crate::star_measure::PlaneMeasurement::ring_tested`]; the test is the
-//!    module `ring`'s): the brightest 30 testable stars by seed flux, each read from its own radial profile (a core mean under 0.9 of the ring's,
-//!    at least 4 of 8 octants lit, a footprint filling 0.6 of its disc), a star with a clipped core or a hole too shallow for its noise not
-//!    testable. A soft filled disc (a defocus short of the ring, or a telescope with no obstruction) is not caught: no fixed bar on the frame alone
-//!    tells it from a soft sky, and the stacking weights such a frame down instead.
+//! [`judge`] reads the [`FrameSignals`] of a frame, most of which a [`super::analysis_mode::FrameSummary`] holds. It looks at no
+//! pixels and compares no frames.
 //!
-//! [`Verdict::withholds`] decides whether a frame loses its figures (Not measured only: verdicts are labels, Athenaeum issue #29);
-//! [`Verdict::makes_unusable`] decides the frame's verdict column.
+//! 1. **Not measured**: the frame has fewer than ten voters ([`Reason::FewerThanTenVoters`]).
+//! 2. **Trailed**, when any of three signals passes its fixed limit. A missing signal never does.
+//!    - The eccentricity is at least [`TRAIL_ECC`] ([`Reason::Eccentricity`]): a trail 2.7 star widths long.
+//!    - The modulus of the mean ellipticity of the stars is at least [`TRAIL_CHI`] ([`Reason::Chi`]; Bernstein & Jarvis
+//!      2002). A trail has one direction over the whole field and survives the mean, while the elongations of optical
+//!      aberrations turn with the field and average out. The limit is a trail of about 1.4 star widths.
+//!    - The median axis ratio of the 200 brightest seeds is at most [`TRAIL_TOP_AXIS`] ([`Reason::TopAxis`]): a trail longer
+//!      than the fit's window. One satellite does not cause it; two equally bright ones can.
+//! 3. **Defocused**: at least [`DEFOCUS_MIN_RINGS`] of the bright stars tested are rings, and at least
+//!    [`DEFOCUS_RING_SHARE`] of them ([`Reason::RingStars`]). A star far out of focus is an image of the telescope's pupil: a
+//!    disc with the shadow of the central obstruction in it (Tokovinin & Heathcote 2006). A slight defocus, or one of a
+//!    telescope without an obstruction, gives soft discs and is not caught.
 //!
-//! References:
-//! - Bernstein G.M., Jarvis M. (2002), "Shapes and Shears, Stars and Smears: Optimal Measurements for Weak Lensing", AJ 123:583-618 (the complex
-//!   ellipticity; a trail adds L^2/12 to one second moment, at one angle across the field; second moments add under convolution).
-//! - Kaiser N., Squires G., Broadhurst T. (1995), "A Method for Weak Lensing Observations", ApJ 449:460-475 (a field's PSF anisotropy as the mean
-//!   of the stars' complex ellipticities).
-//! - Tokovinin A., Heathcote S. (2006), "Donut: measuring optical aberrations from a single extrafocal image", PASP 118:1165-1175 (a far-defocused
-//!   star is the pupil's image, the obstruction's shadow at its centre).
-//! - The census's thresholds and the 5 / quarter rule are Athenaeum's own and published nowhere: the thresholds were set on the catalog's frames
-//!   (the reasons are on the constants of the module `ring`) and the rule is the owner's ruling of 2026-10-08.
+//! A frame that is not measured is never called Trailed; it can be Defocused.
+//!
+//! The limits on the ring stars were set by inspecting real frames; they are not from a publication.
+//!
+//! # References
+//!
+//! - Bernstein, G. M., & Jarvis, M. (2002). Shapes and Shears, Stars and Smears: Optimal Measurements for Weak Lensing. *The
+//!   Astronomical Journal*, 123, 583–618. (The complex ellipticity.)
+//! - Kaiser, N., Squires, G., & Broadhurst, T. (1995). A Method for Weak Lensing Observations. *The Astrophysical Journal*, 449,
+//!   460–475. (The mean ellipticity of the stars as the anisotropy of a field.)
+//! - Tokovinin, A., & Heathcote, S. (2006). Donut: measuring optical aberrations from a single extrafocal image.
+//!   *Publications of the Astronomical Society of the Pacific*, 118, 1165–1175. (A far-defocused star is the image of the
+//!   pupil.)
 
-/// Trailed: the frame eccentricity at least this (ruling R2: 0.88). For a coherent elongation it is |<chi>| 0.63, a trail 2.7 star widths long.
+/// Trailed: the frame eccentricity at least this. For a coherent elongation it is a trail 2.7 star widths long.
 pub const TRAIL_ECC: f64 = 0.88;
-/// Trailed: |<chi>| at least this: the modulus of the shape voters' mean complex ellipticity, read as it is. For a coherent elongation
-/// |<chi>| = (a² - b²) / (a² + b²), and a trail of length L adds L² / 12 to one second moment, so 0.32 is a trail about 1.4 star widths long.
+/// Trailed: the modulus of the stars' mean ellipticity at least this. For stars all stretched alike it is
+/// `(a² - b²) / (a² + b²)`; a trail of length L adds L² / 12 to one second moment, so 0.32 is a trail about 1.4 star widths
+/// long.
 pub const TRAIL_CHI: f64 = 0.32;
-/// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds' fits at most this: the brightest seeds are streaks, and not
-/// because of one satellite's line. It is also the bar a seed is long at when the signal looks for that line (the module `signals`).
+/// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds at most this, one satellite's line set aside.
 pub const TRAIL_TOP_AXIS: f64 = 0.47;
-/// Defocused: at least this many of the frame's testable stars are ring stars (the owner's 2026-10-08 ruling: 5).
+/// Defocused: at least this many of the tested stars are rings.
 pub const DEFOCUS_MIN_RINGS: u32 = 5;
 /// Defocused: the ring stars are at least this share of the frame's testable stars (a quarter; exactly a quarter fires).
 pub const DEFOCUS_RING_SHARE: f64 = 0.25;
@@ -56,14 +47,14 @@ pub const DEFOCUS_RING_SHARE: f64 = 0.25;
 pub struct FrameSignals {
     /// The measurement gave the frame its figures.
     pub measured: bool,
-    /// |<chi>| over the shape voters.
+    /// The modulus of the mean ellipticity ([`crate::star_measure::FrameAggregates::chi`]).
     pub chi: Option<f64>,
     /// The frame eccentricity.
     pub ecc: Option<f64>,
     /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits, one satellite's line set aside.
     pub top_axis: Option<f64>,
-    /// The ring census: the testable stars (at most 30) and the ring stars among them ([`crate::star_measure::PlaneMeasurement::ring_tested`]
-    /// and `rings`). `None` = not counted; Defocused never fires without both.
+    /// The bright stars tested for a ring shape (at most 30) and the rings among them
+    /// ([`crate::star_measure::PlaneMeasurement::ring_tested`]). `None`: not counted; Defocused needs both.
     pub ring_tested: Option<u32>,
     pub rings: Option<u32>,
 }
@@ -77,6 +68,7 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    /// `not-measured`, `trailed` or `defocused`.
     pub fn as_str(self) -> &'static str {
         match self {
             Verdict::NotMeasured => "not-measured",
@@ -85,27 +77,26 @@ impl Verdict {
         }
     }
 
-    /// The verdict takes the frame's star figures away (FWHM, β, eccentricity, every voter figure): Not measured only, a frame with fewer than
-    /// ten voters has none to show. Verdicts are labels (owner, 2026-12-19, Athenaeum issue #29): a Trailed or Defocused frame keeps its
-    /// figures, and the user judges it by them.
+    /// Whether the frame has no star figures to show: true for `NotMeasured` only. A trailed or defocused frame keeps its
+    /// figures.
     pub fn withholds(self) -> bool {
         matches!(self, Verdict::NotMeasured)
     }
 
-    /// The verdict makes the frame unusable (its `frame_verdict`): every verdict does. A Defocused frame is unusable and keeps its figures.
+    /// Whether the frame should not be used: true for every verdict.
     pub fn makes_unusable(self) -> bool {
         matches!(self, Verdict::NotMeasured | Verdict::Trailed | Verdict::Defocused)
     }
 }
 
-/// Why: which bars fired.
+/// Why a verdict was given: the limit that was passed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     /// Not measured: the measurement found fewer than ten voters.
     FewerThanTenVoters,
     /// Trailed: the frame eccentricity at least [`TRAIL_ECC`].
     Eccentricity,
-    /// Trailed: |<chi>| at least [`TRAIL_CHI`].
+    /// Trailed: the modulus of the mean ellipticity at least [`TRAIL_CHI`].
     Chi,
     /// Trailed: the brightest seeds' axis ratio at most [`TRAIL_TOP_AXIS`].
     TopAxis,
@@ -114,6 +105,7 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// The reason's name in snake_case.
     pub fn as_str(self) -> &'static str {
         match self {
             Reason::FewerThanTenVoters => "fewer_than_ten_voters",

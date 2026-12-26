@@ -1,12 +1,16 @@
+//! Outlier rejection among matched star pairs.
+
 use crate::platesolving::types::{ImageStar, ProjectedStar, RansacConfig, StarMatch};
 
-/// RANSAC outlier rejection for Phase 2 individual star matching.
+/// Outlier rejection for matched star pairs.
 ///
-/// Given matched star pairs (image pixel ↔ catalog tangent plane),
-/// finds the largest consistent set using random sampling + affine fitting.
+/// Given pairs of an image pixel and a catalogue star on the tangent plane, it finds the largest set that agrees on one
+/// affine transform, by random sampling.
 pub struct RansacFilter;
 
 impl RansacFilter {
+    /// The largest consistent set of `matches`; empty when there are fewer than `config.min_inliers` of them. The random
+    /// sequence starts from a fixed seed, so the same input gives the same answer.
     pub fn filter(
         matches: &[StarMatch],
         image_stars: &[ImageStar],

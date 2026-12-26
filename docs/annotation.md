@@ -1,20 +1,19 @@
 # Star Annotation Overlay
 
-The annotation module draws measured-star ellipses onto converted images, showing
-PSF shape, elongation direction, and quality at a glance. Zero external dependencies —
-all rasterization uses integer Bresenham algorithms on the existing u8 pixel buffer.
+Draw an ellipse on every measured star of a converted image, to see the shape of the stars, the direction they
+are stretched in and their quality at a glance.
 
 The stars come from a `StarOverlay` (see [The star list](#the-star-list-staroverlay)).
 `rustafits convert --annotate` builds one from the same measurement `rustafits analyze`
 prints (`star_measure::analysis_mode`), so the ellipses sit on the stars the numbers
-were computed on. A library caller builds one the same way, or from its own list.
+were computed on. From Rust you build one the same way, or from your own list.
 
 ## Quick Start
 
 ### CLI
 
 ```bash
-# Annotate with defaults (eccentricity color coding, a limit of 1000 voters)
+# Defaults: colour by eccentricity, a star limit of 1000
 rustafits image.fits output.jpg --annotate
 
 # More stars, with logging
@@ -69,7 +68,7 @@ one from its own measurements.
 | `x`, `y` | `f32` | Centroid in source pixels, in the file's row order (not flipped). |
 | `fwhm_x` | `f32` | FWHM along the **major** axis, source pixels. |
 | `fwhm_y` | `f32` | FWHM along the minor axis, source pixels. |
-| `theta` | `f32` | Angle of the major axis, radians, counter-clockwise from +X. |
+| `theta` | `f32` | Angle of the major axis, radians, from +X towards +Y. |
 | `eccentricity` | `f32` | 0 = round, approaching 1 = elongated. |
 | `fwhm` | `f32` | Geometric mean FWHM, source pixels. |
 
@@ -105,7 +104,7 @@ for ann in &annotations {
     // ann.x, ann.y         — centroid in output image coordinates
     // ann.semi_major       — ellipse semi-major axis (output pixels)
     // ann.semi_minor       — ellipse semi-minor axis (output pixels)
-    // ann.theta            — rotation angle (radians, CCW from +X)
+    // ann.theta            — angle (radians, from +X towards +Y)
     // ann.eccentricity     — original eccentricity value
     // ann.fwhm             — original FWHM (source pixels)
     // ann.color            — [R, G, B] based on color scheme
@@ -180,7 +179,7 @@ let config = AnnotationConfig {
 |-------|------|---------|-------------|
 | `color_scheme` | `ColorScheme` | `Eccentricity` | How stars are colored (see below). |
 | `show_direction_tick` | `bool` | `true` | Draw ticks along the elongation axis. Only shown when eccentricity > 0.15. Length proportional to eccentricity. |
-| `ellipse_scale` | `f32` | `1.2` | Semi-axis as a multiple of the measured FWHM, before clamping. Was a hardcoded `2.5`: on oversampled frames that drew semi-axes wide enough for a clean single star to cover its neighbours and read as a blend. |
+| `ellipse_scale` | `f32` | `1.2` | Semi-axis as a multiple of the measured FWHM, before clamping. |
 | `min_radius` | `f32` | `6.0` | Minimum ellipse semi-axis in output pixels. Prevents tiny annotations on undersampled stars. |
 | `max_radius` | `f32` | `60.0` | Maximum ellipse semi-axis in output pixels. Prevents oversized annotations on saturated stars. |
 | `line_width` | `u8` | `2` | Line thickness. `1` = single pixel, `2` = 3px cross kernel, `3` = 5px diamond. |
@@ -199,7 +198,7 @@ let config = AnnotationConfig {
 
 ### `StarAnnotation` Fields
 
-Returned by `compute_overlay()` (and `compute_annotations()`). All coordinates are in
+Returned by `compute_overlay()`. All coordinates are in
 output image space. The struct derives `Debug`, `Clone`, `Copy` and `PartialEq`.
 
 | Field | Type | Description |
@@ -208,7 +207,7 @@ output image space. The struct derives `Debug`, `Clone`, `Copy` and `PartialEq`.
 | `y` | `f32` | Centroid Y in output image coordinates. |
 | `semi_major` | `f32` | Ellipse semi-major axis (output pixels). `fwhm_x * scale_x * ellipse_scale`, clamped to `[min_radius, max_radius]`. |
 | `semi_minor` | `f32` | Ellipse semi-minor axis (output pixels). `fwhm_y * scale_y * ellipse_scale`, clamped to `[min_radius, max_radius]`. |
-| `theta` | `f32` | Rotation angle in radians, counter-clockwise from +X axis. |
+| `theta` | `f32` | Angle in radians, from +X towards +Y of the output image. |
 | `eccentricity` | `f32` | Original eccentricity value from the measurement. |
 | `fwhm` | `f32` | Original geometric mean FWHM in source pixels. |
 | `color` | `[u8; 3]` | RGB color assigned by the color scheme. |
@@ -232,10 +231,8 @@ theta = -star.theta               (negated if flip_vertical, else unchanged)
 ```
 
 When `flip_vertical` is true (FITS images are Y-up, output is Y-down), the
-Y-axis reflection reverses the handedness of the coordinate system. Angles
-measured counter-clockwise from +X become clockwise, so theta is negated to
-keep the annotation ellipse and direction ticks aligned with the actual star
-elongation in the output image.
+reflection turns every angle round, so theta is negated to keep the ellipse and the
+ticks along the star's real elongation in the output image.
 
 `ProcessedImage` carries a `flip_vertical` field set during processing. The
 `annotate_image_with()` function reads it automatically. For `compute_overlay()`
@@ -282,7 +279,7 @@ use astroimage::{
 use astroimage::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
 use astroimage::star_measure::raw::read_measurement_frame;
 
-// Measure with a budget of 1000 stars, then render
+// Measure with a star limit of 1000, then render
 let mut frame = read_measurement_frame(Path::new("light.fits"))?;
 frame.drop_unmeasured_planes();
 let mut opts = FrameOptions::default();
@@ -401,26 +398,24 @@ for path in &fits_files {
 
 ```
 -a, --annotate       Overlay star ellipses on the output image
---max-stars <N>      Star limit for --annotate: how many voters, 10 to 1000000 (default: 1000)
+--max-stars <N>      Star limit for --annotate, 10 to 1000000 (default: 1000)
 -v, --verbose        Per-file details and timings on stderr (--log is an alias)
 ```
 
 `--annotate` measures the input with `star_measure::analysis_mode`, the measurement
-`rustafits analyze` prints and Athenaeum's Analysis tab shows, with its defaults (6.0 σ,
-1000 voters). It then draws every accepted fit of that measurement onto the converted output. A file that measurement cannot read fails with
+`rustafits analyze` prints, with its defaults (6.0 σ, a star limit of 1000). It then draws every accepted fit of that measurement onto the converted output. A file that measurement cannot read fails with
 an error that names it, even if the plain render could have read it. With `-v` it
 prints the measurement's summary (the star count is the number the detector found):
 
 ```
 $ rustafits tests/mono.fits annotated.jpg -a -v
-tests/mono.fits -> annotated.jpg  6252x4176  read 5 ms | analysis 374 ms (4775 stars, FWHM 2.01) | process 10 ms | encode 82 ms | write 2 ms
-1 converted in 0.5 s
+tests/mono.fits -> annotated.jpg  6252x4176  read 18 ms | analysis 637 ms (4746 stars, FWHM 1.99) | process 20 ms | encode 130 ms | write 4 ms
+1 converted in 0.8 s
 ```
 
 `--max-stars` below 10 or above 1000000 is refused with exit code 2. `--measure-cap` is
 still accepted so old scripts run; it prints a warning and does nothing (it is hidden from
-`--help`). `-j` defaults to 2 with `--annotate`: on 26 MP frames more
-jobs were no faster and held more memory (about 1.6 GB at two jobs).
+`--help`). `-j` defaults to 2 with `--annotate`, because measuring a large frame takes much memory.
 
 ## Public Exports
 

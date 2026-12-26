@@ -1,23 +1,14 @@
-//! Raw frame input for the one star path (Plan C, Task C2).
+//! Read a FITS or XISF file for a measurement: the pixels in known units, without stretch or debayering, and what the header
+//! says about them (clip level, full scale, gain).
 //!
-//! Reads a FITS / XISF file through `ImageConverter::read_raw` and states what the pixels ARE: the
-//! planes as `f32` in the file's own ADU, and the [`super::Domain::RawAdu`] the module's saturation test and
-//! SNR shot term read (`clip`, `full_scale`, `gain_e_per_adu`). Rulings PC-2 / PC-3.
+//! [`read_measurement_frame`] is the call to use. [`read_raw_frame`] reads any file as a raw frame in ADU.
 //!
-//! A float file states its full scale by the plane's own pixels ([`crate::scale::float`], Athenaeum #48): a unit-range file or
-//! one in ADU, on its ladder of rungs. The integer rule is the file's type; an integer wider than 16 bits takes the width
-//! its maximum needs (`finite_max_full_scale`), counts being bounded by the ADC.
-//!
-//! BITPIX 16 with no BZERO: the reader returns the signed values as written, and such a plane clips at 32767, the most
-//! its container holds (at 65535 with a `BSCALE` other than 1).
-//!
-//! **In rustafits** (port plan phase 4, `docs/superpowers/plans/2026-11-04-star-measure-port-phase-4.md`): copied from
-//! Athenaeum's `analysis/input.rs` at e6344ddd. The header facts are read by the catalog's reader, as `header` ports
-//! it (R-P4-C1 read them from a copy of the Analysis rules at e6344ddd; since starloom phase 2, P2-R1 / P2-R23, a FITS
-//! value through `FitsHeader` on the key as written, an XISF value through the catalog's key map);
-//! `ImageConverter::read_header` only says which format the file is. The Bayer offsets are not
-//! folded here: both rustafits readers fold `XBAYROFF` / `YBAYROFF` into the pattern they report. The rulings the docs
-//! cite (`PC-…`, `R-PC-…`) are Athenaeum's.
+//! - An integer file's full scale is that of its type. For a type wider than 16 bits it is the smallest `2^k − 1` that holds
+//!   the data.
+//! - A float file's full scale is told from its own values ([`mod@crate::scale::float`]).
+//! - A FITS file of `BITPIX` 16 without `BZERO` holds signed values; they are read as written, and such a frame clips at
+//!   32767.
+//! - `XBAYROFF` and `YBAYROFF` are already applied to the Bayer pattern the frame carries.
 
 use std::path::Path;
 
@@ -49,10 +40,8 @@ fn report_float_scale(path: &Path, scale: FloatScale) {
     }
 }
 
-/// The pixel planes of a raw frame, in the file's ADU, in FILE row order: `flip_vertical` is NOT applied. The reader
-/// never adjusts `bayer_pattern` for ROWORDER or a flip, so a CFA `pattern` addresses the file's row order, with the
-/// file's XBAYROFF / YBAYROFF folded in (R-PC-4): both rustafits readers fold them. A consumer that flips an
-/// even-height mosaic must swap the pattern itself (RGGB becomes GBRG).
+/// The pixels of a frame, in the row order of the file: they are not flipped, and a Bayer `pattern` refers to that order. If
+/// you flip a mosaic with an even number of rows, the pattern changes too (RGGB becomes GBRG).
 #[derive(Debug, Clone)]
 pub enum RawPlanes {
     Mono(Vec<f32>),
@@ -141,7 +130,7 @@ fn header_facts(path: &Path, xisf: bool) -> Result<HeaderFacts> {
     }
 }
 
-/// Read `path` as a raw frame (PC-2, PC-3).
+/// Read `path` as a raw frame in ADU, whatever its sample format. To measure a light frame use [`read_measurement_frame`].
 pub fn read_raw_frame(path: &Path) -> Result<RawFrame> {
     read_inner(path).map(|(frame, _)| frame).map_err(|e| {
         tracing::error!(path = %path.display(), error = %format!("{e:#}"), "raw frame read failed");
@@ -149,9 +138,9 @@ pub fn read_raw_frame(path: &Path) -> Result<RawFrame> {
     })
 }
 
-/// The gain of a raw frame in the unit of its file (e- per ADU of one stored step), as the measurement reads it
-/// ([`crate::scale::file_gain`], Athenaeum #54): what a calibration writes down for the frames it makes, which keep no
-/// trace of the camera's bit depth. `None` when the header states no positive `EGAIN`. Reads the whole frame.
+/// The gain of a raw frame in electrons per ADU of the file, as the measurement reads it: the header's `EGAIN`, corrected for
+/// a 12- or 14-bit camera whose values were written shifted into 16 bits ([`crate::scale::file_gain`]). `None` when the
+/// header states no positive `EGAIN`. Reads the whole frame.
 ///
 /// # Errors
 /// As [`read_raw_frame`].
@@ -356,49 +345,23 @@ fn raw_frame_from(
     Ok((frame, gain_e_per_adu))
 }
 
-/// Read `path` as a light frame and state its [`Domain`]: the one place a file's domain is decided for a measurement
-/// (controller rulings 2026-12-13, task 7y, refined by DOMAIN RULING r2 in task 7c).
+/// Read a light frame for a measurement. The sample format of the file decides what its numbers are:
 ///
-/// The rule is the file's SAMPLE FORMAT, read from its header before any conversion (`ImageHeader::sample_type`):
+/// - **An integer file is raw** ([`Domain::RawAdu`]): FITS `BITPIX` 8, 16 and 32; XISF `UInt8`, `UInt16` and `UInt32`. The
+///   gain is the header's `EGAIN`, per ADU of the file ([`crate::scale::file_gain`]).
+/// - **A float file is calibrated** ([`Domain::Calibrated`]): FITS `BITPIX` -32 and -64; XISF `Float32` and `Float64`. Its
+///   full scale is told from its values ([`mod@crate::scale::float`], with the limits stated there) and the pixels are
+///   divided by it; a file already in 0 to 1 is left as it is. The gain is `EGAIN` in the units of the result, `None` when
+///   the header has no positive one.
 ///
-/// - **An integer format is [`Domain::RawAdu`]**: FITS `BITPIX` 8, 16 and 32, XISF `UInt8`, `UInt16` and `UInt32`. The
-///   planes, the clip, the full scale and the gain (the header's `EGAIN` in the file's ADU: divided by `2^shift` on a
-///   camera written shifted into 16 bits, [`crate::scale::file_gain`]) are [`read_raw_frame`]'s. The XISF reader returns every format as float in the 16-bit ADU range, so the XISF integer
-///   formats are told apart by the header, not by the pixels.
-/// - **A float format is [`Domain::Calibrated`]**: FITS `BITPIX` -32 and -64, XISF `Float32` and `Float64`. The plane
-///   states its own full scale (Athenaeum #48; [`crate::scale::float`], #35 A6-A7 moved to the reader) and is read in units of
-///   it. A float plane is in the unit range unless more than 1 in 1000 of its finite pixels stand above two units; then
-///   it is in ADU. The scale is the first rung of the family's ladder (unit 1, 2; ADU 65535, 131071, 262143, ...) the
-///   plane is neither beyond (more than 1 in 1000 above twice the rung) nor under (half or more of it above the rung,
-///   which the sky cannot be). A unit-range file at one unit is left bit for bit; any other is divided by the rung in
-///   `f32` (a file in 16-bit ADU by 65535, `x / 65535`). An XISF float is first divided back by 65535 (the display
-///   reader's contract). The stated gain is the header's `EGAIN` in the plane's units: `EGAIN` (e- per ADU of the file)
-///   x 65535 x S for a unit-range file (its ADU is 1/65535 of its unit) and `EGAIN` x S for a file in ADU; `None` when
-///   the header has none or it is not a positive number. A `debug!` records a division at 65535 ADU; any other rung
-///   (a pedestal, or a plane beyond twice 65535 ADU) is a `warn!`. Limits: a unit-range plane with more than 1 in 1000
-///   pixels above two units reads as ADU, and a plane in ADU with no more than 1 in 1000 pixels above 2 ADU (a sky at 0
-///   and under 1 ADU of noise) reads as unit range. A plane a HOST states as calibrated is taken as the unit range, not
-///   read by this rule.
+/// A mono file comes back as [`RawPlanes::Mono`], a Bayer mosaic as [`RawPlanes::Cfa`], a file of three planes as
+/// [`RawPlanes::Rgb`], which is measured on its green plane.
 ///
-/// This departs from the lab probe (`oy_probe-3aaab3a`), which decided by its pixel reader's output kind and so read
-/// BITPIX 32 and every XISF as `Calibrated`: an integer-sample file is the camera's own counts, and the sky ratio on
-/// them counts the bias pedestal as signal (a N.I.N.A. `UInt16` raw light came out at 2.1 e-/ADU instead of about 0.25).
-///
-/// The scale is counted on the samples the measurement reads: a mono plane all of it, a mosaic its green sites (by the
-/// pattern as the reader folded it), a three-plane file its G plane; the whole frame is divided by the rung found
-/// (Athenaeum #48, Codex r1). `read_raw_frame` counts the same samples, and its `DATAMAX` is read in the file's own
-/// units: x65535 when the plane is a unit-range one read at `S` units and `DATAMAX` is at most twice `S` or is the
-/// plane's maximum (capped at full scale), as written otherwise.
-///
-/// A file of three planes (an RGB master, an externally debayered file) takes the same rule by its sample format and
-/// comes back as [`RawPlanes::Rgb`]; whatever measures it measures the G plane (spec 4.7). Any other channel count is an
-/// error, as is a Bayer pattern on a debayered file; a Bayer mosaic of either kind comes back as [`RawPlanes::Cfa`].
-///
-/// A host that calibrated the plane itself (a stack's calibrated light) states `Calibrated` with its own gain and does
-/// not call this; a host that did not calibrate it calls this, whatever the file's name.
+/// If you calibrated the pixels yourself, do not go through a file: state [`Domain::Calibrated`] with your own gain and call
+/// [`super::measure_plane`].
 ///
 /// # Errors
-/// The file cannot be read or decoded, or it has other than one or three channels.
+/// The file cannot be read or decoded, it has other than one or three channels, or it states a Bayer pattern on three.
 pub fn read_measurement_frame(path: &Path) -> Result<RawFrame> {
     read_measurement_inner(path).map_err(|e| {
         tracing::error!(path = %path.display(), error = %format!("{e:#}"), "measurement frame read failed");

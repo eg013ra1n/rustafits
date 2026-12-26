@@ -1,50 +1,59 @@
-//! What a frame's stored numbers mean: the **scale record** (Athenaeum issue #70), so that no other code guesses.
+//! What the stored numbers of a frame mean: how much one of them is worth, and where the frame clips.
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let file = astroimage::scale::of_path(Path::new("light.fits"))?;
+//! match file.scale.unit {
+//!     Ok(unit) => println!("one step is {} of full scale", unit.per_sample),
+//!     Err(why) => println!("the scale cannot be told: {why:?}"),
+//! }
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! [`Scale`] holds three things about one frame:
 //!
-//! - [`Scale::unit`]: what one physical sample is worth on the 0-1 scale, `value = sample * per_sample`, and the
-//!   [`Rule`] that decided it, or the reason it [cannot be told](Untold). A *sample* is the file's own physical value:
-//!   after `BZERO` / `BSCALE` for FITS, the stored number for XISF (a float less the lower bound its `bounds` state), as
-//!   [`crate::stored`] reads it (the display reader [`crate::ImageConverter::read_raw`] rescales some of them).
-//! - [`Scale::shift`]: how far a 16-bit container's values sit above the camera's, in bits.
+//! - [`Scale::unit`]: what one physical sample is worth on the 0-1 scale, and the [`Rule`] that decided it, or the reason
+//!   it [cannot be told](Untold). A *sample* is the file's own physical value: after `BZERO` / `BSCALE` for FITS, the stored
+//!   number for XISF (a float less the lower bound its `bounds` state), as [`crate::stored`] reads it. (The display reader
+//!   [`crate::ImageConverter::read_raw`] rescales some of them.)
+//! - [`Scale::shift`]: how far the values of a 16-bit file sit above the camera's, in bits.
 //! - [`Scale::ceiling`]: the raw level where the frame clips, or `None`.
 //!
-//! **Unit.** An integer is read by its container: `1 / (2^bits - 1)` for 8, 16 and 32 bits. It is not the camera's depth:
+//! **Unit.** An integer is read by its container: `1 / (2^bits - 1)` for 8, 16 and 32 bits. That is not the camera's depth:
 //! 14-bit counts written into a 16-bit container are worth `1 / 65535` each. One exception: a 32-bit container whose
-//! samples stay within 65535 (no more than 1 in 1000 of them above it, so no lone hot pixel decides) holds
-//! counts, `1 / 65535` ([`Rule::Counts32`]). A FITS float, and an XISF float with no
-//! `bounds`, is in the unit range or in counts by the frame's own values ([`float`], Athenaeum #48): `1 / S` for the rung
-//! `S` found, so 1 for a 0-1 plane, `1 / 65535` for a plane in counts. An XISF float with `bounds="lo:hi"` is read by
-//! them.
+//! samples stay within 65535 (no more than 1 in 1000 of them above it) holds counts, `1 / 65535` ([`Rule::Counts32`]). A
+//! FITS float, and an XISF float with no `bounds`, is in the unit range or in counts by the frame's own values
+//! ([`mod@float`]). An XISF float with `bounds="lo:hi"` is read by them.
 //!
 //! **Shift and ceiling** come from the histogram of a raw integer frame of at most 16 bits. A frame that was combined from
 //! others ([`Facts::combined`]), a float, a 32-bit container, a frame with fractional values (`BSCALE`) and a frame with
 //! fewer than three distinct levels state neither.
 //!
-//! - Shift: the zero low bits all samples of a 16-bit container share, negative samples included, up to 8 (a camera that
-//!   writes 12 bits shifted into 16 gives multiples of 16, so 4). [`file_gain`] reads `EGAIN` by it.
+//! - Shift: the zero low bits all samples of a 16-bit container share, up to 8 (a camera that writes 12 bits shifted into 16
+//!   gives multiples of 16, so 4). [`file_gain`] reads `EGAIN` by it.
 //! - Ceiling: the frame's maximum, when at least 3 pixels tie there and they outnumber all the pixels of the 16 steps
 //!   below it. A clip is a pile-up: the levels just under it are nearly empty. A natural maximum is the end of a tail,
-//!   where the levels below hold more pixels than the top one (a bias frame's maximum is often tied by several pixels).
-//!   The smallest real tie seen over 146 raw lights of 23 cameras was 3.
+//!   where the levels below hold more pixels than the top one.
 //!
 //! What the rules cannot tell: a frame whose clipped pixels are only one or two (no ceiling); a soft full well that
 //! smears the clip over many levels (no ceiling); three equal peaks with nothing near them in a frame that never clipped
 //! (read as its ceiling); a frame combined by a program that writes no such card (read as a raw frame).
 //!
-//! **Gain** (Athenaeum #54). One ADU of a shifted file is `1 / 2^shift` of one ADU of the sensor, and a header's `EGAIN`
-//! (e- per ADU) counts the sensor's: the ZWO ASI SDK states `ElecPerADU` so, and N.I.N.A. writes it as it is while its ASI
-//! camera states that the values are stretched to 16 bits. So the file's gain is `EGAIN / 2^shift` ([`file_gain`]).
-//! Measured with photon transfer from flat pairs (Janesick) on an ASI294MM (12 and 14 bits) and an ASI183MM (12 bits):
-//! within 14 %. The frame's own background is not asked: its single-frame estimate is off by up to 8x on short, flat
-//! exposures, which would flip the reading from frame to frame. Limits: a writer that states the file's ADU on a shifted
-//! file would be read `2^shift` too low; a file with no shift reads `EGAIN` as written, also where the writer states it
-//! for a depth the file does not have (seen: one ASIAIR version on 16-bit cameras, 4x too high).
-//!
-//! Reference: Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press.
+//! **Gain.** One ADU of a shifted file is `1 / 2^shift` of one ADU of the sensor, and a header's `EGAIN` (e- per ADU) counts
+//! the sensor's, so the file's gain is `EGAIN / 2^shift` ([`file_gain`]). Compared with photon transfer on flat pairs from two
+//! cameras of 12 and 14 bits, it is within 14 %. Limits: a program that states the gain of the file's ADU on a shifted file
+//! would be read `2^shift` too low; a file with no shift reads `EGAIN` as written, also where the program states it for a
+//! depth the file does not have.
 //!
 //! A caller that decodes the file itself feeds an [`Accumulator`] block by block, in any order, from any number of
 //! threads ([`Accumulator::merge`]); [`Scale::of_u16`] / [`Scale::of_f32`] take a whole frame; [`of_path`] takes a file.
+//!
+//! # References
+//!
+//! - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press.
 
 pub mod float;
 
@@ -72,7 +81,7 @@ pub enum Encoding {
     Float { bounds: Option<(f64, f64)> },
 }
 
-/// The header facts the record needs.
+/// What a header says about the numbers of a frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
     pub encoding: Encoding,
@@ -123,9 +132,9 @@ pub enum Rule {
     Integer { bits: u8 },
     /// A 32-bit integer container that holds 16-bit counts.
     Counts32,
-    /// A float plane in the unit range, at the rung `full_scale` (1, or 2, ... on a pedestal).
+    /// A float plane in the unit range; `full_scale` is 1, or 2, 4, ... for a frame that stands on a pedestal.
     FloatUnitRange { full_scale: f64 },
-    /// A float plane in counts, at the rung `full_scale` (65535, or 131071, ... beyond it).
+    /// A float plane in counts; `full_scale` is 65535, or 131071, ... for a frame beyond it.
     FloatCounts { full_scale: f64 },
     /// An XISF float's stated `bounds`.
     Bounds { lo: f64, hi: f64 },
@@ -219,6 +228,7 @@ pub struct Accumulator {
 }
 
 impl Accumulator {
+    /// An empty accumulator for a frame with these header facts.
     pub fn new(facts: Facts) -> Accumulator {
         let levels = match facts.encoding {
             Encoding::Integer { bits: 8 | 16 } => vec![0; 1 << 16],
@@ -232,6 +242,7 @@ impl Accumulator {
         matches!(facts.encoding, Encoding::Integer { bits: 8 | 16 | 32 } | Encoding::Float { bounds: None })
     }
 
+    /// Count a block of samples; `first` is the index of its first sample in the frame.
     pub fn push_u16(&mut self, first: usize, block: &[u16]) {
         match self.facts.encoding {
             Encoding::Integer { .. } => {
@@ -250,6 +261,7 @@ impl Accumulator {
         }
     }
 
+    /// Count a block of samples; `first` is the index of its first sample in the frame.
     pub fn push_f32(&mut self, first: usize, block: &[f32]) {
         match self.facts.encoding {
             Encoding::Integer { bits } => {
@@ -290,6 +302,7 @@ impl Accumulator {
         self.above_u16 += other.above_u16;
     }
 
+    /// The scale record of what has been counted.
     pub fn finish(&self) -> Scale {
         let unit = |per_sample: f64, rule: Rule| Ok(Unit { per_sample, rule });
         match self.facts.encoding {
@@ -335,10 +348,10 @@ impl Accumulator {
     }
 }
 
-/// The offset a FITS file's samples are read with: its `BZERO` card (`stated`; `None` when there is none, read as 0),
-/// except that BITPIX 16 data under a card that states 0 (with `BSCALE` 1) is stored less 32768, so 32768 (some writers
-/// state 0 over offset data; Athenaeum issue #70). Without a card the signed samples are as written, by the FITS
-/// standard. The one place that decides it: every reader of FITS pixels asks here, and no pixel is counted.
+/// The offset a FITS file's samples are read with: its `BZERO` card (`stated`; `None` when there is none, read as 0).
+///
+/// One exception: `BITPIX` 16 data under a card that states 0 (with `BSCALE` 1) is read as stored less 32768, because some
+/// programs state 0 over offset data. Without a card the signed samples are as written, by the FITS standard.
 pub fn fits_bzero(bitpix: i32, stated: Option<f64>, bscale: f64) -> f64 {
     match stated {
         Some(zero) if bitpix == 16 && zero == 0.0 && bscale == 1.0 => 32768.0,

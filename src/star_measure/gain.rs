@@ -1,35 +1,25 @@
-//! The frame's gain, one for the whole frame (starloom #5, E4 and OY1 step 3; spec §4.3).
+//! The gain of a frame, in electrons per ADU.
 //!
-//! The star SNR's shot term, the fit's pixel weights and its clipping, its flat-sky test and the aperture correction all
-//! read the gain `g` (e⁻ per working ADU): a pixel of level `x` above the sky has variance `σ² + x / g`. One rule gives
-//! it, and the rule records which source answered ([`GainSource`]):
+//! The star SNR, the weights of the fit and the aperture correction all need it: a pixel of level `x` above the sky has the
+//! variance `σ² + x / g`. [`GainSource`] records where it came from, in this order:
 //!
-//! 1. **Stated.** The gain the caller states or the file's header does ([`Domain::gain_e_per_working_adu`]). It is first
-//!    because it is the camera's own figure: measured by photon transfer it holds within 16 % where the header's unit
-//!    matches the file's, and every estimate from one frame reads read noise as sky noise.
-//! 2. **Cells.** On a raw frame, the photon-transfer slope across the frame's own background cells ([`cell_gain`]):
-//!    for each 64 px cell the level (median) and the pixel variance from neighbour differences, the cells grouped into
-//!    32 equal-count level bins, and `var = c + level / g` fitted by weighted least squares with one round that drops
-//!    the bins more than 4 standard errors off the line (Janesick 2007). Only the slope is read, so a pedestal (bias
-//!    offset, read noise, dark) moves the intercept and not the gain.
-//! 3. **Sky ratio.** On a calibrated frame (its bias and dark are removed, so the cells' curve is not the camera's), or
-//!    when the cells' estimate fails: `g = sky / σ²`, the sky level over its variance, which holds for a sky-limited
-//!    pixel (Howell 1989, the CCD equation without read noise; Merline & Howell 1995). Read noise makes it low. A raw
-//!    frame's sky carries the bias pedestal, which biases this ratio high, so the raw frame goes through the cells first.
-//! 4. **None.** No source: the sky is not positive, or the noise is not. The frame has no photon term (`1 / g = 0`): the
-//!    pixels weigh by the noise alone and the star SNR says it carries no shot term. No figure stands in for a camera
-//!    nobody described.
+//! 1. **Stated.** The gain the caller states or the file's header does ([`Domain::gain_e_per_working_adu`]).
+//! 2. **Cells.** On a raw frame, the slope of the pixel variance against the level over the background: 64 px cells are
+//!    grouped into 32 bins of level, and `var = c + level / g` is fitted by weighted least squares, once more without the
+//!    bins more than 4 standard errors off the line (Janesick 2007). Only the slope is read, so the bias offset and the read
+//!    noise do not matter.
+//! 3. **Sky ratio.** On a calibrated frame, or when the cells give no answer: `g = sky / σ²`, which holds where the noise is
+//!    the sky's (Howell 1989; Merline & Howell 1995). Read noise makes it too low, a bias pedestal too high.
+//! 4. **None.** The sky or the noise is not positive. The figures then carry no photon noise.
 //!
-//! A host that has several raw lights of one night and camera setting can measure the gain on them instead
-//! ([`super::night_gain`]) and state it: one frame's cells are a weak estimate.
+//! One frame's cells are a weak estimate. With several raw frames of one night use [`super::night_gain`].
 //!
-//! **Known limits.** Without a header gain, a sky near zero reads a gain far too low (the variance is then read noise,
-//! not photons). A header can also be wrong where nothing in the pixels shows it: a 16-bit camera binned 2 × 2 by
-//! averaging keeps its unbinned `EGAIN`, 4 times too low for the file.
+//! **Limits.** Without a stated gain, a sky near zero gives a gain far too low. A header can be wrong and nothing in the
+//! pixels shows it: a camera that bins 2 × 2 by averaging and keeps its unbinned `EGAIN` states 4 times too little.
 //!
 //! # References
 //!
-//! - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press. (As cited by the diag code; not checked.)
+//! - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press.
 //! - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and
 //!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616.
 //!   doi:10.1086/132477

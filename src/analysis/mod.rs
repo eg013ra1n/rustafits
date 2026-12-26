@@ -38,18 +38,14 @@ thread_local! {
     static LUM_OWNED_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A rough star detection result: position + flux only, no PSF metrics.
+/// A rough star detection: position, brightness and shape, without a fitted profile.
 ///
-/// Produced by [`ImageAnalyzer::detect_fast`] and friends. Intended for
-/// pipelines (blind plate solving, quick previews) that only need `(x, y, flux)`
-/// and can tolerate pass-1-only centroid accuracy (~0.3–0.5 px).
+/// [`ImageAnalyzer::detect_fast`] and its two siblings return it, for programs such as a blind plate solver that need only
+/// positions and a brightness order. The centroid is good to about 0.3 to 0.5 px.
 ///
-/// When [`ImageAnalyzer::with_centroid_refine`] is `true`, `x` and `y` are
-/// PSF-refined (Moffat LM fit, sub-pixel accuracy ~0.05 px at SNR≥20), and
-/// `fwhm` holds the mean fitted FWHM. `sx` and `sy` carry per-axis Gaussian-
-/// sigma proxies (σ = FWHM_axis / 2.3548). When refinement is OFF (the
-/// default), `sx = sy = fwhm = 0.0` and `raw_x = x`, `raw_y = y` — pass-1
-/// centroid, byte-identical to the pre-refinement path.
+/// With [`ImageAnalyzer::with_centroid_refine`] a Moffat profile is fitted to each star: `x` and `y` are then the fitted
+/// centre, `fwhm` the mean fitted width, and `sx` / `sy` the widths along the two axes as a Gaussian sigma
+/// (`FWHM / 2.3548`). Without it `sx`, `sy` and `fwhm` are 0, and `raw_x` / `raw_y` equal `x` / `y`.
 #[derive(Clone, Debug)]
 pub struct FastStar {
     /// Subpixel centroid X.
@@ -99,26 +95,22 @@ pub struct FastStar {
     pub fwhm: f32,
 }
 
-/// Per-stage timing breakdown for the fast detection pipeline.
+/// Wall time of each stage of the fast detection.
 #[derive(Clone, Debug, Default)]
 pub struct FastDetectTiming {
     /// File I/O (0.0 for data/raw entry points).
     pub read_ms: f64,
     /// f32 conversion + OSC green interpolation + luminance extraction.
     pub prep_ms: f64,
-    /// Mesh-grid background & noise estimation (no MRS wavelet).
+    /// Background (the histogram's mode) and noise estimation.
     pub background_ms: f64,
-    /// Single-pass matched-filter detection.
+    /// Star detection.
     pub detection_ms: f64,
     /// Wall clock from entry to return.
     pub total_ms: f64,
 }
 
-/// Lean analysis result from the fast detector.
-///
-/// Contains only what blind plate solving needs: image dimensions, a
-/// flux-sorted list of rough star centroids, and the background estimate
-/// used to threshold them.
+/// What the fast detector found.
 #[derive(Clone, Debug)]
 pub struct FastAnalysisResult {
     /// Image width (after debayer if applicable).
@@ -148,15 +140,29 @@ struct AnalysisConfig {
     detection_levels: DetectionLevels,
 }
 
-/// The fast star detector, with builder pattern: rough positions and fluxes for plate solving.
+/// The fast star detector: rough positions and fluxes, brightest first, for plate solving.
 ///
-/// It measures no star shapes; `star_measure::analysis_mode` does.
+/// It fits no profiles; [`crate::star_measure::analysis_mode`] measures stars. A builder: set what you need, then call one of
+/// the `detect_fast` methods.
+///
+/// ```no_run
+/// use astroimage::ImageAnalyzer;
+///
+/// # fn main() -> anyhow::Result<()> {
+/// let result = ImageAnalyzer::new().with_max_stars(500).detect_fast("light.fits")?;
+/// for star in result.stars.iter().take(10) {
+///     println!("{:.2} {:.2} flux {:.0}", star.x, star.y, star.flux);
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub struct ImageAnalyzer {
     config: AnalysisConfig,
     thread_pool: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl ImageAnalyzer {
+    /// The defaults: 200 stars, debayering on, no centroid refinement, [`DetectionLevels::RankBudget`].
     pub fn new() -> Self {
         ImageAnalyzer {
             config: AnalysisConfig {
@@ -169,23 +175,23 @@ impl ImageAnalyzer {
         }
     }
 
-    /// No effect: `detect_fast*` picks its own levels ([`Self::with_detection_levels`]) and never read this. The
-    /// analyzer that did is gone in 2.0; the method stays so that callers written for 1.x compile.
+    /// Does nothing: the fast detector picks its own levels ([`Self::with_detection_levels`]). It is kept so that code written
+    /// for 1.x compiles.
     pub fn with_detection_sigma(self, _sigma: f32) -> Self {
         self
     }
 
-    /// No effect, see [`Self::with_detection_sigma`].
+    /// Does nothing, see [`Self::with_detection_sigma`].
     pub fn with_min_star_area(self, _area: usize) -> Self {
         self
     }
 
-    /// No effect, see [`Self::with_detection_sigma`].
+    /// Does nothing, see [`Self::with_detection_sigma`].
     pub fn with_max_star_area(self, _area: usize) -> Self {
         self
     }
 
-    /// No effect, see [`Self::with_detection_sigma`].
+    /// Does nothing, see [`Self::with_detection_sigma`].
     pub fn with_saturation_fraction(self, _frac: f32) -> Self {
         self
     }
@@ -196,7 +202,7 @@ impl ImageAnalyzer {
         self
     }
 
-    /// Skip debayering for OSC images (less accurate but faster).
+    /// Detect on the raw Bayer mosaic instead of interpolating the green channel first.
     pub fn without_debayer(mut self) -> Self {
         self.config.apply_debayer = false;
         self
@@ -208,48 +214,25 @@ impl ImageAnalyzer {
         self
     }
 
-    /// Enable or disable PSF centroid refinement for the fast detection path.
+    /// Fit a Moffat profile to each star for a better centre (off by default).
     ///
-    /// When `true`, after pass-1 detection a Moffat LM fit is run per star
-    /// (parallel via rayon). On success the fitted centre replaces the
-    /// intensity-weighted centroid, and `FastStar.{sx, sy, fwhm}` are
-    /// populated from the fit. Stars that fail per-star gates (low SNR,
-    /// non-physical fit, centre-shift > 2 px) keep their pass-1 centroid.
-    ///
-    /// Default: `false`. When `false` the refinement pass is skipped
-    /// entirely — output is byte-identical to the pre-refinement path.
+    /// The fitted centre then replaces the rough one in `x` and `y`, and `sx`, `sy` and `fwhm` are filled. A star whose fit is not
+    /// usable (low SNR, an impossible shape, a centre more than 2 px away) keeps its rough centre.
     pub fn with_centroid_refine(mut self, refine: bool) -> Self {
         self.config.centroid_refine = refine;
         self
     }
 
-    /// How the fast detection path picks the two levels its
-    /// falling-threshold ladder starts from.
-    ///
-    /// [`DetectionLevels::RankBudget`] (the default) is the historical
-    /// rule: a fixed bright-pixel budget derived from `max_stars`, blind
-    /// to sky brightness, followed by the deeper `30·noise` and per-tile
-    /// arms until the cap is reached. [`DetectionLevels::NoiseRelative`]
-    /// puts the two levels at `background + k·noise` and runs only those
-    /// two arms, so the detected population is set by the caller's
-    /// threshold instead of by a star-count budget.
-    ///
-    /// Every `detect_fast*` entry reads this.
+    /// How the detector picks the levels it looks for stars at. Default [`DetectionLevels::RankBudget`].
     pub fn with_detection_levels(mut self, levels: DetectionLevels) -> Self {
         self.config.detection_levels = levels;
         self
     }
 
-    /// Fast star detection from a FITS/XISF file.
+    /// Detect the stars of a FITS or XISF file: rough positions and fluxes, brightest first.
     ///
-    /// Runs the matched-filter detector once (no PSF calibration, no LM Moffat
-    /// fitting, no SNR photometry, no trail detection). Produces rough
-    /// `(x, y, flux)` centroids with pass-1 accuracy in ~300–500 ms on a
-    /// full-frame image. Intended for pipelines that only need positions and
-    /// brightness ordering, such as blind plate solving.
-    ///
-    /// For per-star PSF metrics (FWHM, eccentricity, flux) use
-    /// `star_measure::analysis_mode` instead.
+    /// The centroids are good to about 0.3 to 0.5 px. No profile is fitted unless [`Self::with_centroid_refine`] asks. For
+    /// widths, shapes and frame figures use [`crate::star_measure::analysis_mode`].
     pub fn detect_fast<P: AsRef<Path>>(&self, path: P) -> Result<FastAnalysisResult> {
         let path = path.as_ref();
         match &self.thread_pool {
@@ -258,10 +241,8 @@ impl ImageAnalyzer {
         }
     }
 
-    /// Fast detection from pre-loaded planar f32 pixel data.
-    ///
-    /// `data`: planar f32 pixel data (for 3-channel: RRRGGGBBB layout).
-    /// See [`ImageAnalyzer::detect_fast`] for pipeline details.
+    /// [`Self::detect_fast`] on pixels you already have, as `f32`: one channel, or three one after another (all red, then all
+    /// green, then all blue).
     pub fn detect_fast_data(
         &self,
         data: &[f32],
@@ -277,10 +258,7 @@ impl ImageAnalyzer {
         }
     }
 
-    /// Fast detection from pre-read raw pixel data (skips file I/O).
-    ///
-    /// Accepts `ImageMetadata` and borrows `PixelData`, handling u16→f32
-    /// conversion and green-channel interpolation for OSC images internally.
+    /// [`Self::detect_fast`] on what [`crate::ImageConverter::read_raw`] returned, Bayer mosaics included.
     pub fn detect_fast_raw(
         &self,
         meta: &ImageMetadata,

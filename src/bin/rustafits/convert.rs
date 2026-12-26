@@ -42,7 +42,7 @@ pub const DEFAULT_MAX_JOBS_ANALYSIS: usize = 2;
 
 #[derive(Args, Debug, Clone)]
 pub struct ConvertArgs {
-    /// Input FITS/XISF files or directories (.fits .fit .fts .xisf). With
+    /// Input FITS/XISF files or directories (.fits .fit .fts .fz .xisf). With
     /// exactly two paths, the second is the output if it is `-`, ends in
     /// .jpg/.jpeg/.png, or does not exist (the classic `in out` form).
     #[arg(required = true, value_name = "INPUT")]
@@ -79,7 +79,7 @@ pub struct ConvertArgs {
     quality: u8,
 
     /// PNG compression (astro frames barely compress at `fast`; `none` is
-    /// ~2.5x faster, `balanced` ~2.5x smaller but ~30x slower)
+    /// ~2x faster, `balanced` ~2.5x smaller but ~20x slower)
     #[arg(long, value_enum, default_value_t = PngLevel::Fast, value_name = "LEVEL")]
     png_compression: PngLevel,
 
@@ -104,7 +104,7 @@ pub struct ConvertArgs {
     #[arg(short, long)]
     annotate: bool,
 
-    /// Star limit for --annotate: the voters the measurement fits at most, 10-1000000
+    /// Star limit for --annotate: how many good stars are measured at most, 10-1000000
     #[arg(long, default_value_t = DEFAULT_STAR_LIMIT, value_name = "N", value_parser = budget_parser)]
     max_stars: usize,
 

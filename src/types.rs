@@ -1,3 +1,4 @@
+/// The colours of a sensor's 2x2 cell, read left to right and top to bottom; `None` for an image that is no mosaic.
 #[allow(dead_code)]
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum BayerPattern {
@@ -8,6 +9,7 @@ pub enum BayerPattern {
     Grbg,
 }
 
+/// The sample type of decoded pixels.
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum DataType {
     Uint16,
@@ -58,11 +60,13 @@ impl ImageHeader {
     }
 }
 
+/// Decoded pixels. The channels of a colour image follow one another (all red, then all green, then all blue).
 pub enum PixelData {
     Uint16(Vec<u16>),
     Float32(Vec<f32>),
 }
 
+/// The shape of an image and what its pixels are.
 #[derive(Clone)]
 #[allow(dead_code)]
 pub struct ImageMetadata {
@@ -74,6 +78,7 @@ pub struct ImageMetadata {
     pub flip_vertical: bool,
 }
 
+/// A rendered 8-bit image: `data` holds the rows from the top, the channels of each pixel side by side.
 #[allow(dead_code)]
 pub struct ProcessedImage {
     pub data: Vec<u8>,

@@ -1,27 +1,14 @@
-//! The seeds (spec 2026-10-07 §2.1 `seeds`, §3 F-1; Plan A Task 6a): star detection by a two-pass Gaussian matched
-//! filter at the field width, its threshold in units of σ_f, the propagated detection noise (A1), the selection by the
-//! filter's integrated signal, and the field width itself: the mode of the candidates' azimuthal half-maximum widths
-//! (PA-17; Task 10b A2), which [`field_width_of`] also gives seeds another detector handed in (I-4).
+//! Star detection: a Gaussian matched filter at the width of the frame's stars.
 //!
-//! Task 6a changed no fit (ruling F16). From Task 6b the field width also sizes every star's width-start box in the fit
-//! (radius `⌈2·F_field⌉`, PA-12): the matched filter's own for its seeds, [`field_width_of`] for seeds handed in.
+//! The first pass finds the width of the stars, the second detects them with a kernel of that width. The filter runs on the
+//! plane less its large-scale background, and a star must rise over a multiple of the noise the filter lets through
+//! ([`DetectionNoise`]). Absent pixels, masked or not finite, neither make stars nor dim their neighbours. For stars of 6 px
+//! and wider the second pass works on 2×2 blocks, for speed.
 //!
-//! Task 10b phase A1 (F-10): the threshold's σ_f is PROPAGATED — the plane's one mesh's noise map × the noise's
-//! filtered-to-pixel gain ([`detection_noise`]) — not measured on the filtered plane, and two knot tests at the field
-//! width ([`knot_verdict`]) drop structure seeds and flag extended ones ([`DetectionReport`]). Phase A2b: their bounds
-//! sit at the field's star-width envelope ([`WidthEnvelope`]), the field width plus 3.09 × the stars' width spread.
+//! Two tests then look at each seed at the star width and at twice that width ([`knot_verdict`]): structure of a nebula with
+//! no compact source in it is dropped, and a source wider than the stars is kept and flagged extended.
 //!
-//! **The filter.** It runs on the plane minus its mesh background (the 128-px model the noise residual uses). Every
-//! absent pixel — non-finite, or `false` in the caller's mask — counts zero and leaves the normalisation: per position
-//! `num = Σ k·d` and `den = Σ k²` over the present pixels, `k` the unnormalised Gaussian at the field width, each a
-//! separable convolution. `f = num/√den` is the matched filter's signal in units of the pixel σ, with the same noise
-//! wherever data is present (a registered frame's NaN border neither seeds nor dims its neighbours), and
-//! `flux = 2πσ_F²·num/den` is the least-squares flux of a Gaussian star of the field width at that position: the
-//! selection key.
-//!
-//! **The super-pixel pass.** At a field width ≥ 6 px the second pass runs on 2×2 blocks: a block carries the sum of its
-//! present pixels and their count, so `num = Σ k·sum` and `den = Σ k²·count` are the same least-squares terms on a
-//! coarser grid (the kernel halved in cells) at a quarter of the cost.
+//! [`MatchedFilter`] holds the settings, [`DetectionReport`] what was measured on the way.
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -57,29 +44,14 @@ const GAUSSIAN_FWHM_PER_SIGMA: f64 = 2.354_820_045_030_949_3;
 /// one or two set the envelope by chance. Nothing is invented; an empty pool has always taken this path.
 const POOL_N_MIN: usize = 5;
 
-/// The matched filter's threshold in units of the detection noise σ_f (ruling R-OSP-2): the filtered plane's measured
-/// σ through Task 10, the propagated σ_f(x) from Task 10b (ruling A1; K unchanged, the two agree on a structure-free
-/// field — D2: 1.00–1.04).
+/// The default detection threshold, in units of the filtered noise.
 ///
-/// Chosen by PA-2 (Plan A Task 6a) before any fitted bar was read. The rule: the smallest K of {3.0, 3.5, 4.0, 4.5, 5.0,
-/// 6.0} at which every `twins/*` family (46, run whole) and `artefacts` read ≤ 0.5 false detections per Mpx of cause
-/// `nothing` on the `seeds` path; the `background/*` families are reported only. The table (athenaeum-lab
-/// `star-lab/results/plan-a/t06a-seeds/threshold-choice.txt`; star_probe 7e3289d7 built from athenaeum 71cac35c):
-///
-/// | K | deciding cells over 0.5 | worst deciding cell, `nothing` / Mpx |
-/// | ---- | ---- | ---- |
-/// | 3.0 | 45 of 47 | `twins/sharp/gauss/f1.2` 1001.8 |
-/// | 3.5 | 41 | `twins/sharp/m10/f1.2` 196.8 |
-/// | 4.0 | 40 | `twins/sharp/m10/f1.2` 32.2 (`artefacts` 10.0) |
-/// | 4.5 | 29 | `twins/sharp/blur1/f1.2` 3.42 (`artefacts` 1.19) |
-/// | 5.0 | 1 | `twins/sharp/blur2.5/f1.2` 0.56 |
-/// | 6.0 | 0 | every deciding cell 0.00 |
-///
-/// The narrow fields decide it: at a field width clamped to 1.5 px the filtered noise has the most maxima per area.
+/// On synthetic fields of noise and stars it is the lowest of 3, 3.5, 4, 4.5, 5 and 6 that keeps false detections under
+/// 0.5 per megapixel in every case, the hardest being stars of 1.2 px.
 pub const DEFAULT_THRESHOLD: f64 = 6.0;
-/// The range a caller's matched-filter threshold (σ) is clamped to (ruling R-OSP-2; stacking's
-/// `MIN_SEED_THRESHOLD` / `MAX_SEED_THRESHOLD` are these, Plan C C1).
+/// The lowest detection threshold the command line accepts. The library does not enforce it.
 pub const MIN_THRESHOLD: f64 = 2.0;
+/// The highest detection threshold the command line accepts. The library does not enforce it.
 pub const MAX_THRESHOLD: f64 = 20.0;
 
 /// The first pass's kernel FWHM, px, and the field width when no candidate's half-maximum width reads.
@@ -1613,30 +1585,26 @@ pub(super) fn near_clip(
     sat.near_clip(vals)
 }
 
-/// What the module's matched filter measured on one plane besides its seeds (Task 10b, F-10): the detection noise of
-/// its second pass and the knot tests' outcome. Reported (the probe's frame line), not persisted.
+/// What the detection measured on a plane besides its seeds: the filtered noise, and what the tests for nebula structure
+/// did.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct DetectionReport {
-    /// The σ_f the second pass thresholded at (working units): the median of the propagated σ_f(x) over the
-    /// stratified sample, or the measured one when no gain was measured.
+    /// The filtered noise the threshold was applied to, in working units: its median over a sample of the plane.
     pub sigma_f: f64,
-    /// 1.4826·MAD of the second pass's filtered plane over the stratified sample: the threshold's σ through Task 10.
+    /// The scatter of the filtered plane itself (1.4826 · MAD over a sample), for comparison with the noise the threshold used.
     pub sigma_f_measured: f64,
-    /// The noise's filtered-to-pixel σ ratio at the second pass's kernel and grid: exactly 1 on a plane whose pixels
-    /// were never spatially mixed (ruling C-7), read from the plane on a mixed one; NaN when none was measured.
+    /// The noise after the filter over the pixel noise: 1 on a plane of independent pixels, more on a mixed one, NaN when it was
+    /// not measured.
     pub noise_gain: f64,
-    /// The seeds the knot test dropped as structure (ruling A3).
+    /// The seeds dropped as nebula structure.
     pub structure_dropped: usize,
-    /// One per returned seed, in seed order: the knot test flagged it extended (ruling A3). An extended seed is fitted
-    /// but leaves the β sample, `c`'s qualifiers and the frame statistic (ruling P3).
+    /// One entry per seed, in order: it was flagged extended.
     pub extended: Vec<bool>,
-    /// One per returned seed, in seed order: its filtered SNR, the matched filter's response at its maximum over the
-    /// σ_f that pass thresholded it at (propagated, or measured when no gain was measured) - the probe's `filterSnr`
-    /// (controller addendum to phase A1, the lab's W.1 row).
+    /// One entry per seed, in order: the filter's response over the noise at that place.
     pub filter_snr: Vec<f64>,
-    /// The field's star-width envelope the knot bounds sit at (Task 10b A2b, rulings A2-1 and A2-2): F_env and its
-    /// spread `s`, px — the probe's `fieldWidthEnvelope` and `fieldWidthSpread`.
+    /// The width the tests for extended sources compare with, the upper edge of the stars' widths, and the spread of the widths,
+    /// px ([`WidthEnvelope`]).
     pub envelope: WidthEnvelope,
     /// The noise's autocovariance the detection read on this plane (Task 11, ruling R11-1): the ONE read the aperture
     /// SNR's `kappa(A)` reuses. `None` where nothing was read: a plane stated white (gain 1 by derivation, `kappa`
@@ -1663,16 +1631,15 @@ impl DetectionReport {
     }
 }
 
-/// The detection noise of one plane at one kernel (Task 10b ruling A1), [`detection_noise`]'s answer.
+/// The noise of a plane after the filter, at one kernel ([`detection_noise`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DetectionNoise {
-    /// σ_f(x), working units: the mesh's per-cell clipped σ (its noise map) × `gain`; the measured σ_f everywhere
-    /// when no gain was measured.
+    /// The filtered noise at each pixel, in working units.
     pub sigma: Vec<f32>,
-    /// The noise's filtered-to-pixel σ ratio at the kernel: exactly 1 when the caller stated the noise white (rulings C-7, C-10), else
-    /// read once per plane on the high-pass residual; NaN when not measured.
+    /// The noise after the filter over the pixel noise: 1 when the pixels were stated independent, else read from the plane. NaN
+    /// when not measured.
     pub gain: f64,
-    /// 1.4826·MAD of the filtered plane over the stratified sample: σ_f as measured through Task 10.
+    /// The scatter of the filtered plane itself, 1.4826 · MAD over a sample.
     pub measured: f64,
 }
 
@@ -1693,11 +1660,8 @@ impl DetectionNoise {
     }
 }
 
-/// The plane's detection noise at a kernel of FWHM `fwhm` px on the full-resolution grid (Task 10b ruling A1): the
-/// plane's one mesh ([`domain::background_mesh`] with its noise map) over the present pixels, the noise's correlation
-/// read on the high-pass residual of the background-subtracted plane ([`NoiseCorrelation`]), `gain` at the kernel,
-/// `sigma = noise map × gain` (`pixel_noise` as in [`detect`]), and `measured` = today's σ_f of the filtered plane. [`detect`] uses the same pieces per
-/// pass; this is their one-kernel view (tests, the probe).
+/// The noise of a plane after a Gaussian filter of `fwhm` px: the noise of each background cell times the factor by which
+/// the filter changes it. For planes of mixed pixels that factor is read from the plane.
 pub fn detection_noise(
     plane: &[f32],
     w: usize,
@@ -2187,7 +2151,7 @@ fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     Some(x)
 }
 
-/// The knot tests' one-sided level (Task 10b ruling A3, D2): z = 3.09, a 0.1 % false-alarm rate per seed.
+/// How many σ a seed must differ by before the tests for nebula structure act: a 0.1 % false alarm rate per seed.
 pub const KNOT_Z: f64 = 3.09;
 
 /// The read-error law of one half-maximum read (Task 10b A2b, ruling A2-2): a read at peak SNR ν ([`HalfmaxRead`]'s
@@ -2212,33 +2176,18 @@ pub fn envelope_floor_factor() -> f64 {
     1.0 - KNOT_Z * read_error(WIDTH_START_MIN_PEAK_SNR)
 }
 
-/// The field's star-width envelope (Task 10b A2b; rulings A2-1, A2-2): the FWHM the knot bounds' β 1.5 star is drawn
-/// at, F_env = F_field + [`KNOT_Z`]·s. F_field is the MODE of the stars' widths (A2), so half the real stars are broader
-/// than it, and a bound at F_field flags them extended; the bound sits at the widths' upper envelope at the knot tests'
-/// own level instead. `s` is the stars' width spread: 1.4826 × the median of F_field − w over the readable reads w (the
-/// field width's own pool, [`field_width_of`]) with `floor ≤ w ≤ F_field` — the lower half about F_field, mirrored:
+/// The upper edge of the widths of a field's stars. The star width of a field is the most frequent one, so half the real
+/// stars are wider; a source counts as extended only when it is wider than this edge: the star width plus [`KNOT_Z`] times
+/// the spread of the widths.
 ///
-/// - the LOWER half, because every contaminant of a half-maximum read the mode leaves out is WIDER than the PSF (a
-///   clipped core, a blend, a knot, a sky bump: A2's derivation), so the upper half carries them and the lower does not;
-/// - the floor `F_field·(1 − KNOT_Z·e(10))` = 0.715·F_field, because a star at least F_field wide reads, at the knot
-///   tests' 3.09 σ, no narrower than `F_field·(1 − 3.09·e(ν))`, and e is largest at the readability gate ν = 10
-///   (`WIDTH_START_MIN_PEAK_SNR`, Task 6b R1; [`read_error`]). A read below it is no star of the field's width but a
-///   narrower event — a single-pixel event reads ≈ 1.3 px at SNR 10–18, up to 29 % of a real frame's readable reads —
-///   that would otherwise fill the lower half and set its median.
-///
-/// The measured lower-half spread carries each read's own half-maximum error, which is not the stars' spread: the knot
-/// tests' 3.09·σ_r already adds every seed's noise, so the envelope is the TRUE width spread — the measured spread with
-/// the mean of (F_field·e(ν_i))² over the reads that set it removed in quadrature, `s² = max(0, s_measured² − mean)`
-/// (Task 10b A2b, ruling A2-3: E4n). On stars of one width the spread reads 0 (F_env = F_field), not the read noise.
-///
-/// No readable read in `[floor, F_field]` (none at all, or a field width clamped below every read): `s = 0` and the
-/// bounds sit at the field width.
+/// The spread is taken from the narrower half of the widths, because everything that is not a star (clipped cores, blends,
+/// nebula knots) is on the wide side. The error of each width reading is taken off it. It is 0 when no width can be read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct WidthEnvelope {
-    /// `s_true`, px: the stars' width spread about the field width, the reads' own error removed.
+    /// The spread of the stars' widths, px, with the error of the readings taken off.
     pub spread_px: f64,
-    /// F_env = F_field + [`KNOT_Z`]·`spread_px`, px.
+    /// The upper edge: the star width plus [`KNOT_Z`]·`spread_px`, px.
     pub fwhm_px: f64,
 }
 
@@ -2281,11 +2230,8 @@ impl WidthEnvelope {
     }
 }
 
-/// One seed's knot metrics (Task 10b ruling A3, D2 §3): Gaussian kernels at `fwhm` (F) and `2·fwhm` (2F) centred on the
-/// seed's sub-pixel position. `snr`, `snr_2f`: the plain responses `Σk·d/√Σk²` (each kernel truncated at 3σ of its
-/// own), over `sigma`; `rho` their kernels' correlation. `z`, `z_2f`: the zero-sum responses over the 2F box (each
-/// kernel with the box mean removed), over `sigma`; `rho_z` their correlation. Absent pixels (`present[i] == false`, or
-/// outside the plane) leave every sum.
+/// The filter's responses to one seed at the width of the kernel and at twice that width, over the noise: `snr` and `snr_2f`
+/// as they are, `z` and `z_2f` with the local mean taken off. `rho` and `rho_z` are the correlations of the two kernels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnotMetrics {
     pub snr: f64,
@@ -2296,16 +2242,15 @@ pub struct KnotMetrics {
     pub rho_z: f64,
 }
 
-/// The bounds of the two ratios: [`knot_metrics`] at the field width of a pixel-centred, point-sampled Moffat β =
-/// `BETA_BOUNDS.0` star — the broadest profile the fit models — of FWHM the field's star-width envelope F_env
-/// ([`WidthEnvelope`], Task 10b A2b) (`plain` = `snr_2f/snr`, `zero_sum` = `z_2f/z`).
+/// The ratios `snr_2f / snr` (`plain`) and `z_2f / z` (`zero_sum`) of the widest star the field can hold; a seed over them is
+/// wider than a star.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnotBounds {
     pub plain: f64,
     pub zero_sum: f64,
 }
 
-/// A seed's knot verdict (Task 10b ruling A3): a point source, an extended one (kept, flagged) or structure (dropped).
+/// What a seed is: a point source, an extended one (kept and flagged), or structure (dropped).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnotVerdict {
     Star,
@@ -2397,10 +2342,8 @@ pub fn knot_metrics(
     }
 }
 
-/// The knot bounds of the kernels at `fwhm` (see [`KnotBounds`]): the metrics, through the kernels at `fwhm`, of a
-/// noiseless Moffat β = `BETA_BOUNDS.0` star of FWHM `star_fwhm` — the field's star-width envelope (Task 10b A2b;
-/// `star_fwhm = fwhm` is A3's bound at the field width) — point-sampled and centred on a pixel of a stamp wide enough
-/// to hold the 2F box.
+/// The [`KnotBounds`] for a kernel of `fwhm` px and a star of `star_fwhm` px, from a noiseless Moffat with the lowest β the
+/// fit allows.
 pub fn knot_bounds(fwhm: f64, star_fwhm: f64) -> KnotBounds {
     let beta = BETA_BOUNDS.0;
     let s = fwhm / GAUSSIAN_FWHM_PER_SIGMA;
@@ -2420,12 +2363,9 @@ pub fn knot_bounds(fwhm: f64, star_fwhm: f64) -> KnotBounds {
     }
 }
 
-/// The knot verdict (Task 10b ruling A3; D2 §3, thresholds derived from the PSF and the noise, never tuned): a
-/// `near_clip` seed is a star (its clipped core is the saturation flag's, Task 10c); else STRUCTURE when its plain
-/// ratio `snr_2f/snr` exceeds `bounds.plain` by [`KNOT_Z`] of the ratio's noise `√(1 + p² − 2pρ)/snr` AND its zero-sum
-/// response `z` is below `threshold` (no compact source at F); else EXTENDED when `z > 0` and its zero-sum ratio
-/// `z_2f/z` exceeds `bounds.zero_sum` by [`KNOT_Z`] of `√(1 + q² − 2qρ_z)/z`; else a star. A metric that is not a
-/// number decides nothing.
+/// Judge a seed by its [`KnotMetrics`]. A seed near the clip level is a star. It is structure when its plain ratio is over
+/// the bound by [`KNOT_Z`] σ and its response `z` is under `threshold`; extended when its zero-sum ratio is over the bound by
+/// as much; else a star. A metric that is not a number decides nothing.
 pub fn knot_verdict(
     m: &KnotMetrics,
     bounds: KnotBounds,
@@ -2454,16 +2394,11 @@ pub fn knot_verdict(
     KnotVerdict::Star
 }
 
-/// PA-17: the azimuthal half-maximum width of one star — rings of 0.5 px about the brightest pixel in a box of
-/// half-width `box_r`, background = the box rim's median, FWHM = 2 × the radius where the ring-mean profile
-/// crosses half the brightest pixel (linear interpolation between the bracketing rings). `None` when the profile
-/// never crosses inside the box or the box leaves the image/mask.
+/// The width of one star without a fit: the diameter at which its mean profile falls to half of its brightest pixel.
 ///
-/// The brightest pixel is the brightest present pixel within 2 px of `(x, y)`, and the box is centred on it. Absent
-/// pixels (non-finite, or `false` in `mask`) are left out of every ring and of the rim; a ring that holds no present
-/// pixel is skipped (rings of 0.5 px about a pixel centre are empty between the distances the grid holds), and a
-/// ring's radius is the mean distance of its pixels. The box "leaves the image/mask" when it crosses the image edge
-/// or its rim holds no present pixel. Only the pixels within `box_r` of the centre form rings.
+/// The profile is read in rings of 0.5 px about the brightest pixel within 2 px of `(x, y)`, over the median of the rim of a
+/// box of half-width `box_r`. Absent pixels are left out. `None` when the profile never falls to half inside the box, or the
+/// box leaves the image or its rim has no present pixel.
 pub fn halfmax_width(
     plane: &[f32],
     w: usize,

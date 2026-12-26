@@ -1,3 +1,5 @@
+//! Proper motion between two epochs.
+
 /// Proper motion correction: propagate star positions across epochs.
 pub struct ProperMotionCorrector;
 

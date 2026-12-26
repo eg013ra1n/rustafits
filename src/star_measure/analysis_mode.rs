@@ -1,47 +1,32 @@
-//! The Analysis tab's measurement: a raw frame measured through the one star path (Plan C, Task C5; spec §4.9, §5.1).
+//! Measure a frame read from a file and reduce it to its figures: the main entry of [`crate::star_measure`].
 //!
-//! [`measure_raw_frame`] runs `star_measure` on the frame (mono, a Bayer mosaic's green sites, or a debayered file's G
-//! plane) at the Analysis star limit; [`FrameSummary::from_measurement`] reduces the result to the frame figures the
-//! Analysis tab shows. Positions stay in FILE row order (unflipped); [`super::raw::RawFrame::flip_vertical`] tells a
-//! display to flip them.
+//! Read the file with [`super::raw::read_measurement_frame`], measure it with [`measure_raw_frame`], and take the figures
+//! from [`FrameSummary::from_measurement`]. A mono frame is measured as it is, a Bayer mosaic on its green sites, a colour
+//! image on its green plane.
 //!
-//! This module and [`super::raw`] are the stable entry of `star_measure`: a caller reads a file with
-//! [`super::raw::read_measurement_frame`], measures it with [`measure_raw_frame`] and reads the figures off the
-//! [`FrameSummary`].
+//! Positions are in the row order of the file; [`super::raw::RawFrame::flip_vertical`] says that a display must flip them.
 //!
-//! What that promise covers: the function names and what [`FrameOptions`] and [`FrameSummary`] carry, which are
-//! `#[non_exhaustive]` so that fields can be added in 1.x. [`PlaneMeasurement`] (the return type of
-//! [`measure_raw_frame`]) appears in the signatures but keeps the status of `star_measure`'s other public items, outside
-//! the stable entry.
+//! What stays stable within a major version: the functions here and in [`super::raw`], and the fields of [`FrameOptions`]
+//! and [`FrameSummary`]. Both are `#[non_exhaustive]`, so fields can be added. [`PlaneMeasurement`] is outside that promise,
+//! like the other public items of `star_measure`.
 //!
-//! A list entry sits beside it ([`measure_raw_frame_and_list`], forced-list zero point): the same measurement, then a
-//! caller's list of native-pixel positions fitted on the same plane (a position takes the fit of the measurement's
-//! nearest accepted star, else is fitted once at its position, spec §4.8), a second fit pass at positions the caller
-//! places from the first pass's fits, and plain aperture sums (no fit, no aperture correction) about positions the
-//! caller places. rustafits measures and the caller decides: two callbacks, one to build the request from the
-//! measurement and one to place the second pass and the sums from the first pass's fits. The list adds to the
-//! measurement and never moves it: every `StarFit`, [`FrameSummary`] and [`PlaneMeasurement`] field is bit-identical
-//! with and without a list. [`ListRequest`], [`ListPlacement`], [`ListFit`], [`ListAperture`], [`ListTimings`] and
-//! [`ListMeasurement`] are `#[non_exhaustive]` like [`FrameOptions`].
+//! # Measuring your own list of positions
 //!
-//! The row mapping (the per-star rows, the frame row's ids, `config_hash`, `analyzed_at`, `quality_score`, the detection
-//! threshold, the frame's size and channel count and the measurement version) stays in Athenaeum, which builds a
-//! [`FrameOptions`] from its own `AnalysisConfig`. The frame verdicts are not here: [`super::verdict::judge`] reads one
-//! frame's signals ([`FrameSummary`]'s `chi`, `top_axis` and ring census, and the frame's eccentricity), never its peers (spec §5.9).
+//! [`measure_raw_frame_and_list`] makes the same measurement and then fits a list of positions the caller supplies, for
+//! example catalogue stars. A position on a detected star takes that star's fit; any other is fitted once at its place. Two
+//! callbacks steer it: the first builds the list from the measurement, the second may ask for a second round of fits and for
+//! plain aperture sums. The list never changes the measurement: every figure is bit for bit the same with and without one.
 //!
-//! **In rustafits** (port plan phase 4, `docs/superpowers/plans/2026-11-04-star-measure-port-phase-4.md`): copied from
-//! Athenaeum's `analysis/analyzer.rs` at e6344ddd. `AnalysisConfig` becomes [`FrameOptions`], and what Athenaeum's
-//! `map_measurement` computed per frame becomes [`FrameSummary`]; the one-yardstick port (spec 2026-12-10) moved both
-//! onto [`PlaneMeasurement`]. The rulings the docs cite (`PC-…`, `R-PC-…`) are Athenaeum's.
+//! Whether a frame is trailed or defocused is not decided here: see [`super::verdict::judge`].
 //!
 //! # References
 //!
 //! - Horvitz, D. G., & Thompson, D. J. (1952). A generalization of sampling without replacement from a finite
-//!   universe. *Journal of the American Statistical Association*, 47, 663. (The star limit's weights behind the
-//!   figures.)
+//!   universe. *Journal of the American Statistical Association*, 47, 663. (The weights of the stars sampled under the star
+//!   limit.)
 //! - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and
 //!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616. (The
-//!   aperture SNR of a list fit.)
+//!   aperture SNR.)
 
 // Athenaeum's test helper `site` as copied (port plan G-3): the clippy style lint it trips is allowed, not "fixed".
 #![allow(clippy::manual_is_multiple_of)]
@@ -59,17 +44,16 @@ use crate::star_measure::{
 #[cfg(test)]
 use crate::star_measure::StarFit;
 
-/// The Analysis star limit: the default of [`FrameOptions::max_stars`], counted in voters (spec §4.6, §4.9).
+/// The default of [`FrameOptions::max_stars`].
 pub const DEFAULT_STAR_LIMIT: usize = 1000;
 
-/// What the Analysis-mode measurement is asked: the knobs of Athenaeum's `AnalysisConfig` that reach the measurement.
-/// The defaults are the Analysis tab's.
+/// The two settings of a measurement. Start from the default and set the fields.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct FrameOptions {
-    /// Matched-filter detection threshold, σ (Athenaeum validates 2–20, `seeds::MIN_THRESHOLD..=MAX_THRESHOLD`).
+    /// Detection threshold in σ above the noise. Default 6; useful from 2 to 20.
     pub detection_threshold: f64,
-    /// The star limit N, counted in voters (spec §4.6): the host's range is 10 to 1 000 000.
+    /// The star limit: how many voters the figures of the frame are read from. Default 1000; useful from 10 to 1 000 000.
     pub max_stars: usize,
 }
 
@@ -83,8 +67,8 @@ impl Default for FrameOptions {
     }
 }
 
-/// Measure a raw frame (PC-4, PC-5): mono -> [`measure_plane`]; a Bayer mosaic -> [`measure_green_sites`]; a debayered
-/// file -> [`measure_plane`] on its plane 1, the G plane (`colour`, mixed pixel noise).
+/// Measure a frame: a mono one as it is, a Bayer mosaic on its green sites, a colour image on its green plane. The parallel
+/// work runs on `pool`, or on rayon's global pool.
 pub fn measure_raw_frame(
     frame: &RawFrame,
     opts: &FrameOptions,
@@ -217,10 +201,9 @@ pub struct ListFit {
     pub accepted: bool,
     /// Accepted, not saturated or near the clip, and centred within the request's tolerance. No SNR cut.
     pub kept: bool,
-    /// A star stands at the position, whatever became of its fit: the accepted fit is centred within the request's
-    /// tolerance (saturated or not), or the detection found a star there (the position's own detection, the nearest within
-    /// the larger of the tolerance and one frame FWHM) and its fit was refused. False says the stars are not where the
-    /// caller expects them; `kept` false alone does not (Athenaeum issue #79).
+    /// There is a star at the position, whatever became of its fit: the accepted fit is centred within the request's
+    /// tolerance (saturated or not), or the detection found a star there and its fit was refused. When it is false for most of a
+    /// list, the stars are not where the caller expects them; `kept` false alone does not say that.
     pub stands: bool,
     /// Distance of the fitted centre from its seed, px.
     pub centre_offset_px: f64,
@@ -416,17 +399,15 @@ fn in_place_on<'scope, R>(
     }
 }
 
-/// The frame figures of an Analysis-mode measurement (Athenaeum's spec 4.2, rulings PC-6…PC-9, PC-11; the one-yardstick
-/// spec §5.1).
+/// The figures of a frame.
 ///
 /// A figure read from the voters is `None` when the frame is not measured (fewer than [`super::MIN_VOTERS`] voters) or
-/// when it is not a number: absent, never 0 (controller ruling 2026-12-13, task 7y). `background` (the sky median, in the
-/// plane's native units) and `noise` (σ, in working units) are written 0.0 when non-finite, and `frame_snr` is their
-/// ratio, 0.0 without noise (PC-11). `median_beta` is the shape voters' median β, which a measured frame may lack.
+/// when it cannot be computed: absent, never 0. `background` is the sky median in the units of the measured plane, `noise`
+/// its σ in working units; both are 0 when they are not finite.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct FrameSummary {
-    /// The detection's seeds not flagged `extended` (R-PC-5 / R-PC-8), every layout: seeds minus extended seeds.
+    /// The stars detected, extended objects left out.
     pub stars_detected: usize,
     /// The frame figure ([`super::FrameAggregates::fwhm_px`]): the median over the voters of each one's effective FWHM,
     /// the weighted median when the star limit binds.
@@ -436,7 +417,7 @@ pub struct FrameSummary {
     /// The voters' median aperture SNR and half-flux radius.
     pub median_snr: Option<f64>,
     pub median_hfr: Option<f64>,
-    /// background / noise, a ratio (PC-11); 0.0 without noise or with a sky at or below zero.
+    /// Background over noise; 0 without noise or with a sky at or below zero.
     pub frame_snr: f64,
     /// (median flux)² / (noise² · background) over the voters, in working units.
     pub snr_weight: Option<f64>,
@@ -457,11 +438,11 @@ pub struct FrameSummary {
     pub measured: bool,
     /// The fits that vote, whether the frame is measured or not.
     pub voters: usize,
-    /// The star limit visited every candidate (every weight is 1 and the figures are the uncapped ones).
+    /// The star limit left no star out: the figures are over all of them.
     pub whole: bool,
-    /// The trail evidence |⟨χ⟩| over the shape voters and the voters it read, the lone axis ratio over the seeds of
-    /// highest pre-fit SNR (one satellite's line set aside) and the seeds it read, the extended seeds' share of the list
-    /// (the verdict signals, spec §5.9): read whether or not the frame is measured.
+    /// Signals for [`super::verdict::judge`], read whether or not the frame is measured: the modulus of the mean ellipticity of
+    /// the stars and how many it is over; the median axis ratio of the brightest seeds (one satellite's line set aside) and how
+    /// many it is over; the share of extended objects among the seeds.
     pub chi: Option<f64>,
     pub chi_n: usize,
     pub top_axis: Option<f64>,
@@ -491,8 +472,7 @@ fn point_like_seeds(pm: &PlaneMeasurement) -> usize {
 }
 
 impl FrameSummary {
-    /// Reduce a measurement to the frame figures (spec 4.2 with PC-6..PC-9, spec §5.1). `opts` is the options the frame
-    /// was measured with; no figure reads it any more (the PSF model is gone).
+    /// Reduce a measurement to the figures of the frame. `opts` are the options the frame was measured with.
     pub fn from_measurement(pm: &PlaneMeasurement, _opts: &FrameOptions) -> FrameSummary {
         let f = &pm.frame;
         let measured = f.measured();

@@ -1,21 +1,13 @@
-//! The detector's seed lists as files: one `seed_x<TAB>seed_y<TAB>extended` table per mono or Bayer frame, in the
-//! detection list's order (flux rank, brightest first), at the precision the lab's per-star dumps use (two decimals);
-//! `extended` is the detection report's knot flag of the seed, 1 or 0. The port's identity proof reads them against the
-//! pinned probe's dumps (`port/tools/cmp_port.py` for the positions, plan one-yardstick Tasks 2-4; the flag by its
-//! count: per frame, the number of extended seeds against the probe's `v1_ext_seeds`, Task 4; the dump's `flags & 4` is
-//! `F_BETA_HI`, not this flag).
+//! The stars the detector found, as a table per frame: `seed_x<TAB>seed_y<TAB>extended`, brightest first, in native
+//! pixels with two decimals. `extended` is 1 for an extended object, else 0. For comparing two versions of the detector.
 //!
-//!     cargo run -p rustafits --example seed_dump --release -- LIST OUTDIR [--cfa-only]
+//!     cargo run --example seed_dump --release -- LIST OUTDIR [--cfa-only]
 //!
-//! `LIST`: one frame per line, `label<TAB>path` or a bare path (the label is then the path). A float file is a
-//! calibrated light (an XISF float is divided back by 65535), an integer file a raw frame in its ADU; a colour file is
-//! skipped with a line on stderr. `OUTDIR/<safe label>.tsv`, the label with every character that is not a letter, a
-//! digit, `-` or `_` replaced by `_`. `--cfa-only` writes the Bayer frames and skips the mono ones.
+//! `LIST` is a text file with one frame per line: `label<TAB>path`, or a path alone, which is then also the label. A colour
+//! file is skipped with a line on stderr. A frame's table is `OUTDIR/<label>.tsv`; every character of the label that is not
+//! a letter, a digit, `-` or `_` becomes `_`. `--cfa-only` writes the Bayer frames only.
 //!
-//! A mono frame is measured by `measure_plane` as a mono plane is measured everywhere: a plane stated White, the matched
-//! filter at 6 sigma, the list never cut, and a star limit of 0 so the fit stays out of the way of the list (no seed is
-//! visited). A Bayer mosaic goes through `measure_green_sites` with the same options; the seeds of both are read from the
-//! measurement's per-seed outcomes (`stars[i].seed`, native pixels, in the list's order).
+//! The star limit is 0, so nothing is fitted: the table is the detector's list alone.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

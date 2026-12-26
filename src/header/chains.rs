@@ -16,8 +16,7 @@ enum FieldKind {
     Text,
 }
 
-/// The twelve catalog fields whose header keywords Athenaeum's user orders. Declaration order is the order of
-/// Athenaeum's Settings section.
+/// A frame property that different programs write under different keywords, such as the exposure (`EXPTIME`, `EXPOSURE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum HeaderField {
@@ -64,7 +63,7 @@ impl HeaderField {
         HeaderField::Telescop,
     ];
 
-    /// The id Athenaeum uses on the wire and in its settings document (camelCase).
+    /// The field's name as text (camelCase).
     pub fn id(self) -> &'static str {
         match self {
             HeaderField::CcdTemp => "ccdTemp",
@@ -92,7 +91,7 @@ impl HeaderField {
         }
     }
 
-    /// The keywords tried when the user has not changed the field, in order.
+    /// The keywords tried, in order.
     pub fn default_chain(self) -> &'static [&'static str] {
         match self {
             HeaderField::CcdTemp => &["CCD-TEMP", "DET-TEMP"],

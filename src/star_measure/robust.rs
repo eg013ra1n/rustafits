@@ -1,7 +1,9 @@
-//! Robust Chauvenet Rejection (Maples et al. 2018, ApJS 238, 2; math
-//! reference §3.4) for one-dimensional samples, the Winsorization that
-//! follows it in the PSF-signal estimator (§1.1), and the error-function
-//! family they need. Pure `f64` math, no I/O.
+//! Robust Chauvenet rejection of outliers from a list of numbers, the replacement of the rejected ones (Winsorization), and
+//! the error-function family they need.
+//!
+//! # References
+//!
+//! - Maples, M. P., et al. (2018). Robust Chauvenet Outlier Rejection. *The Astrophysical Journal Supplement Series*, 238, 2.
 
 /// erf via Abramowitz & Stegun 7.1.26 (|error| ≤ 1.5e-7).
 pub fn erf(x: f64) -> f64 {
@@ -571,9 +573,10 @@ thread_local! {
     static VERIFIED_DECISIONS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+/// What [`rcr`] kept and the statistics of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RcrResult {
-    /// Centre from the last evaluated phase (the mean once phase 2 ran).
+    /// Centre of the kept values: the mean, or the median when the last phase did not run.
     pub location: f64,
     /// Dispersion from the last evaluated phase.
     pub scale: f64,
@@ -581,20 +584,11 @@ pub struct RcrResult {
     pub rejected: usize,
 }
 
-/// Bulk-mode RCR: three phases of decreasing robustness (median + line-fit
-/// deviation, median + sample deviation, mean + standard deviation), each
-/// iterated: while `n·Q(|extreme − μ|/σ) < limit` reject the single most
-/// extreme value (ties go to the high side). `limit = 0.5` is Chauvenet's
-/// criterion. Below 3 values nothing is rejected.
+/// Robust Chauvenet rejection of outliers, one value at a time.
 ///
-/// The kept values stay sorted in one window `lo..hi` of two parallel arrays (indices, values) across all three
-/// phases — a rejection is the extreme at either end, the survivors keep their order (a stable sort of the survivors
-/// is the earlier order with the rejected ones removed), so no phase re-sorts — and each iteration reads contiguous
-/// values and only the sorted deviations its estimator uses. Every statistic is the same sum in the same order.
-///
-/// Phase 0's rejections are decided by [`verified_line_fit_rejection`] whenever its rigorous bound settles them (no
-/// `erfinv` on those iterations); every other iteration, and every one that rejects nothing, runs the exact code, so
-/// the result is bit-for-bit the exact one (proof above the helper).
+/// Three phases of decreasing robustness (median and a line fit to the deviations, median and sample deviation, mean and
+/// standard deviation) are each repeated: while `n·Q(|extreme − μ|/σ) < limit`, the most extreme value is rejected (the high
+/// one of a tie). `limit = 0.5` is Chauvenet's criterion. Below 3 values nothing is rejected.
 pub fn rcr(values: &[f64], limit: f64) -> RcrResult {
     let table = half_normal_table();
     let n = values.len();

@@ -1,3 +1,5 @@
+//! The world coordinate system of a solved image.
+
 use crate::platesolving::projection::GnomonicProjection;
 use crate::platesolving::types::SipCoefficients;
 
@@ -8,8 +10,8 @@ pub struct WcsSolution {
     pub crpix: (f64, f64),
     /// Sky coordinates at reference pixel (RA, Dec in degrees).
     pub crval: (f64, f64),
-    /// CD matrix: linear part of the pixel-to-sky transform.
-    /// cd[0][0]=CD1_1, cd[0][1]=CD1_2, cd[1][0]=CD2_1, cd[1][1]=CD2_2
+    /// CD matrix: linear part of the pixel-to-sky transform. `cd[0][0]` is `CD1_1`, `cd[0][1]` is `CD1_2`, `cd[1][0]` is
+    /// `CD2_1` and `cd[1][1]` is `CD2_2`.
     pub cd: [[f64; 2]; 2],
     /// SIP forward distortion polynomials (A, B). Applied to pixel coords before CD.
     pub sip_forward: Option<(SipCoefficients, SipCoefficients)>,

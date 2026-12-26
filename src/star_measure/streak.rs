@@ -1,39 +1,24 @@
-//! The plane's streak facts (Athenaeum #29): how much of a plane's judged star list the fit refused as a streak, and
-//! over how much of the field. A host reads them for its own gross trail bar (starloom's stacking selection); no
-//! figure of the measurement reads them, so they move no number (`MEASURE_VERSION` stays).
+//! How much of a frame is covered by streaks: trails, satellites, anything that looks like a line and not like a star.
 //!
-//! A seed is **judged** when its fit window was tried: every outcome but [`RefusalReason::Unfitted`] (the accepted fits
-//! and the refused ones, `Border` and `NoFlux` included). A judged seed is a **streak** when the fit refused it as one
-//! of [`STREAK_REASONS`]: `Line` (the minor axis under 0.3 of the major), `Runaway` (the window cannot hold the star
-//! at its cap), `CentreAtRim` or `CentreMoved` (the fit is not contained in its region). The window grows with its
-//! star, so a trail is contained and refused `Line`, or `Runaway` past the cap; production's "cannot be contained in a
-//! fit region" (`CentreMoved` / `CentreAtRim` / `RegionTooSmall`) is now this family.
+//! A seed is **judged** when its fit was tried, accepted or not (every outcome but [`RefusalReason::Unfitted`]). A judged
+//! seed is a **streak** when it was refused for one of [`STREAK_REASONS`]: `Line` (the minor axis is under 0.3 of the
+//! major), `Runaway` (the largest window cannot hold it), `CentreAtRim` or `CentreMoved` (the fit left its region).
 //!
-//! - **Streak share** `s`: the streaks' share of the judged seeds, each weighted by its design weight (the star
-//!   limit's: 1 in the block and on a whole list, R / visited in the rest; Horvitz & Thompson 1952), so a binding limit
-//!   reads the share of the whole list. `None` when no seed was judged.
-//! - **Streak cover** `c`: the plane split into [`COVER_CELLS`] × [`COVER_CELLS`] equal cells by seed position; a cell
-//!   holding at least [`COVER_MIN_SEEDS`] judged seeds whose weighted streak share is over one half is **streaked**;
-//!   `c` = streaked cells / all 64 cells of the plane. So the cover is the share of the field's area where the streaks
-//!   are the majority. A trail moves every star of the frame, so its streaks are the majority all over the field; a
-//!   satellite, a comet's tail or a tree edge sits on a line and streaks the cells it crosses. A straight line enters
-//!   a new cell only by crossing one of the `k - 1` interior grid lines of a direction, so it crosses at most
-//!   `2k - 1` = 15 cells of the 8 × 8 grid, and one line reads at most 15 / 64 = 0.234 whatever the field's density.
-//!   A bar on the cover is therefore sane from 0.25 up (below 15 / 64 one line can fire it) to 0.8. The bound is per
-//!   straight line: two parallel trails streak the cells of both and can read up to about 30 / 64 (0.47; two
-//!   diagonals 15 px either side read 26 / 64 on an 80 px plane, pinned in the tests), so a sparse field crossed by two
-//!   satellites can read as grossly trailed. That is a residual, not a case the data showed (satellites read 0.17 at
-//!   most). The denominator is the whole grid, never the cells that hold stars: a sparse field (few cells with 5
-//!   judged seeds) cannot read as grossly trailed by one line, which is left to the label and the user, the safe side.
+//! - **Streak share**: the share of streaks among the judged seeds, weighted so that a star limit does not change it.
+//!   `None` when no seed was judged.
+//! - **Streak cover**: the plane is split into [`COVER_CELLS`] × [`COVER_CELLS`] equal cells; a cell with at least
+//!   [`COVER_MIN_SEEDS`] judged seeds, more than half of them streaks by weight, is **streaked**. The cover is the share of
+//!   streaked cells among all 64.
+//!
+//! A trailed frame has streaks all over the field, so its cover is high. One satellite crosses at most 15 of the 64 cells
+//! (0.234), so a limit from 0.25 up does not fire on it. Two parallel trails can reach about 30 / 64.
+//!
+//! No figure of the measurement reads these numbers.
 //!
 //! # References
 //!
 //! - Horvitz, D. G., & Thompson, D. J. (1952). A generalization of sampling without replacement from a finite
-//!   universe. *Journal of the American Statistical Association*, 47, 663. (The design weights.)
-//! - The cover is the plane split into equal areas, a field-coverage count; no paper is claimed for it. The published
-//!   test for "the streaks lie on one line" is the Hough transform (Duda, R. O., & Hart, P. E. (1972). Use of the
-//!   Hough transformation to detect lines and curves in pictures. *Communications of the ACM*, 15, 11), which the data
-//!   did not need (Athenaeum #29's research note).
+//!   universe. *Journal of the American Statistical Association*, 47, 663. (The weights.)
 
 use super::diagnostics::RefusalReason;
 use super::plane::SeedOutcome;

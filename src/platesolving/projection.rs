@@ -1,3 +1,5 @@
+//! Gnomonic (tangent plane) projection.
+
 /// Gnomonic (TAN) projection: converts between sky coordinates and a tangent plane.
 ///
 /// The tangent point (ra0, dec0) is the projection center. All inputs/outputs

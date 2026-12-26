@@ -1,43 +1,29 @@
-//! The one path's plane driver (spec §4.5, §4.6): preparation, detection, the candidates, the windows, the screen, the
-//! frame's gain, the fits in parallel and the frame figures, on one plane at one depth.
+//! Measure one plane of pixels: detection, the choice of stars, the fits, the figures.
 //!
-//! Every detected seed stays in the list, in the detection's order (flux rank, brightest first); the list is never cut.
-//! A seed is fitted only if the limit visits it (the candidates in rule D's order, until the voters reach N; `limit`),
-//! it is not saturated in its start window and its pre-fit aperture SNR is at least `SCREEN_M` × ν₀ (the screen).
-//! Every other seed stays `Unfitted`, with its window's half-flux radius where one was made. A *given* position
-//! ([`super::fit_stars_at`], Task 8) is fitted as asked, outside the screen and the limit.
-//!
-//! The screen's value is the vote's formula for white pixels (`κ` 1, one site per pixel) on the data's own aperture
-//! flux, so it is the largest aperture SNR the seed's data can reach (on a correlated plane the vote's own `κ >= 1` and
-//! shot spreading only lower it): a star that votes had a pre-fit SNR of at least 0.846 ν₀ on the record (902 357
-//! voters, S4), and the screen drops none of them.
+//! Every detected seed stays in [`PlaneMeasurement::stars`], brightest first. A seed is fitted only if the star limit
+//! ([`MeasureOptions::max_stars`]) reaches it, it is not clipped, and the SNR of its pixels says that it could vote. The
+//! others stay [`RefusalReason::Unfitted`]. Clipped stars are fitted apart, without their clipped pixels.
 //!
 //! # References
 //!
 //! - Horvitz, D. G., & Thompson, D. J. (1952). A generalization of sampling without replacement from a finite
-//!   universe. *Journal of the American Statistical Association*, 47, 663. (The weights R / visited of the star limit.)
+//!   universe. *Journal of the American Statistical Association*, 47, 663. (The weights of the sampled stars.)
 //! - Kuk, A. Y. C. (1988). Estimation of distribution functions and medians under sampling with unequal
-//!   probabilities. *Biometrika*, 75, 97. (The frame width as the weighted median of the voters' widths.)
+//!   probabilities. *Biometrika*, 75, 97. (The frame width as a weighted median.)
 //! - Howell, S. B. (1989). Two-dimensional aperture photometry: signal-to-noise ratio of point-source observations and
 //!   optimal data-extraction techniques. *Publications of the Astronomical Society of the Pacific*, 101, 616. (The
-//!   aperture SNR the screen and the vote both read.)
+//!   aperture SNR.)
 //! - Casertano, S., et al. (2000). WFPC2 Observations of the Hubble Deep Field South. *The Astronomical Journal*, 120,
-//!   2747. (The noise of an aperture over correlated pixels: the vote's and the voters' SNR.)
+//!   2747. (The noise of an aperture over correlated pixels.)
 //! - Anderson, J., & King, I. R. (2000). Toward high-precision astrometry with WFPC2. I. Deriving an accurate
-//!   point-spread function. *Publications of the Astronomical Society of the Pacific*, 112, 1360. (The effective width
-//!   the frame figure is the median of.)
-//! - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press. (The frame's gain, [`super::gain`].)
+//!   point-spread function. *Publications of the Astronomical Society of the Pacific*, 112, 1360. (The effective width.)
+//! - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press. (The gain, [`super::gain`].)
 //! - Bertin, E., & Arnouts, S. (1996). SExtractor: Software for source extraction. *Astronomy and Astrophysics
-//!   Supplement Series*, 117, 393. (A saturation flag per object, against a level in the image's own units: the
-//!   per-star clipped-star test, [`super::sat`].)
+//!   Supplement Series*, 117, 393. (A saturation flag per object.)
 //!
-//! Programs read for the clipped-star test (no code taken; Siril is GPL and was read only): Siril
-//! `src/algos/star_finder.c` at 2a724774d (the plateau test, `has_saturated` = the fitted amplitude beyond the frame's
-//! range, the FWHM read without saturated stars); PixInsight PCL `PSFEstimator` (LocalNormalization's 0.75 × the
-//! image maximum, a level relative to the frame); Rubin's instrument signature removal ("Instrument Signature Removal
-//! and Calibration Products for the Rubin Legacy Survey of Space and Time", arXiv:2404.14516): the saturation flagged
-//! on the raw frame and carried with the calibrated one as a mask, the alternative not taken here (the stack measures a
-//! calibrated plane that carries no mask).
+//! Programs read for the test of clipped stars (no code taken): Siril `src/algos/star_finder.c` at 2a724774d (GPL); PixInsight
+//! PCL `PSFEstimator`; and the paper on Rubin's instrument signature removal, "Instrument Signature Removal and Calibration
+//! Products for the Rubin Legacy Survey of Space and Time", arXiv:2404.14516.
 
 use std::sync::Arc;
 
@@ -80,8 +66,8 @@ const PRE_FIRST_PX: f64 = 3.0;
 /// The fewest pixels the screen's sky estimates need (a ring's median).
 const PRE_MIN_RING: usize = 8;
 
-/// What the one path is handed besides the plane. There is no `Default`: a host passes its own star limit (spec §4.9);
-/// [`MeasureOptions::with_limit`] sets the record's other values.
+/// What [`measure_plane`] needs besides the plane. There is no `Default`, because the star limit is the caller's choice:
+/// start from [`MeasureOptions::with_limit`].
 ///
 /// ```compile_fail,E0599
 /// let _ = astroimage::star_measure::MeasureOptions::default();
@@ -91,20 +77,11 @@ pub struct MeasureOptions {
     pub domain: Domain,
     /// The matched filter's threshold in σ of the detection noise ([`DEFAULT_THRESHOLD`], 6).
     pub detection_threshold: f64,
-    /// The star limit N, counted in voters (spec §4.6). The detection list is never cut by it. 0 visits nothing: every
-    /// seed stays `Unfitted` and the frame is `whole` only when there are no candidates; a host's range is 10 to
-    /// 1 000 000. At 0 a seed the per-star clipped-star test flagged is not fitted apart either: it stays `Unfitted` and
-    /// still carries SATURATED (with its clip and floor). That test's verdict fits (`sat::star_saturation`) still run at
-    /// 0: they are the evidence the flags and floors are read from, not outcomes (Athenaeum #35 A5).
+    /// The star limit, counted in voters. It never cuts the list of detected stars. 10 to 1 000 000 is a useful range. 0 fits
+    /// nothing: the seeds are listed `Unfitted`, the clipped ones flagged.
     pub max_stars: usize,
-    /// A host's floor on the block (Athenaeum #37): the fits it keeps for registration, its budget and its cut
-    /// ([`BlockFloor`]). Rule D's block is the brightest candidates visited until ⌈N / 2⌉ voters and
-    /// [`BlockFloor::stars`] fits [`BlockFloor::keeps`] too, whatever `stars` is against ⌈N / 2⌉, so a limit N under
-    /// twice the budget still hands a reader of the block the budget's worth of stars after its own cut; the rest keeps
-    /// its own `N − ⌈N / 2⌉` voters, drawn over the candidates the longer block left. [`BlockFloor::NONE`] (what
-    /// [`MeasureOptions::with_limit`] sets) leaves every bit as the limit alone gives it, and so does a frame whose first
-    /// ⌈N / 2⌉ voters already hold `stars` kept fits. A host that reads no block passes none: the Analysis does, so none
-    /// of its figures moves.
+    /// A minimum of good bright stars ([`BlockFloor`]), for a program that registers frames on them. [`BlockFloor::NONE`], what
+    /// [`MeasureOptions::with_limit`] sets, asks for nothing.
     pub block_floor: BlockFloor,
     /// The scale estimator the plane's sky statistic uses.
     pub scale_estimator: ScaleEstimator,
@@ -113,25 +90,21 @@ pub struct MeasureOptions {
     pub mask: Option<Vec<bool>>,
     /// The plane is one of a debayered colour image's: its pixel noise is mixed and the saturation test reads a plateau.
     pub colour: bool,
-    /// The spatial correlation of the plane's pixel noise, stated by the caller. `White` (a sensor plane, raw or
-    /// calibrated) also asks the detection for its event mask (spec §4.2, rule M).
+    /// Whether neighbouring pixels share noise ([`PixelNoise`]). `White` also turns on the search for single hot pixels and
+    /// cosmic rays before the detection.
     pub pixel_noise: PixelNoise,
-    /// The share of the plane's pixels that are CFA sites of its own colour: 0.25 / 0.5 / 0.25 for a debayered RGGB
-    /// plane's R / G / B. A flux-preserving interpolation spreads each site's shot noise over `1 / share` pixels, so a
-    /// list star's aperture shot variance is `1 / share` times the white value ([`PlaneMeasurement::shot_spread`]).
-    /// `None` (every plane whose pixels are sites) is 1; no figure of the measurement reads it.
+    /// The share of the plane's pixels that the sensor recorded in this colour: 0.25, 0.5 and 0.25 for the red, green and blue
+    /// planes of a debayered Bayer image. The photon noise in the star SNR is scaled by it. `None` for a plane that was not
+    /// interpolated.
     pub cfa_site_share: Option<f64>,
-    /// Count the plane's ring stars ([`PlaneMeasurement::rings`] of [`PlaneMeasurement::ring_tested`] testable ones,
-    /// [`super::ring`]): the Defocused verdict's evidence (Athenaeum #34) and starloom's gross defocus bar (Athenaeum #29). Off in
-    /// [`MeasureOptions::with_limit`]; the Analysis entry ([`super::analysis_mode::measure_raw_frame`]) and starloom's stacking Measure
-    /// ask. No figure of the measurement reads the counts.
+    /// Count the ring-shaped stars, the sign of a defocused frame ([`PlaneMeasurement::rings`] of
+    /// [`PlaneMeasurement::ring_tested`]). Off in [`MeasureOptions::with_limit`], on in
+    /// [`super::analysis_mode::measure_raw_frame`]. No other figure depends on it.
     pub ring_census: bool,
 }
 
 impl MeasureOptions {
-    /// The record's values for a sensor plane (mono, or a mosaic's green sites) in the calibrated domain, with the host's
-    /// star limit; a host sets the other fields by struct update (the record has no noise or sky to pass: the plane
-    /// measures its own).
+    /// The options for a calibrated plane of sensor pixels with the given star limit. Set the other fields on the result.
     pub fn with_limit(max_stars: usize) -> MeasureOptions {
         MeasureOptions {
             domain: Domain::Calibrated { gain_e_per_unit: None, ceiling: None },
@@ -153,22 +126,16 @@ impl MeasureOptions {
 pub struct SeedOutcome {
     /// The detected seed.
     pub seed: Seed,
-    /// Why the seed is not an accepted star; `None` = accepted. `Unfitted` is a seed the screen skipped or the limit did
-    /// not visit (spec §4.6), `Border` and `NoFlux` ones whose window could not be made.
+    /// Why the seed is not an accepted star; `None` when it is.
     pub reason: Option<RefusalReason>,
-    /// The fit: whole for an accepted star, what is known for a refused one, NaN elsewhere. `pre_snr` is the screen's
-    /// value wherever the screen ran; the flags carry VOTER, GAUSSIAN, SATURATED, EXTENDED and BLOCK. An accepted star's
-    /// `signal`, `area`, `sky_ring`, `sky_ring_sigma`, `sky_ring_n`, `ap` and `hfr` are the ring pass's
-    /// (`figures::keep_ring_fields`): `signal` is the model flux in the FWTM times the plane's applied `c`; on a plane
-    /// under [`MIN_VOTERS`] voters, which runs no ring pass, `signal` is the model flux alone and the ring fields are
-    /// NaN / 0 (not measured).
+    /// The fit: complete for an accepted star, what is known for a refused one, NaN elsewhere. On a plane under [`MIN_VOTERS`]
+    /// voters `signal` carries no aperture correction, and the fields of the sky ring are NaN or 0.
     pub fit: StarFit,
-    /// The seed is a candidate (`limit`).
+    /// The star limit could reach the seed.
     pub candidate: bool,
-    /// The limit visited the seed (and kept its result): its window was tried (a `Border` or `NoFlux` window ends the
-    /// visit, no screen ran; otherwise the screen ran).
+    /// The star limit reached the seed.
     pub visited: bool,
-    /// The fit ran: the window was made and the screen let the seed through (an accepted star, or a refused fit).
+    /// The fit ran, accepted or refused.
     pub fitted: bool,
     /// The half-flux radius of the seed's start window, px; NaN where no window was made.
     pub s_half: f64,
@@ -176,8 +143,7 @@ pub struct SeedOutcome {
     pub half: usize,
     pub n_pix: usize,
     pub n_clipped: usize,
-    /// The major axis's angle as the solver left it (`par[6]`, plus π/2 when the second width is the larger), not folded
-    /// into `[-π/2, π/2)` as [`StarFit::theta`] is: the angle the probe's dumps carry. NaN where no fit ran.
+    /// The angle of the major axis as the solver left it, not folded into `[-π/2, π/2)`. NaN where no fit ran.
     pub theta_solved: f64,
     /// The solver's iterations and model evaluations over the whole fit.
     pub lm_iters: usize,
@@ -187,9 +153,8 @@ pub struct SeedOutcome {
     pub chi2: f64,
     pub chi2_pearson: f64,
     pub dchi2: f64,
-    /// The seed's local clip (Athenaeum #35, `sat`), working units: the least of the plane's tie level and the `pixel0`
-    /// of the certified clipped cores nearest it; infinite when the plane shows no clip (and on given positions, which
-    /// read the tie alone).
+    /// The level at which the plane clips near this seed, in working units, from the nearest clipped cores. Infinite when the
+    /// plane shows no clip.
     pub sat_clip: f64,
     /// The level from which a pixel of the seed's windows is saturated (its floor): the local clip on a tie, else the
     /// local clip less the clip's own pixel scatter; infinite when there is no clip.
@@ -197,7 +162,7 @@ pub struct SeedOutcome {
 }
 
 impl SeedOutcome {
-    /// The star is accepted by the fit of record.
+    /// The fit was accepted.
     pub fn accepted(&self) -> bool {
         self.reason.is_none()
     }
@@ -207,10 +172,7 @@ impl SeedOutcome {
         self.reason.is_none() && self.fit.flags.voter()
     }
 
-    /// The per-star clipped-star test flagged the star (Athenaeum #35, `sat`): it is fitted apart for the list, flagged
-    /// SATURATED, never a candidate and never visited by the limit (a seed the one path flagged by its start or grown
-    /// window is a candidate). No frame figure and no verdict signal reads its fit; the tie rule before #35 left these
-    /// stars `Unfitted`.
+    /// The star was found clipped before the fits. It is fitted apart, flagged `SATURATED`, and counts in no figure of the frame.
     pub fn clip_flagged(&self) -> bool {
         self.fit.flags.saturated() && !self.candidate && !self.visited
     }
@@ -239,7 +201,7 @@ impl SeedOutcome {
     }
 }
 
-/// One plane's measurement by the one path.
+/// The measurement of one plane: its stars, its sky and noise, its figures.
 #[derive(Debug, Clone)]
 pub struct PlaneMeasurement {
     /// One outcome per detected seed, in the detection's order (flux rank, brightest first). Never cut.
@@ -254,8 +216,7 @@ pub struct PlaneMeasurement {
     pub seeds: usize,
     /// The seeds the detection found. The list is never cut, so this is `seeds`.
     pub found: usize,
-    /// The candidates (`limit`), the candidates the limit visited, and whether it visited every one (then every
-    /// weight is 1 and the figures are the uncapped ones).
+    /// How many seeds the star limit could reach, how many it did, and whether that was all of them.
     pub candidates: usize,
     pub visited: usize,
     pub whole: bool,
@@ -273,12 +234,9 @@ pub struct PlaneMeasurement {
     /// The solver's iterations and model evaluations over the plane.
     pub lm_iters: usize,
     pub lm_evals: usize,
-    /// The plane's aperture correction `c`: the median growth-curve ratio over its isolated, unsaturated stars (Plan A
-    /// Task 10), the factor every voter's flux of the frame figure carries. The numbers are the ones the voter figures'
-    /// pass measured, the same call and the same `c`, read once for the whole plane (accepted fits, not only voters).
-    /// `None` when the plane has no `c` of its own to apply: fewer than 5 stars qualified (floor: `c = 1` was used),
-    /// a mosaic (its `c` is [`Self::reported_aperture_correction`], never applied), or a frame under
-    /// [`MIN_VOTERS`] voters, whose voter figures the driver does not read (no ring, no growth).
+    /// The aperture correction `c` of the plane: the median ratio of measured to modelled light over its isolated, unsaturated
+    /// stars. `None` when fewer than 5 stars qualified (1 was used), on a mosaic (see
+    /// [`Self::reported_aperture_correction`]), and under [`MIN_VOTERS`] voters.
     pub aperture_correction: Option<f64>,
     /// The standard error of [`Self::aperture_correction`], `1.2533 · 1.4826 · MAD / sqrt(n)` of its ratios; `Some`
     /// exactly when `aperture_correction` is.
@@ -294,52 +252,36 @@ pub struct PlaneMeasurement {
     pub reported_aperture_stars: usize,
     /// The standard error of [`Self::reported_aperture_correction`].
     pub reported_aperture_se: Option<f64>,
-    /// The plane's near-clip floor as the released path measured it (Task 10c, R10c-10), as a fraction of the saturation
-    /// range above the sky, `(floor - bg) / range`: the lowest value at which this plane's own clipped evidence shows a
-    /// clip (a tied plane maximum, and the cores of verdicts flagged both by amplitude and by plateau clip). `None`
-    /// when the plane shows none. Reported only: no figure reads it; the list entry classes its stars near-clip by it.
+    /// The lowest value at which the plane's own clipped stars show a clip, as a fraction of the range above the sky. `None` when
+    /// it shows none.
     pub clip_floor: Option<f64>,
     /// How many pieces of evidence set [`Self::clip_floor`].
     pub clip_evidence: usize,
-    /// The plane's lowest saturation floor, in working units (Athenaeum #35, `sat`): the least of its seeds' floors
-    /// ([`SeedOutcome::sat_floor`]; the tied plane maximum on a raw plane with an ADC clip), infinite when the plane shows
-    /// no clip. Each star is judged and fitted at its own floor; what reads the plane's pixels rather than its stars (the
-    /// mono gain cells, the list entry's positions with no detection) reads this one.
+    /// The lowest level at which any star of the plane counts as saturated, in working units; infinite when the plane shows no
+    /// clip. Each star has its own ([`SeedOutcome::sat_floor`]).
     pub sat_level: f64,
     /// The clip evidence behind the floors: 1 for a tie, plus the certified clipped cores.
     pub sat_evidence: usize,
-    /// The plane's pixel-noise correlation `rho` (the matched filter's own read) the aperture SNR's `kappa(A)` sums;
-    /// `None` on a plane stated white and where the read failed. The fit's own SNR (the vote) and the voters' SNR read
-    /// it (Casertano et al. 2000).
+    /// The correlation of the plane's pixel noise, as the star SNR reads it ([`photometry::ApertureNoise::rho`]). `None` on a
+    /// plane of independent pixels and where it could not be read.
     pub rho: Option<[[f64; 5]; 5]>,
     /// The plane's noise by position ([`domain::noise_by_position`], Athenaeum issue #42), what every fit, window and
     /// screen of the measurement read, and what the list entry's refits at given positions read; `None` on a plane the gate
     /// leaves out (a raw plane) and where the plane has no shape. A mosaic's is its green phase's.
     pub(crate) position_noise: Option<Arc<domain::PositionNoise>>,
-    /// The aperture shot noise's spreading by a debayered plane's CFA site share, `1 / share` (1 when the pixels are
-    /// sites). Read by the same SNRs as [`Self::rho`].
+    /// The factor on the photon noise of a debayered plane ([`MeasureOptions::cfa_site_share`]); 1 for other planes.
     pub shot_spread: f64,
-    /// The ring census ([`super::ring`], Athenaeum #34): the testable stars among the plane's brightest ones (at most
-    /// [`super::ring::TESTED_WANTED`]), counted over every detection seed, not the limit's sample. The Defocused verdict's evidence
-    /// ([`crate::star_measure::verdict::judge`]); `None` unless [`MeasureOptions::ring_census`] asked, `Some(0)` for a plane with no
-    /// testable star. A mosaic's are counted on its green sites. Reported only: no figure reads them.
+    /// How many of the brightest stars (at most 30) could be tested for a ring shape, the evidence of the Defocused verdict
+    /// ([`crate::star_measure::verdict::judge`]). `None` unless [`MeasureOptions::ring_census`] asked.
     pub ring_tested: Option<u32>,
     /// The ring stars among [`PlaneMeasurement::ring_tested`]: a core darker than the ring around it, a filled annulus (the pupil's image of a
     /// star far out of focus). `None` as `ring_tested` is.
     pub rings: Option<u32>,
-    /// The judged seeds ([`super::streak`], Athenaeum #29): every seed whose fit window was tried, accepted or refused
-    /// (every outcome but [`RefusalReason::Unfitted`]). Counted on every path (a mosaic's on its green sites). Reported
-    /// only: no figure reads it.
+    /// The seeds whose fit was tried, accepted or refused ([`super::streak`]).
     pub judged: usize,
-    /// The streak share ([`super::streak`]): the judged seeds the fit refused as a streak (`Line`, `Runaway`,
-    /// `CentreAtRim`, `CentreMoved`), as a share of the judged ones, each weighted by its design weight (the star
-    /// limit's; Horvitz & Thompson 1952). `None` when no seed was judged. Reported only.
+    /// The share of streaks among the judged seeds ([`super::streak`]). `None` when no seed was judged.
     pub streak_share: Option<f64>,
-    /// The streak cover ([`super::streak`]): the streaked cells (at least 5 judged seeds, weighted streak share over one
-    /// half) as a share of all 64 cells of the plane (8 × 8 equal cells), the share of the field's area where streaks
-    /// are the majority. One straight line crosses at most 15 cells, so it reads at most 15 / 64 = 0.234 (the bound is per
-    /// line: two parallel trails can read up to about 30 / 64); a sparse field cannot read as grossly trailed by one
-    /// line. Reported only.
+    /// The share of the frame's area where streaks are the majority ([`super::streak`]).
     pub streak_cover: f64,
 }
 
@@ -1187,10 +1129,8 @@ fn shot_spread(share: Option<f64>) -> f64 {
     share.filter(|s| s.is_finite() && *s > 0.0 && *s <= 1.0).map_or(1.0, |s| 1.0 / s)
 }
 
-/// Measure one mono plane by the one path (spec §4): the plane's background mesh, noise and sky, the saturation plane,
-/// the detection (the matched filter at `opts.detection_threshold`, with the event mask when the plane's noise is stated
-/// white), the frame's gain, then the candidates, windows, screen and fits. The fit runs on `pool` when given one, as do
-/// the preparation and the detection.
+/// Measure one plane of `w` x `h` pixels: its background, noise and sky, the stars on it, a fit for each star the limit
+/// reaches, and the figures of the frame. The parallel work runs on `pool`, or on rayon's global pool.
 pub fn measure_plane(
     plane: &[f32],
     w: usize,

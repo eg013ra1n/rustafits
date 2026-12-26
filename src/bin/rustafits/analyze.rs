@@ -50,7 +50,7 @@ pub struct AnalyzeArgs {
     #[arg(long, value_name = "SIGMA", value_parser = threshold_parser)]
     detection_threshold: Option<f64>,
 
-    /// Star limit: the voters the measurement fits at most per frame, 10-1000000
+    /// Star limit: how many good stars the figures are read from at most, 10-1000000
     #[arg(long, value_name = "N", value_parser = budget_parser, default_value_t = DEFAULT_STAR_LIMIT)]
     max_stars: usize,
 
