@@ -196,7 +196,7 @@ impl StarOutcome {
             sky_ring_sigma: f64::NAN,
             sky_ring_n: 0,
             snr: f64::NAN,
-            ap_sum: f64::NAN,
+            ap: [f64::NAN; crate::star_measure::photometry::DISC_STEPS],
             hfr: f64::NAN,
             flags: StarFlags::default(),
             fwhm_eff: None,

@@ -158,7 +158,7 @@ pub struct SeedOutcome {
     pub reason: Option<RefusalReason>,
     /// The fit: whole for an accepted star, what is known for a refused one, NaN elsewhere. `pre_snr` is the screen's
     /// value wherever the screen ran; the flags carry VOTER, GAUSSIAN, SATURATED, EXTENDED and BLOCK. An accepted star's
-    /// `signal`, `area`, `sky_ring`, `sky_ring_sigma`, `sky_ring_n`, `ap_sum` and `hfr` are the ring pass's
+    /// `signal`, `area`, `sky_ring`, `sky_ring_sigma`, `sky_ring_n`, `ap` and `hfr` are the ring pass's
     /// (`figures::keep_ring_fields`): `signal` is the model flux in the FWTM times the plane's applied `c`; on a plane
     /// under [`MIN_VOTERS`] voters, which runs no ring pass, `signal` is the model flux alone and the ring fields are
     /// NaN / 0 (not measured).
@@ -1873,7 +1873,7 @@ mod tests {
     /// A fit with the seven fields the ring pass fills blanked (Task 8y): they carry the plane's own `c` and rings, so two
     /// planes of different voter sets differ in them while the fit itself is the same.
     fn without_ring_fields(f: &StarFit) -> StarFit {
-        StarFit { signal: 0.0, area: 0.0, sky_ring: f64::NAN, sky_ring_sigma: f64::NAN, sky_ring_n: 0, ap_sum: f64::NAN, hfr: f64::NAN, ..*f }
+        StarFit { signal: 0.0, area: 0.0, sky_ring: f64::NAN, sky_ring_sigma: f64::NAN, sky_ring_n: 0, ap: [f64::NAN; crate::star_measure::photometry::DISC_STEPS], hfr: f64::NAN, ..*f }
     }
 
     /// Every field of a fit, each float as its bits (a NaN's payload and sign count), the flags byte as it is. The
@@ -1898,7 +1898,7 @@ mod tests {
             sky_ring_sigma,
             sky_ring_n,
             snr,
-            ap_sum,
+            ap,
             hfr,
             flags,
             fwhm_eff,
@@ -1908,9 +1908,10 @@ mod tests {
         } = *f;
         let mut out: Vec<String> = [
             x, y, background, amplitude, fwhm_x, fwhm_y, fwtm_x, fwtm_y, theta, beta, residual, signal, area, peak5, sky_ring,
-            sky_ring_sigma, snr, ap_sum, hfr, weight,
+            sky_ring_sigma, snr, hfr, weight,
         ]
         .into_iter()
+        .chain(ap)
         .map(bits)
         .collect();
         out.push(sky_ring_n.to_string());
@@ -2533,8 +2534,8 @@ mod tests {
     }
 
     /// The seven fields the ring pass fills, as bits.
-    fn ring_fields(f: &StarFit) -> [u64; 7] {
-        [f.signal.to_bits(), f.area.to_bits(), f.sky_ring.to_bits(), f.sky_ring_sigma.to_bits(), f.sky_ring_n as u64, f.ap_sum.to_bits(), f.hfr.to_bits()]
+    fn ring_fields(f: &StarFit) -> Vec<u64> {
+        [f.signal, f.area, f.sky_ring, f.sky_ring_sigma, f64::from(f.sky_ring_n), f.hfr].into_iter().chain(f.ap).map(f64::to_bits).collect()
     }
 
     /// Task 8y: an accepted fit of the list carries the ring pass's fields, the very ones `fit_stars_at` gives the same
@@ -2573,7 +2574,7 @@ mod tests {
         for s in refused {
             let f = &s.fit;
             assert_eq!((f.signal.to_bits(), f.area.to_bits(), f.sky_ring_n), (0f64.to_bits(), 0f64.to_bits(), 0), "{:?}", s.reason);
-            assert!(f.sky_ring.is_nan() && f.sky_ring_sigma.is_nan() && f.ap_sum.is_nan() && f.hfr.is_nan(), "{:?}", s.reason);
+            assert!(f.sky_ring.is_nan() && f.sky_ring_sigma.is_nan() && f.ap.iter().all(|v| v.is_nan()) && f.hfr.is_nan(), "{:?}", s.reason);
         }
     }
 
@@ -2591,7 +2592,7 @@ mod tests {
             assert!(f.signal > 0.0 && f.area > 0.0);
             assert_eq!(f.signal.to_bits(), crate::star_measure::model_flux_in_fwtm(&g).to_bits());
             assert_eq!(f.area.to_bits(), g.area.to_bits());
-            assert!(f.sky_ring.is_nan() && f.sky_ring_sigma.is_nan() && f.ap_sum.is_nan() && f.hfr.is_nan() && f.sky_ring_n == 0);
+            assert!(f.sky_ring.is_nan() && f.sky_ring_sigma.is_nan() && f.ap.iter().all(|v| v.is_nan()) && f.hfr.is_nan() && f.sky_ring_n == 0);
             n += 1;
         }
         assert!(n >= 5, "{n} accepted");

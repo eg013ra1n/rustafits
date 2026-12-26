@@ -6,7 +6,7 @@
 //! to [`fit::correct_at_ring`] (the call LN's pair-common arm uses), which reads every kept fit's ring sky B_i and σ_i,
 //! its aperture SNR ([`super::photometry::star_snr`]) at the frame's gain, the plane's aperture correction `c` and the
 //! star's flux (`signal`: the model's flux inside the FWTM ellipse times `c`) and half-flux radius
-//! ([`super::photometry::hfr_scan`]). The ring sky masks the 3 F disc of every detected seed. The peak is the fitted
+//! ([`super::photometry::hfr`]). The ring sky masks the 3 F disc of every detected seed. The peak is the fitted
 //! amplitude.
 //!
 //! **One gain.** The star SNR's shot term reads the gain the fits used ([`super::PlaneMeasurement::gain`]; on a mosaic
@@ -176,7 +176,7 @@ pub(crate) fn production_fit(f: &StarFit, theta: f64) -> StarFit {
         sky_ring: f64::NAN,
         sky_ring_sigma: f64::NAN,
         sky_ring_n: 0,
-        ap_sum: f64::NAN,
+        ap: [f64::NAN; crate::star_measure::photometry::DISC_STEPS],
         snr: f64::NAN,
         hfr: f64::NAN,
         flags,
@@ -263,7 +263,7 @@ pub(crate) struct Filled {
 
 /// Write onto each accepted fit of the list the fields the ring pass fills and the one path's fit leaves blank: `signal`
 /// (the model's flux inside the FWTM ellipse times the applied `c`), `area`, the ring sky `sky_ring`, `sky_ring_sigma`,
-/// `sky_ring_n`, the aperture sum `ap_sum` and the half-flux radius `hfr`. Nothing else of a fit moves (`snr`, `amplitude`,
+/// `sky_ring_n`, the disc sums `ap` and the half-flux radius `hfr`. Nothing else of a fit moves (`snr`, `amplitude`,
 /// `fwhm_eff`, `pre_snr`, `sigma_d`, `weight`, the flags and every contract column stay the fit's own), and no pixel is
 /// read: the values are the ones [`corrected_voters`] computed for the voter figures.
 ///
@@ -280,7 +280,7 @@ pub(crate) fn keep_ring_fields(stars: &mut [SeedOutcome], ring: Option<Vec<(usiz
                 f.sky_ring = g.sky_ring;
                 f.sky_ring_sigma = g.sky_ring_sigma;
                 f.sky_ring_n = g.sky_ring_n;
-                f.ap_sum = g.ap_sum;
+                f.ap = g.ap;
                 f.hfr = g.hfr;
             }
         }

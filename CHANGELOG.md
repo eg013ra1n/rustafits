@@ -14,12 +14,14 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
 
 ### Added
 
-- **An aperture sum for the stars of a Bayer mosaic** (Athenaeum issue #83). `StarFit::ap_sum`, the light within 3 ring
-  FWHM of a star, was NaN on a mosaic, whose disc holds sites of other colours. It is now twice the green sites' light in
-  the disc, so it means what a mono star's sum means; no star model is in it. Where a star falls on the checkerboard moves
-  one sharp star either way (up to 10 % at 1.25 px FWHM, 1 % at 1.9 px) and leaves a median over stars alone, which is what
-  the sum is for. Every other figure, and every figure of a mono or 3-plane image, is
-  bit for bit as before. `MEASURE_VERSION` 16.
+- **A star's light in discs of fixed radii** (Athenaeum issues #82 and #83). `StarFit::ap` holds, for the radii
+  `4 x 2^(k/2)` px (4 to 32), the light in the disc less the plain mean of the ring of the next two radii;
+  `photometry::disc_sums` reads it, on a Bayer mosaic as twice the green sites' light. It replaces `StarFit::ap_sum` (the
+  light within 3 ring FWHM, NaN on a mosaic): a disc of each frame's own FWHM holds more of a soft frame's star, so two
+  frames could not be compared by it. `HfrScan` and `hfr_scan` are gone (`hfr` is unchanged), and so is
+  `AP_SUM_RADIUS_PER_FWHM`. Where a star falls on a mosaic's checkerboard moves one sharp star either way (up to 10 % at
+  1.25 px FWHM, 1 % at 1.9 px) and leaves a median over stars alone. Every other figure of every image is bit for bit as
+  before. `MEASURE_VERSION` 16.
 
 - **`star_measure::fit_stars_in_rounds`** (Athenaeum issue #50): `fit_stars_at` on the seeds the caller names, round by
   round. The plane is prepared once, the caller is handed the fits so far and answers with the next seeds or none, and a

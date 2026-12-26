@@ -1915,7 +1915,7 @@ pub fn star_snr(
 /// star's pixels are clipped while its `signal` is the unclipped model's, so its HFR reads wide; an extended one's
 /// reads what its pixels hold (R11-5: reported on every accepted fit, the frame median leaves both out).
 ///
-/// This is [`hfr_scan`]'s `hfr`; the scan also returns the 3 F aperture sum the same pixel walk gives.
+/// Bit-equal to the full stable sort's (`hfr_is_bit_equal_to_the_full_sort`).
 pub fn hfr(
     data: &[f32],
     w: usize,
@@ -1924,60 +1924,6 @@ pub fn hfr(
     ring_fwhm: f64,
     mask: Option<&[bool]>,
 ) -> f64 {
-    hfr_scan(data, w, h, f, ring_fwhm, mask).hfr
-}
-
-/// The aperture sum's radius per ring FWHM (Plan D D2c, PD-30): `3 F`, the frame's ring width, one radius for every fit of
-/// the frame (the fit's own width is not in it).
-pub const AP_SUM_RADIUS_PER_FWHM: f64 = 3.0;
-
-/// What [`hfr_scan`] reads off one star's pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HfrScan {
-    /// The half-flux radius, px ([`hfr`]).
-    pub hfr: f64,
-    /// The aperture sum (Plan D D2c, PD-30): `sum (v - B_i)` over the present pixels whose centres lie within `3 * ring_fwhm`
-    /// ([`AP_SUM_RADIUS_PER_FWHM`]) of the fitted centre, `B_i` the star's stored ring sky, in the pixels' units, summed in
-    /// row-major order. It is the sum of the very pixels the HFR walk already collects (the walk reaches `5 * ring_fwhm`),
-    /// added in the one pass over them the HFR's ordering makes: the image is read once, and neither `signal` nor `c` is in
-    /// it. A Bayer mosaic's disc is never whole here; its stars' sum is `mosaic_ap_sum`'s.
-    /// NaN where the 3 F disc is not whole: a pixel centre of it
-    /// outside the plane, or a non-finite or masked pixel in it (review M3 of D2b: a partial sum is not a flux), no ring
-    /// sky, no ring width, or no pixel.
-    pub ap_sum: f64,
-}
-
-impl HfrScan {
-    const NAN: HfrScan = HfrScan {
-        hfr: f64::NAN,
-        ap_sum: f64::NAN,
-    };
-}
-
-/// Whether every lattice point (pixel centre) within `r` of `(x, y)` is a pixel of a `w` x `h` plane. The nearest point
-/// outside on each side is in the first column or row past that side, on the row or column nearest the centre, so four
-/// distances decide it; no pixel is read.
-fn disc_inside_plane(x: f64, y: f64, r: f64, w: usize, h: usize) -> bool {
-    if !(x >= 0.0 && y >= 0.0 && x <= (w - 1) as f64 && y <= (h - 1) as f64) {
-        return false;
-    }
-    let (r2, fx, fy) = (r * r, x - x.round(), y - y.round());
-    (x + 1.0).powi(2) + fy * fy > r2
-        && (w as f64 - x).powi(2) + fy * fy > r2
-        && (y + 1.0).powi(2) + fx * fx > r2
-        && (h as f64 - y).powi(2) + fx * fx > r2
-}
-
-/// [`hfr`] and the 3 F aperture sum ([`HfrScan::ap_sum`]) from one walk over the star's pixels (Plan D D2c, PD-30). The HFR is
-/// bit-equal to the full stable sort's (`hfr_is_bit_equal_to_the_full_sort`).
-pub fn hfr_scan(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    f: &StarFit,
-    ring_fwhm: f64,
-    mask: Option<&[bool]>,
-) -> HfrScan {
     let r = GROWTH_RADIUS_PER_FWHM * ring_fwhm;
     let target = 0.5 * f.signal;
     if !(f.sky_ring.is_finite()
@@ -1986,13 +1932,13 @@ pub fn hfr_scan(
         && r.is_finite()
         && r > 0.0
         && w > 0
-        && h > 0)
+        && h > 0
+        && target.is_finite()
+        && target > 0.0)
     {
-        return HfrScan::NAN;
+        return f64::NAN;
     }
     let r2 = r * r;
-    let r_sum = AP_SUM_RADIUS_PER_FWHM * ring_fwhm;
-    let r_sum2 = r_sum * r_sum;
     let (y0, y1) = (
         (f.y - r).ceil().max(0.0),
         (f.y + r).floor().min((h - 1) as f64),
@@ -2002,7 +1948,7 @@ pub fn hfr_scan(
         (f.x + r).floor().min((w - 1) as f64),
     );
     if y1 < y0 || x1 < x0 {
-        return HfrScan::NAN;
+        return f64::NAN;
     }
     // The pixels in order of distance, ties in row-major order — the order of a stable sort by `d²`. The scan stops at
     // the pixel where the cumulative sum reaches half the signal (typically a small share of the circle), so the order
@@ -2011,9 +1957,6 @@ pub fn hfr_scan(
     HFR_SCRATCH.with(|cell| {
         let mut px = cell.borrow_mut();
         px.clear();
-        // One absent (non-finite or masked) pixel within `r_sum` makes the 3 F disc not whole (PD-30); the walk notes it where
-        // it meets one (the rare branch), the sum itself is taken below.
-        let mut whole = true;
         for py in y0 as usize..=y1 as usize {
             let dy2 = (py as f64 - f.y).powi(2);
             for pxl in x0 as usize..=x1 as usize {
@@ -2025,30 +1968,21 @@ pub fn hfr_scan(
                 if data[i].is_finite() && mask.map_or(true, |m| m[i]) {
                     let seq = px.len() as u32;
                     px.push((d2, seq, data[i] as f64 - f.sky_ring));
-                } else if d2 <= r_sum2 {
-                    whole = false;
                 }
             }
         }
         let len = px.len();
         let by_distance =
             |a: &(f64, u32, f64), b: &(f64, u32, f64)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-        let want_hfr = target.is_finite() && target > 0.0;
-        // The 3 F sum (PD-30) rides the one pass over the collected pixels the order below needs anyway: the pixels are visited
-        // in the walk's row-major order, the present ones within `r_sum` added as `v - B_i`. That pass also moves the near
-        // pixels (`d2 <= HFR_NEAR_D2`) to the front: the first round of the ordering takes the smallest `HFR_FIRST_CHUNK` keys, and
-        // when at least that many pixels are near, every one of them is near (a far pixel's `d2` is larger than any near
-        // one's), so the round selects among the near ones alone. The same keys come out in the same order; only the selection
-        // is over fewer pixels.
-        let (mut ap, mut n_ap, mut near) = (0.0f64, 0usize, len);
-        if want_hfr && len > HFR_FIRST_CHUNK {
+        // The near pixels (`d2 <= HFR_NEAR_D2`) are moved to the front. The first round of the ordering takes the smallest
+        // `HFR_FIRST_CHUNK` keys, and when at least that many pixels are near, every one of them is near (a far pixel's `d2`
+        // is larger than any near one's), so the round selects among the near ones alone: the same keys in the same order,
+        // selected from fewer pixels.
+        let mut near = len;
+        if len > HFR_FIRST_CHUNK {
             let mut m = 0usize;
             for k in 0..len {
-                let (d2, _, v) = px[k];
-                let inside = d2 <= r_sum2;
-                ap += v * f64::from(inside);
-                n_ap += usize::from(inside);
-                if d2 <= HFR_NEAR_D2 {
+                if px[k].0 <= HFR_NEAR_D2 {
                     px.swap(m, k);
                     m += 1;
                 }
@@ -2056,23 +1990,6 @@ pub fn hfr_scan(
             if m >= HFR_FIRST_CHUNK {
                 near = m;
             }
-        } else {
-            for &(d2, _, v) in px.iter() {
-                let inside = d2 <= r_sum2;
-                ap += v * f64::from(inside);
-                n_ap += usize::from(inside);
-            }
-        }
-        let ap_sum = if whole && n_ap > 0 && disc_inside_plane(f.x, f.y, r_sum, w, h) {
-            ap
-        } else {
-            f64::NAN
-        };
-        if !want_hfr {
-            return HfrScan {
-                hfr: f64::NAN,
-                ap_sum,
-            };
         }
         let (mut cum, mut prev_d2) = (0.0f64, f64::NAN);
         let (mut start, mut chunk) = (0usize, HFR_FIRST_CHUNK);
@@ -2095,67 +2012,128 @@ pub fn hfr_scan(
                         let d_prev = prev_d2.sqrt();
                         d_prev + frac * (d2.sqrt() - d_prev)
                     };
-                    return HfrScan { hfr, ap_sum };
+                    return hfr;
                 }
                 prev_d2 = d2;
             }
             start = end;
             chunk *= 2;
         }
-        HfrScan {
-            hfr: f64::NAN,
-            ap_sum,
-        }
+        f64::NAN
     })
 }
 
-/// The 3 F aperture sum of a star on a Bayer mosaic ([`StarFit::ap_sum`], Athenaeum issue #83), what [`hfr_scan`]'s
-/// `ap_sum` is on a full plane: the light above the star's ring sky `B_i` on the pixel centres within `r` px of the fitted
-/// centre (the caller's radius: [`AP_SUM_RADIUS_PER_FWHM`] times the ring width). `mask` marks the sites that hold the star's colour (the green
-/// ones); no other site is read. `S = 2 * sum_green (v - B_i)`: the green sites are a checkerboard, every second pixel, so
-/// each stands for itself and one absent site.
-///
-/// The error is `sum (-1)^(x + y) f` over the disc, the star's Fourier transform at half a cycle per pixel both ways: up to
-/// some 10 % of the light at FWHM 1.25 px, 3 % at 1.5 px, 1 % at 1.9 px, less above. Its sign follows where the centre falls
-/// on the checkerboard, so it leaves a median over stars and stays in one sharp star: the sum is for medians over stars.
-/// No star model is in it. A hot green site counts twice, a hot site of another colour not at all.
-///
-/// NaN as [`hfr_scan`]'s: a pixel centre of the disc outside the plane, a non-finite green site in it (a partial sum is
-/// not a flux), no ring sky, no radius, or no green site in the disc.
-pub(crate) fn mosaic_ap_sum(
-    data: &[f32],
-    w: usize,
-    h: usize,
-    f: &StarFit,
-    r: f64,
-    mask: &[bool],
-) -> f64 {
-    if !(f.sky_ring.is_finite() && r.is_finite() && r > 0.0 && w > 0 && h > 0) || !disc_inside_plane(f.x, f.y, r, w, h) {
-        return f64::NAN;
-    }
-    let r2 = r * r;
-    let (mut green, mut n) = (0.0f64, 0usize);
-    for py in (f.y - r).ceil() as usize..=(f.y + r).floor() as usize {
-        let dy2 = (py as f64 - f.y).powi(2);
-        for px in (f.x - r).ceil() as usize..=(f.x + r).floor() as usize {
-            let i = py * w + px;
-            if mask[i] && (px as f64 - f.x).powi(2) + dy2 <= r2 {
-                green += data[i] as f64 - f.sky_ring;
-                n += 1;
+/// The radii of the stored disc sums: `r_k = 4 x 2^(k/2)` px for `k < DISC_STEPS` (4 to 32 px), each doubling the disc's
+/// area. 4 px is 3 x 1.33 px, the FWHM under which a star is not sampled; 32 px serves a FWHM of 10.7 px at 3 FWHM.
+pub const DISC_STEPS: usize = 7;
+
+/// `r_k^2 = 16 x 2^k` px^2 ([`DISC_STEPS`]): an integer, so which pixels a disc holds is exact.
+pub fn disc_radius_sq(k: usize) -> f64 {
+    (16u64 << k) as f64
+}
+
+/// One row span's sum and pixel count; with `sites`, of the marked pixels only.
+fn span_sum(row: &[f32], sites: Option<&[bool]>) -> (f64, usize) {
+    match sites {
+        None => {
+            // eight accumulators: a float sum the compiler may not reorder by itself
+            let mut lanes = [0.0f64; 8];
+            let chunks = row.chunks_exact(8);
+            let tail = chunks.remainder().iter().fold(0.0, |s, &v| s + f64::from(v));
+            for c in chunks {
+                for (l, &v) in lanes.iter_mut().zip(c) {
+                    *l += f64::from(v);
+                }
             }
+            (lanes.iter().fold(tail, |s, &v| s + v), row.len())
         }
-    }
-    // a non-finite green site leaves the sum non-finite
-    if n > 0 && green.is_finite() {
-        2.0 * green
-    } else {
-        f64::NAN
+        Some(m) => row.iter().zip(m).fold((0.0, 0), |(s, n), (&v, &m)| (s + if m { f64::from(v) } else { 0.0 }, n + usize::from(m))),
     }
 }
 
-/// [`hfr_scan`]'s first ordering round takes this many smallest keys (the following rounds double it).
+/// Whether every lattice point (pixel centre) within `r` of `(x, y)` is a pixel of a `w` x `h` plane. The nearest point
+/// outside on each side is in the first column or row past that side, on the row or column nearest the centre, so four
+/// distances decide it; no pixel is read.
+fn disc_inside_plane(x: f64, y: f64, r: f64, w: usize, h: usize) -> bool {
+    if !(x >= 0.0 && y >= 0.0 && x <= (w - 1) as f64 && y <= (h - 1) as f64) {
+        return false;
+    }
+    let (r2, fx, fy) = (r * r, x - x.round(), y - y.round());
+    (x + 1.0).powi(2) + fy * fy > r2
+        && (w as f64 - x).powi(2) + fy * fy > r2
+        && (y + 1.0).powi(2) + fx * fx > r2
+        && (h as f64 - y).powi(2) + fx * fx > r2
+}
+
+/// A star's light in discs of fixed radii about `(x, y)` ([`StarFit::ap`], Athenaeum issue #82): for each step `k` of
+/// [`disc_radius_sq`], the sum of the pixels whose centres lie within `r_k`, less their count times the plain mean of the
+/// pixels between `r_(k+1)` and `r_(k+2)` (the ring of the next two steps: twice the disc's area, so the sky adds half the
+/// disc's own noise variance). No mask and no clipping: the same pixels of two frames hold the same neighbours. `sites`
+/// marks the pixels of a Bayer mosaic that hold the star's colour (the green ones, a checkerboard, so each stands for
+/// itself and one absent site): no other pixel is read and the sum is twice theirs.
+///
+/// On a mosaic the error against the full plane is `sum (-1)^(x + y) f` over the disc, the star's Fourier transform at half
+/// a cycle per pixel both ways: it grows as the star sharpens under 2 px FWHM, its sign follows where the centre falls on
+/// the checkerboard, so it leaves a median over stars and stays in one sharp star.
+///
+/// Step `k` is NaN when a pixel within `r_(k+2)` is outside the plane or (of the pixels read) not finite; the smaller steps
+/// stay.
+///
+/// # References
+///
+/// - Peter B. Stetson, "On the growth-curve method for calibrating stellar photometry with CCDs", Publications of the
+///   Astronomical Society of the Pacific 102, 932 (1990): a ladder of concentric apertures.
+pub fn disc_sums(data: &[f32], w: usize, h: usize, x: f64, y: f64, sites: Option<&[bool]>) -> [f64; DISC_STEPS] {
+    let mut out = [f64::NAN; DISC_STEPS];
+    let steps = (0..DISC_STEPS).take_while(|&k| disc_inside_plane(x, y, disc_radius_sq(k + 2).sqrt(), w, h)).count();
+    if steps == 0 {
+        return out;
+    }
+    let radii = steps + 2;
+    // per annulus: the pixels within r_j and not within r_(j-1)
+    let (mut sum, mut count) = ([0.0f64; DISC_STEPS + 2], [0usize; DISC_STEPS + 2]);
+    let r = disc_radius_sq(radii - 1).sqrt();
+    for py in (y - r).ceil() as usize..=((y + r).floor() as usize).min(h - 1) {
+        let dy2 = (py as f64 - y).powi(2);
+        // the row's span within the radius before
+        let mut inner: Option<(usize, usize)> = None;
+        for j in 0..radii {
+            let rem = disc_radius_sq(j) - dy2;
+            if rem < 0.0 {
+                continue;
+            }
+            let half = rem.sqrt();
+            let (lo, end) = ((x - half).ceil() as usize, ((x + half).floor() as usize + 1).min(w));
+            if lo >= end {
+                continue;
+            }
+            let (a, b) = inner.unwrap_or((end, end));
+            for span in [py * w + lo..py * w + a, py * w + b..py * w + end] {
+                let (s, n) = span_sum(&data[span.clone()], sites.map(|m| &m[span]));
+                sum[j] += s;
+                count[j] += n;
+            }
+            inner = Some((lo, end));
+        }
+    }
+    for j in 1..radii {
+        sum[j] += sum[j - 1];
+        count[j] += count[j - 1];
+    }
+    let per_site = if sites.is_some() { 2.0 } else { 1.0 };
+    for (k, v) in out.iter_mut().enumerate().take(steps) {
+        let ring = count[k + 2] - count[k + 1];
+        // a non-finite pixel within r_(k+2) leaves this sum non-finite
+        if count[k] > 0 && ring > 0 && sum[k + 2].is_finite() {
+            *v = per_site * (sum[k] - count[k] as f64 * (sum[k + 2] - sum[k + 1]) / ring as f64);
+        }
+    }
+    out
+}
+
+/// [`hfr`]'s first ordering round takes this many smallest keys (the following rounds double it).
 const HFR_FIRST_CHUNK: usize = 48;
-/// The near pixels of [`hfr_scan`]'s first round: `d²` at most 4.5² px², a disc of about 64 pixel centres (more than the
+/// The near pixels of [`hfr`]'s first round: `d²` at most 4.5² px², a disc of about 64 pixel centres (more than the
 /// first round's 48 wherever the disc is whole and present; where it is not, the round selects among all, as before).
 const HFR_NEAR_D2: f64 = 20.25;
 
@@ -2995,7 +2973,7 @@ mod tests {
                 sky_ring: f64::NAN,
                 sky_ring_sigma: f64::NAN,
                 sky_ring_n: 0,
-                ap_sum: f64::NAN,
+                ap: [f64::NAN; crate::star_measure::photometry::DISC_STEPS],
                 snr: f64::NAN,
                 hfr: f64::NAN,
                 flags: Default::default(),
@@ -3045,7 +3023,7 @@ mod tests {
             sky_ring: f64::NAN,
             sky_ring_sigma: f64::NAN,
             sky_ring_n: 0,
-            ap_sum: f64::NAN,
+            ap: [f64::NAN; crate::star_measure::photometry::DISC_STEPS],
             snr: f64::NAN,
             hfr: f64::NAN,
             flags: Default::default(),
@@ -3679,51 +3657,6 @@ mod snr_hfr_tests {
         f64::NAN
     }
 
-    /// Plan D D2c (PD-30): the 3 F aperture sum, independently: every lattice point within `3 * ring_fwhm` of the fit's
-    /// centre, tested over a box that reaches past the plane (no clipping, no bounding-box shortcut), summed row-major as
-    /// `v - B_i`. NaN where a point of the disc lies outside the plane or holds an absent pixel, where there is no ring
-    /// sky or no pixel.
-    fn ap_sum_reference(
-        data: &[f32],
-        w: usize,
-        h: usize,
-        f: &StarFit,
-        ring_fwhm: f64,
-        mask: Option<&[bool]>,
-    ) -> f64 {
-        let r = 3.0 * ring_fwhm;
-        if !(f.sky_ring.is_finite()
-            && f.x.is_finite()
-            && f.y.is_finite()
-            && r.is_finite()
-            && r > 0.0)
-        {
-            return f64::NAN;
-        }
-        let (mut sum, mut n) = (0.0f64, 0usize);
-        for py in (f.y - r).floor() as i64 - 1..=(f.y + r).ceil() as i64 + 1 {
-            for px in (f.x - r).floor() as i64 - 1..=(f.x + r).ceil() as i64 + 1 {
-                let d2 = (px as f64 - f.x).powi(2) + (py as f64 - f.y).powi(2);
-                if d2 > r * r {
-                    continue;
-                }
-                if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
-                    return f64::NAN;
-                }
-                let i = py as usize * w + px as usize;
-                if !(data[i].is_finite() && mask.map_or(true, |m| m[i])) {
-                    return f64::NAN;
-                }
-                sum += data[i] as f64 - f.sky_ring;
-                n += 1;
-            }
-        }
-        if n == 0 {
-            f64::NAN
-        } else {
-            sum
-        }
-    }
 
     /// 512 x 512 white noise smoothed by the separable [1, 2, 1] / 4 (a correlated plane: lag-1 rho 2/3 per axis, lag-2
     /// 1/6).
@@ -4123,157 +4056,124 @@ mod snr_hfr_tests {
         );
     }
 
-    /// Plan D D2c (PD-30): the scan's `ap_sum` is the 3 F disc sum of the star's ring sky, to the bit, and its `hfr` is
-    /// `hfr()`'s, across the conditions of `hfr_is_bit_equal_to_the_full_sort` (edge stars, a masked plane, a NaN-holed
-    /// plane, rings of 0.4 / 1 / 1.7 times the plane's): finite where the disc is whole and present, NaN where it leaves
-    /// the plane or holds an absent pixel. The sum reads neither `signal` (its scale) nor the ring width but through the radius.
-    #[test]
-    fn the_scan_returns_the_3f_disc_sum_to_the_bit() {
-        let (data, out) = gaussian_stars();
-        let ring = out.ring_fwhm.expect("a ring width");
-        let (w, h) = (240usize, 330usize);
-        let mask: Vec<bool> = (0..w * h).map(|i| i % 7 != 3).collect();
-        let mut holed = data.clone();
-        for i in (0..w * h).step_by(11) {
-            holed[i] = f32::NAN;
-        }
-        // One absent pixel 5 px from each star: inside 3 F (about 14 px), nowhere else.
-        let one: Vec<bool> = {
-            let mut m = vec![true; w * h];
-            for f in &out.fits {
-                m[(f.y.round() as usize) * w + f.x.round() as usize + 5] = false;
+    /// [`disc_sums`] by brute force: every pixel about the centre, row-major.
+    fn disc_reference(data: &[f32], w: usize, h: usize, x: f64, y: f64, sites: Option<&[bool]>, k: usize) -> f64 {
+        let ring_out = disc_radius_sq(k + 2);
+        let (mut disc, mut n, mut ring, mut m) = (0.0f64, 0usize, 0.0f64, 0usize);
+        let r = ring_out.sqrt().ceil() as i64 + 1;
+        for py in y.floor() as i64 - r..=y.ceil() as i64 + r {
+            for px in x.floor() as i64 - r..=x.ceil() as i64 + r {
+                let d2 = (px as f64 - x).powi(2) + (py as f64 - y).powi(2);
+                if d2 > ring_out {
+                    continue;
+                }
+                if px < 0 || py < 0 || px >= w as i64 || py >= h as i64 {
+                    return f64::NAN;
+                }
+                let i = py as usize * w + px as usize;
+                if sites.is_some_and(|s| !s[i]) {
+                    continue;
+                }
+                if !data[i].is_finite() {
+                    return f64::NAN;
+                }
+                if d2 <= disc_radius_sq(k) {
+                    disc += f64::from(data[i]);
+                    n += 1;
+                } else if d2 > disc_radius_sq(k + 1) {
+                    ring += f64::from(data[i]);
+                    m += 1;
+                }
             }
-            m
-        };
+        }
+        (disc - n as f64 * ring / m as f64) * if sites.is_some() { 2.0 } else { 1.0 }
+    }
+
+    /// Athenaeum issue #82: every step is the brute-force sum, on a full plane and on a mosaic's sites, about centres
+    /// anywhere (edges and a holed plane included); NaN exactly where the brute force is.
+    #[test]
+    fn disc_sums_are_the_brute_force_sums() {
+        let (w, h) = (163usize, 141usize);
+        let data: Vec<f32> = (0..w * h).map(|i| 100.0 + ((i * 7919 + i / w) % 1009) as f32 * 0.25).collect();
+        let mut holed = data.clone();
+        holed[70 * w + 90] = f32::NAN;
+        holed[20 * w + 21] = f32::INFINITY;
+        let sites = checkerboard_of(w, h, 1);
         let (mut finite, mut nan) = (0usize, 0usize);
-        for base in &out.fits {
-            for (dx, dy) in [
-                (0.0, 0.0),
-                (-base.x + 3.0, 0.0),
-                (0.0, -base.y + 2.5),
-                (w as f64 - base.x - 4.0, 0.0),
-                (0.0, h as f64 - base.y - 1.2),
-            ] {
-                let mut f = *base;
-                f.x += dx;
-                f.y += dy;
-                for scale in [0.05, 1.0, 6.0] {
-                    f.signal = base.signal * scale;
-                    for r in [ring, 0.4 * ring, 1.7 * ring] {
-                        for (d, m) in [
-                            (&data, None),
-                            (&data, Some(&mask[..])),
-                            (&holed, None),
-                            (&data, Some(&one[..])),
-                        ] {
-                            let got = hfr_scan(d, w, h, &f, r, m);
-                            let want = ap_sum_reference(d, w, h, &f, r, m);
-                            assert_eq!(
-                                got.ap_sum.to_bits(),
-                                want.to_bits(),
-                                "dx {dx} dy {dy} scale {scale} r {r}: {} vs {want}",
-                                got.ap_sum
-                            );
-                            assert_eq!(got.hfr.to_bits(), hfr(d, w, h, &f, r, m).to_bits());
-                            if want.is_finite() {
-                                finite += 1;
-                            } else {
-                                nan += 1;
-                            }
-                        }
+        for d in [&data, &holed] {
+            for s in [None, Some(&sites[..])] {
+                for (x, y) in [(81.3, 70.6), (80.0, 70.0), (30.25, 66.9), (8.0, 70.0), (158.5, 7.4), (-3.0, 4.0), (f64::NAN, 3.0)] {
+                    let got = disc_sums(d, w, h, x, y, s);
+                    for (k, &g) in got.iter().enumerate() {
+                        let want = if x.is_finite() { disc_reference(d, w, h, x, y, s, k) } else { f64::NAN };
+                        assert!(g.is_nan() == want.is_nan() && !((g - want).abs() > 1e-6), "step {k} at {x} {y}: {g} vs {want}");
+                        finite += usize::from(g.is_finite());
+                        nan += usize::from(g.is_nan());
                     }
                 }
             }
         }
-        assert!(finite > 40 && nan > 100, "finite {finite}, nan {nan}");
+        assert!(finite > 40 && nan > 40, "finite {finite}, nan {nan}");
     }
 
-    /// Plan D D2c (PD-30): a noiseless Gaussian star (sigma 2, 7 sigma inside 3 F) carries its whole flux in the 3 F disc:
-    /// the sum is `signal` (c measured on six stars), and it does not move when `signal` does (the scan reads the pixels).
+    /// Athenaeum issue #82: a constant added to the plane moves no step; a NaN or the plane's edge inside `r_(k+2)` takes
+    /// step `k` and leaves the smaller ones.
     #[test]
-    fn the_3f_sum_of_a_synthetic_star_is_its_flux_and_does_not_read_signal() {
-        let (data, out) = gaussian_stars();
-        let ring = out.ring_fwhm.expect("a ring width");
-        assert_eq!(out.fits.len(), 6);
-        for f in &out.fits {
-            let s = hfr_scan(&data, 240, 330, f, ring, None);
-            assert!(s.ap_sum.is_finite(), "{s:?}");
-            assert!(
-                (s.ap_sum / f.signal - 1.0).abs() < 0.02,
-                "S {} vs signal {}",
-                s.ap_sum,
-                f.signal
-            );
-            let mut g = *f;
-            g.signal *= 3.0;
-            assert_eq!(
-                hfr_scan(&data, 240, 330, &g, ring, None).ap_sum.to_bits(),
-                s.ap_sum.to_bits()
-            );
+    fn a_disc_sum_reads_its_own_sky_and_is_nan_past_a_hole_or_the_edge() {
+        let n = 160usize;
+        let (data, f) = drawn_star(n, 79.3, 80.8, 2.5, 2.5, 1.0);
+        let whole = disc_sums(&data, n, n, f.x, f.y, None);
+        assert!(whole.iter().all(|v| v.is_finite() && *v > 0.0), "{whole:?}");
+        let lifted: Vec<f32> = data.iter().map(|v| v + 4096.0).collect();
+        for (a, b) in whole.iter().zip(disc_sums(&lifted, n, n, f.x, f.y, None)) {
+            assert!((a / b - 1.0).abs() < 1e-3, "{a} vs {b}");
         }
-    }
-
-    /// Plan D D2c (PD-30): the sum is whole or it is NaN. A star within 3 F of the edge, a masked pixel and a NaN pixel inside
-    /// the 3 F disc each give NaN; an absent pixel between 3 F and 5 F, where the HFR scan still reads, does not; no ring
-    /// sky gives NaN; a non-positive signal leaves the HFR NaN and the sum alone.
-    #[test]
-    fn the_3f_sum_is_nan_unless_the_whole_disc_is_there() {
-        let (data, out) = gaussian_stars();
-        let ring = out.ring_fwhm.expect("a ring width");
-        let (w, h) = (240usize, 330usize);
-        let f = out.fits[0];
-        let whole = hfr_scan(&data, w, h, &f, ring, None).ap_sum;
-        assert!(whole.is_finite());
-        // The disc leaves the plane: 3 F is about 14 px, the star is moved to 9 px from the left edge, and to 9 from the top.
-        for (dx, dy) in [(9.0 - f.x, 0.0), (0.0, 9.0 - f.y)] {
-            let g = StarFit {
-                x: f.x + dx,
-                y: f.y + dy,
-                ..f
-            };
-            assert!(
-                hfr_scan(&data, w, h, &g, ring, None).ap_sum.is_nan(),
-                "{dx} {dy}"
-            );
-        }
-        // ... and 2 px beyond 3 F of the edge it does not.
-        let g = StarFit {
-            x: 3.0 * ring + 2.0,
-            ..f
-        };
-        assert!(hfr_scan(&data, w, h, &g, ring, None).ap_sum.is_finite());
-        // One masked pixel inside 3 F, one outside it (4 F): only the first takes the sum.
-        let at = |dx: i64| (f.y.round() as usize) * w + (f.x.round() as i64 + dx) as usize;
-        let mut mask = vec![true; w * h];
-        mask[at((3.8 * ring) as i64)] = false;
-        let outside = hfr_scan(&data, w, h, &f, ring, Some(&mask));
-        assert_eq!(
-            outside.ap_sum.to_bits(),
-            whole.to_bits(),
-            "an absent pixel past 3 F is not in the sum"
-        );
-        assert_eq!(
-            outside.hfr.to_bits(),
-            hfr(&data, w, h, &f, ring, None).to_bits()
-        );
-        mask[at(5)] = false;
-        assert!(hfr_scan(&data, w, h, &f, ring, Some(&mask)).ap_sum.is_nan());
+        // 20 px from the centre: inside r_(k+2) from k = 3 (r_5 = 22.6 px)
         let mut holed = data.clone();
-        holed[at(-4)] = f32::NAN;
-        assert!(hfr_scan(&holed, w, h, &f, ring, None).ap_sum.is_nan());
-        // No ring sky: NaN. A signal that is not positive: no HFR, the sum stands.
-        let g = StarFit {
-            sky_ring: f64::NAN,
-            ..f
+        holed[81 * n + 99] = f32::NAN;
+        let got = disc_sums(&holed, n, n, f.x, f.y, None);
+        // 20 px from the left edge: the same steps
+        let (near, g) = drawn_star(n, 20.3, 80.8, 2.5, 2.5, 1.0);
+        let edge = disc_sums(&near, n, n, g.x, g.y, None);
+        for k in 0..DISC_STEPS {
+            assert_eq!(got[k].is_nan(), k >= 3, "hole, step {k}");
+            assert_eq!(edge[k].is_nan(), k >= 3, "edge, step {k}");
+            if k < 3 {
+                assert_eq!(got[k].to_bits(), whole[k].to_bits());
+            }
+        }
+    }
+
+    /// Athenaeum issue #82: a star with a halo of a fixed width (the seeing does not widen it) in frames of FWHM 1.6 and
+    /// 2.6: one disc for both holds the same light of it in both, discs of 3 FWHM each do not.
+    #[test]
+    fn one_disc_for_both_frames_reads_a_halo_alike() {
+        let n = 96usize;
+        let drawn = |fwhm: f64| {
+            let (mut data, f) = drawn_star(n, 48.3, 47.6, fwhm, 4.0, 1.0);
+            let core: f64 = data.iter().map(|&v| f64::from(v) - 1000.0).sum();
+            // the same flux at every width, 15 % of it more in a Gaussian halo of sigma 4 px
+            for v in &mut data {
+                *v = (1000.0 + (f64::from(*v) - 1000.0) * 1e6 / core) as f32;
+            }
+            let (sigma2, halo) = (16.0, 0.15e6);
+            for (i, v) in data.iter_mut().enumerate() {
+                let d2 = ((i % n) as f64 - f.x).powi(2) + ((i / n) as f64 - f.y).powi(2);
+                *v += (halo / (std::f64::consts::TAU * sigma2) * (-d2 / (2.0 * sigma2)).exp()) as f32;
+            }
+            (data, f)
         };
-        let s = hfr_scan(&data, w, h, &g, ring, None);
-        assert!(s.ap_sum.is_nan() && s.hfr.is_nan());
-        let g = StarFit { signal: -1.0, ..f };
-        let s = hfr_scan(&data, w, h, &g, ring, None);
-        assert!(s.hfr.is_nan());
-        assert_eq!(s.ap_sum.to_bits(), whole.to_bits());
-        // No ring width: nothing.
-        assert!(hfr_scan(&data, w, h, &f, f64::NAN, None).ap_sum.is_nan());
+        let (sharp, soft) = (drawn(1.6), drawn(2.6));
+        // the first step at or over 3 x the wider FWHM: 8 px
+        let step = |(d, f): &(Vec<f32>, StarFit)| disc_sums(d, n, n, f.x, f.y, None)[2];
+        assert!((step(&sharp) / step(&soft) - 1.0).abs() < 0.005, "{} vs {}", step(&sharp), step(&soft));
+        let own = |(d, f): &(Vec<f32>, StarFit), fwhm: f64| -> f64 {
+            (0..n * n)
+                .filter(|i| ((i % n) as f64 - f.x).powi(2) + ((i / n) as f64 - f.y).powi(2) <= 9.0 * fwhm * fwhm)
+                .map(|i| f64::from(d[i]) - 1000.0)
+                .sum()
+        };
+        assert!((own(&soft, 2.6) / own(&sharp, 1.6) - 1.0).abs() > 0.03, "premise");
     }
 
     /// One star drawn on a full plane, every pixel integrated (Moffat `beta`, geometric-mean FWHM `fwhm`, axis ratio `q`,
@@ -4296,69 +4196,40 @@ mod snr_hfr_tests {
         (data, f)
     }
 
-    fn checkerboard(n: usize, parity: usize) -> Vec<bool> {
-        (0..n * n).map(|i| (i % n + i / n) % 2 == parity).collect()
+    fn checkerboard_of(w: usize, h: usize, parity: usize) -> Vec<bool> {
+        (0..w * h).map(|i| (i % w + i / w) % 2 == parity).collect()
     }
 
-    /// Issue #83: a mosaic star's sum is the full plane's. The two places a star can fall on the checkerboard miss it by the
-    /// same amount to either side, so their mean is the full sum to rounding at any width; from 1.9 px FWHM up one star
-    /// is within 1.5 %. Neither the fitted shape nor a site of another colour is read.
+    /// Issue #83: twice a mosaic star's green sum is the full plane's sum at the same step. The two places a star can fall on
+    /// the checkerboard miss it to either side, so their mean is the full sum; from 1.9 px FWHM up one star is within 1.5 %.
+    /// No site of another colour is read.
     #[test]
-    fn a_mosaic_stars_sum_is_the_full_planes() {
-        for (fwhm, n) in [(0.8, 32usize), (1.25, 32), (1.9, 32), (3.0, 48), (5.0, 64)] {
-            for beta in [1.6, 2.5, 1e4] {
-                for q in [1.0, 1.5] {
-                    let mut worst = 0.0f64;
-                    for k in 0..16 {
-                        let c = (n / 2) as f64;
-                        let (x, y) = (c + (k % 4) as f64 * 0.25 - 0.4, c + (k / 4) as f64 * 0.25 - 0.4);
-                        let (data, f) = drawn_star(n, x, y, fwhm, beta, q);
-                        let full = hfr_scan(&data, n, n, &f, fwhm, None).ap_sum;
-                        assert!(full.is_finite() && full > 0.0);
-                        let sums = [0, 1].map(|parity| {
-                            let mask = checkerboard(n, parity);
-                            let s = mosaic_ap_sum(&data, n, n, &f, 3.0 * fwhm, &mask);
-                            let g = StarFit { amplitude: 7.0, beta: 3.3, theta: 1.0, fwhm_x: 9.0, fwhm_y: 2.0, signal: -1.0, ..f };
-                            assert_eq!(mosaic_ap_sum(&data, n, n, &g, 3.0 * fwhm, &mask).to_bits(), s.to_bits());
-                            let holed: Vec<f32> = data.iter().zip(&mask).map(|(&v, &m)| if m { v } else { f32::NAN }).collect();
-                            assert_eq!(mosaic_ap_sum(&holed, n, n, &f, 3.0 * fwhm, &mask).to_bits(), s.to_bits());
-                            worst = worst.max((s / full - 1.0).abs());
-                            s
-                        });
-                        assert!((0.5 * (sums[0] + sums[1]) / full - 1.0).abs() < 1e-9, "F {fwhm} at {x} {y}: {sums:?} vs {full}");
-                    }
-                    assert!(fwhm < 1.9 || worst < 0.015, "F {fwhm} beta {beta} q {q}: worst {worst}");
-                    assert!(fwhm > 1.0 || worst > 0.1, "premise: the checkerboard bites a sharp star, {worst}");
+    fn a_mosaic_stars_disc_sum_is_the_full_planes() {
+        // (FWHM, stamp, the first step at or over 3 FWHM)
+        for (fwhm, n, k) in [(0.8, 32usize, 0), (1.25, 32, 0), (1.9, 48, 1), (3.0, 64, 3), (5.0, 80, 4)] {
+            for beta in [2.5, 1e4] {
+                let mut worst = 0.0f64;
+                for i in 0..16 {
+                    let c = (n / 2) as f64;
+                    let (x, y) = (c + (i % 4) as f64 * 0.25 - 0.4, c + (i / 4) as f64 * 0.25 - 0.4);
+                    let (data, _) = drawn_star(n, x, y, fwhm, beta, 1.0);
+                    let full = disc_sums(&data, n, n, x, y, None)[k];
+                    assert!(full.is_finite() && full > 0.0, "{full}");
+                    let sums = [0, 1].map(|parity| {
+                        let sites = checkerboard_of(n, n, parity);
+                        let s = disc_sums(&data, n, n, x, y, Some(&sites))[k];
+                        let holed: Vec<f32> = data.iter().zip(&sites).map(|(&v, &m)| if m { v } else { f32::NAN }).collect();
+                        assert_eq!(disc_sums(&holed, n, n, x, y, Some(&sites))[k].to_bits(), s.to_bits());
+                        worst = worst.max((s / full - 1.0).abs());
+                        s
+                    });
+                    assert!((0.5 * (sums[0] + sums[1]) / full - 1.0).abs() < 2e-3, "F {fwhm} at {x} {y}: {sums:?} vs {full}");
                 }
+                assert!(fwhm < 1.9 || worst < 0.015, "F {fwhm} beta {beta}: worst {worst}");
+                assert!(fwhm > 1.0 || worst > 0.1, "premise: the checkerboard bites a sharp star, {worst}");
             }
         }
-    }
-
-    /// Issue #83: the mosaic's sum is NaN where the full plane's is: a disc past the edge, a non-finite green site inside
-    /// it (not one past it), no ring sky, no ring width; and where no green site is in the disc.
-    #[test]
-    fn a_mosaic_stars_sum_is_nan_where_the_full_planes_is() {
-        let (n, fwhm) = (48usize, 2.5);
-        let (data, f) = drawn_star(n, 24.3, 23.8, fwhm, 2.5, 1.0);
-        let mask = checkerboard(n, 0);
-        let sum = |d: &[f32], f: &StarFit, r: f64| mosaic_ap_sum(d, n, n, f, 3.0 * r, &mask);
-        let whole = sum(&data, &f, fwhm);
-        assert!(whole.is_finite());
-        for (x, y) in [(5.0, 24.0), (24.0, 5.0), (n as f64 - 6.0, 24.0), (24.0, n as f64 - 6.0)] {
-            let g = StarFit { x, y, ..f };
-            assert!(hfr_scan(&data, n, n, &g, fwhm, None).ap_sum.is_nan(), "premise {x} {y}");
-            assert!(sum(&data, &g, fwhm).is_nan(), "{x} {y}");
-        }
-        let at = |dx: usize| 24 * n + 24 + dx;
-        assert!(mask[at(2)] && mask[at(10)]);
-        let mut holed = data.clone();
-        holed[at(10)] = f32::NAN;
-        assert_eq!(sum(&holed, &f, fwhm).to_bits(), whole.to_bits(), "a hole past 3 F");
-        holed[at(2)] = f32::INFINITY;
-        assert!(sum(&holed, &f, fwhm).is_nan(), "a hole inside 3 F");
-        assert!(sum(&data, &StarFit { sky_ring: f64::NAN, ..f }, fwhm).is_nan());
-        assert!(sum(&data, &f, f64::NAN).is_nan() && sum(&data, &f, 0.0).is_nan());
-        assert!(mosaic_ap_sum(&data, n, n, &f, 3.0 * fwhm, &vec![false; n * n]).is_nan());
+        assert!(disc_sums(&vec![1.0; 64 * 64], 64, 64, 32.0, 32.0, Some(&vec![false; 64 * 64]))[0].is_nan());
     }
 
     /// Through [`measure_plane`], on a plane whose noise is smoothed by [1/4, 1/2, 1/4] both ways and stated mixed: the

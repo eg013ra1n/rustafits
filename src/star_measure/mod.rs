@@ -272,9 +272,9 @@ impl SnrNoise {
 /// voters' figure) reads the plane's noise correlation `kappa(A)` and the debayer's shot spreading again. Planes stated
 /// `Mixed` or `Unknown` move (debayered colour files and integrated masters); a mono light and a Bayer mosaic, stated
 /// white, measure bit for bit as at 14.
-/// 16 = Athenaeum issue #83: a star of a Bayer mosaic carries an aperture sum ([`StarFit::ap_sum`],
-/// `photometry::mosaic_ap_sum`), NaN until 15. Nothing else moves: every other figure of a mosaic and every figure of a
-/// mono or a 3-plane image measures bit for bit as at 15.
+/// 16 = Athenaeum issues #82 and #83: the 3 FWHM aperture sum is gone; every accepted fit carries its light in discs of
+/// fixed radii, each with its own ring sky ([`StarFit::ap`], `photometry::disc_sums`), a star of a Bayer mosaic too
+/// (twice its green sites'). Nothing else moves: every other figure of a fit and of a frame measures bit for bit as at 15.
 ///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),
@@ -2087,10 +2087,10 @@ mod tests {
             let fit = |data: &[f32], mask: Option<&Vec<bool>>| {
                 let out = fit_stars_at(data, 64, 64, &seeds, &opts_with(mask.cloned()), None);
                 assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
-                (out.fits[0].snr, out.fits[0].ap_sum)
+                (out.fits[0].snr, out.fits[0].ap[0])
             };
             // (The fit's own model flux is robust to one hot pixel, its clipped-pixel rule drops it: the aperture reads,
-            // `snr` and `ap_sum`, are what the pixel moves.)
+            // `snr` and `ap`, are what the pixel moves.)
             let (snr_clean, ap_clean) = fit(&clean, None);
             let (snr_masked, ap_masked) = fit(&hot, Some(&mask));
             let (snr_clean_masked, _) = fit(&clean, Some(&mask));
@@ -2099,7 +2099,7 @@ mod tests {
                 ((snr_masked - snr_clean_masked) / snr_clean_masked).abs() < 1e-4,
                 "{snr_masked} vs {snr_clean_masked}"
             );
-            assert!(ap_masked.is_nan(), "the 3 F disc is not whole: {ap_masked}");
+            assert!(ap_masked.is_nan(), "a masked full plane has no sums: {ap_masked}");
             let (snr_open, ap_open) = fit(&hot, None);
             assert!(
                 ((snr_open - snr_clean) / snr_clean).abs() > 0.01,
@@ -2111,87 +2111,23 @@ mod tests {
             );
         }
 
-        /// Plan D D2c (PD-30): every accepted fit keeps the sum of `v - B_i` over the present pixels within `3 * ring_fwhm` of
-        /// its centre (the frame's ring width, one radius for the plane), read in the HFR scan: not the SNR call's sum at
-        /// `1.5 * fwhm` (D2b), which the SNR keeps for itself. NaN with no ring sky and where an absent pixel lies in the disc.
+        /// Athenaeum issue #82: an accepted fit of a full plane keeps the disc sums about its own centre; the SNR stays the
+        /// SNR call's; a fit under a host's mask keeps no sum.
         #[test]
-        fn a_fits_aperture_sum_is_its_3f_disc_sum_and_nan_where_the_disc_is_not_whole() {
+        fn a_fits_disc_sums_are_read_about_its_own_centre() {
             let (data, seeds) = one_star_plane();
-            let snr_of = |data: &[f32], f: &StarFit, mask: Option<&[bool]>| {
-                star_snr(data, 64, 64, f, Some(GAIN), mask, &ApertureNoise::WHITE)
-            };
-            let fit_with = |mask: Option<Vec<bool>>| {
-                let out = fit_stars_at(&data, 64, 64, &seeds, &opts_with(mask.clone()), None);
+            let one = |mask: Option<Vec<bool>>| {
+                let out = fit_stars_at(&data, 64, 64, &seeds, &opts_with(mask), None);
                 assert_eq!(out.fits.len(), 1, "{:?}", out.refused);
-                let ring = out.ring_fwhm;
-                (
-                    out.fits[0],
-                    ring,
-                    snr_of(&data, &out.fits[0], mask.as_deref()),
-                )
+                out.fits[0]
             };
-            // The disc, brute force: lattice points within 3 ring FWHM, `v - B_i`, row-major.
-            let disc = |f: &StarFit, ring: f64, mask: Option<&[bool]>| -> f64 {
-                let r = 3.0 * ring;
-                let mut sum = 0.0f64;
-                for py in 0..64usize {
-                    for px in 0..64usize {
-                        let d2 = (px as f64 - f.x).powi(2) + (py as f64 - f.y).powi(2);
-                        let i = py * 64 + px;
-                        if d2 <= r * r {
-                            assert!(data[i].is_finite() && mask.map_or(true, |m| m[i]));
-                            sum += data[i] as f64 - f.sky_ring;
-                        }
-                    }
-                }
-                sum
-            };
-            let (f, ring, (snr, terms)) = fit_with(None);
-            let ring = ring.expect("a ring width");
-            assert!(snr.is_finite() && f.sky_ring.is_finite());
-            let want = disc(&f, ring, None);
-            assert!(want > 0.0 && f.ap_sum.is_finite(), "{want} {}", f.ap_sum);
-            assert!(
-                (f.ap_sum / want - 1.0).abs() < 1e-12,
-                "{} vs {want}",
-                f.ap_sum
-            );
-            // It is not the SNR call's 1.5 F sum, and the SNR is that call's.
-            assert!(
-                f.ap_sum > terms.s && terms.s > 0.0,
-                "3 F holds more than 1.5 F: {} vs {}",
-                f.ap_sum,
-                terms.s
-            );
-            assert_eq!(f.snr.to_bits(), snr.to_bits(), "snr stays at 1.5 F");
-            // An absent pixel inside the 3 F disc (4 px from the star, F is 2.6): the sum is NaN, the star is still fitted.
-            let mut inside = vec![true; 64 * 64];
-            inside[32 * 64 + 36] = false;
-            let (g, _, _) = fit_with(Some(inside));
-            assert!(g.ap_sum.is_nan(), "{}", g.ap_sum);
-            // ... one outside it (3 F is about 8 px; 14 px away) leaves it whole.
-            let mut outside = vec![true; 64 * 64];
-            outside[32 * 64 + 46] = false;
-            let (g, ring_g, _) = fit_with(Some(outside.clone()));
-            let ring_g = ring_g.expect("a ring width");
-            assert!(g.ap_sum.is_finite(), "{}", g.ap_sum);
-            assert!((g.ap_sum / disc(&g, ring_g, Some(&outside)) - 1.0).abs() < 1e-12);
-            // No ring: the pixels of the star's own ring (10 F to 12 F, a margin of half a pixel each side) are absent; the
-            // star itself is fitted and has no sky to read.
-            let mask: Vec<bool> = (0..64 * 64)
-                .map(|i| {
-                    let d = ((i % 64) as f64 - f.x).hypot((i / 64) as f64 - f.y);
-                    d < 10.0 * ring - 0.5 || d > 12.0 * ring + 0.5
-                })
-                .collect();
-            let (g, _, (snr, _)) = fit_with(Some(mask));
-            assert!(snr.is_nan(), "no ring pixel: no SNR, got {snr}");
-            assert!(
-                g.snr.is_nan() && g.ap_sum.is_nan(),
-                "snr {} ap_sum {}",
-                g.snr,
-                g.ap_sum
-            );
+            let f = one(None);
+            let want = crate::star_measure::photometry::disc_sums(&data, 64, 64, f.x, f.y, None);
+            assert!(want[0] > 0.0);
+            assert_eq!(f.ap.map(f64::to_bits), want.map(f64::to_bits));
+            let (snr, _) = star_snr(&data, 64, 64, &f, Some(GAIN), None, &ApertureNoise::WHITE);
+            assert_eq!(f.snr.to_bits(), snr.to_bits());
+            assert!(one(Some(vec![true; 64 * 64])).ap.iter().all(|v| v.is_nan()));
         }
     }
 

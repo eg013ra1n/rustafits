@@ -1110,10 +1110,10 @@ mod tests {
             f.sky_ring,
             f.sky_ring_sigma,
             f.snr,
-            f.ap_sum,
             f.hfr,
         ]
         .iter()
+        .chain(&f.ap)
         .map(|x| x.to_bits())
         .collect();
         v.push(u64::from(f.sky_ring_n));
