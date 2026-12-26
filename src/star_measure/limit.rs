@@ -12,9 +12,9 @@
 //! 1. **Block.** Brightest first (list order is flux rank) until ⌈N / 2⌉ voters are found or the candidates end, each
 //!    visited fit at weight 1 and in the block. A host that reads the block for registration states a [`BlockFloor`]
 //!    (Athenaeum #37): whatever its `stars` is against ⌈N / 2⌉, the block goes on until it also holds that many fits the
-//!    host keeps ([`BlockFloor::keeps`]: an accepted fit under the host's eccentricity and fit-SNR cuts, a voter or not,
+//!    host keeps ([`BlockFloor::keeps`]: an accepted fit that passes the host's fit-SNR cut, a voter or not,
 //!    read at the precision a stored list holds), so a limit under twice the budget still hands registration its budget
-//!    after its own cuts. A frame whose first ⌈N / 2⌉ voters already hold `stars` kept fits has the block it had without a
+//!    after its own cut. A frame whose first ⌈N / 2⌉ voters already hold `stars` kept fits has the block it had without a
 //!    floor, bit for bit; only a frame where many voters fail the host's cuts gets a longer block. A `stars` of 0 asks
 //!    nothing: the block is ⌈N / 2⌉ voters, every bit as it was. The stop is a function of the visit order alone.
 //! 2. **Rest.** The R candidates after the block, in a van der Corput order over their flux rank ([`vdc_order`]), until
@@ -40,7 +40,6 @@
 //! - Haldane, J. B. S. (1945). On a method of estimating frequencies. *Biometrika*, 33, 222. (Sampling until a fixed
 //!   number of successes: the stop at the N-th voter.)
 
-use super::fit::eccentricity_of;
 use super::fit::window::median;
 use super::{Seed, StarFit};
 
@@ -60,8 +59,6 @@ const _: () = assert!(MIN_HALF_PX == super::fit::window::HALF_MIN as i64, "the c
 pub struct BlockFloor {
     /// The fits the block must hold that the host keeps (a registration's `maxStars`); 0 asks nothing.
     pub stars: usize,
-    /// The host's eccentricity cut: a fit above it is not kept.
-    pub max_eccentricity: f64,
     /// The host's cut on `1 / residual`, the fit's amplitude-to-noise: a fit under it is not kept (a residual of 0 or
     /// less is never cut).
     pub min_fit_snr: f64,
@@ -69,19 +66,15 @@ pub struct BlockFloor {
 
 impl BlockFloor {
     /// No floor: the block is ⌈N / 2⌉ voters.
-    pub const NONE: BlockFloor = BlockFloor { stars: 0, max_eccentricity: 1.0, min_fit_snr: 0.0 };
+    pub const NONE: BlockFloor = BlockFloor { stars: 0, min_fit_snr: 0.0 };
 
-    /// Whether the host keeps the accepted fit `fit`: its eccentricity is at most `max_eccentricity` and its
-    /// `1 / residual` at least `min_fit_snr` (a residual of 0 or less passes). Both are read at the precision a stored
-    /// list holds them (`fwhm_x`, `fwhm_y` and `residual` rounded to `f32`, as the `.athf` artifact writes them), so a fit
-    /// this counts is a fit registration keeps after it reads the list back. The one predicate starloom's registration
-    /// cuts and this floor's count share, so the two cannot differ.
+    /// Whether the host keeps the accepted fit `fit`: its `1 / residual` is at least `min_fit_snr` (a residual of 0 or less
+    /// passes), read at the precision a stored list holds it (`residual` rounded to `f32`, as the `.athf` artifact writes
+    /// it), so a fit this counts is a fit registration keeps after it reads the list back. The star's shape is not asked: a
+    /// frame's own trailing is common to its stars and moves none against the others (Athenaeum #86). The one predicate
+    /// starloom's registration cut and this floor's count share, so the two cannot differ.
     pub fn keeps(&self, fit: &StarFit) -> bool {
-        let stored = |v: f64| f64::from(v as f32);
-        if eccentricity_of(stored(fit.fwhm_x), stored(fit.fwhm_y)) > self.max_eccentricity {
-            return false;
-        }
-        let residual = stored(fit.residual);
+        let residual = f64::from(fit.residual as f32);
         let snr = if residual > 0.0 { 1.0 / residual } else { f64::INFINITY };
         snr >= self.min_fit_snr
     }
@@ -621,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn the_block_floor_keeps_a_fit_by_eccentricity_and_fit_snr_like_registration() {
+    fn the_block_floor_keeps_a_fit_by_its_fit_snr_whatever_its_shape_like_registration() {
         let f = |fwhm_x: f64, fwhm_y: f64, residual: f64| {
             let mut s = StarOutcome::blank().fit;
             s.fwhm_x = fwhm_x;
@@ -629,9 +622,9 @@ mod tests {
             s.residual = residual;
             s
         };
-        let floor = BlockFloor { stars: 10, max_eccentricity: 0.5, min_fit_snr: 10.0 };
+        let floor = BlockFloor { stars: 10, min_fit_snr: 10.0 };
         assert!(floor.keeps(&f(3.0, 3.0, 0.02)));
-        assert!(!floor.keeps(&f(10.0, 1.0, 0.02)), "elongated");
+        assert!(floor.keeps(&f(10.0, 1.0, 0.02)), "elongated: a trail moves no star against the others (Athenaeum #86)");
         assert!(!floor.keeps(&f(3.0, 3.0, 0.5)), "1 / residual 2 is under 10");
         assert!(floor.keeps(&f(3.0, 3.0, 0.0)) && floor.keeps(&f(3.0, 3.0, -1.0)), "a residual of 0 or less passes");
         // 0.125 is exact in f32: a 1 / residual of exactly 8 passes a cut of 8
@@ -640,28 +633,19 @@ mod tests {
 
     /// Athenaeum #37, Codex r2 P2-3: the count is at the precision the artifact stores (`f32`). A residual of `0.1_f64` is
     /// `0.100000001490116…` as an `f32`: its `1 / residual` is just under 10 and registration, reading the file, does not
-    /// keep it; the floor must not count it. Likewise an eccentricity that crosses the cut only after the `f32` rounding.
+    /// keep it; the floor must not count it.
     #[test]
     fn the_block_floor_keeps_a_fit_at_the_precision_a_stored_list_holds() {
-        let f = |fwhm_x: f64, fwhm_y: f64, residual: f64| {
+        let f = |residual: f64| {
             let mut s = StarOutcome::blank().fit;
-            s.fwhm_x = fwhm_x;
-            s.fwhm_y = fwhm_y;
             s.residual = residual;
             s
         };
-        let floor = BlockFloor { stars: 10, max_eccentricity: 0.5, min_fit_snr: 10.0 };
+        let floor = BlockFloor { stars: 10, min_fit_snr: 10.0 };
         // in f64 `1 / 0.1` is exactly 10.0 (kept); the stored f32 residual is above 0.1 (1 / r under 10)
         assert!(1.0 / 0.1f64 >= 10.0 && 1.0 / f64::from(0.1f64 as f32) < 10.0);
-        assert!(!floor.keeps(&f(3.0, 3.0, 0.1)), "the stored residual is over 0.1: its 1 / residual is under 10");
-        assert!(floor.keeps(&f(3.0, 3.0, f64::from(0.1f64 as f32) - 1e-4)));
-        // a width pair whose f64 eccentricity is a hair over the cut and whose stored (f32) one is the cut itself
-        let (x, y) = (3.000_000_1f64, 1.5f64);
-        let cut = eccentricity_of(f64::from(x as f32), f64::from(y as f32));
-        assert!(eccentricity_of(x, y) > cut, "unrounded, the pair is over the cut");
-        let at = BlockFloor { max_eccentricity: cut, ..floor };
-        assert!(at.keeps(&f(x, y, 0.02)), "the stored widths sit exactly on the cut: kept");
-        assert!(!BlockFloor { max_eccentricity: cut - 1e-9, ..floor }.keeps(&f(x, y, 0.02)));
+        assert!(!floor.keeps(&f(0.1)), "the stored residual is over 0.1: its 1 / residual is under 10");
+        assert!(floor.keeps(&f(f64::from(0.1f64 as f32) - 1e-4)));
     }
 
     #[test]

@@ -1173,7 +1173,7 @@ mod tests {
         let stars = field_stars((100.3, 80.7), 256, 256, 11);
         let m = mosaic(BayerPattern::Rggb, 256, 256, &stars, 21);
         let at = |n: usize, floor: usize| {
-            let block_floor = BlockFloor { stars: floor, max_eccentricity: 1.0, min_fit_snr: 0.0 };
+            let block_floor = BlockFloor { stars: floor, min_fit_snr: 0.0 };
             let o = MeasureOptions { block_floor, domain: base().domain, ..MeasureOptions::with_limit(n) };
             measure_green_sites(&m, 256, 256, BayerPattern::Rggb, &o, None)
         };

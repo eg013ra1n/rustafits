@@ -97,10 +97,10 @@ pub struct MeasureOptions {
     /// still carries SATURATED (with its clip and floor). That test's verdict fits (`sat::star_saturation`) still run at
     /// 0: they are the evidence the flags and floors are read from, not outcomes (Athenaeum #35 A5).
     pub max_stars: usize,
-    /// A host's floor on the block (Athenaeum #37): the fits it keeps for registration, its budget and its cuts
+    /// A host's floor on the block (Athenaeum #37): the fits it keeps for registration, its budget and its cut
     /// ([`BlockFloor`]). Rule D's block is the brightest candidates visited until ⌈N / 2⌉ voters and
     /// [`BlockFloor::stars`] fits [`BlockFloor::keeps`] too, whatever `stars` is against ⌈N / 2⌉, so a limit N under
-    /// twice the budget still hands a reader of the block the budget's worth of stars after its own cuts; the rest keeps
+    /// twice the budget still hands a reader of the block the budget's worth of stars after its own cut; the rest keeps
     /// its own `N − ⌈N / 2⌉` voters, drawn over the candidates the longer block left. [`BlockFloor::NONE`] (what
     /// [`MeasureOptions::with_limit`] sets) leaves every bit as the limit alone gives it, and so does a frame whose first
     /// ⌈N / 2⌉ voters already hold `stars` kept fits. A host that reads no block passes none: the Analysis does, so none
@@ -2155,7 +2155,7 @@ mod tests {
 
     /// A floor of `stars` kept fits that keeps every accepted fit (no cut of its own).
     fn floor_of(stars: usize) -> BlockFloor {
-        BlockFloor { stars, max_eccentricity: 1.0, min_fit_snr: 0.0 }
+        BlockFloor { stars, min_fit_snr: 0.0 }
     }
 
     /// Athenaeum #37: a floor on the block over ⌈N / 2⌉ makes the block that many kept fits; the rest keeps its own
@@ -2182,18 +2182,14 @@ mod tests {
         }
     }
 
-    /// 48 stars on the grid, the brightest 24 elongated (axes 3 : 2, a fitted eccentricity near 0.75, over 0.5 and under
-    /// the `Line` refusal: they vote), the other 24 round.
-    fn trailed_head_scene(seed: u64) -> Vec<f32> {
-        let alpha = 4.0 / (2.0 * (2f64.powf(0.25) - 1.0).sqrt());
+    /// 48 stars on the grid, the brightest 24 jerked: a second image of 0.45 of the first, 2.4 px beside it, so the one star
+    /// model leaves a larger share of the star over than of a clean one; they vote. The other 24 are clean.
+    fn jerked_head_scene(seed: u64) -> Vec<f32> {
         let stars: Vec<MoffatStar> = (0..48usize)
-            .map(|k| {
+            .flat_map(|k| {
                 let (x, y, amp) = (30.0 + 40.0 * (k % 8) as f64, 30.0 + 40.0 * (k / 8) as f64, 900.0 + 40.0 * k as f64);
-                if k >= 24 {
-                    MoffatStar { x, y, amp, alpha_x: 1.2 * alpha, alpha_y: 0.8 * alpha, theta: 0.0 }
-                } else {
-                    star(x, y, amp, 4.0)
-                }
+                let second = (k >= 24).then(|| star(x + 2.4, y, 0.45 * amp, 4.0));
+                std::iter::once(star(x, y, amp, 4.0)).chain(second)
             })
             .collect();
         let mut d = moffat_field(W, H, &stars, 4.0, SKY);
@@ -2201,22 +2197,23 @@ mod tests {
         d
     }
 
-    /// Codex r1 P1-1: the floor counts what registration keeps. A field whose brightest voters fail registration's
-    /// eccentricity cut: N 20, a budget of 14. A floor that counted voters (I1) stopped the block at the 14th voter, all
-    /// trailed, and left registration none; this one goes on into the round stars until 14 fits are kept.
+    /// Codex r1 P1-1 of Athenaeum #37: the floor counts what registration keeps. A field whose brightest voters fail
+    /// registration's fit-SNR cut: N 20, a budget of 14. A floor that counted voters stopped the block at the 14th voter,
+    /// all jerked, and left registration none; this one goes on into the clean stars until 14 fits are kept.
     #[test]
-    fn the_floor_counts_the_fits_registration_keeps_where_many_voters_fail_its_cuts() {
-        let d = trailed_head_scene(26);
-        let floor = BlockFloor { stars: 14, max_eccentricity: 0.5, min_fit_snr: 0.0 };
+    fn the_floor_counts_the_fits_registration_keeps_where_many_voters_fail_its_cut() {
+        let d = jerked_head_scene(26);
+        // `1 / residual`: the jerked ones read 109 to 126, the clean ones 152 and up
+        let floor = BlockFloor { stars: 14, min_fit_snr: 140.0 };
         let kept_in_block = |pm: &PlaneMeasurement| {
             pm.stars.iter().filter(|s| s.fit.flags.block() && s.accepted() && floor.keeps(&s.fit)).count()
         };
-        let voters_only = BlockFloor { max_eccentricity: 1.0, ..floor };
+        let voters_only = BlockFloor { min_fit_snr: 0.0, ..floor };
         let before = measure_plane(&d, W, H, &MeasureOptions { block_floor: voters_only, ..limited(20) }, None);
         let after = measure_plane(&d, W, H, &MeasureOptions { block_floor: floor, ..limited(20) }, None);
-        // the elongated ones vote (the cut is registration's, not Measure's) and head the order
+        // the jerked ones vote (the cut is registration's, not Measure's) and head the order
         assert!(kept_in_block(&before) < 14, "{} kept fits in the voter-counted block", kept_in_block(&before));
-        assert_eq!(kept_in_block(&after), 14, "the block holds the budget after the cuts");
+        assert_eq!(kept_in_block(&after), 14, "the block holds the budget after the cut");
         assert!(after.stars.iter().filter(|s| s.fit.flags.block()).count() > before.stars.iter().filter(|s| s.fit.flags.block()).count());
         // the rest keeps its own 10 voters
         assert_eq!(after.voters().filter(|s| !s.fit.flags.block()).count(), 10);
