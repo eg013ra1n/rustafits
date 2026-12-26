@@ -205,9 +205,9 @@ Every number a fit, a frame or a list star carries is recomputed (the stage hash
   `COVER_MIN_SEEDS` and `is_streak` name the rule. A host reads them for a gross trail bar (starloom's stacking
   selection); no figure reads them, so no number moves and `MEASURE_VERSION` stays 11.
 - **`MeasureOptions::block_floor`** (`BlockFloor`), a host's floor on rule D's block (Athenaeum #37). A host that reads the
-  block for registration states its budget `stars` and its cuts `max_eccentricity` and `min_fit_snr`; the one predicate
-  `BlockFloor::keeps(&StarFit)` (eccentricity at most the cut, `1 / residual` at least the cut, a residual of 0 or less
-  passes, read at the `f32` precision a stored list holds: the widths and the residual rounded as `.athf` writes them)
+  block for registration states its budget `stars` and its cut `min_fit_snr` (a star's shape is not asked: the cut
+  `max_eccentricity` is gone, Athenaeum #86); the one predicate `BlockFloor::keeps(&StarFit)` (`1 / residual` at least the
+  cut, a residual of 0 or less passes, read at the `f32` precision a stored list holds, as `.athf` writes it)
   says which accepted fits it keeps. For every positive `stars`, whatever it is against ⌈N / 2⌉ (a voter need not pass
   the host's cuts), the block is visited brightest first until it holds ⌈N / 2⌉ voters and `stars` kept fits, or the
   candidates end; the rest keeps its own `N − ⌈N / 2⌉` voters, drawn over what the longer block left. `with_limit` sets
