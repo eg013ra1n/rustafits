@@ -546,10 +546,16 @@ fn digests_but_elongation() -> Vec<u64> {
 /// from Athenaeum pipeline 566 (Athenaeum #29); those of the noise-by-position re-pin (Athenaeum #42) from pipeline 569.
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
     // Athenaeum issue #82 (the 3 F sum gone, its slot NaN): re-recorded on aarch64-macos from the code before it with that slot NaN, the
-    // same numbers after it. The Linux and Windows rows are owed (Athenaeum #16).
+    // same numbers after it. The Windows row is owed (Athenaeum #16).
     HashMap::from([(
         "aarch64-macos",
         [0x1f533d8737d5e14a, 0x6533a4e3d6871917, 0xa464d37a14c47dd1, 0x7e94797e4e891429, 0xd5e2692ebcb2ac18, 0x7b96b6eb029dbf51],
+    ),
+    // x86_64-linux: printed by this test on linrunner1 itself (Ubuntu 26.04, glibc 2.43), rustafits 5d48282 (Athenaeum issue #16), never
+    // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
+    (
+        "x86_64-linux",
+        [0x90cc1b5e45c64620, 0xf43a2fdf749f28cc, 0x168ec1a52ccb5d00, 0xe36b34717aa7dc1e, 0x0b847b06e9ba0d1a, 0xf68c6b781799765f],
     )])
 }
 
@@ -604,10 +610,16 @@ fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
 /// every field and the one with `peak5` set to NaN are the same number), and are the same after it.
 fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
     // Athenaeum issue #82 (the 3 F sum gone, its slot NaN): re-recorded on aarch64-macos from the code before it with that slot NaN, the
-    // same numbers after it. The Linux and Windows rows are owed (Athenaeum #16).
+    // same numbers after it. The Windows row is owed (Athenaeum #16).
     HashMap::from([(
         "aarch64-macos",
         [0x97b2ec620966cda0, 0xa97a85fd5adc73a7, 0x4af558d7939d148e, 0x6e43db3822a36a33, 0x39bfd467324a00eb, 0x15e2884432987164],
+    ),
+    // x86_64-linux: printed by this test on linrunner1 itself (Ubuntu 26.04, glibc 2.43), rustafits 5d48282 (Athenaeum issue #16), never
+    // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
+    (
+        "x86_64-linux",
+        [0xede1387a4fe4b1d4, 0x283952b73f7dbf3b, 0x4ff89ea46227382f, 0xf0fe67c4edc7678b, 0x44ca53030dfe821e, 0xe1808834dc59d91e],
     )])
 }
 
@@ -616,10 +628,16 @@ fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
 /// pipeline 566, where their `pinned` rows were recorded).
 fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
     // Athenaeum issue #82 (the 3 F sum gone, its slot NaN): re-recorded on aarch64-macos from the code before it with that slot NaN, the
-    // same numbers after it. The Linux and Windows rows are owed (Athenaeum #16).
+    // same numbers after it. The Windows row is owed (Athenaeum #16).
     HashMap::from([(
         "aarch64-macos",
         [0x4c34d8db151fccfc, 0xfa53442d76118255, 0xd3237977599ca701, 0x57e6cccbde0df5c3, 0x65b530a4ead122bb, 0x1f03f345b951679f],
+    ),
+    // x86_64-linux: printed by this test on linrunner1 itself (Ubuntu 26.04, glibc 2.43), rustafits 5d48282 (Athenaeum issue #16), never
+    // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
+    (
+        "x86_64-linux",
+        [0xff1b1cbe6fe7b990, 0x61b02ecfc5809189, 0xe2a28b2294e42f90, 0x673264ccfc43d6df, 0x0a73920a83593dc2, 0xe8d3ff9bc9a2b609],
     )])
 }
 
