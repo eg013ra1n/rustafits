@@ -12,9 +12,9 @@ High-performance FITS/XISF to JPEG/PNG converter for astronomical images with au
 - **RGBA Output**: Optional RGBA pixel data for canvas/web display
 - **In-Memory API**: Get raw pixel data without file I/O — ideal for GUI apps
 - **Header Reader**: `astroimage::header` reads a FITS or XISF file's header text and key map and the facts of a frame (`read_frame_facts` → `FrameFacts`: size, frame type, exposure, filter, Bayer pattern and offsets, …) by Athenaeum's catalog rules, so a program that catalogs files and rustafits agree on every value; `rustafits info --facts` prints them as JSON
-- **Star Measurement**: the measurement behind Athenaeum's Analysis tab (`star_measure`) — one path: a matched filter lists the stars, rule D's star limit picks the voters, each gets the fit of record (an elliptical Moffat, a Gaussian where the data say so), and the frame figures (FWHM, HFR, eccentricity, SNR, background, noise) are medians over the voters. `rustafits analyze` and `--annotate` run it. The older `ImageAnalyzer::analyze*` is deprecated since 1.8.0
+- **Star Measurement**: the measurement behind Athenaeum's Analysis tab (`star_measure`) — one path: a matched filter lists the stars, rule D's star limit picks the voters, each gets the fit of record (an elliptical Moffat, a Gaussian where the data say so), and the frame figures (FWHM, HFR, eccentricity, SNR, background, noise) are medians over the voters. `rustafits analyze` and `--annotate` run it. (`ImageAnalyzer::analyze*`, the analyzer of 1.x, is gone in 2.0)
 - **Plate-Solving Blocks**: quad pattern matching, RANSAC outlier rejection, gnomonic projection, affine/SIP transform fitting and a WCS you can write to a FITS header — building blocks, no catalogue and no orchestration (see [docs/platesolving.md](docs/platesolving.md))
-- **Fast Star Detection**: Lean single-pass detector that skips PSF fitting, SNR photometry, and trail detection — intended for pipelines that only need `(x, y, flux)` centroids (blind plate solving, quick previews). Runs in ~300–500 ms on a full-frame image vs. seconds for the legacy analyzer
+- **Fast Star Detection**: Lean single-pass detector that skips PSF fitting, SNR photometry, and trail detection — intended for pipelines that only need `(x, y, flux)` centroids (blind plate solving, quick previews). Runs in ~300–500 ms on a full-frame image
 - **Pure-Rust JPEG Encoder**: SIMD-accelerated JPEG encoding (NEON on aarch64, AVX2/SSE2 on x86_64, scalar fallback elsewhere) — baseline 4:2:0, no C toolchain, no cmake/nasm
 - **Star Annotation**: Color-coded ellipse overlay showing PSF shape, elongation direction, and quality grading, drawn from the same measurement `analyze` prints (or from any star list you build)
 
@@ -206,9 +206,9 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rustafits = "1.8"
+rustafits = "2"
 # Library only, without the CLI's clap/indicatif dependencies:
-# rustafits = { version = "1.8", default-features = false }
+# rustafits = { version = "2", default-features = false }
 ```
 
 ### File output
@@ -361,18 +361,15 @@ shared pool to each (`Some(&pool)`). `examples/analyze_batch.rs` does it.
 ### Fast star detection
 
 When you only need rough `(x, y, flux)` centroids — e.g. for blind plate solving, quick
-previews, or any quad-hash matching pipeline — `detect_fast` skips everything the legacy
-analyzer does after the first detection pass. No PSF calibration, no Levenberg–Marquardt
-Moffat fitting, no SNR photometry, no trail detection. On a full-frame (~26 Mpx) image this
-drops star detection from ~5–6 s to ~300–500 ms in release builds. Centroid accuracy is
-pass-1 (intensity-weighted, typically ~0.3–0.5 px) — fine for quad matching, insufficient
-for stacking registration.
+previews, or any quad-hash matching pipeline — `detect_fast` does one detection and stops:
+no PSF fit, no SNR photometry, no verdicts. A full-frame (~26 Mpx) image takes
+~300–500 ms in release builds. Centroid accuracy is pass-1 (intensity-weighted, typically
+~0.3–0.5 px) — fine for quad matching, insufficient for stacking registration.
 
 ```rust
 use astroimage::ImageAnalyzer;
 
 let result = ImageAnalyzer::new()
-    .with_detection_sigma(5.0)
     .with_max_stars(500)
     .detect_fast("light.fits")?;
 
@@ -387,7 +384,7 @@ for s in result.stars.iter().take(10) {
 }
 ```
 
-All three entry-point variants mirror the legacy `analyze*` entry points:
+There are three entry points:
 
 | Method | Input | Use case |
 |--------|-------|----------|
@@ -395,19 +392,15 @@ All three entry-point variants mirror the legacy `analyze*` entry points:
 | `detect_fast_data(&[f32], w, h, channels)` | Pre-loaded planar f32 | You already decoded pixels elsewhere |
 | `detect_fast_raw(&ImageMetadata, &PixelData)` | Read-but-not-converted | Skip file I/O while keeping u16→f32 + debayer internal |
 
-All three honor the same `ImageAnalyzer` builder settings as the legacy `analyze` —
-`with_detection_sigma`, `with_max_stars`, `with_min_star_area`, `with_max_star_area`,
-`with_saturation_fraction`, `without_debayer`, and `with_thread_pool`. Settings related
-to the PSF fit (`with_measure_cap`, `with_fit_max_iter`, `with_fit_tolerance`,
-`with_mrs_layers`, `with_trail_threshold`, `with_optics`) are simply ignored because
-those stages don't run.
+All three read the same builder settings (see
+[ImageAnalyzer builder methods](#imageanalyzer-builder-methods)).
 
-Pipeline stages in the fast path:
+What it does:
 
-1. OSC green interpolation (for Bayer frames, same as the legacy `analyze`)
+1. OSC green interpolation (for Bayer frames, unless `without_debayer()`)
 2. Luminance extraction if `channels == 3`
-3. `estimate_background_mesh` (parallelized, MAD noise — MRS wavelet is never called)
-4. Single matched-filter pass of `detect_stars` with fixed FWHM = 3.0 px
+3. Background (histogram mode) and noise (3σ-clipped RMS)
+4. The adaptive multi-level detector, with a shape for every star ([docs/detection.md](docs/detection.md))
 5. Sort by flux descending, truncate to `max_stars`, pack into `FastStar`
 
 **When to use which**: if you need FWHM, eccentricity, SNR, HFR, per-star fit quality,
@@ -416,76 +409,6 @@ need positions and brightness ordering (quad matching, hash lookup, quick counts
 `detect_fast`: it skips the PSF fits, SNR and verdicts and returns first-pass centroids.
 On a 26 MP frame the two take comparable wall time (see Performance), so choose by what
 you need, not by speed.
-
-### Legacy analyzer (deprecated since 1.8.0, removed in 2.0)
-
-`ImageAnalyzer::analyze`, `analyze_data`, `analyze_raw` and `analyze_batch` are
-deprecated. The compiler says so and names `star_measure::analysis_mode` as the
-replacement. They keep their old numbers in 1.x and go in 2.0. `detect_fast*`
-and the builder methods are not deprecated (see
-[Fast star detection](#fast-star-detection)).
-
-#### Single frame
-
-`analyze` detects stars, measures PSF shape and computes image quality metrics:
-
-```rust
-use astroimage::ImageAnalyzer;
-
-let result = ImageAnalyzer::new()
-    .with_max_stars(500)
-    .with_optics(620.0, 3.76)  // focal length mm, pixel size µm → arcsec output
-    .analyze("light.fits")?;
-
-println!("Stars: {}  FWHM: {:.2} px ({:.1}\")  Ecc: {:.3}  Seeing: {:.1}\"",
-    result.stars_detected, result.median_fwhm,
-    result.median_fwhm_arcsec.unwrap_or(0.0),
-    result.median_eccentricity,
-    result.median_fwhm_arcsec.unwrap_or(0.0));
-
-// Per-stage timing breakdown
-let t = &result.stage_timing;
-println!("Timing: bg={:.0}ms det={:.0}ms cal={:.0}ms meas={:.0}ms total={:.0}ms",
-    t.background_ms, t.detection_pass1_ms, t.calibration_ms,
-    t.measurement_ms, t.total_ms);
-```
-
-Default configuration uses a two-pass calibration pipeline: pass 1 fits free-beta Moffat
-on bright calibration stars to derive the field PSF model (beta, FWHM). Pass 2 applies
-fixed-beta Moffat to all detected stars with Gaussian and moments fallbacks. Background
-uses parallelized mesh-grid with auto-tuned cell size and MAD noise estimation (MRS wavelet
-available via `with_mrs_layers(4)`). OSC/Bayer images are green-interpolated before
-detection and PSF fitting.
-
-#### Batch
-
-`analyze_batch` analyzes multiple images in parallel with progress reporting:
-
-```rust
-use astroimage::ImageAnalyzer;
-
-let analyzer = ImageAnalyzer::new()
-    .with_optics(620.0, 3.76);
-
-let paths: Vec<&str> = vec!["frame001.fits", "frame002.fits", /* ... */];
-
-let results = analyzer.analyze_batch(&paths, 4, |done, total, path| {
-    println!("[{}/{}] {}", done, total, path.display());
-});
-
-for (path, result) in &results {
-    match result {
-        Ok(r) => println!("{}: FWHM={:.2}\" ecc={:.3}",
-            path.display(),
-            r.median_fwhm_arcsec.unwrap_or(0.0),
-            r.median_eccentricity),
-        Err(e) => eprintln!("{}: {}", path.display(), e),
-    }
-}
-```
-
-The `concurrency` parameter controls how many frames are analyzed simultaneously.
-Results are returned in approximate completion order with their paths.
 
 ### Star annotation overlay
 
@@ -542,11 +465,6 @@ Three API tiers for different integration needs:
 | `create_overlay_layer()` | `Vec<u8>` (RGBA) | Transparent overlay for toggleable layer compositing |
 | `annotate_image_with()` | modifies `ProcessedImage` | Burn-in for CLI or one-shot use |
 
-Each has a legacy twin that takes an `AnalysisResult` from the deprecated
-`ImageAnalyzer::analyze*`: `compute_annotations()`, `create_annotation_layer()` and
-`annotate_image()`. They build `StarOverlay::from(&result)` and call the function above, so
-both draw the same.
-
 **`compute_overlay(overlay, width, height, flip_vertical, config)`** — Transforms star positions from the measured grid to output image coordinates (handling debayer scaling, downscale, and vertical flip), computes ellipse semi-axes from `fwhm_x`/`fwhm_y`, and assigns colors. Returns `Vec<StarAnnotation>` where each entry contains `x`, `y`, `semi_major`, `semi_minor`, `theta`, `eccentricity`, `fwhm`, and `color` — everything needed to draw the ellipse in any rendering system.
 
 **`create_overlay_layer(overlay, width, height, flip_vertical, config)`** — Calls `compute_overlay()` internally, then rasterizes all ellipses and direction ticks onto a transparent RGBA buffer (same dimensions as the output image). Use as a compositable layer that can be toggled on/off without re-rendering the base image.
@@ -585,84 +503,18 @@ See [Annotation Documentation](docs/annotation.md) for full API reference, integ
 
 ### ImageAnalyzer builder methods
 
-The deprecated `analyze*` methods read all of these. `detect_fast*` reads the detection ones (it ignores the PSF-fit settings).
+What `detect_fast*` reads.
 
 | Method | Description |
 |--------|-------------|
-| `with_detection_sigma(f32)` | Detection threshold in sigma above background (default 5.0) |
-| `with_min_star_area(usize)` | Minimum star area in stamp (default 5 px) |
-| `with_max_star_area(usize)` | Maximum star area in stamp (default 2000 px) |
-| `with_saturation_fraction(f32)` | Reject stars above this fraction of 65535 (default 0.95) |
 | `with_max_stars(usize)` | Keep only the brightest N stars (default 200) |
-| `with_measure_cap(usize)` | Max stars to PSF-fit for statistics (default 500, 0 = all) |
-| `with_mrs_layers(usize)` | Noise layers: 0 = fast MAD (default), 1-6 = MRS wavelet |
-| `with_trail_threshold(f32)` | R² threshold for Rayleigh trail detection (default 0.5) |
-| `with_optics(f64, f64)` | Focal length (mm) + pixel size (µm) → enables arcsec output |
 | `without_debayer()` | Skip green-channel interpolation for OSC images |
 | `with_centroid_refine(bool)` | Run the Moffat LM per detection to refine the pass-1 centroid and fill `sx`/`sy`/`fwhm` (default off, so `detect_fast` output is unchanged unless asked) |
-| `with_fit_max_iter(usize)` | LM iteration ceiling per star |
-| `with_fit_tolerance(f64)` | LM convergence tolerance |
-| `with_fit_max_rejects(usize)` | Max outlier-rejection rounds in the fit |
+| `with_detection_levels(DetectionLevels)` | How the detector picks its levels: by a star-count budget (default), relative to the noise, or absolute |
 | `with_thread_pool(pool)` | Use a custom rayon thread pool |
 
-### AnalysisResult fields (legacy)
-
-Returned by the deprecated `ImageAnalyzer::analyze*`.
-
-| Field | Type | Unit | Description |
-|-------|------|------|-------------|
-| `width`, `height` | usize | pixels | Image dimensions |
-| `background` | f32 | ADU | Global background level |
-| `noise` | f32 | ADU | Background noise sigma |
-| `stars_detected` | usize | — | Total detections (before measure cap) |
-| `stars` | Vec\<StarMetrics\> | — | Per-star metrics (brightest N) |
-| `median_fwhm` | f32 | pixels | Median FWHM across measured stars |
-| `median_fwhm_arcsec` | Option\<f32\> | arcsec | Median FWHM (requires `with_optics`) |
-| `median_eccentricity` | f32 | — | 0 = round, →1 = elongated |
-| `median_hfr` | f32 | pixels | Median half-flux radius |
-| `median_hfr_arcsec` | Option\<f32\> | arcsec | Median HFR (requires `with_optics`) |
-| `median_snr` | f32 | — | Median per-star SNR |
-| `plate_scale` | Option\<f32\> | arcsec/px | Plate scale (requires `with_optics`) |
-| `trail_r_squared` | f32 | — | Rayleigh R̄² for directional coherence |
-| `possibly_trailed` | bool | — | True if coherent trailing detected |
-| `median_beta` | Option\<f32\> | — | Moffat β (None if Gaussian/moments) |
-| `pass1_detections` | usize | — | Pass 1 detection count (before calibration) |
-| `calibrated_fwhm` | f32 | pixels | Calibrated field FWHM from Moffat pass |
-| `stars_measured` | usize | — | Stars that survived PSF fitting |
-| `moffat_count` | usize | — | Moffat fits among measured stars |
-| `gaussian_count` | usize | — | Gaussian fits among measured stars |
-| `stage_timing` | StageTiming | ms | Per-stage timing breakdown |
-
-### StarMetrics fields (legacy)
-
-| Field | Type | Unit | Description |
-|-------|------|------|-------------|
-| `x`, `y` | f32 | pixels | Subpixel centroid position |
-| `fwhm_x`, `fwhm_y` | f32 | pixels | FWHM along major/minor axis |
-| `fwhm` | f32 | pixels | Geometric mean FWHM |
-| `fwhm_arcsec` | Option\<f32\> | arcsec | FWHM (requires `with_optics`) |
-| `eccentricity` | f32 | — | 0 = round, →1 = elongated |
-| `theta` | f32 | radians | Position angle of major axis |
-| `hfr` | f32 | pixels | Half-flux radius |
-| `hfr_arcsec` | Option\<f32\> | arcsec | HFR (requires `with_optics`) |
-| `snr` | f32 | — | Per-star aperture photometry SNR |
-| `peak`, `flux` | f32 | ADU | Peak and total flux |
-| `beta` | Option\<f32\> | — | Moffat β parameter |
-| `fit_method` | FitMethod | — | FreeMoffat, FixedMoffat, Gaussian, or Moments |
-| `fit_residual` | f32 | — | Normalized fit quality (lower = better) |
-
-### StageTiming fields (legacy)
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `background_ms` | f64 | Background mesh + noise estimation |
-| `detection_pass1_ms` | f64 | Pass 1 star detection |
-| `calibration_ms` | f64 | Free-beta Moffat calibration |
-| `detection_pass2_ms` | f64 | Pass 2 detection with refined kernel |
-| `measurement_ms` | f64 | PSF measurement on measured stars |
-| `snr_ms` | f64 | Per-star SNR computation |
-| `statistics_ms` | f64 | Statistics aggregation |
-| `total_ms` | f64 | Total pipeline wall time |
+`with_detection_sigma`, `with_min_star_area`, `with_max_star_area` and `with_saturation_fraction` still exist and do
+nothing: only the analyzer removed in 2.0 read them.
 
 ### FastAnalysisResult fields
 
@@ -673,8 +525,8 @@ solving and similar pipelines need.
 |-------|------|------|-------------|
 | `width`, `height` | usize | pixels | Image dimensions (after debayer if applicable) |
 | `stars` | Vec\<FastStar\> | — | Stars sorted by flux descending, capped at `max_stars` |
-| `background` | f32 | ADU | Global background level from the mesh estimator |
-| `noise` | f32 | ADU | Background noise sigma (MAD, no MRS wavelet) |
+| `background` | f32 | ADU | Global background level (histogram mode) |
+| `noise` | f32 | ADU | Background noise sigma (3σ-clipped RMS) |
 | `timing` | FastDetectTiming | ms | Per-stage timing breakdown |
 
 ### FastStar fields
@@ -686,6 +538,7 @@ solving and similar pipelines need.
 | `peak` | f32 | ADU | Background-subtracted peak value |
 | `flux` | f32 | ADU | Background-subtracted total flux |
 | `snr` | f32 | — | Aperture-photometry SNR, `flux / sqrt(flux + pi r^2 sigma^2)`. Separates compact sources from extended structure that carries high flux at low SNR |
+| `eccentricity` | f32 | — | Shape from stamp moments: 0 = round, →1 = a streak; measured for every star |
 | `sx`, `sy` | f32 | pixels | Per-axis Gaussian sigma from the Moffat fit (`FWHM / 2.3548`). `0.0` when refinement is off |
 | `fwhm` | f32 | pixels | Mean fitted FWHM, `0.5 * (FWHM_x + FWHM_y)`. `0.0` when refinement is off |
 
@@ -695,8 +548,8 @@ solving and similar pipelines need.
 |-------|------|-------------|
 | `read_ms` | f64 | File I/O (0.0 for `detect_fast_data` / `detect_fast_raw`) |
 | `prep_ms` | f64 | f32 conversion + OSC green interpolation + luminance extraction |
-| `background_ms` | f64 | Mesh-grid background and noise estimation |
-| `detection_ms` | f64 | Single-pass matched-filter detection |
+| `background_ms` | f64 | Background and noise estimation |
+| `detection_ms` | f64 | Star detection |
 | `total_ms` | f64 | Wall clock from entry to return |
 
 ### Multi-image concurrent processing
@@ -786,13 +639,10 @@ rustafits/
 │   │   └── xisf.rs         # XISF reader (zlib/LZ4/Zstd)
 │   ├── star_measure/       # Athenaeum's star measurement (analysis_mode, raw: the Analysis numbers)
 │   ├── analysis/
-│   │   ├── mod.rs            # Legacy analyzer (analyze* deprecated) + detect_fast
-│   │   ├── background.rs     # Background estimation (global, mesh-grid, MRS wavelet)
-│   │   ├── convolution.rs    # Separable convolution + B3-spline smoothing
-│   │   ├── detection.rs      # Star detection (DAOFIND + proximity blend rejection)
-│   │   ├── fitting.rs        # LM Gaussian & Moffat PSF fitting (free/fixed beta)
-│   │   ├── metrics.rs        # FWHM, eccentricity, HFR measurement
-│   │   └── snr.rs            # Per-star and image-wide SNR
+│   │   ├── mod.rs                 # ImageAnalyzer: detect_fast
+│   │   ├── adaptive_detection.rs  # The plate-solving detector
+│   │   ├── detection.rs           # A detected star's shape from stamp moments
+│   │   └── fitting.rs             # LM Moffat fits
 │   ├── processing/
 │   │   ├── mod.rs           # Processing module
 │   │   ├── stretch.rs       # Auto-stretch (SIMD)

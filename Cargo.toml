@@ -23,25 +23,19 @@ name = "rustafits"
 path = "src/bin/rustafits/main.rs"
 required-features = ["cli"]
 
-[[bin]]
-name = "rustafits-debug"
-path = "src/bin/debug.rs"
-required-features = ["debug-pipeline"]
-
 [features]
 default = ["cli"]
 # The `rustafits` binary: argument parsing, the batch progress bar, and the JSON of `rustafits info --facts`. Library
 # users (Athenaeum) can set `default-features = false` to skip these deps.
 cli = ["dep:clap", "dep:clap_complete", "dep:indicatif", "serde", "dep:serde_json"]
-debug-pipeline = []
 # Debug-only Moffat LM solve counters (iterations, refused steps, Jacobian / cost passes, pixels), zero numeric effect.
 lm-counters = []
 # `Serialize` / `Deserialize` on the `header` types (`FrameFacts`, ...) and on the `star_measure` and `stats` types
 # (Athenaeum stores some of them: stacking config, pass-1 artifacts). Off by default in the library; the default `cli`
 # feature enables it.
 serde = ["dep:serde"]
-# Hooks for downstream tests (Athenaeum's, the stacking kernel's): the `star_measure::StarFit::test_at` fixture and
-# `star_measure::PlanePrep::zero_timings`. Not semver-covered.
+# A hook for downstream tests (Athenaeum's, the stacking kernel's): the `star_measure::StarFit::test_at` fixture. Not
+# semver-covered.
 test-support = []
 
 [dependencies]
@@ -92,8 +86,4 @@ tempfile = "3"
 lto = true
 codegen-units = 1
 strip = true
-
-[[example]]
-name = "bg_bench"
-required-features = ["debug-pipeline"]
 

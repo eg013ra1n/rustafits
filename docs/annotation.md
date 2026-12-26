@@ -14,11 +14,11 @@ were computed on. A library caller builds one the same way, or from its own list
 ### CLI
 
 ```bash
-# Annotate with defaults (eccentricity color coding, a budget of 500 stars)
+# Annotate with defaults (eccentricity color coding, a limit of 1000 voters)
 rustafits image.fits output.jpg --annotate
 
 # More stars, with logging
-rustafits image.fits output.jpg --annotate --max-stars 1000 -v
+rustafits image.fits output.jpg --annotate --max-stars 5000 -v
 
 # Works with all other options
 rustafits image.fits output.jpg --annotate --downscale 2 --preview --quality 90
@@ -50,14 +50,10 @@ annotate_image_with(&mut image, &overlay, &AnnotationConfig::default());
 ImageConverter::save_processed(&image, "annotated.jpg", 95)?;
 ```
 
-The functions that take an `AnalysisResult` (`annotate_image`, `compute_annotations`,
-`create_annotation_layer`) still work. They belong to the legacy analyzer, which is
-deprecated since 1.8.0 and removed in 2.0: see [the legacy functions](#the-legacy-functions).
-
 ## The star list: `StarOverlay`
 
 A `StarOverlay` is the list of stars to draw and the grid they were measured on. It is
-a plain struct with public fields. Its field set is fixed for 1.x, so a caller can build
+a plain struct with public fields. Its field set is fixed within a major version, so a caller can build
 one from its own measurements.
 
 | Field | Type | Description |
@@ -77,13 +73,8 @@ one from its own measurements.
 | `eccentricity` | `f32` | 0 = round, approaching 1 = elongated. |
 | `fwhm` | `f32` | Geometric mean FWHM, source pixels. |
 
-Two constructors:
-
-- `StarOverlay::from_measurement(frame_w, frame_h, &pm, &summary)`: one star per fit in
-  `pm.stars`, and `summary.median_fwhm`. Pass the measured frame's `RawFrame::w` and
-  `RawFrame::h`, also for a mosaic.
-- `StarOverlay::from(&result)`: the stars and the median FWHM of a legacy
-  `AnalysisResult`, as they are.
+`StarOverlay::from_measurement(frame_w, frame_h, &pm, &summary)` builds it from a measurement: one star per accepted
+fit of `pm`, and `summary.median_fwhm`. Pass the measured frame's `RawFrame::w` and `RawFrame::h`, also for a mosaic.
 
 ## Three-Tier API
 
@@ -167,21 +158,6 @@ annotate_image_with(&mut image, &overlay, &AnnotationConfig::default());
 // image.data now contains the annotations burned in
 ImageConverter::save_processed(&image, "annotated.jpg", 95)?;
 ```
-
-### The legacy functions
-
-`compute_annotations()`, `create_annotation_layer()` and `annotate_image()` take an
-`AnalysisResult` from the deprecated `ImageAnalyzer::analyze*`. They are wrappers: each
-builds `StarOverlay::from(&result)` and calls its twin above, so both draw the same
-pixels. Their signatures have not changed.
-
-| Legacy | Current |
-|--------|---------|
-| `compute_annotations(&result, w, h, flip, &config)` | `compute_overlay(&overlay, w, h, flip, &config)` |
-| `create_annotation_layer(&result, w, h, flip, &config)` | `create_overlay_layer(&overlay, w, h, flip, &config)` |
-| `annotate_image(&mut image, &result, &config)` | `annotate_image_with(&mut image, &overlay, &config)` |
-
-The wrappers stay as long as `AnalysisResult` does, which is until 2.0.
 
 ## Configuration
 
@@ -425,17 +401,15 @@ for path in &fits_files {
 
 ```
 -a, --annotate       Overlay star ellipses on the output image
---max-stars <N>      Star budget for --annotate: the brightest good stars, 10 to 2000 (default: 500)
+--max-stars <N>      Star limit for --annotate: how many voters, 10 to 1000000 (default: 1000)
 -v, --verbose        Per-file details and timings on stderr (--log is an alias)
 ```
 
 `--annotate` measures the input with `star_measure::analysis_mode`, the measurement
 `rustafits analyze` prints and Athenaeum's Analysis tab shows, with its defaults (6.0 σ,
-Moffat 4). It then draws the brightest good stars of that measurement, up to
-`--max-stars`, onto the converted output. A file that measurement cannot read fails with
+1000 voters). It then draws every accepted fit of that measurement onto the converted output. A file that measurement cannot read fails with
 an error that names it, even if the plain render could have read it. With `-v` it
-prints the measurement's summary (the star count is the number the detector found; at
-most `--max-stars` are drawn):
+prints the measurement's summary (the star count is the number the detector found):
 
 ```
 $ rustafits tests/mono.fits annotated.jpg -a -v
@@ -443,9 +417,9 @@ tests/mono.fits -> annotated.jpg  6252x4176  read 5 ms | analysis 374 ms (4775 s
 1 converted in 0.5 s
 ```
 
-`--max-stars` below 10 or above 2000 is refused with exit code 2. `--measure-cap` is
+`--max-stars` below 10 or above 1000000 is refused with exit code 2. `--measure-cap` is
 still accepted so old scripts run; it prints a warning and does nothing (it is hidden from
-`--help` and goes in 2.0). `-j` defaults to 2 with `--annotate`: on 26 MP frames more
+`--help`). `-j` defaults to 2 with `--annotate`: on 26 MP frames more
 jobs were no faster and held more memory (about 1.6 GB at two jobs).
 
 ## Public Exports
@@ -458,11 +432,6 @@ use astroimage::{
     annotate_image_with,      // Tier 3: burn into ProcessedImage
     create_overlay_layer,     // Tier 2: RGBA overlay buffer
     compute_overlay,          // Tier 1: raw geometry
-
-    // Legacy twins over an AnalysisResult (deprecated analyzer)
-    annotate_image,
-    create_annotation_layer,
-    compute_annotations,
 
     // Types
     StarOverlay,              // The star list and the grid it was measured on

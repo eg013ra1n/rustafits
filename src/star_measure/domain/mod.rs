@@ -8,7 +8,7 @@
 //! mesh and its interpolation, with an optional mask) and [`mrs`] (banded B3 smoothing, the significance judged where
 //! read, exact histogram order statistics, the residual) and `sky` (the stratified-sample sky statistic, its sample and
 //! filters gathered in parallel). Their numbers are the released bits of
-//! `crate::analysis::background` (which `ImageAnalyzer` and the plate solver keep), pinned by this module's tests.
+//! `crate::analysis::background` (kept as the tests' reference), pinned by this module's tests.
 
 mod mesh;
 mod mrs;

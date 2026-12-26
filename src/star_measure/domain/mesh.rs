@@ -2,8 +2,8 @@
 //! 3x3 median over the grid and a bicubic interpolation of the grid to the pixel map, with an optional mask of absent
 //! pixels.
 //!
-//! Its numbers are the released ones, bit for bit (`crate::analysis::background::estimate_background_mesh`, which
-//! `ImageAnalyzer` and the plate solver keep): the cell statistics keep the quickselect `find_median` (the final mean
+//! Its numbers are the released ones, bit for bit (`crate::analysis::background::estimate_background_mesh`, kept as
+//! the tests' reference): the cell statistics keep the quickselect `find_median` (the final mean
 //! of a cell sums its samples in the order the selection leaves them, so that order is part of the number), and
 //! the two bicubic interpolations run per run of columns with the grid values hoisted and one weight array per tap,
 //! which the compiler vectorizes lane by lane (the same sixteen products added in the same order for every pixel).

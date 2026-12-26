@@ -806,7 +806,7 @@ pub fn detect_stars_adaptive(
     });
     stars.truncate(max_stars);
 
-    // Shape, for every survivor. The fast path used to leave `theta` and
+    // Shape, for every survivor. The fast path used to leave
     // `eccentricity` at zero, which made a trail indistinguishable from a star
     // to everything downstream — a plate solver would happily build quads out
     // of streak fragments and "solve" a wind-shaken frame at a wildly wrong
@@ -831,12 +831,12 @@ pub fn detect_stars_adaptive(
                 .min(width as i32 - 1 - cx_i)
                 .min(height as i32 - 1 - cy_i)
                 .max(0);
-            let (theta, eccentricity) = if stamp_r >= 2 {
+            let eccentricity = if stamp_r >= 2 {
                 crate::analysis::detection::shape_from_moments(
                     lum, width, cx_i, cy_i, stamp_r, threshold, &bg_at,
                 )
             } else {
-                (0.0, 0.0)
+                0.0
             };
             (
                 DetectedStar {
@@ -844,8 +844,6 @@ pub fn detect_stars_adaptive(
                     y: s.y,
                     peak: s.peak,
                     flux: s.flux,
-                    area: (s.hfd * s.hfd).max(1.0) as usize,
-                    theta,
                     eccentricity,
                 },
                 s.snr,
@@ -1256,10 +1254,10 @@ mod tests {
         // its fields (plus the paired SNR) as plain tuples instead of
         // widening the struct's derives just for this test.
         let flatten =
-            |v: &[(DetectedStar, f32)]| -> Vec<(f32, f32, f32, f32, usize, f32, f32, f32)> {
+            |v: &[(DetectedStar, f32)]| -> Vec<(f32, f32, f32, f32, f32, f32)> {
                 v.iter()
                     .map(|(s, snr)| {
-                        (s.x, s.y, s.peak, s.flux, s.area, s.theta, s.eccentricity, *snr)
+                        (s.x, s.y, s.peak, s.flux, s.eccentricity, *snr)
                     })
                     .collect()
             };
@@ -1269,41 +1267,5 @@ mod tests {
             "a caller-supplied (bg, noise) pair must reproduce the internally \
              computed one exactly"
         );
-    }
-}
-
-#[cfg(all(test, feature = "debug-pipeline"))]
-mod diag {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn cocoon_top_structure() {
-        let path = "tests/cocoon.fits";
-        if !std::path::Path::new(path).exists() { return; }
-        let (meta, pixels) = crate::formats::read_image(std::path::Path::new(path)).unwrap();
-        let (lum, w, h, _, _) = crate::analysis::prepare_luminance(&meta, &pixels, true);
-        let stars =
-            detect_stars_adaptive(&lum, w, h, 8000, 0.8, DetectionLevels::RankBudget, None);
-        eprintln!("total {}", stars.len());
-        eprintln!("top 25 by flux (x y flux area~hfd2 snr):");
-        for (s, snr) in stars.iter().take(25) {
-            eprintln!("  {:7.1} {:7.1} {:10.0} {:5} {:7.1}", s.x, s.y, s.flux, s.area, snr);
-        }
-        // hfd distribution among top 500 vs rest
-        let hfd = |a: usize| (a as f32).sqrt();
-        let mut top: Vec<f32> = stars.iter().take(500).map(|(s, _)| hfd(s.area)).collect();
-        let mut rest: Vec<f32> = stars.iter().skip(500).map(|(s, _)| hfd(s.area)).collect();
-        top.sort_by(|a, b| a.total_cmp(b)); rest.sort_by(|a, b| a.total_cmp(b));
-        eprintln!("hfd p10/p50/p90 top500: {:.1}/{:.1}/{:.1}  rest: {:.1}/{:.1}/{:.1}",
-            top[top.len()/10], top[top.len()/2], top[top.len()*9/10],
-            rest[rest.len()/10], rest[rest.len()/2], rest[rest.len()*9/10]);
-        // surface-brightness ranking: flux/hfd^2 = flux/area
-        let mut by_sb: Vec<&(DetectedStar, f32)> = stars.iter().collect();
-        by_sb.sort_by(|a, b| (b.0.flux / b.0.area as f32).total_cmp(&(a.0.flux / a.0.area as f32)));
-        eprintln!("top 25 by flux/area (x y flux area snr):");
-        for e in by_sb.iter().take(25) {
-            eprintln!("  {:7.1} {:7.1} {:10.0} {:5} {:7.1}", e.0.x, e.0.y, e.0.flux, e.0.area, e.1);
-        }
     }
 }

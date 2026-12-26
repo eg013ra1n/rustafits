@@ -1,6 +1,5 @@
 /// Star annotation overlay: draws detected-star ellipses onto converted images.
 
-use crate::analysis::AnalysisResult;
 use crate::star_measure::analysis_mode::FrameSummary;
 use crate::star_measure::PlaneMeasurement;
 use crate::types::ProcessedImage;
@@ -86,10 +85,10 @@ pub struct StarAnnotation {
 ///
 /// Positions are in the file's row order (unflipped; [`compute_overlay`] flips when the render does). `fwhm_x` is the
 /// MAJOR axis's FWHM, `fwhm_y` the minor's, and `theta` is the major axis's angle from the image x axis, radians
-/// (counter-clockwise from +X): the convention of [`crate::StarMetrics`] and of `star_measure::StarFit`.
+/// (counter-clockwise from +X): the convention of `star_measure::StarFit`.
 ///
-/// A plain, all-public struct on purpose: a caller can build one from its own measurements. Its field set is frozen for
-/// 1.x (no `#[non_exhaustive]`), so adding a field is a 2.0 change.
+/// A plain, all-public struct on purpose: a caller can build one from its own measurements. Its field set is frozen
+/// within a major version (no `#[non_exhaustive]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverlayStar {
     /// Centroid X, source pixels.
@@ -112,10 +111,9 @@ pub struct OverlayStar {
 ///
 /// `width` and `height` are the size of that grid; [`compute_overlay`] scales the positions and axes onto the output
 /// image, which may be smaller (a Bayer mosaic is measured at its native size and rendered at half size). The
-/// annotation functions take one of these, so the measurement ([`StarOverlay::from_measurement`]) and the legacy
-/// [`AnalysisResult`] (`StarOverlay::from(&result)`) are drawn by the same code.
+/// annotation functions take one of these; [`StarOverlay::from_measurement`] builds it.
 ///
-/// A plain, all-public struct on purpose, like [`OverlayStar`]; its field set is frozen for 1.x.
+/// A plain, all-public struct on purpose, like [`OverlayStar`]; its field set is frozen within a major version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StarOverlay {
     /// The stars to draw.
@@ -157,30 +155,6 @@ impl StarOverlay {
             width: frame_w,
             height: frame_h,
             median_fwhm: summary.median_fwhm.unwrap_or(0.0) as f32,
-        }
-    }
-}
-
-impl From<&AnalysisResult> for StarOverlay {
-    /// The legacy result's stars and median FWHM as they are.
-    fn from(result: &AnalysisResult) -> StarOverlay {
-        StarOverlay {
-            stars: result
-                .stars
-                .iter()
-                .map(|star| OverlayStar {
-                    x: star.x,
-                    y: star.y,
-                    fwhm_x: star.fwhm_x,
-                    fwhm_y: star.fwhm_y,
-                    theta: star.theta,
-                    eccentricity: star.eccentricity,
-                    fwhm: star.fwhm,
-                })
-                .collect(),
-            width: result.width,
-            height: result.height,
-            median_fwhm: result.median_fwhm,
         }
     }
 }
@@ -241,19 +215,6 @@ pub fn compute_overlay(
         .collect()
 }
 
-/// Compute annotation geometry for all detected stars, transformed to output coordinates.
-///
-/// The legacy entry: [`compute_overlay`] on `StarOverlay::from(result)`.
-pub fn compute_annotations(
-    result: &AnalysisResult,
-    output_width: usize,
-    output_height: usize,
-    flip_vertical: bool,
-    config: &AnnotationConfig,
-) -> Vec<StarAnnotation> {
-    compute_overlay(&StarOverlay::from(result), output_width, output_height, flip_vertical, config)
-}
-
 // ── Tier 2: RGBA overlay layer ──
 
 /// Rasterize an overlay's annotations into a transparent RGBA buffer (same dimensions as output image).
@@ -276,19 +237,6 @@ pub fn create_overlay_layer(
     }
 
     layer
-}
-
-/// Rasterize annotations into a transparent RGBA buffer (same dimensions as output image).
-///
-/// The legacy entry: [`create_overlay_layer`] on `StarOverlay::from(result)`.
-pub fn create_annotation_layer(
-    result: &AnalysisResult,
-    output_width: usize,
-    output_height: usize,
-    flip_vertical: bool,
-    config: &AnnotationConfig,
-) -> Vec<u8> {
-    create_overlay_layer(&StarOverlay::from(result), output_width, output_height, flip_vertical, config)
 }
 
 // ── Tier 3: Burn into ProcessedImage ──
@@ -315,17 +263,6 @@ pub fn annotate_image_with(
             draw_direction_tick_rgb(&mut image.data, image.width, image.height, bpp, ann, lw);
         }
     }
-}
-
-/// Draw star annotations directly onto a ProcessedImage (RGB or RGBA).
-///
-/// The legacy entry: [`annotate_image_with`] on `StarOverlay::from(result)`.
-pub fn annotate_image(
-    image: &mut ProcessedImage,
-    result: &AnalysisResult,
-    config: &AnnotationConfig,
-) {
-    annotate_image_with(image, &StarOverlay::from(result), config);
 }
 
 // ── Drawing primitives (private) ──
@@ -588,93 +525,51 @@ fn star_color(config: &AnnotationConfig, eccentricity: f32, fwhm: f32, median_fw
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{AnalysisResult, StageTiming, StarMetrics};
     use crate::star_measure::analysis_mode::{measure_raw_frame, FrameOptions, FrameSummary};
     use crate::star_measure::raw::{RawFrame, RawPlanes};
     use crate::star_measure::Domain;
     use crate::test_support::{add_noise, moffat_field, MoffatStar};
 
-    fn dummy_result(stars: Vec<StarMetrics>) -> AnalysisResult {
-        AnalysisResult {
-            width: 100,
-            height: 100,
-            source_channels: 1,
-            background: 0.0,
-            noise: 0.0,
-            detection_threshold: 0.0,
-            stars_detected: stars.len(),
-            median_fwhm: 5.0,
-            median_eccentricity: 0.2,
-            median_snr: 50.0,
-            median_hfr: 3.0,
-            snr_weight: 100.0,
-            psf_signal: 50.0,
-            frame_snr: 0.0,
-            trail_r_squared: 0.0,
-            possibly_trailed: false,
-            measured_fwhm_kernel: 3.0,
-            median_beta: None,
-            pass1_detections: 0,
-            calibrated_fwhm: 0.0,
-            stars_measured: 0,
-            moffat_count: 0,
-            gaussian_count: 0,
-            plate_scale: None,
-            median_fwhm_arcsec: None,
-            median_hfr_arcsec: None,
-            stage_timing: StageTiming {
-                background_ms: 0.0, detection_pass1_ms: 0.0, calibration_ms: 0.0,
-                detection_pass2_ms: 0.0, measurement_ms: 0.0, snr_ms: 0.0,
-                statistics_ms: 0.0, total_ms: 0.0,
-            },
-            stars,
-        }
+    fn overlay_of(stars: Vec<OverlayStar>) -> StarOverlay {
+        StarOverlay { stars, width: 100, height: 100, median_fwhm: 5.0 }
     }
 
-    fn make_star(x: f32, y: f32, fwhm: f32, ecc: f32) -> StarMetrics {
-        StarMetrics {
-            x, y,
-            peak: 1000.0,
-            flux: 5000.0,
+    fn make_star(x: f32, y: f32, fwhm: f32, ecc: f32) -> OverlayStar {
+        OverlayStar {
+            x,
+            y,
             fwhm_x: fwhm,
             fwhm_y: fwhm * (1.0 - ecc * ecc).sqrt(),
-            fwhm,
-            eccentricity: ecc,
-            snr: 50.0,
-            hfr: fwhm * 0.6,
             theta: 0.0,
-            beta: None,
-            fit_method: crate::analysis::FitMethod::Gaussian,
-            fit_residual: 0.0,
-            fwhm_arcsec: None,
-            hfr_arcsec: None,
+            eccentricity: ecc,
+            fwhm,
         }
     }
 
     #[test]
-    fn test_compute_annotations_empty() {
-        let result = dummy_result(vec![]);
-        let anns = compute_annotations(&result, 100, 100, false, &AnnotationConfig::default());
+    fn test_compute_overlay_empty() {
+        let overlay = overlay_of(vec![]);
+        let anns = compute_overlay(&overlay, 100, 100, false, &AnnotationConfig::default());
         assert!(anns.is_empty());
     }
 
     #[test]
-    fn test_compute_annotations_coordinate_transform() {
+    fn test_compute_overlay_coordinate_transform() {
         let star = make_star(50.0, 25.0, 5.0, 0.1);
-        let result = dummy_result(vec![star]);
+        let overlay = overlay_of(vec![star]);
 
         // Same size, no flip
-        let anns = compute_annotations(&result, 100, 100, false, &AnnotationConfig::default());
+        let anns = compute_overlay(&overlay, 100, 100, false, &AnnotationConfig::default());
         assert_eq!(anns.len(), 1);
         assert!((anns[0].x - 50.0).abs() < 0.1);
         assert!((anns[0].y - 25.0).abs() < 0.1);
 
         // Same size, flipped
-        let anns = compute_annotations(&result, 100, 100, true, &AnnotationConfig::default());
+        let anns = compute_overlay(&overlay, 100, 100, true, &AnnotationConfig::default());
         assert!((anns[0].y - 74.0).abs() < 0.1); // 99 - 25 = 74
 
         // Half size (e.g. debayer)
-        let anns = compute_annotations(&result, 50, 50, false, &AnnotationConfig::default());
+        let anns = compute_overlay(&overlay, 50, 50, false, &AnnotationConfig::default());
         assert!((anns[0].x - 25.0).abs() < 0.1);
         assert!((anns[0].y - 12.5).abs() < 0.1);
     }
@@ -690,7 +585,7 @@ mod tests {
     #[test]
     fn test_annotate_image_smoke() {
         let star = make_star(50.0, 50.0, 5.0, 0.2);
-        let result = dummy_result(vec![star]);
+        let overlay = overlay_of(vec![star]);
 
         let mut image = ProcessedImage {
             data: vec![0u8; 100 * 100 * 3],
@@ -701,7 +596,7 @@ mod tests {
             flip_vertical: false,
         };
 
-        annotate_image(&mut image, &result, &AnnotationConfig::default());
+        annotate_image_with(&mut image, &overlay, &AnnotationConfig::default());
 
         // At least some pixels should have been drawn (non-zero)
         let nonzero = image.data.iter().filter(|&&b| b > 0).count();
@@ -709,11 +604,11 @@ mod tests {
     }
 
     #[test]
-    fn test_create_annotation_layer_smoke() {
+    fn test_create_overlay_layer_smoke() {
         let star = make_star(50.0, 50.0, 5.0, 0.2);
-        let result = dummy_result(vec![star]);
+        let overlay = overlay_of(vec![star]);
 
-        let layer = create_annotation_layer(&result, 100, 100, false, &AnnotationConfig::default());
+        let layer = create_overlay_layer(&overlay, 100, 100, false, &AnnotationConfig::default());
         assert_eq!(layer.len(), 100 * 100 * 4);
 
         // Check that some alpha values are 255 (drawn pixels)
@@ -724,29 +619,20 @@ mod tests {
     #[test]
     fn test_flip_vertical_negates_theta() {
         let theta = std::f32::consts::FRAC_PI_6; // 30°
-        let star = StarMetrics {
+        let star = OverlayStar {
             x: 50.0,
             y: 25.0,
-            peak: 1000.0,
-            flux: 5000.0,
             fwhm_x: 8.0,
             fwhm_y: 4.0,
-            fwhm: 5.66,
-            eccentricity: 0.87,
-            snr: 50.0,
-            hfr: 3.0,
             theta,
-            beta: None,
-            fit_method: crate::analysis::FitMethod::Gaussian,
-            fit_residual: 0.0,
-            fwhm_arcsec: None,
-            hfr_arcsec: None,
+            eccentricity: 0.87,
+            fwhm: 5.66,
         };
-        let result = dummy_result(vec![star]);
+        let overlay = overlay_of(vec![star]);
         let config = AnnotationConfig::default();
 
-        let anns_no_flip = compute_annotations(&result, 100, 100, false, &config);
-        let anns_flipped = compute_annotations(&result, 100, 100, true, &config);
+        let anns_no_flip = compute_overlay(&overlay, 100, 100, false, &config);
+        let anns_flipped = compute_overlay(&overlay, 100, 100, true, &config);
 
         assert!((anns_no_flip[0].theta - theta).abs() < 1e-6,
             "without flip, theta should be unchanged");
@@ -787,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_functions_draw_what_they_drew() {
+    fn an_overlay_is_drawn_at_the_worked_out_numbers() {
         // A 200 x 100 source drawn at 100 x 50: both scales are 0.5. Default config: ellipse_scale 1.2, radii
         // clamped to [6, 60], ecc_good 0.5, ecc_warn 0.6.
         let round = make_star(40.0, 20.0, 8.0, 0.0); // fwhm 8 -> 8 * 0.5 * 1.2 = 4.8, up to the 6 floor
@@ -795,13 +681,13 @@ mod tests {
         tilted.theta = 0.6;
         let bloated = make_star(180.0, 90.0, 140.0, 0.8); // past ecc_warn; 84 clamps to the 60 ceiling
         let (tilted_minor, bloated_minor) = (tilted.fwhm_y, bloated.fwhm_y);
-        let mut result = dummy_result(vec![round, tilted, bloated]);
-        result.width = 200;
-        result.height = 100;
+        let mut overlay = overlay_of(vec![round, tilted, bloated]);
+        overlay.width = 200;
+        overlay.height = 100;
         let config = AnnotationConfig::default();
 
         // No flip: y_out = y * 0.5, theta as measured.
-        let plain = compute_annotations(&result, 100, 50, false, &config);
+        let plain = compute_overlay(&overlay, 100, 50, false, &config);
         assert_eq!(plain.len(), 3);
         assert_annotation(&plain[0], (20.0, 10.0), (6.0, 6.0), 0.0, (0.0, 8.0), [0, 255, 0]);
         assert_annotation(
@@ -822,7 +708,7 @@ mod tests {
         );
 
         // Flipped: y_out = h - 1 - y * 0.5 = 49 - y * 0.5, theta negated.
-        let flipped = compute_annotations(&result, 100, 50, true, &config);
+        let flipped = compute_overlay(&overlay, 100, 50, true, &config);
         assert_eq!(flipped.len(), 3);
         assert_annotation(&flipped[0], (20.0, 39.0), (6.0, 6.0), 0.0, (0.0, 8.0), [0, 255, 0]);
         assert_annotation(
@@ -841,37 +727,10 @@ mod tests {
             (0.8, 140.0),
             [255, 64, 64],
         );
-
-        // The legacy functions and the overlay functions are the same drawing, flip on and off.
-        let overlay = StarOverlay::from(&result);
-        assert_eq!(overlay.stars.len(), 3);
-        assert_eq!((overlay.width, overlay.height), (200, 100));
-        assert_eq!(overlay.median_fwhm, 5.0);
-        assert_eq!(plain, compute_overlay(&overlay, 100, 50, false, &config));
-        assert_eq!(flipped, compute_overlay(&overlay, 100, 50, true, &config));
-        for flip in [false, true] {
-            assert_eq!(
-                create_annotation_layer(&result, 100, 50, flip, &config),
-                create_overlay_layer(&overlay, 100, 50, flip, &config),
-            );
-            let blank = || ProcessedImage {
-                data: vec![0u8; 100 * 50 * 3],
-                width: 100,
-                height: 50,
-                is_color: false,
-                channels: 3,
-                flip_vertical: flip,
-            };
-            let (mut legacy, mut shared) = (blank(), blank());
-            annotate_image(&mut legacy, &result, &config);
-            annotate_image_with(&mut shared, &overlay, &config);
-            assert_eq!(legacy.data, shared.data);
-            assert!(legacy.data.iter().any(|&b| b > 0), "nothing was drawn");
-        }
     }
 
     #[test]
-    fn overlay_flips_like_the_legacy_path() {
+    fn overlay_flips_rows_and_angles() {
         let overlay = StarOverlay {
             stars: vec![OverlayStar {
                 x: 10.0,
