@@ -483,9 +483,11 @@ pub(crate) fn trailed_field(w: usize, h: usize, seed: u64) -> Vec<f32> {
     trail_plane_fixture(w, h, 5, 120, seed).0
 }
 
-/// A defocused plane for the frame verdict: annular stars (outer radius 6, obstruction 2.4, blurred by a Gaussian of
-/// sigma 1.1) on a 35-px grid from (30, 30) with a 30-px margin, on sky 0.05 with noise 0.002. `measure_plane` reads
-/// it `defocused` and keeps no star. Needs room for at least 8 donuts (a 330 x 100 plane holds exactly 8).
+/// A donut plane: annular stars (outer radius 6, obstruction 2.4, blurred by a Gaussian of sigma 1.1) on a 35-px grid
+/// from (30, 30) with a 30-px margin, on sky 0.05 with noise 0.002. At gain 1 the ring census's significance bar (a hole
+/// a tenth of the star's height standing five sigma out of the noise) tests none of them, so the Analysis entry reads
+/// 0 rings of 0 and no Defocused (`analysis_mode`'s gain-one test); the Defocused reading needs [`add_donut_gain`] at 6.
+/// Needs room for at least 8 donuts (a 330 x 100 plane holds 16, two rows of 8).
 pub(crate) fn donut_field(w: usize, h: usize, seed: u64) -> Vec<f32> {
     let mut data = vec![0.05f32; w * h];
     let cols = (w.saturating_sub(60)) / 35 + 1;

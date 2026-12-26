@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use astroimage::star_measure::analysis_mode::FrameOptions;
+use astroimage::star_measure::analysis_mode::{FrameOptions, DEFAULT_STAR_LIMIT};
 use astroimage::{
     annotate_image_with, encode_jpeg, encode_png, AnnotationConfig, ImageConverter, OutputFormat,
     PngCompression, ProcessedImage, StarOverlay, ThreadPool,
@@ -21,7 +21,7 @@ use astroimage::{
 use clap::{Args, ValueEnum};
 
 use crate::batch::{self, file_name, has_extension, Input, INPUT_EXTENSIONS};
-use crate::measure::{budget_parser, measure_file, report_file_error, warn_ignored, MEASURE_CAP_WHY};
+use crate::measure::{budget_parser, measure_file_with_stars, report_file_error, warn_ignored, MEASURE_CAP_WHY};
 
 /// Files converted at once when `--jobs` is not given. Every file already uses
 /// all cores for its pixel work; extra jobs mainly overlap the single-threaded
@@ -42,7 +42,7 @@ pub const DEFAULT_MAX_JOBS_ANALYSIS: usize = 2;
 
 #[derive(Args, Debug, Clone)]
 pub struct ConvertArgs {
-    /// Input FITS/XISF files or directories (.fits .fit .fts .xisf). With
+    /// Input FITS/XISF files or directories (.fits .fit .fts .fz .xisf). With
     /// exactly two paths, the second is the output if it is `-`, ends in
     /// .jpg/.jpeg/.png, or does not exist (the classic `in out` form).
     #[arg(required = true, value_name = "INPUT")]
@@ -79,7 +79,7 @@ pub struct ConvertArgs {
     quality: u8,
 
     /// PNG compression (astro frames barely compress at `fast`; `none` is
-    /// ~2.5x faster, `balanced` ~2.5x smaller but ~30x slower)
+    /// ~2x faster, `balanced` ~2.5x smaller but ~20x slower)
     #[arg(long, value_enum, default_value_t = PngLevel::Fast, value_name = "LEVEL")]
     png_compression: PngLevel,
 
@@ -104,8 +104,8 @@ pub struct ConvertArgs {
     #[arg(short, long)]
     annotate: bool,
 
-    /// Star budget for --annotate: the brightest good stars drawn, 10-2000
-    #[arg(long, default_value_t = 500, value_name = "N", value_parser = budget_parser)]
+    /// Star limit for --annotate: how many good stars are measured at most, 10-1000000
+    #[arg(long, default_value_t = DEFAULT_STAR_LIMIT, value_name = "N", value_parser = budget_parser)]
     max_stars: usize,
 
     // Flag of the pre-1.8.0 analyzer, kept so old scripts still run (gone in 2.0).
@@ -196,7 +196,7 @@ struct Tally {
 pub fn run(args: ConvertArgs) -> Result<bool> {
     // An old script keeps running; the flag is said once, even with --quiet.
     if args.measure_cap.is_some() {
-        warn_ignored("--measure-cap", MEASURE_CAP_WHY);
+        warn_ignored("--measure-cap", "1.8.0", MEASURE_CAP_WHY);
     }
     let jobs = plan(&args)?;
     let pool = batch::thread_pool(args.threads)?;
@@ -353,7 +353,7 @@ struct Report {
     /// is inside `analysis`.
     read: Duration,
     /// `--annotate`: the measurement's time (its own read of the file included), the stars detected, the median FWHM.
-    analysis: Option<(Duration, usize, f64)>,
+    analysis: Option<(Duration, usize, Option<f64>)>,
     process: Duration,
     encode: Duration,
     write: Duration,
@@ -371,7 +371,8 @@ impl Report {
             ms(self.read)
         );
         if let Some((d, stars, fwhm)) = self.analysis {
-            s += &format!(" | analysis {:.0} ms ({stars} stars, FWHM {fwhm:.2})", ms(d));
+            let fwhm = fwhm.map_or("-".to_string(), |f| format!("{f:.2}"));
+            s += &format!(" | analysis {:.0} ms ({stars} stars, FWHM {fwhm})", ms(d));
         }
         s += &format!(
             " | process {:.0} ms | encode {:.0} ms | write {:.0} ms",
@@ -399,8 +400,8 @@ fn convert_one(job: &Job, args: &ConvertArgs, pool: &Arc<ThreadPool>) -> Result<
         let t = Instant::now();
         let mut opts = FrameOptions::default();
         opts.max_stars = args.max_stars;
-        let m = measure_file(&job.input, &opts, pool)?;
-        Some((m, t.elapsed()))
+        let (m, pm) = measure_file_with_stars(&job.input, &opts, pool)?;
+        Some((m, pm, t.elapsed()))
     } else {
         None
     };
@@ -414,7 +415,7 @@ fn convert_one(job: &Job, args: &ConvertArgs, pool: &Arc<ThreadPool>) -> Result<
     // capture program writing into the folder) would misplace them. The overlay is flipped by the render's own flag
     // (`annotate_image_with`), so the flag is compared only as a sign of that rewrite. Unreachable without rewriting
     // the file mid-run, so there is no test.
-    if let Some((m, _)) = &measured {
+    if let Some((m, _, _)) = &measured {
         if (m.frame_w, m.frame_h, m.flip_vertical) != (meta.width, meta.height, meta.flip_vertical) {
             let rows = |flip: bool| if flip { "bottom-up" } else { "top-down" };
             bail!(
@@ -446,8 +447,8 @@ fn convert_one(job: &Job, args: &ConvertArgs, pool: &Arc<ThreadPool>) -> Result<
 
     let t = Instant::now();
     let mut image = converter.process_data(meta, pixels)?;
-    if let Some((m, _)) = &measured {
-        let overlay = StarOverlay::from_measurement(m.frame_w, m.frame_h, &m.pm, &m.summary);
+    if let Some((m, pm, _)) = &measured {
+        let overlay = StarOverlay::from_measurement(m.frame_w, m.frame_h, pm, &m.summary);
         annotate_image_with(&mut image, &overlay, &AnnotationConfig::default());
     }
     let process = t.elapsed();
@@ -470,7 +471,7 @@ fn convert_one(job: &Job, args: &ConvertArgs, pool: &Arc<ThreadPool>) -> Result<
         width: image.width,
         height: image.height,
         read,
-        analysis: measured.map(|(m, d)| (d, m.summary.stars_detected, m.summary.median_fwhm)),
+        analysis: measured.map(|(m, _, d)| (d, m.summary.stars_detected, m.summary.median_fwhm)),
         process,
         encode,
         write,

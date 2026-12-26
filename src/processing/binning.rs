@@ -1,6 +1,8 @@
+//! 2x2 binning.
+
 use rayon::prelude::*;
 
-/// 2x2 averaging for mono preview mode.
+/// Average each 2x2 block of a one-channel image. Returns the pixels and the new width and height (halved, rounded down).
 pub fn bin_2x2_float(input: &[f32], width: usize, height: usize) -> (Vec<f32>, usize, usize) {
     let out_w = width / 2;
     let out_h = height / 2;

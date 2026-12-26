@@ -61,12 +61,10 @@ struct XisfImageInfo {
     bayer_pattern: BayerPattern,
     flip_vertical: bool,
     byte_order: XisfByteOrder,
-    /// The numeric range `[bounds_lo, bounds_hi]` the stored samples
-    /// represent (XISF 1.0 §7.2.2's `bounds` attribute on `<Image>`,
-    /// float sample formats only). Default `0:1` — the overwhelmingly
-    /// common case, and the identity mapping in `convert_to_float32`.
-    bounds_lo: f32,
-    bounds_hi: f32,
+    /// XISF 1.0 §7.2.2's `bounds` attribute on `<Image>` (float sample
+    /// formats only): `None` when the file states none, `Some(None)` when it
+    /// does not parse. The pixel reader takes `0:1` for both.
+    bounds: Option<Option<(f64, f64)>>,
 }
 
 fn parse_sample_format(s: &str) -> XisfSampleFormat {
@@ -96,17 +94,20 @@ fn parse_geometry(s: &str) -> Result<(usize, usize, usize)> {
 }
 
 /// `bounds="lo:hi"` (XISF 1.0 §7.2.2) — the value range the stored float
-/// samples represent. Malformed input falls back to the default `0:1`
-/// rather than failing the whole header parse.
-fn parse_bounds(s: &str) -> (f32, f32) {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 2 {
-        return (0.0, 1.0);
-    }
-    match (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
-        (Ok(lo), Ok(hi)) => (lo, hi),
-        _ => (0.0, 1.0),
-    }
+/// samples represent: two numbers, spaces around them allowed; `None` for
+/// anything else. The pixel reader and the scale record both read it here.
+fn parse_bounds(s: &str) -> Option<(f64, f64)> {
+    let (lo, hi) = s.split_once(':')?;
+    Some((lo.trim().parse().ok()?, hi.trim().parse().ok()?))
+}
+
+/// The `bounds` of the image [`read_xisf_image`] would read, as the file states them: `None` when it states none, NaN
+/// when they do not parse (the pixel reader falls back to `0:1`; the scale record refuses).
+pub(crate) fn read_xisf_bounds(path: &Path) -> Result<Option<(f64, f64)>> {
+    let file = File::open(path).context("Failed to open XISF file")?;
+    let xml = read_xml_header(&mut BufReader::new(file))?;
+    let info = parse_xisf_xml(&xml, Some(path))?;
+    Ok(info.bounds.map(|bounds| bounds.unwrap_or((f64::NAN, f64::NAN))))
 }
 
 fn parse_location(s: &str) -> Result<(XisfLocation, u64, u64)> {
@@ -174,8 +175,7 @@ fn default_image_info() -> XisfImageInfo {
         bayer_pattern: BayerPattern::None,
         flip_vertical: false,
         byte_order: XisfByteOrder::Little,
-        bounds_lo: 0.0,
-        bounds_hi: 1.0,
+        bounds: None,
     }
 }
 
@@ -198,6 +198,10 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
                 info.channels = c;
             }
             "sampleFormat" => {
+                // not an XISF 1.0 format: its bytes must not be read as floats
+                if &*val == "Int32" {
+                    bail!("32-bit signed integer (Int32) XISF samples are not supported");
+                }
                 info.sample_format = parse_sample_format(&val);
             }
             "pixelStorage" => {
@@ -224,9 +228,7 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
                 };
             }
             "bounds" => {
-                let (lo, hi) = parse_bounds(&val);
-                info.bounds_lo = lo;
-                info.bounds_hi = hi;
+                info.bounds = Some(parse_bounds(&val));
             }
             _ => {}
         }
@@ -458,16 +460,34 @@ fn bounds_scale_f64(raw: f64, lo: f64, hi: f64) -> f32 {
     (normalized * 65535.0) as f32
 }
 
-fn convert_chunk(src: &[u8], dst: &mut [f32], format: XisfSampleFormat, byte_order: XisfByteOrder, bounds: (f32, f32)) {
+/// How the samples are put into the float plane. The display reader ([`read_xisf_image`]) brings every format into the
+/// u16-like range (`UInt8` x 257, `UInt32` >> 16, a float by its `bounds` and x 65535); the measurement reader
+/// ([`read_xisf_file_adu`]) does the same to a float but keeps an integer sample at the value the file holds, the unit a
+/// FITS integer file and the header's `EGAIN` / `DATAMAX` are in; the stored reader ([`read_xisf_stored`]) keeps every
+/// sample at the value the file holds, a float less its lower bound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Units {
+    /// The u16-like display range.
+    Display,
+    /// An integer in the file's own ADU, a float as the display reader has it.
+    File,
+    /// Every sample as the file holds it, a float less the lower bound its `bounds` state.
+    Stored,
+}
+
+fn convert_chunk(src: &[u8], dst: &mut [f32], format: XisfSampleFormat, byte_order: XisfByteOrder, bounds: (f64, f64), units: Units) {
     let big = byte_order == XisfByteOrder::Big;
-    let (bounds_lo, bounds_hi) = bounds;
+    let (bounds_lo, bounds_hi) = (bounds.0 as f32, bounds.1 as f32);
+    // a stored float stands on its range's lower bound, taken off before the sample is narrowed
+    let lower = if bounds.0.is_finite() && bounds.1.is_finite() && bounds.0 < bounds.1 { bounds.0 } else { 0.0 };
     match format {
         XisfSampleFormat::Uint8 => {
             // ×257 (not ×256) so 255 maps to 65535, matching the u16 domain
             // exactly — ×256 tops out at 65280 and renders 8-bit data ~0.4%
             // darker than the same image stored as u16.
+            let factor = if units == Units::Display { 257.0 } else { 1.0 };
             for i in 0..dst.len() {
-                dst[i] = src[i] as f32 * 257.0;
+                dst[i] = src[i] as f32 * factor;
             }
         }
         XisfSampleFormat::Uint16 => {
@@ -482,7 +502,7 @@ fn convert_chunk(src: &[u8], dst: &mut [f32], format: XisfSampleFormat, byte_ord
                 let off = i * 4;
                 let b = [src[off], src[off + 1], src[off + 2], src[off + 3]];
                 let val = if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) };
-                dst[i] = (val >> 16) as f32;
+                dst[i] = if units == Units::Display { (val >> 16) as f32 } else { val as f32 };
             }
         }
         XisfSampleFormat::Float32 => {
@@ -490,7 +510,11 @@ fn convert_chunk(src: &[u8], dst: &mut [f32], format: XisfSampleFormat, byte_ord
                 let off = i * 4;
                 let b = [src[off], src[off + 1], src[off + 2], src[off + 3]];
                 let val = if big { f32::from_be_bytes(b) } else { f32::from_le_bytes(b) };
-                dst[i] = bounds_scale(val, bounds_lo, bounds_hi);
+                dst[i] = if units == Units::Stored {
+                    (f64::from(val) - lower) as f32
+                } else {
+                    bounds_scale(val, bounds_lo, bounds_hi)
+                };
             }
         }
         XisfSampleFormat::Float64 => {
@@ -501,13 +525,17 @@ fn convert_chunk(src: &[u8], dst: &mut [f32], format: XisfSampleFormat, byte_ord
                     src[off + 4], src[off + 5], src[off + 6], src[off + 7],
                 ];
                 let val = if big { f64::from_be_bytes(b) } else { f64::from_le_bytes(b) };
-                dst[i] = bounds_scale_f64(val, bounds_lo as f64, bounds_hi as f64);
+                dst[i] = if units == Units::Stored {
+                    (val - lower) as f32
+                } else {
+                    bounds_scale_f64(val, bounds_lo as f64, bounds_hi as f64)
+                };
             }
         }
     }
 }
 
-fn convert_to_float32(raw_data: &[u8], info: &XisfImageInfo) -> Vec<f32> {
+fn convert_to_float32(raw_data: &[u8], info: &XisfImageInfo, units: Units) -> Vec<f32> {
     let num_samples = info.width * info.height * info.channels;
     let mut float_data = vec![0f32; num_samples];
     let bytes_per_sample = match info.sample_format {
@@ -518,7 +546,7 @@ fn convert_to_float32(raw_data: &[u8], info: &XisfImageInfo) -> Vec<f32> {
     };
     let format = info.sample_format;
     let byte_order = info.byte_order;
-    let bounds = (info.bounds_lo, info.bounds_hi);
+    let bounds = info.bounds.flatten().unwrap_or((0.0, 1.0));
     const CHUNK: usize = 65536;
     const PAR_THRESHOLD: usize = CHUNK * 2;
 
@@ -526,10 +554,10 @@ fn convert_to_float32(raw_data: &[u8], info: &XisfImageInfo) -> Vec<f32> {
         raw_data.par_chunks(CHUNK * bytes_per_sample)
             .zip(float_data.par_chunks_mut(CHUNK))
             .for_each(|(src, dst)| {
-                convert_chunk(src, dst, format, byte_order, bounds);
+                convert_chunk(src, dst, format, byte_order, bounds, units);
             });
     } else {
-        convert_chunk(raw_data, &mut float_data, format, byte_order, bounds);
+        convert_chunk(raw_data, &mut float_data, format, byte_order, bounds, units);
     }
 
     float_data
@@ -722,11 +750,37 @@ fn parse_xisf_keywords(xml: &str) -> Result<Vec<HeaderKeyword>> {
 /// (`measure::ADU_SCALE`) and apply their OWN ×65535 internally — a caller
 /// (`measure_probe.rs`'s XISF branch, and the ORIGINAL `weight_audit.rs`
 /// skeleton) that passes this reader's ADU-domain Float32 straight into
-/// `measure_plane`/`measure_plane_with_seeds` without dividing by 65535
+/// `measure_plane` without dividing by 65535
 /// first double-scales every sample. The fix belongs at THOSE call sites
 /// (divide by 65535 before measuring, mirroring how they already divide a
 /// `Uint16` result), not in this reader.
 pub fn read_xisf_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
+    let (meta, data) = read_xisf_units(path, Units::Display)?;
+    Ok((meta, PixelData::Float32(data)))
+}
+
+/// [`read_xisf_image`] for a measurement: the same file, the same layout, but an integer sample (`UInt8`, `UInt32`) stays
+/// at the value the file holds (not x 257, not >> 16), so the header's `EGAIN` and `DATAMAX` and the pixels agree, as they
+/// do in a FITS integer file. `UInt16` and the float formats are as [`read_xisf_image`] returns them. A `UInt32` sample
+/// above 2^24 loses its low bits in the `f32` plane (as a BITPIX 32 FITS file does).
+pub fn read_xisf_file_adu(path: &Path) -> Result<(ImageMetadata, PixelData)> {
+    let (meta, data) = read_xisf_units(path, Units::File)?;
+    Ok((meta, PixelData::Float32(data)))
+}
+
+/// [`crate::stored::read_stored`] for an XISF file.
+pub(crate) fn read_xisf_stored(path: &Path) -> Result<crate::stored::Image> {
+    let (meta, data) = read_xisf_units(path, Units::Stored)?;
+    Ok(crate::stored::Image {
+        width: meta.width,
+        height: meta.height,
+        channels: meta.channels,
+        data,
+    })
+}
+
+/// The image's metadata and its samples in `units`.
+fn read_xisf_units(path: &Path, units: Units) -> Result<(ImageMetadata, Vec<f32>)> {
     let file = File::open(path).context("Failed to open XISF file")?;
     let mut reader = BufReader::new(file);
     let xml = read_xml_header(&mut reader)?;
@@ -770,7 +824,7 @@ pub fn read_xisf_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
     };
 
     // Convert to float32
-    let mut float_data = convert_to_float32(&raw_data, &info);
+    let mut float_data = convert_to_float32(&raw_data, &info, units);
 
     // Convert interleaved to planar if needed
     if !info.is_planar && info.channels > 1 {
@@ -786,7 +840,7 @@ pub fn read_xisf_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
         flip_vertical: info.flip_vertical,
     };
 
-    Ok((meta, PixelData::Float32(float_data)))
+    Ok((meta, float_data))
 }
 
 fn extract_embedded_data(xml: &str) -> Result<String> {

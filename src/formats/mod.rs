@@ -24,6 +24,22 @@ pub fn read_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
     }
 }
 
+/// [`crate::stored::read_stored`]: the whole image in stored values, by the format of the file.
+pub(crate) fn read_stored(path: &Path) -> Result<crate::stored::Image> {
+    if is_xisf(path) {
+        xisf::read_xisf_stored(path)
+    } else if is_fits(path) {
+        fits::read_fits_stored(path)
+    } else {
+        bail!(
+            "Unsupported file format: {}",
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("unknown")
+        )
+    }
+}
+
 /// Read a FITS/XISF header without its pixel data: layout (as `read_image`
 /// would report it) and every keyword.
 pub fn read_header(path: &Path) -> Result<ImageHeader> {

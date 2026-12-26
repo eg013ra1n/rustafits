@@ -152,26 +152,14 @@ pub(crate) fn background_and_noise(
     (backgr, sd.max(1e-6))
 }
 
-/// How the two detection levels the falling-threshold ladder starts from
-/// are chosen. `RankBudget` is the historical rule (levels at the
-/// intensities below which `6·max_stars` and `24·max_stars` brightest
-/// pixels lie — a fixed bright-pixel budget, blind to sky brightness);
-/// `NoiseRelative` puts them at `background + k·noise`, with `noise`
-/// measured on the data this detector was handed; `Absolute` takes the two
-/// levels from the caller verbatim, in ADU above background.
+/// How the fast detector picks the levels it looks for stars at.
 ///
-/// The three are not just different numbers: `RankBudget` keeps the full
-/// four-arm ladder (both budget levels, then a fixed `30·noise` peak level,
-/// then a per-tile adaptive pass), which descends until `max_stars` stars
-/// are found. The two caller-chosen variants run ONLY the two requested
-/// levels — the deeper arms would refill the population up to the cap and
-/// undo the caller's threshold choice.
-///
-/// `Absolute` exists for a caller that pre-filters the image it hands in:
-/// a filter that attenuates stars usually attenuates the noise as well, so
-/// a level derived from the FILTERED data moves with the stars and the
-/// filter cancels itself. Such a caller measures the noise on the original
-/// and passes the levels it wants.
+/// - `RankBudget` (the default) starts at the levels above which the `6·max_stars` and `24·max_stars` brightest pixels lie,
+///   and goes deeper, down to a local threshold per tile, until `max_stars` stars are found. It pays no regard to the noise.
+/// - `NoiseRelative` uses two levels, `background + k·noise`, and stops there. The threshold decides how many stars there
+///   are.
+/// - `Absolute` uses two levels the caller gives, in ADU above the background, and stops there. It serves a caller that
+///   filtered the image first and measured the noise before that.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum DetectionLevels {
     #[default]
@@ -806,7 +794,7 @@ pub fn detect_stars_adaptive(
     });
     stars.truncate(max_stars);
 
-    // Shape, for every survivor. The fast path used to leave `theta` and
+    // Shape, for every survivor. The fast path used to leave
     // `eccentricity` at zero, which made a trail indistinguishable from a star
     // to everything downstream — a plate solver would happily build quads out
     // of streak fragments and "solve" a wind-shaken frame at a wildly wrong
@@ -831,12 +819,12 @@ pub fn detect_stars_adaptive(
                 .min(width as i32 - 1 - cx_i)
                 .min(height as i32 - 1 - cy_i)
                 .max(0);
-            let (theta, eccentricity) = if stamp_r >= 2 {
+            let eccentricity = if stamp_r >= 2 {
                 crate::analysis::detection::shape_from_moments(
                     lum, width, cx_i, cy_i, stamp_r, threshold, &bg_at,
                 )
             } else {
-                (0.0, 0.0)
+                0.0
             };
             (
                 DetectedStar {
@@ -844,8 +832,6 @@ pub fn detect_stars_adaptive(
                     y: s.y,
                     peak: s.peak,
                     flux: s.flux,
-                    area: (s.hfd * s.hfd).max(1.0) as usize,
-                    theta,
                     eccentricity,
                 },
                 s.snr,
@@ -1256,10 +1242,10 @@ mod tests {
         // its fields (plus the paired SNR) as plain tuples instead of
         // widening the struct's derives just for this test.
         let flatten =
-            |v: &[(DetectedStar, f32)]| -> Vec<(f32, f32, f32, f32, usize, f32, f32, f32)> {
+            |v: &[(DetectedStar, f32)]| -> Vec<(f32, f32, f32, f32, f32, f32)> {
                 v.iter()
                     .map(|(s, snr)| {
-                        (s.x, s.y, s.peak, s.flux, s.area, s.theta, s.eccentricity, *snr)
+                        (s.x, s.y, s.peak, s.flux, s.eccentricity, *snr)
                     })
                     .collect()
             };
@@ -1269,41 +1255,5 @@ mod tests {
             "a caller-supplied (bg, noise) pair must reproduce the internally \
              computed one exactly"
         );
-    }
-}
-
-#[cfg(all(test, feature = "debug-pipeline"))]
-mod diag {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn cocoon_top_structure() {
-        let path = "tests/cocoon.fits";
-        if !std::path::Path::new(path).exists() { return; }
-        let (meta, pixels) = crate::formats::read_image(std::path::Path::new(path)).unwrap();
-        let (lum, w, h, _, _) = crate::analysis::prepare_luminance(&meta, &pixels, true);
-        let stars =
-            detect_stars_adaptive(&lum, w, h, 8000, 0.8, DetectionLevels::RankBudget, None);
-        eprintln!("total {}", stars.len());
-        eprintln!("top 25 by flux (x y flux area~hfd2 snr):");
-        for (s, snr) in stars.iter().take(25) {
-            eprintln!("  {:7.1} {:7.1} {:10.0} {:5} {:7.1}", s.x, s.y, s.flux, s.area, snr);
-        }
-        // hfd distribution among top 500 vs rest
-        let hfd = |a: usize| (a as f32).sqrt();
-        let mut top: Vec<f32> = stars.iter().take(500).map(|(s, _)| hfd(s.area)).collect();
-        let mut rest: Vec<f32> = stars.iter().skip(500).map(|(s, _)| hfd(s.area)).collect();
-        top.sort_by(|a, b| a.total_cmp(b)); rest.sort_by(|a, b| a.total_cmp(b));
-        eprintln!("hfd p10/p50/p90 top500: {:.1}/{:.1}/{:.1}  rest: {:.1}/{:.1}/{:.1}",
-            top[top.len()/10], top[top.len()/2], top[top.len()*9/10],
-            rest[rest.len()/10], rest[rest.len()/2], rest[rest.len()*9/10]);
-        // surface-brightness ranking: flux/hfd^2 = flux/area
-        let mut by_sb: Vec<&(DetectedStar, f32)> = stars.iter().collect();
-        by_sb.sort_by(|a, b| (b.0.flux / b.0.area as f32).total_cmp(&(a.0.flux / a.0.area as f32)));
-        eprintln!("top 25 by flux/area (x y flux area snr):");
-        for e in by_sb.iter().take(25) {
-            eprintln!("  {:7.1} {:7.1} {:10.0} {:5} {:7.1}", e.0.x, e.0.y, e.0.flux, e.0.area, e.1);
-        }
     }
 }

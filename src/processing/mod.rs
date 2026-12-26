@@ -1,3 +1,5 @@
+//! Pixel operations the converter is made of: debayering, binning, downscaling, stretching, colour layout.
+
 pub mod binning;
 pub mod cfa;
 pub mod color;

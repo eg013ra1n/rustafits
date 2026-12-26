@@ -1,18 +1,33 @@
 [package]
 name = "rustafits"
-version = "1.10.0"
+version = "2.0.0"
 edition = "2021"
+rust-version = "1.90"
 authors = ["Vilen Sharifov <vilen.sharifov@gmail.com>"]
-description = "High-performance FITS to JPEG converter for astronomical images with auto-stretch and Bayer debayering"
+description = "Convert FITS and XISF astronomical images to stretched JPEG or PNG, list their headers and measure their stars: a command-line program and a library"
 license = "Apache-2.0"
 repository = "https://github.com/eg013ra1n/rustafits"
-homepage = "https://github.com/eg013ra1n/rustafits"
-documentation = "https://github.com/eg013ra1n/rustafits#readme"
+documentation = "https://docs.rs/rustafits"
 readme = "README.md"
-keywords = ["astronomy", "fits", "image-processing", "converter", "astrophotography"]
+keywords = ["astronomy", "fits", "xisf", "astrophotography", "converter"]
 categories = ["multimedia::images", "science", "command-line-utilities"]
-# Test fixtures are tracked in git but far over the crates.io 10 MB package limit.
-exclude = ["tests/*.fits", "tests/*.xisf"]
+# What the program, the library and their documentation need, and nothing else: the tests read image files that are far
+# over the 10 MB limit of crates.io.
+include = [
+    "/src/**/*.rs",
+    "/examples/analyze_batch.rs",
+    "/docs/annotation.md",
+    "/docs/detection.md",
+    "/docs/platesolving.md",
+    "/docs/usage.md",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/BUILD_MACOS.md",
+    "/LICENSE",
+]
+
+[package.metadata.docs.rs]
+features = ["lm-counters"]
 
 [lib]
 name = "astroimage"
@@ -23,25 +38,16 @@ name = "rustafits"
 path = "src/bin/rustafits/main.rs"
 required-features = ["cli"]
 
-[[bin]]
-name = "rustafits-debug"
-path = "src/bin/debug.rs"
-required-features = ["debug-pipeline"]
-
 [features]
 default = ["cli"]
 # The `rustafits` binary: argument parsing, the batch progress bar, and the JSON of `rustafits info --facts`. Library
-# users (Athenaeum) can set `default-features = false` to skip these deps.
+# users can set `default-features = false` to skip these dependencies.
 cli = ["dep:clap", "dep:clap_complete", "dep:indicatif", "serde", "dep:serde_json"]
-debug-pipeline = []
 # Debug-only Moffat LM solve counters (iterations, refused steps, Jacobian / cost passes, pixels), zero numeric effect.
 lm-counters = []
-# `Serialize` / `Deserialize` on the `header` types (`FrameFacts`, ...) and on the `star_measure` and `stats` types
-# (Athenaeum stores some of them: stacking config, pass-1 artifacts). Off by default in the library; the default `cli`
-# feature enables it.
+# `Serialize` / `Deserialize` on the types of `header`, `star_measure` and `stats`. The default `cli` feature enables it.
 serde = ["dep:serde"]
-# Hooks for downstream tests (Athenaeum's, the stacking kernel's): the `star_measure::StarFit::test_at` fixture and
-# `star_measure::PlanePrep::zero_timings`. Not semver-covered.
+# A helper for the tests of other crates: `star_measure::StarFit::test_at`. Not covered by semantic versioning.
 test-support = []
 
 [dependencies]
@@ -82,7 +88,7 @@ jpeg-decoder = { version = "0.3", default-features = false }
 # `star_measure`'s tests: log capture, and the serde names under `--features serde`.
 tracing-subscriber = "0.3"
 serde_json = "1"
-# The first-pass artifact's encoding pin (Athenaeum stores `PlanePrep` as postcard).
+# No test uses this one at present.
 postcard = { version = "1", features = ["use-std"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # `star_measure::raw`'s tests write their FITS / XISF files into a scratch directory.
@@ -92,8 +98,4 @@ tempfile = "3"
 lto = true
 codegen-units = 1
 strip = true
-
-[[example]]
-name = "bg_bench"
-required-features = ["debug-pipeline"]
 

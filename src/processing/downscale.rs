@@ -1,5 +1,9 @@
+//! Integer downscaling by taking every n-th pixel (no averaging).
+
 use rayon::prelude::*;
 
+/// Every `factor`-th pixel of every `factor`-th row of a one-channel image. Returns the pixels and the new width and
+/// height (rounded down).
 pub fn downscale_u16(input: &[u16], width: usize, height: usize, factor: usize) -> (Vec<u16>, usize, usize) {
     let new_w = width / factor;
     let new_h = height / factor;
@@ -18,6 +22,7 @@ pub fn downscale_u16(input: &[u16], width: usize, height: usize, factor: usize) 
     (output, new_w, new_h)
 }
 
+/// [`downscale_u16`] for `f32` samples.
 #[allow(dead_code)]
 pub fn downscale_f32(input: &[f32], width: usize, height: usize, factor: usize) -> (Vec<f32>, usize, usize) {
     let new_w = width / factor;

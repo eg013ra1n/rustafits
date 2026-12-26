@@ -1,10 +1,6 @@
-//! Robust location and scale statistics (Athenaeum's math reference §2.4–2.5, spec §5.1): median / MAD / average
-//! deviation / biweight midvariance evaluated two-sided about the median, the 1/16 stratified pixel sample every caller
-//! shares, and the noise-scale factors of the classic SNR weight. Pure functions over `f32` samples.
-//!
-//! Moved verbatim from Athenaeum's `integration::stats` (at 0b6fb183) for [`crate::star_measure`]; Athenaeum's
-//! integration engine keeps its per-frame `(scale, offset)` normalization pairs and re-exports these. Their numbers are
-//! Athenaeum's stacking numbers: no arithmetic here changes without its `MEASURE_VERSION` policy.
+//! Robust location and scale statistics: median, MAD, average deviation and biweight midvariance, the last ones taken
+//! separately on the two sides of the median, a stratified sample of 1 pixel in 16, and the noise-scale factors of an SNR
+//! weight. Pure functions over `f32` samples.
 
 // Athenaeum's code as copied (port plan G-3): the lint is allowed, not "fixed".
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -21,9 +17,11 @@ pub const BWMV_TO_SIGMA: f32 = 0.991;
 /// Samples outside `(CLIP_LO, CLIP_HI)` are excluded from scale estimates:
 /// zeros mark missing coverage, the top value marks saturation.
 pub const CLIP_LO: f32 = 1.0 / 65535.0;
+/// See [`CLIP_LO`].
 pub const CLIP_HI: f32 = 1.0 - 1.0 / 65535.0;
-/// The tighter clip the noise-scale factors use (§2.5).
+/// The tighter clip the noise-scale factors use.
 pub const NOISE_CLIP_LO: f32 = 2.0 / 65535.0;
+/// See [`NOISE_CLIP_LO`].
 pub const NOISE_CLIP_HI: f32 = 1.0 - 2.0 / 65535.0;
 /// Stride of the stratified sample: one pixel in `STRIDE²` = 1/16.
 pub const SAMPLE_STRIDE: usize = 4;
@@ -49,6 +47,7 @@ pub fn median_in_place(values: &mut [f32]) -> f32 {
     }
 }
 
+/// [`median_in_place`] on a copy of `values`.
 pub fn median_of(values: &[f32]) -> f32 {
     let mut v = values.to_vec();
     median_in_place(&mut v)
@@ -69,11 +68,10 @@ pub fn avg_dev_about(values: &[f32], m: f32) -> f32 {
     (s / values.len() as f64) as f32
 }
 
-/// σ-consistent biweight midvariance scale about `m` (Wilcox 2012
-/// §3.12.1): `u = (x − m)/(9·MAD)`, `BWMV = n·Σ_{|u|<1}(x − m)²(1 − u²)⁴ /
-/// [Σ_{|u|<1}(1 − u²)(1 − 5u²)]²`, scale `= √BWMV · 0.991`. `mad` is the
-/// raw MAD about `m`. Falls back to the MAD scale when no sample lies in
-/// the biweight window or the denominator is not positive.
+/// Biweight midvariance scale about `m`, consistent with σ (Wilcox, R. R., 2012, *Introduction to Robust Estimation and
+/// Hypothesis Testing*, 3.12.1): `u = (x − m)/(9·MAD)`, `BWMV = n·Σ_{|u|<1}(x − m)²(1 − u²)⁴ /
+/// [Σ_{|u|<1}(1 − u²)(1 − 5u²)]²`, scale `= √BWMV · 0.991`. `mad` is the raw MAD about `m`. Falls back to the MAD scale when
+/// no sample lies in the biweight window or the denominator is not positive.
 pub fn bwmv_scale_about(values: &[f32], m: f32, mad: f32) -> f32 {
     let n = values.len();
     if n == 0 {
@@ -100,7 +98,7 @@ pub fn bwmv_scale_about(values: &[f32], m: f32, mad: f32) -> f32 {
     (bwmv.sqrt() as f32) * BWMV_TO_SIGMA
 }
 
-fn stddev_about_mean(v: &[f32]) -> f64 {
+pub(crate) fn stddev_about_mean(v: &[f32]) -> f64 {
     let n = v.len();
     if n < 2 {
         return 0.0;
@@ -116,6 +114,7 @@ fn stddev_about_mean(v: &[f32]) -> f64 {
     (ss / (n - 1) as f64).sqrt()
 }
 
+/// How the scatter of a sample is measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
@@ -126,6 +125,7 @@ pub enum ScaleEstimator {
     AvgDev,
 }
 
+/// The centre of a sample and its scatter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
@@ -198,18 +198,13 @@ pub fn stratified_sample(data: &[f32], width: usize, height: usize) -> Vec<f32> 
     out
 }
 
-/// Noise scaling factors (math reference §2.5): `(σ_low, σ_high)` — the
-/// standard deviation of each side of the clipped sample after two
-/// restrictions to `[c − 4σ, c]` / `[c, c + 4σ]` about the median `c`.
-/// `None` below 8 samples or when a side empties.
+/// Noise scaling factors `(σ_low, σ_high)`: the standard deviation of each side of the clipped sample after two
+/// restrictions to `[c − 4σ, c]` / `[c, c + 4σ]` about the median `c`. `None` below 8 samples or when a side empties.
 pub fn noise_scale_factors(values: &[f32]) -> Option<(f32, f32)> {
     noise_scale_factors_within(values, NOISE_CLIP_LO, NOISE_CLIP_HI)
 }
 
-/// [`noise_scale_factors`] with the clip range `(clip_lo, clip_hi)` given
-/// instead of the unit domain's `[NOISE_CLIP_LO, NOISE_CLIP_HI]` — the same
-/// arithmetic, so the unit-domain call is bit-identical; a raw-ADU plane
-/// passes its own range (`star_measure::sky_level`).
+/// [`noise_scale_factors`] with another clip range than `[NOISE_CLIP_LO, NOISE_CLIP_HI]`, for a plane that is not in 0 to 1.
 pub fn noise_scale_factors_within(
     values: &[f32],
     clip_lo: f32,

@@ -1,27 +1,14 @@
-//! The seeds (spec 2026-10-07 §2.1 `seeds`, §3 F-1; Plan A Task 6a): star detection by a two-pass Gaussian matched
-//! filter at the field width, its threshold in units of σ_f, the propagated detection noise (A1), the selection by the
-//! filter's integrated signal, and the field width itself: the mode of the candidates' azimuthal half-maximum widths
-//! (PA-17; Task 10b A2), which [`field_width_of`] also gives seeds another detector handed in (I-4).
+//! Star detection: a Gaussian matched filter at the width of the frame's stars.
 //!
-//! Task 6a changed no fit (ruling F16). From Task 6b the field width also sizes every star's width-start box in the fit
-//! (radius `⌈2·F_field⌉`, PA-12): the matched filter's own for its seeds, [`field_width_of`] for seeds handed in.
+//! The first pass finds the width of the stars, the second detects them with a kernel of that width. The filter runs on the
+//! plane less its large-scale background, and a star must rise over a multiple of the noise the filter lets through
+//! ([`DetectionNoise`]). Absent pixels, masked or not finite, neither make stars nor dim their neighbours. For stars of 6 px
+//! and wider the second pass works on 2×2 blocks, for speed.
 //!
-//! Task 10b phase A1 (F-10): the threshold's σ_f is PROPAGATED — the plane's one mesh's noise map × the noise's
-//! filtered-to-pixel gain ([`detection_noise`]) — not measured on the filtered plane, and two knot tests at the field
-//! width ([`knot_verdict`]) drop structure seeds and flag extended ones ([`DetectionReport`]). Phase A2b: their bounds
-//! sit at the field's star-width envelope ([`WidthEnvelope`]), the field width plus 3.09 × the stars' width spread.
+//! Two tests then look at each seed at the star width and at twice that width ([`knot_verdict`]): structure of a nebula with
+//! no compact source in it is dropped, and a source wider than the stars is kept and flagged extended.
 //!
-//! **The filter.** It runs on the plane minus its mesh background (the 128-px model the noise residual uses). Every
-//! absent pixel — non-finite, or `false` in the caller's mask — counts zero and leaves the normalisation: per position
-//! `num = Σ k·d` and `den = Σ k²` over the present pixels, `k` the unnormalised Gaussian at the field width, each a
-//! separable convolution. `f = num/√den` is the matched filter's signal in units of the pixel σ, with the same noise
-//! wherever data is present (a registered frame's NaN border neither seeds nor dims its neighbours), and
-//! `flux = 2πσ_F²·num/den` is the least-squares flux of a Gaussian star of the field width at that position: the
-//! selection key.
-//!
-//! **The super-pixel pass.** At a field width ≥ 6 px the second pass runs on 2×2 blocks: a block carries the sum of its
-//! present pixels and their count, so `num = Σ k·sum` and `den = Σ k²·count` are the same least-squares terms on a
-//! coarser grid (the kernel halved in cells) at a quarter of the cost.
+//! [`MatchedFilter`] holds the settings, [`DetectionReport`] what was measured on the way.
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -32,41 +19,39 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use tracing::{debug, warn};
 
-use super::beta::BETA_BOUNDS;
+mod event_mask;
+use event_mask::{build_d, event_overlay, EventOverlay};
+mod osc_plane;
+pub(crate) use osc_plane::detect_osc;
+mod rescue;
+#[cfg(test)]
+pub(crate) use osc_plane::super_sum;
+
+use super::photometry::BETA_BOUNDS;
 use super::domain::{self, BackgroundMesh, NoiseModel, NoiseSource};
 use super::fit::{Seed, WIDTH_START_MIN_PEAK_SNR};
 use super::photometry::SaturationPlane;
 use super::robust::median_f64;
-use super::substeps;
-use super::{PixelNoise, Step, SubSteps};
+use super::PixelNoise;
 use crate::stats::{for_each_stratified, mad_about, median_in_place, MAD_TO_SIGMA};
 
 /// `2√(2 ln 2)`: a Gaussian's FWHM per σ.
 const GAUSSIAN_FWHM_PER_SIGMA: f64 = 2.354_820_045_030_949_3;
 
-/// The matched filter's threshold in units of the detection noise σ_f (ruling R-OSP-2): the filtered plane's measured
-/// σ through Task 10, the propagated σ_f(x) from Task 10b (ruling A1; K unchanged, the two agree on a structure-free
-/// field — D2: 1.00–1.04).
+/// The width pool's small-sample rule (E5j; spec §4.2, rule W): a pool of fewer than this many readable half-maximum
+/// reads is not trusted. It is treated as a pool that read nothing, and the detector's own no-read path takes over
+/// ([`FieldWidth::unmeasured`], 3 px, and [`WidthEnvelope::at`]): two reads give their mean, a width no star has, and
+/// one or two set the envelope by chance. Nothing is invented; an empty pool has always taken this path.
+const POOL_N_MIN: usize = 5;
+
+/// The default detection threshold, in units of the filtered noise.
 ///
-/// Chosen by PA-2 (Plan A Task 6a) before any fitted bar was read. The rule: the smallest K of {3.0, 3.5, 4.0, 4.5, 5.0,
-/// 6.0} at which every `twins/*` family (46, run whole) and `artefacts` read ≤ 0.5 false detections per Mpx of cause
-/// `nothing` on the `seeds` path; the `background/*` families are reported only. The table (athenaeum-lab
-/// `star-lab/results/plan-a/t06a-seeds/threshold-choice.txt`; star_probe 7e3289d7 built from athenaeum 71cac35c):
-///
-/// | K | deciding cells over 0.5 | worst deciding cell, `nothing` / Mpx |
-/// | ---- | ---- | ---- |
-/// | 3.0 | 45 of 47 | `twins/sharp/gauss/f1.2` 1001.8 |
-/// | 3.5 | 41 | `twins/sharp/m10/f1.2` 196.8 |
-/// | 4.0 | 40 | `twins/sharp/m10/f1.2` 32.2 (`artefacts` 10.0) |
-/// | 4.5 | 29 | `twins/sharp/blur1/f1.2` 3.42 (`artefacts` 1.19) |
-/// | 5.0 | 1 | `twins/sharp/blur2.5/f1.2` 0.56 |
-/// | 6.0 | 0 | every deciding cell 0.00 |
-///
-/// The narrow fields decide it: at a field width clamped to 1.5 px the filtered noise has the most maxima per area.
+/// On synthetic fields of noise and stars it is the lowest of 3, 3.5, 4, 4.5, 5 and 6 that keeps false detections under
+/// 0.5 per megapixel in every case, the hardest being stars of 1.2 px.
 pub const DEFAULT_THRESHOLD: f64 = 6.0;
-/// The range a caller's matched-filter threshold (σ) is clamped to (ruling R-OSP-2; stacking's
-/// `MIN_SEED_THRESHOLD` / `MAX_SEED_THRESHOLD` are these, Plan C C1).
+/// The lowest detection threshold the command line accepts. The library does not enforce it.
 pub const MIN_THRESHOLD: f64 = 2.0;
+/// The highest detection threshold the command line accepts. The library does not enforce it.
 pub const MAX_THRESHOLD: f64 = 20.0;
 
 /// The first pass's kernel FWHM, px, and the field width when no candidate's half-maximum width reads.
@@ -107,7 +92,7 @@ pub struct MatchedFilter {
 /// `FitOutcome.field_width` for a given `FitStarsOptions.field_width`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-pub struct FieldWidth {
+pub(crate) struct FieldWidth {
     pub fwhm_px: f64,
     pub from_stars: usize,
 }
@@ -126,8 +111,7 @@ impl FieldWidth {
     /// more hot pixels, a dense jump path). `from_stars > 0 && fwhm_px < FIELD_WIDTH_FLOOR_READ_PX` is exactly that,
     /// because the clamp floor (1.5) lies below the floor read: a mode under 1.5 reads 1.5, a mode in
     /// `[1.5, 1.607042)` reads itself. `false` for a caller's own width and for a pool that read nothing. It is a
-    /// method, not a field, so the postcard `PlanePrep` of the first-pass artifact carries the flag in the width it
-    /// already stores and its bytes do not move.
+    /// method, not a field: the two stored figures already say it.
     ///
     /// Two silent limits, both named: a debayered plane (an interpolated event reads about 1.86 px, above the floor
     /// read, and takes no median, so the width can move without a flag — triggers: a refused cosmetic map on an OSC
@@ -1052,23 +1036,29 @@ fn background<'m>(
 /// descending; the knot tests (ruling A3, [`knot_verdict`]: kernels at the field width, bounds at its star-width
 /// envelope, [`WidthEnvelope`], A2b) then drop the structure seeds and flag the extended ones ([`DetectionReport`]);
 /// truncated to `max_stars`. A `NoiseModel` with `source ==
-/// NoiseSource::None` returns no seeds and one `warn!` (Review Focus 4). Public: Plan C calls it on its own 2×2
-/// super-pixel OSC plane (I-8). Standalone it has no saturation plane, so no seed is exempt from the knot tests as
-/// near the clip; [`super::measure_plane`] hands its own.
+/// NoiseSource::None` returns no seeds and one `warn!` (Review Focus 4). Public; a Bayer mosaic's four-site super-pixel
+/// plane is detected by `detect_osc`, which runs the native event mask first. Standalone it has no saturation plane,
+/// so no seed is exempt from the knot tests as near the clip; [`super::measure_plane`] hand their own.
 ///
 /// `pixel_noise` is the caller's statement of the noise's spatial correlation (ruling C-10): [`PixelNoise::White`]
 /// (sensor pixels: raw or calibrated mono, an undebayered CFA plane, Plan C's super-pixel plane) makes the
 /// propagated noise's gain 1 by derivation, nothing read from the plane; [`PixelNoise::Mixed`] (debayered,
 /// resampled, integrated) and [`PixelNoise::Unknown`] read the gain from the plane's own noise correlation. Every
-/// caller states its truth ([`super::MeasureOptions::pixel_noise`]).
+/// caller states its truth (`MeasureOptions::pixel_noise`).
+///
+/// This function never runs the event mask (rule M, spec §4.2): it is [`detect_with`] with the mask off. Of the
+/// planes the module detects, only a mono plane stated [`PixelNoise::White`] through `prepare_head` (so
+/// [`super::measure_plane`]) is masked; a Bayer mosaic is masked on its native pixels before its super-pixel plane is
+/// made (`osc_plane`), and a plane detected here is not.
 ///
 /// The plane is in the module's working units (ADU-scaled); `mask[i] == false` marks pixel `i` absent like a
 /// non-finite one. Two candidates whose centroids land within 1 px are one star (the brighter is kept). With a
 /// checkerboard mask the cross-neighbours of a present pixel are all absent, so the diagonal ones stand in. The cap
 /// (`0.15` = [`HOT_PIXEL_NEIGHBOUR_RATIO`]) leaves a bright candidate (`c − background ≥ threshold·σ_plane/0.15`)
 /// under the uncapped `background + threshold·σ_plane`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn detect(
+pub(crate) fn detect(
     plane: &[f32],
     w: usize,
     h: usize,
@@ -1091,8 +1081,7 @@ pub fn detect(
         pixel_noise,
         None,
         None,
-        None,
-        None,
+        false,
     )
 }
 
@@ -1101,20 +1090,11 @@ pub fn detect(
 /// background map is freed once the plane is background-subtracted) and with the plane's saturation inputs (the knot
 /// tests' near-clip exemption); `None` = the mesh computed here, no exemption.
 ///
-/// `width_hint` (Plan D D1 r2, a RESCUE since r3): a field width (FWHM, px) the caller already knows for this plane's
-/// stars, for a plane whose pass-1 pool is mostly not stars: an image read through a resampling warp has no 3×3 median
-/// (route E is for a plane stated White), and where its single-pixel defects outnumber its readable stars the pool's
-/// mode lands on them, at the clamp floor, and every real star is flagged extended. The pool's own width is read
-/// first and STANDS - the detection is then bit for bit the one without a hint - unless it failed: it is at the clamp
-/// floor ([`FieldWidth::at_floor`]), it is under the hint's envelope floor (`envelope_floor_factor` × the hint, 0.715:
-/// the width below which a read is no star of the hint's width, the factor of the knot bounds' own envelope), or the
-/// pool read nothing. Then the hint stands in for it: pass 1 still seeds and its reads still set the knot bounds'
-/// star-width envelope, but the knot tests, pass 2 and the report's [`FieldWidth`] run at the hint (clamped to the
-/// module's range), and a `warn!` says so. Why not always: the hint is a fit's width read before the resampler and the
-/// pool's a half-maximum mode read after it, which widens the stars it moves (on undersampled data the pool reads about
-/// a quarter wider), so replacing a healthy read by the hint moved every read of such an image. `None` = the pool's own
-/// mode, the rule everywhere else. A hint that is not a positive number, or is under the narrowest star a half-maximum
-/// read gives (1.607 px), is refused with a `warn!` that names it and the pool's own width is read.
+/// `event_mask` (spec §4.2, rule M): the plane is a mono plane, so its single-pixel events (a hot pixel, one pixel of a
+/// hot pair, a cosmic-ray hit) are in-painted before pass 2, the width reads, the centroids and the knot tests read it
+/// ([`event_mask`]). It takes effect only on a plane stated [`PixelNoise::White`] (the 3×3 median of route E runs there
+/// too); [`detect`] never asks for it, and a mosaic's four-site sum is masked on its native pixels by `detect_osc`
+/// (which passes `false` here).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn detect_with(
     plane: &[f32],
@@ -1128,8 +1108,7 @@ pub(crate) fn detect_with(
     pixel_noise: PixelNoise,
     mesh: Option<BackgroundMesh>,
     saturation: Option<&SaturationPlane>,
-    sub: Option<&SubSteps>,
-    width_hint: Option<f64>,
+    event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
     if plane.len() != w * h || mask.is_some_and(|m| m.len() != w * h) || w < 3 || h < 3 {
         warn!(
@@ -1168,26 +1147,6 @@ pub(crate) fn detect_with(
             DetectionReport::none(),
         );
     }
-    let width_hint = match width_hint {
-        Some(hint) if hint.is_finite() && hint >= FIELD_WIDTH_FLOOR_READ_PX => Some(hint),
-        // Under the narrowest read, a hint would report "at the floor" with no word (Q4): refused by name.
-        Some(narrow) if narrow.is_finite() && narrow > 0.0 => {
-            warn!(
-                width_hint_px = narrow,
-                floor_px = FIELD_WIDTH_FLOOR_READ_PX,
-                "matched filter: the field-width hint is under the narrowest star a half-maximum read gives; the plane's own width is read"
-            );
-            None
-        }
-        Some(bad) => {
-            warn!(
-                width_hint_px = bad,
-                "matched filter: the field-width hint is not a positive number; the plane's own width is read"
-            );
-            None
-        }
-        None => None,
-    };
     let run = || {
         let mesh = mesh.unwrap_or_else(|| domain::background_mesh(plane, w, h, mask, true));
         detect_on(
@@ -1201,8 +1160,7 @@ pub(crate) fn detect_with(
             pixel_noise,
             mesh,
             saturation,
-            sub,
-            width_hint,
+            event_mask,
         )
     };
     super::install_in_span(pool, run)
@@ -1220,10 +1178,8 @@ fn detect_on(
     pixel_noise: PixelNoise,
     mesh: BackgroundMesh,
     saturation: Option<&SaturationPlane>,
-    sub: Option<&SubSteps>,
-    width_hint: Option<f64>,
+    event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
-    let prep_span = substeps::span(sub, Step::DetectPrep);
     let present_at = |i: usize| plane[i].is_finite() && mask.map_or(true, |m| m[i]);
     let present: Option<Vec<bool>> = if (0..w * h).all(present_at) {
         None
@@ -1235,30 +1191,15 @@ fn detect_on(
         noise: noise_map,
     } = mesh;
     let bg = background(plane, w, h, mask, model.as_deref());
-    let d: Vec<f32> = (0..w * h)
-        .into_par_iter()
-        .map(|i| if present_at(i) { plane[i] - bg[i] } else { 0.0 })
-        .collect();
+    // the event mask's pre-test candidates are scanned as each row of `d` is built (the record's fused build)
+    let median_on = pixel_noise == PixelNoise::White;
+    let scan = (event_mask && median_on).then_some((noise_map.as_deref(), sigma_plane));
+    let (mut d, mut cands) = build_d(plane, &bg, mask, w, h, scan);
     drop(bg);
     drop(model);
     let count: Option<Vec<f32>> = present
         .as_ref()
         .map(|p| p.iter().map(|&k| if k { 1.0 } else { 0.0 }).collect());
-    let det = Detection {
-        d: &d,
-        present: present.as_deref(),
-        w,
-        h,
-        sigma_plane,
-        threshold,
-    };
-    let full = Grid {
-        sum: &d,
-        count: count.as_deref(),
-        w,
-        h,
-        step: 1,
-    };
 
     // The detection noise (ruling A1): σ_f(x) = the mesh's noise map × the noise's gain at each pass's kernel and
     // grid, the gain from the noise's own correlation, read once per plane.
@@ -1295,7 +1236,6 @@ fn detect_on(
     let none = |field: FieldWidth| (Vec::new(), field, DetectionReport::none());
     // The 3×3 median of the detection plane (route E): only on a plane its caller states White (a debayered plane's
     // events are blobs the median keeps, and its correlated noise has no derived median gain).
-    let median_on = pixel_noise == PixelNoise::White;
     let med: Option<MedianPlane> = median_on
         .then(|| {
             let started = std::time::Instant::now();
@@ -1326,13 +1266,42 @@ fn detect_on(
             })
         })
         .flatten();
-    drop(prep_span);
+    // The event mask (rule M): pass 1 searches the median plane above, built from `d` as it was; from here the events
+    // of `d` are in-painted in `d`, so pass 2, the neighbour test, the centroids and the knot tests read the in-painted
+    // plane, and the width reads take the in-painted values through the sparse event list (no copy of the working
+    // plane). `near_clip` and the fit read the plane as it was. The noise correlation above read `d` as it was too.
+    let overlay: Option<EventOverlay> = (event_mask && median_on).then(|| {
+        event_overlay(
+            &mut d,
+            plane,
+            present.as_deref(),
+            noise_map.as_deref(),
+            sigma_plane,
+            w,
+            h,
+            cands.take(),
+        )
+    });
+    let det = Detection {
+        d: &d,
+        present: present.as_deref(),
+        w,
+        h,
+        sigma_plane,
+        threshold,
+    };
+    let full = Grid {
+        sum: &d,
+        count: count.as_deref(),
+        w,
+        h,
+        step: 1,
+    };
 
     // Pass 1: the 3-px kernel; its readable candidates give the field width.
     let first_filter = MatchedFilter {
         fwhm_px: FIRST_PASS_FWHM_PX,
     };
-    let pass1_span = substeps::span(sub, Step::DetectPass1);
     let first = match med {
         Some(m) => {
             // Pass 1 searches d_M; everything else reads d. d_M is dropped here, before the width reads and pass 2.
@@ -1352,78 +1321,35 @@ fn detect_on(
         }
         None => run_pass(first_filter, &full, &det, pass_noise(FIRST_PASS_FWHM_PX, 1)),
     };
-    drop(pass1_span);
     let Some(first) = first else {
         return none(FieldWidth::unmeasured());
     };
-    let widths_span = substeps::span(sub, Step::DetectWidths);
     let first_seeds = sort_and_merge(first.seeds);
     let at: Vec<(f64, f64)> = first_seeds.iter().map(|(s, _)| (s.x, s.y)).collect();
-    let reads = readable_widths(plane, w, h, &at, mask);
+    let reads = match &overlay {
+        Some(o) => readable_widths_ov(plane, o, w, h, &at, mask),
+        None => readable_widths(plane, w, h, &at, mask),
+    };
     drop(at);
+    // The small-pool rule (W): under POOL_N_MIN readable reads the pool is treated as one that read nothing.
+    let reads = if reads.len() < POOL_N_MIN {
+        if !reads.is_empty() {
+            debug!(
+                reads = reads.len(),
+                n_min = POOL_N_MIN,
+                width = w,
+                height = h,
+                "width pool under the small-pool bound; the no-read path takes over"
+            );
+        }
+        Vec::new()
+    } else {
+        reads
+    };
     let mut widths: Vec<f64> = reads.iter().map(|&(width, _)| width).collect();
     let (pool_field, pool_mode_px) = field_width_of_reads(&mut widths);
     drop(widths);
-    // A caller's hint is a rescue (D1 r3): the pool's own width stands unless it failed. The reads still count for
-    // `from_stars` and set the envelope either way.
-    let (field, mode_px, hint_used) = match width_hint {
-        None => (pool_field, pool_mode_px, None),
-        Some(hint) => {
-            let hint_fwhm = hint.clamp(FIELD_WIDTH_MIN_PX, FIELD_WIDTH_MAX_PX);
-            let failed = if pool_field.from_stars == 0 {
-                Some("no_read")
-            } else if pool_field.at_floor() {
-                Some("at_floor")
-            } else if pool_field.fwhm_px < envelope_floor_factor() * hint_fwhm {
-                Some("below_envelope_floor")
-            } else {
-                None
-            };
-            match failed {
-                None => {
-                    debug!(
-                        fwhm_px = pool_field.fwhm_px,
-                        pool_fwhm_px = pool_field.fwhm_px,
-                        from_stars = pool_field.from_stars,
-                        width_hint_px = hint,
-                        reason = "healthy",
-                        "matched filter: field width chosen"
-                    );
-                    (pool_field, pool_mode_px, None)
-                }
-                Some(reason) => {
-                    // A pool that read nothing has no width to report: its 3 px is the first pass's default (review
-                    // r3, n2), so the field is absent, as `mode_px` is.
-                    let pool_read_px = (pool_field.from_stars > 0).then_some(pool_field.fwhm_px);
-                    debug!(
-                        fwhm_px = hint_fwhm,
-                        pool_fwhm_px = pool_read_px,
-                        from_stars = pool_field.from_stars,
-                        width_hint_px = hint,
-                        reason,
-                        "matched filter: field width chosen"
-                    );
-                    warn!(
-                        fwhm_px = hint_fwhm,
-                        pool_fwhm_px = pool_read_px,
-                        mode_px = pool_mode_px,
-                        from_stars = pool_field.from_stars,
-                        width_hint_px = hint,
-                        reason,
-                        "matched filter: the pool's field width failed; the caller's hint is used"
-                    );
-                    (
-                        FieldWidth {
-                            fwhm_px: hint_fwhm,
-                            from_stars: pool_field.from_stars,
-                        },
-                        None,
-                        Some(hint),
-                    )
-                }
-            }
-        }
-    };
+    let (field, mode_px) = (pool_field, pool_mode_px);
     // Never silent (Q4): a width at the clamp floor is recorded, once per detected plane, before pass 2 so no early
     // return skips it.
     if let (true, Some(mode_px)) = (field.at_floor(), mode_px) {
@@ -1443,13 +1369,11 @@ fn detect_on(
         WidthEnvelope::at(field.fwhm_px)
     };
     drop(reads);
-    drop(widths_span);
 
     // Pass 2: at the field width, on the 2×2 super-pixel plane from 6 px on.
     let filter = MatchedFilter {
         fwhm_px: field.fwhm_px,
     };
-    let pass2_span = substeps::span(sub, Step::DetectPass2);
     let super_pixel = field.fwhm_px >= SUPER_PIXEL_FROM_PX;
     let (second, seeds) = if super_pixel {
         let (sw, sh) = (w.div_ceil(2), h.div_ceil(2));
@@ -1477,7 +1401,7 @@ fn detect_on(
         };
         let s = sort_and_merge(std::mem::take(&mut p.seeds));
         (p, s)
-    } else if field.from_stars == 0 && !median_on && hint_used.is_none() {
+    } else if field.from_stars == 0 && !median_on {
         // No width was read: the field width is the first pass's own, so its candidates stand.
         (
             PassOutcome {
@@ -1499,20 +1423,16 @@ fn detect_on(
         (p, s)
     };
 
-    drop(pass2_span);
-
     // The knot tests (ruling A3) at the field width, on the full-resolution plane, z in units of σ_f there, their
     // bounds at the envelope (A2b): a structure seed is dropped and counted, an extended one kept and flagged.
-    let knots_span = substeps::span(sub, Step::DetectKnots);
     let knot_sigma = match pass_noise(field.fwhm_px, 1) {
         PassNoise::Propagated { map, gain, .. } => KnotSigma::Propagated { map, gain },
         PassNoise::Measured => KnotSigma::Measured(second.sigma_f_measured),
     };
     let bounds = knot_bounds(field.fwhm_px, envelope.fwhm_px);
-    let verdicts: Vec<KnotVerdict> = seeds
+    let mut verdicts: Vec<KnotVerdict> = seeds
         .par_iter()
         .map(|(s, _)| {
-            let _leaf = substeps::leaf(sub, Step::DetectKnots);
             let sigma = knot_sigma.at(s, w, h, second.sigma_f_measured);
             let m = knot_metrics(&d, present.as_deref(), w, h, s.x, s.y, field.fwhm_px, sigma);
             knot_verdict(
@@ -1523,25 +1443,55 @@ fn detect_on(
             )
         })
         .collect();
-    let mut kept = Vec::with_capacity(seeds.len());
-    let mut extended = Vec::with_capacity(seeds.len());
-    let mut filter_snr = Vec::with_capacity(seeds.len());
+    // The own-scale rescue (rule R): each seed the knot tests called structure is re-read at its own scale; the seeds'
+    // order and every other seed stay in the rescue itself, only verdicts flip and a rescued seed takes its own centre, peak
+    // and flux; the flux order is restored below.
+    let mut seeds = seeds;
+    let rescued = {
+        let sigma_at = |s: &Seed, fwhm: f64| -> f64 {
+            let at = match pass_noise(fwhm, 1) {
+                PassNoise::Propagated { map, gain, .. } => KnotSigma::Propagated { map, gain },
+                PassNoise::Measured => KnotSigma::Measured(second.sigma_f_measured),
+            };
+            at.at(s, w, h, second.sigma_f_measured)
+        };
+        let ctx = rescue::Ctx {
+            d: &d,
+            present: present.as_deref(),
+            w,
+            h,
+            field: field.fwhm_px,
+            threshold,
+            sigma_at: &sigma_at,
+        };
+        rescue::rescue(&ctx, &mut seeds, &mut verdicts)
+    };
+    let mut survivors: Vec<(Seed, f64, bool)> = Vec::with_capacity(seeds.len());
     let mut structure_dropped = 0usize;
     for ((s, snr), v) in seeds.into_iter().zip(verdicts) {
         match v {
             KnotVerdict::Structure => structure_dropped += 1,
-            v => {
-                kept.push(s);
-                extended.push(v == KnotVerdict::Extended);
-                filter_snr.push(snr);
-            }
+            v => survivors.push((s, snr, v == KnotVerdict::Extended)),
         }
+    }
+    // A rescued seed took its own scale's flux, which can stand above seeds that sorted before it: the list is put back
+    // in flux order (stable; the order a list without a rescue already has), the one order rule D's block, the star
+    // limit and every reader of the list rely on.
+    if rescued.rescued > 0 {
+        survivors.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
+    }
+    let mut kept = Vec::with_capacity(survivors.len());
+    let mut extended = Vec::with_capacity(survivors.len());
+    let mut filter_snr = Vec::with_capacity(survivors.len());
+    for (s, snr, e) in survivors {
+        kept.push(s);
+        extended.push(e);
+        filter_snr.push(snr);
     }
     let found = kept.len();
     kept.truncate(max_stars);
     extended.truncate(max_stars);
     filter_snr.truncate(max_stars);
-    drop(knots_span);
     let report = DetectionReport {
         sigma_f: second.sigma_f,
         sigma_f_measured: second.sigma_f_measured,
@@ -1570,7 +1520,6 @@ fn detect_on(
         spikes = second.spikes,
         stars_detected = kept.len(),
         count = found,
-        width_hint_px = hint_used,
         "matched filter seeds detected"
     );
     (kept, field, report)
@@ -1636,30 +1585,26 @@ pub(super) fn near_clip(
     sat.near_clip(vals)
 }
 
-/// What the module's matched filter measured on one plane besides its seeds (Task 10b, F-10): the detection noise of
-/// its second pass and the knot tests' outcome. Reported (the probe's frame line), not persisted.
+/// What the detection measured on a plane besides its seeds: the filtered noise, and what the tests for nebula structure
+/// did.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct DetectionReport {
-    /// The σ_f the second pass thresholded at (working units): the median of the propagated σ_f(x) over the
-    /// stratified sample, or the measured one when no gain was measured.
+    /// The filtered noise the threshold was applied to, in working units: its median over a sample of the plane.
     pub sigma_f: f64,
-    /// 1.4826·MAD of the second pass's filtered plane over the stratified sample: the threshold's σ through Task 10.
+    /// The scatter of the filtered plane itself (1.4826 · MAD over a sample), for comparison with the noise the threshold used.
     pub sigma_f_measured: f64,
-    /// The noise's filtered-to-pixel σ ratio at the second pass's kernel and grid: exactly 1 on a plane whose pixels
-    /// were never spatially mixed (ruling C-7), read from the plane on a mixed one; NaN when none was measured.
+    /// The noise after the filter over the pixel noise: 1 on a plane of independent pixels, more on a mixed one, NaN when it was
+    /// not measured.
     pub noise_gain: f64,
-    /// The seeds the knot test dropped as structure (ruling A3).
+    /// The seeds dropped as nebula structure.
     pub structure_dropped: usize,
-    /// One per returned seed, in seed order: the knot test flagged it extended (ruling A3). An extended seed is fitted
-    /// but leaves the β sample, `c`'s qualifiers and the frame statistic (ruling P3).
+    /// One entry per seed, in order: it was flagged extended.
     pub extended: Vec<bool>,
-    /// One per returned seed, in seed order: its filtered SNR, the matched filter's response at its maximum over the
-    /// σ_f that pass thresholded it at (propagated, or measured when no gain was measured) - the probe's `filterSnr`
-    /// (controller addendum to phase A1, the lab's W.1 row).
+    /// One entry per seed, in order: the filter's response over the noise at that place.
     pub filter_snr: Vec<f64>,
-    /// The field's star-width envelope the knot bounds sit at (Task 10b A2b, rulings A2-1 and A2-2): F_env and its
-    /// spread `s`, px — the probe's `fieldWidthEnvelope` and `fieldWidthSpread`.
+    /// The width the tests for extended sources compare with, the upper edge of the stars' widths, and the spread of the widths,
+    /// px ([`WidthEnvelope`]).
     pub envelope: WidthEnvelope,
     /// The noise's autocovariance the detection read on this plane (Task 11, ruling R11-1): the ONE read the aperture
     /// SNR's `kappa(A)` reuses. `None` where nothing was read: a plane stated white (gain 1 by derivation, `kappa`
@@ -1686,16 +1631,15 @@ impl DetectionReport {
     }
 }
 
-/// The detection noise of one plane at one kernel (Task 10b ruling A1), [`detection_noise`]'s answer.
+/// The noise of a plane after the filter, at one kernel ([`detection_noise`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DetectionNoise {
-    /// σ_f(x), working units: the mesh's per-cell clipped σ (its noise map) × `gain`; the measured σ_f everywhere
-    /// when no gain was measured.
+    /// The filtered noise at each pixel, in working units.
     pub sigma: Vec<f32>,
-    /// The noise's filtered-to-pixel σ ratio at the kernel: exactly 1 when the caller stated the noise white (rulings C-7, C-10), else
-    /// read once per plane on the high-pass residual; NaN when not measured.
+    /// The noise after the filter over the pixel noise: 1 when the pixels were stated independent, else read from the plane. NaN
+    /// when not measured.
     pub gain: f64,
-    /// 1.4826·MAD of the filtered plane over the stratified sample: σ_f as measured through Task 10.
+    /// The scatter of the filtered plane itself, 1.4826 · MAD over a sample.
     pub measured: f64,
 }
 
@@ -1716,11 +1660,8 @@ impl DetectionNoise {
     }
 }
 
-/// The plane's detection noise at a kernel of FWHM `fwhm` px on the full-resolution grid (Task 10b ruling A1): the
-/// plane's one mesh ([`domain::background_mesh`] with its noise map) over the present pixels, the noise's correlation
-/// read on the high-pass residual of the background-subtracted plane ([`NoiseCorrelation`]), `gain` at the kernel,
-/// `sigma = noise map × gain` (`pixel_noise` as in [`detect`]), and `measured` = today's σ_f of the filtered plane. [`detect`] uses the same pieces per
-/// pass; this is their one-kernel view (tests, the probe).
+/// The noise of a plane after a Gaussian filter of `fwhm` px: the noise of each background cell times the factor by which
+/// the filter changes it. For planes of mixed pixels that factor is read from the plane.
 pub fn detection_noise(
     plane: &[f32],
     w: usize,
@@ -1856,19 +1797,6 @@ pub struct NoiseCorrelation {
 }
 
 impl NoiseCorrelation {
-    /// A hand-built correlation for the encoding pin (Plan A Task 11c): exact binary fractions, `c[dy][dx]` =
-    /// `(dy * side + dx) / 64`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn for_pin() -> NoiseCorrelation {
-        let mut c = [[0.0; NOISE_CORR_SIDE]; NOISE_CORR_SIDE];
-        for (dy, row) in c.iter_mut().enumerate() {
-            for (dx, v) in row.iter_mut().enumerate() {
-                *v = (dy * NOISE_CORR_SIDE + dx) as f64 / 64.0 + 1.0;
-            }
-        }
-        NoiseCorrelation { c }
-    }
-
     /// The correlation coefficients `rho(L) = C(L) / C(0)` at `|L|inf <= NOISE_CORR_REACH`, `rho[dy + R][dx + R]`
     /// (Task 11, ruling R11-1): what an aperture's `kappa(A)` sums. `rho[R][R]` is exactly 1.
     #[doc(hidden)]
@@ -2223,7 +2151,7 @@ fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     Some(x)
 }
 
-/// The knot tests' one-sided level (Task 10b ruling A3, D2): z = 3.09, a 0.1 % false-alarm rate per seed.
+/// How many σ a seed must differ by before the tests for nebula structure act: a 0.1 % false alarm rate per seed.
 pub const KNOT_Z: f64 = 3.09;
 
 /// The read-error law of one half-maximum read (Task 10b A2b, ruling A2-2): a read at peak SNR ν ([`HalfmaxRead`]'s
@@ -2241,40 +2169,25 @@ fn read_error(nu: f64) -> f64 {
 
 /// The factor `1 - KNOT_Z·e(ν₁₀)` = 0.715 of the field width below which a read is no star of that width: a star at least
 /// F wide reads, at the knot tests' [`KNOT_Z`] σ, no narrower than `F·(1 - KNOT_Z·e(ν))`, and e is largest at the
-/// readability gate ν = `WIDTH_START_MIN_PEAK_SNR` ([`read_error`]). The envelope's floor ([`WidthEnvelope`]) and the
-/// width hint's rescue test ([`detect_with`], Plan D D1 r3) are this one number times a width.
+/// readability gate ν = `WIDTH_START_MIN_PEAK_SNR` ([`read_error`]). The envelope's floor ([`WidthEnvelope`]) is this one
+/// number times a width.
 #[doc(hidden)]
 pub fn envelope_floor_factor() -> f64 {
     1.0 - KNOT_Z * read_error(WIDTH_START_MIN_PEAK_SNR)
 }
 
-/// The field's star-width envelope (Task 10b A2b; rulings A2-1, A2-2): the FWHM the knot bounds' β 1.5 star is drawn
-/// at, F_env = F_field + [`KNOT_Z`]·s. F_field is the MODE of the stars' widths (A2), so half the real stars are broader
-/// than it, and a bound at F_field flags them extended; the bound sits at the widths' upper envelope at the knot tests'
-/// own level instead. `s` is the stars' width spread: 1.4826 × the median of F_field − w over the readable reads w (the
-/// field width's own pool, [`field_width_of`]) with `floor ≤ w ≤ F_field` — the lower half about F_field, mirrored:
+/// The upper edge of the widths of a field's stars. The star width of a field is the most frequent one, so half the real
+/// stars are wider; a source counts as extended only when it is wider than this edge: the star width plus [`KNOT_Z`] times
+/// the spread of the widths.
 ///
-/// - the LOWER half, because every contaminant of a half-maximum read the mode leaves out is WIDER than the PSF (a
-///   clipped core, a blend, a knot, a sky bump: A2's derivation), so the upper half carries them and the lower does not;
-/// - the floor `F_field·(1 − KNOT_Z·e(10))` = 0.715·F_field, because a star at least F_field wide reads, at the knot
-///   tests' 3.09 σ, no narrower than `F_field·(1 − 3.09·e(ν))`, and e is largest at the readability gate ν = 10
-///   (`WIDTH_START_MIN_PEAK_SNR`, Task 6b R1; [`read_error`]). A read below it is no star of the field's width but a
-///   narrower event — a single-pixel event reads ≈ 1.3 px at SNR 10–18, up to 29 % of a real frame's readable reads —
-///   that would otherwise fill the lower half and set its median.
-///
-/// The measured lower-half spread carries each read's own half-maximum error, which is not the stars' spread: the knot
-/// tests' 3.09·σ_r already adds every seed's noise, so the envelope is the TRUE width spread — the measured spread with
-/// the mean of (F_field·e(ν_i))² over the reads that set it removed in quadrature, `s² = max(0, s_measured² − mean)`
-/// (Task 10b A2b, ruling A2-3: E4n). On stars of one width the spread reads 0 (F_env = F_field), not the read noise.
-///
-/// No readable read in `[floor, F_field]` (none at all, or a field width clamped below every read): `s = 0` and the
-/// bounds sit at the field width.
+/// The spread is taken from the narrower half of the widths, because everything that is not a star (clipped cores, blends,
+/// nebula knots) is on the wide side. The error of each width reading is taken off it. It is 0 when no width can be read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct WidthEnvelope {
-    /// `s_true`, px: the stars' width spread about the field width, the reads' own error removed.
+    /// The spread of the stars' widths, px, with the error of the readings taken off.
     pub spread_px: f64,
-    /// F_env = F_field + [`KNOT_Z`]·`spread_px`, px.
+    /// The upper edge: the star width plus [`KNOT_Z`]·`spread_px`, px.
     pub fwhm_px: f64,
 }
 
@@ -2317,11 +2230,8 @@ impl WidthEnvelope {
     }
 }
 
-/// One seed's knot metrics (Task 10b ruling A3, D2 §3): Gaussian kernels at `fwhm` (F) and `2·fwhm` (2F) centred on the
-/// seed's sub-pixel position. `snr`, `snr_2f`: the plain responses `Σk·d/√Σk²` (each kernel truncated at 3σ of its
-/// own), over `sigma`; `rho` their kernels' correlation. `z`, `z_2f`: the zero-sum responses over the 2F box (each
-/// kernel with the box mean removed), over `sigma`; `rho_z` their correlation. Absent pixels (`present[i] == false`, or
-/// outside the plane) leave every sum.
+/// The filter's responses to one seed at the width of the kernel and at twice that width, over the noise: `snr` and `snr_2f`
+/// as they are, `z` and `z_2f` with the local mean taken off. `rho` and `rho_z` are the correlations of the two kernels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnotMetrics {
     pub snr: f64,
@@ -2332,16 +2242,15 @@ pub struct KnotMetrics {
     pub rho_z: f64,
 }
 
-/// The bounds of the two ratios: [`knot_metrics`] at the field width of a pixel-centred, point-sampled Moffat β =
-/// `BETA_BOUNDS.0` star — the broadest profile the fit models — of FWHM the field's star-width envelope F_env
-/// ([`WidthEnvelope`], Task 10b A2b) (`plain` = `snr_2f/snr`, `zero_sum` = `z_2f/z`).
+/// The ratios `snr_2f / snr` (`plain`) and `z_2f / z` (`zero_sum`) of the widest star the field can hold; a seed over them is
+/// wider than a star.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnotBounds {
     pub plain: f64,
     pub zero_sum: f64,
 }
 
-/// A seed's knot verdict (Task 10b ruling A3): a point source, an extended one (kept, flagged) or structure (dropped).
+/// What a seed is: a point source, an extended one (kept and flagged), or structure (dropped).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnotVerdict {
     Star,
@@ -2433,10 +2342,8 @@ pub fn knot_metrics(
     }
 }
 
-/// The knot bounds of the kernels at `fwhm` (see [`KnotBounds`]): the metrics, through the kernels at `fwhm`, of a
-/// noiseless Moffat β = `BETA_BOUNDS.0` star of FWHM `star_fwhm` — the field's star-width envelope (Task 10b A2b;
-/// `star_fwhm = fwhm` is A3's bound at the field width) — point-sampled and centred on a pixel of a stamp wide enough
-/// to hold the 2F box.
+/// The [`KnotBounds`] for a kernel of `fwhm` px and a star of `star_fwhm` px, from a noiseless Moffat with the lowest β the
+/// fit allows.
 pub fn knot_bounds(fwhm: f64, star_fwhm: f64) -> KnotBounds {
     let beta = BETA_BOUNDS.0;
     let s = fwhm / GAUSSIAN_FWHM_PER_SIGMA;
@@ -2456,12 +2363,9 @@ pub fn knot_bounds(fwhm: f64, star_fwhm: f64) -> KnotBounds {
     }
 }
 
-/// The knot verdict (Task 10b ruling A3; D2 §3, thresholds derived from the PSF and the noise, never tuned): a
-/// `near_clip` seed is a star (its clipped core is the saturation flag's, Task 10c); else STRUCTURE when its plain
-/// ratio `snr_2f/snr` exceeds `bounds.plain` by [`KNOT_Z`] of the ratio's noise `√(1 + p² − 2pρ)/snr` AND its zero-sum
-/// response `z` is below `threshold` (no compact source at F); else EXTENDED when `z > 0` and its zero-sum ratio
-/// `z_2f/z` exceeds `bounds.zero_sum` by [`KNOT_Z`] of `√(1 + q² − 2qρ_z)/z`; else a star. A metric that is not a
-/// number decides nothing.
+/// Judge a seed by its [`KnotMetrics`]. A seed near the clip level is a star. It is structure when its plain ratio is over
+/// the bound by [`KNOT_Z`] σ and its response `z` is under `threshold`; extended when its zero-sum ratio is over the bound by
+/// as much; else a star. A metric that is not a number decides nothing.
 pub fn knot_verdict(
     m: &KnotMetrics,
     bounds: KnotBounds,
@@ -2490,16 +2394,11 @@ pub fn knot_verdict(
     KnotVerdict::Star
 }
 
-/// PA-17: the azimuthal half-maximum width of one star — rings of 0.5 px about the brightest pixel in a box of
-/// half-width `box_r`, background = the box rim's median, FWHM = 2 × the radius where the ring-mean profile
-/// crosses half the brightest pixel (linear interpolation between the bracketing rings). `None` when the profile
-/// never crosses inside the box or the box leaves the image/mask.
+/// The width of one star without a fit: the diameter at which its mean profile falls to half of its brightest pixel.
 ///
-/// The brightest pixel is the brightest present pixel within 2 px of `(x, y)`, and the box is centred on it. Absent
-/// pixels (non-finite, or `false` in `mask`) are left out of every ring and of the rim; a ring that holds no present
-/// pixel is skipped (rings of 0.5 px about a pixel centre are empty between the distances the grid holds), and a
-/// ring's radius is the mean distance of its pixels. The box "leaves the image/mask" when it crosses the image edge
-/// or its rim holds no present pixel. Only the pixels within `box_r` of the centre form rings.
+/// The profile is read in rings of 0.5 px about the brightest pixel within 2 px of `(x, y)`, over the median of the rim of a
+/// box of half-width `box_r`. Absent pixels are left out. `None` when the profile never falls to half inside the box, or the
+/// box leaves the image or its rim has no present pixel.
 pub fn halfmax_width(
     plane: &[f32],
     w: usize,
@@ -2531,10 +2430,28 @@ fn halfmax_read(
     box_r: usize,
     mask: Option<&[bool]>,
 ) -> Option<HalfmaxRead> {
-    if box_r == 0 || !x.is_finite() || !y.is_finite() || plane.len() != w * h {
+    if plane.len() != w * h {
         return None;
     }
-    let present = |i: usize| plane[i].is_finite() && mask.map_or(true, |m| m[i]);
+    halfmax_read_g(&|i| plane[i], w, h, x, y, box_r, mask)
+}
+
+/// [`halfmax_read`] on the plane `get` reads (a pixel index → its value, `w * h` pixels): the same arithmetic, so a
+/// getter that returns the plane's own values gives the same read bit for bit. The event mask's width reads take the
+/// in-painted plane through a getter over the sparse event list instead of a copy of the plane.
+fn halfmax_read_g<G: Fn(usize) -> f32>(
+    get: &G,
+    w: usize,
+    h: usize,
+    x: f64,
+    y: f64,
+    box_r: usize,
+    mask: Option<&[bool]>,
+) -> Option<HalfmaxRead> {
+    if box_r == 0 || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let present = |i: usize| get(i).is_finite() && mask.map_or(true, |m| m[i]);
     let (sx, sy) = (x.round() as i64, y.round() as i64);
     let mut best: Option<(i64, i64, f32)> = None;
     for yy in sy - HALFMAX_PEAK_SEARCH_PX..=sy + HALFMAX_PEAK_SEARCH_PX {
@@ -2543,8 +2460,8 @@ fn halfmax_read(
                 continue;
             }
             let i = yy as usize * w + xx as usize;
-            if present(i) && best.map_or(true, |(_, _, v)| plane[i] > v) {
-                best = Some((xx, yy, plane[i]));
+            if present(i) && best.map_or(true, |(_, _, v)| get(i) > v) {
+                best = Some((xx, yy, get(i)));
             }
         }
     }
@@ -2558,13 +2475,13 @@ fn halfmax_read(
     for d in -r..=r {
         for (dx, dy) in [(d, -r), (d, r)] {
             if present(at(dx, dy)) {
-                rim.push(plane[at(dx, dy)]);
+                rim.push(get(at(dx, dy)));
             }
         }
         if d > -r && d < r {
             for (dx, dy) in [(-r, d), (r, d)] {
                 if present(at(dx, dy)) {
-                    rim.push(plane[at(dx, dy)]);
+                    rim.push(get(at(dx, dy)));
                 }
             }
         }
@@ -2596,11 +2513,13 @@ fn halfmax_read(
                 continue;
             }
             let i = at(dx, dy);
-            if !present(i) {
+            // (one read of the pixel, for the presence test and the sum: the overlay's getter is not free)
+            let v = get(i);
+            if !(v.is_finite() && mask.map_or(true, |m| m[i])) {
                 continue;
             }
             let ring = &mut rings[(dist / 0.5) as usize];
-            ring.0 += plane[i] as f64;
+            ring.0 += v as f64;
             ring.1 += dist;
             ring.2 += 1;
         }
@@ -2700,6 +2619,76 @@ fn readable_widths(
         .collect()
 }
 
+/// [`halfmax_read`] on the plane as the event mask in-painted it (`ov`, over `plane`). The read touches only the pixels
+/// within `box_r + HALFMAX_PEAK_SEARCH_PX` of the seed's pixel: when none of them is an event the read is made on
+/// `plane` itself, otherwise on a copy of that rectangle (the image's own part of it) with the events' values put in,
+/// read as a plane of its own with the seed's coordinates shifted by the rectangle's corner (every bounds test of the
+/// read gives the same answer: a crop edge that is not the image's edge is farther from the box than the box's reach).
+/// The result is the read of the in-painted plane, bit for bit. A `mask` is indexed by the image's pixels: that read
+/// goes through the per-pixel getter.
+#[allow(clippy::too_many_arguments)]
+fn halfmax_read_ov(
+    plane: &[f32],
+    ov: &EventOverlay,
+    w: usize,
+    h: usize,
+    x: f64,
+    y: f64,
+    box_r: usize,
+    mask: Option<&[bool]>,
+) -> Option<HalfmaxRead> {
+    if box_r == 0 || !x.is_finite() || !y.is_finite() || plane.len() != w * h {
+        return None;
+    }
+    if mask.is_some() {
+        return halfmax_read_g(&|i| ov.value(plane, i), w, h, x, y, box_r, mask);
+    }
+    let (sx, sy) = (x.round() as i64, y.round() as i64);
+    let reach = HALFMAX_PEAK_SEARCH_PX + box_r as i64;
+    let (x0, x1) = ((sx - reach).max(0), (sx + reach + 1).min(w as i64));
+    let (y0, y1) = ((sy - reach).max(0), (sy + reach + 1).min(h as i64));
+    if x0 >= x1 || y0 >= y1 || !ov.any_in(w, x0 as usize, x1 as usize, y0 as usize, y1 as usize) {
+        return halfmax_read_g(&|i| plane[i], w, h, x, y, box_r, None);
+    }
+    let crop = ov.crop(plane, w, x0 as usize, x1 as usize, y0 as usize, y1 as usize);
+    let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    halfmax_read_g(&|i| crop[i], cw, ch, x - x0 as f64, y - y0 as f64, box_r, None)
+}
+
+/// [`own_halfmax_read`] on the in-painted plane ([`halfmax_read_ov`]).
+fn own_halfmax_read_ov(
+    plane: &[f32],
+    ov: &EventOverlay,
+    w: usize,
+    h: usize,
+    x: f64,
+    y: f64,
+    mask: Option<&[bool]>,
+) -> Option<HalfmaxRead> {
+    let first = halfmax_read_ov(plane, ov, w, h, x, y, HALFMAX_BOX_PX, mask)?;
+    if first.width < HALFMAX_REMEASURE_FROM_PX {
+        return Some(first);
+    }
+    let wide = ((3.0 * first.width).ceil() as usize).min(HALFMAX_BOX_MAX_PX);
+    Some(halfmax_read_ov(plane, ov, w, h, x, y, wide, mask).unwrap_or(first))
+}
+
+/// [`readable_widths`] on the plane the event mask in-painted ([`halfmax_read_ov`]).
+fn readable_widths_ov(
+    plane: &[f32],
+    ov: &EventOverlay,
+    w: usize,
+    h: usize,
+    at: &[(f64, f64)],
+    mask: Option<&[bool]>,
+) -> Vec<(f64, f64)> {
+    at.par_iter()
+        .filter_map(|&(x, y)| own_halfmax_read_ov(plane, ov, w, h, x, y, mask))
+        .filter(|r| r.snr >= WIDTH_START_MIN_PEAK_SNR)
+        .map(|r| (r.width, r.snr))
+        .collect()
+}
+
 /// The field width of the readable reads `widths` ([`field_width_from`]): their half-sample mode, clamped, and that mode
 /// UNCLAMPED (`None` for an empty pool; the floor warn's `mode_px`); sorts `widths`.
 fn field_width_of_reads(widths: &mut [f64]) -> (FieldWidth, Option<f64>) {
@@ -2758,7 +2747,7 @@ fn half_sample_mode(v: &mut [f64]) -> f64 {
 /// seeds, Plan C's mosaic sites); the fit's width start reads the field width it returns (Task 6b). No readable read →
 /// `from_stars = 0` and the first pass's 3 px. The width may be [`FieldWidth::at_floor`]: a caller reading it carries
 /// the flag (`fieldWidthAtFloor`) with NO warn — the warn lives only in the detection path (`detect_on`).
-pub fn field_width_of(
+pub(crate) fn field_width_of(
     plane: &[f32],
     w: usize,
     h: usize,
@@ -2814,7 +2803,8 @@ mod tests {
         h
     }
 
-    /// `detect_on` as `detect_with` calls it (the mesh from the plane), on the calling thread.
+    /// `detect_on` as `detect_with` calls it for a mono plane (the mesh from the plane; the event mask on a plane stated
+    /// White, as `measure_plane` asks), on the calling thread.
     fn detect_plane(
         scaled: &[f32],
         w: usize,
@@ -2822,7 +2812,19 @@ mod tests {
         mask: Option<&[bool]>,
         pixel_noise: PixelNoise,
     ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
-        let (noise, _) = domain::noise_model(scaled, w, h, None);
+        detect_plane_with(scaled, w, h, mask, pixel_noise, pixel_noise == PixelNoise::White)
+    }
+
+    /// [`detect_plane`] with the event mask's switch given.
+    fn detect_plane_with(
+        scaled: &[f32],
+        w: usize,
+        h: usize,
+        mask: Option<&[bool]>,
+        pixel_noise: PixelNoise,
+        event_mask: bool,
+    ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
+        let (noise, _) = domain::noise_model(scaled, w, h, None, None);
         let mesh = domain::background_mesh(scaled, w, h, mask, true);
         detect_on(
             scaled,
@@ -2835,8 +2837,7 @@ mod tests {
             pixel_noise,
             mesh,
             None,
-            None,
-            None,
+            event_mask,
         )
     }
 
@@ -2913,226 +2914,6 @@ mod tests {
             (fw.fwhm_px / f_twin - 1.0).abs() <= 0.1,
             "events {fw:?} vs the event-free twin {f_twin}"
         );
-    }
-
-    /// `detect_with` as a caller with a field-width hint calls it (Plan D D1 r3): on the calling thread (no pool, so a
-    /// log capture sees its events), a White plane at the default threshold, the pool's width and `hint` the caller's.
-    fn detect_hinted(
-        scaled: &[f32],
-        (w, h): (usize, usize),
-        hint: Option<f64>,
-    ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
-        let (noise, _) = domain::noise_model(scaled, w, h, None);
-        detect_with(
-            scaled,
-            w,
-            h,
-            &noise,
-            DEFAULT_THRESHOLD,
-            24576,
-            None,
-            None,
-            PixelNoise::White,
-            None,
-            None,
-            None,
-            hint,
-        )
-    }
-
-    /// [`detect_hinted`] and everything it logged.
-    fn detect_hinted_logged(
-        scaled: &[f32],
-        size: (usize, usize),
-        hint: Option<f64>,
-    ) -> ((Vec<Seed>, FieldWidth, DetectionReport), String) {
-        let mut out = None;
-        let logs = crate::test_support::captured_logs(|| {
-            out = Some(detect_hinted(scaled, size, hint));
-        });
-        (out.unwrap(), logs)
-    }
-
-    /// 300 Moffat stars of FWHM 5 px with noise, scaled: the pool reads about 5 px and is healthy.
-    fn healthy_pool_field() -> Vec<f32> {
-        let (mut data, _, sigma) = broad_star_field();
-        add_noise(&mut data, sigma as f32, 302);
-        working(&data)
-    }
-
-    const BROAD: (usize, usize) = (2048, 2048);
-    const WIDTH_CHOSEN: &str = "matched filter: field width chosen";
-    const WIDTH_RESCUED: &str =
-        "matched filter: the pool's field width failed; the caller's hint is used";
-
-    /// Plan D D1 r3 (review r2, I1): a width hint is a rescue, not a replacement. A pool whose width is not under the
-    /// hint's envelope floor (the factor the knot bounds' own envelope uses, `1 - KNOT_Z * e(10)` = 0.715) stands: the
-    /// detection is bit for bit the one without a hint, whatever the hint (wider, narrower, equal), and the choice is
-    /// a `debug!` that says why.
-    #[test]
-    fn a_width_hint_leaves_a_healthy_pools_width_alone() {
-        let scaled = healthy_pool_field();
-        let plain = detect_hinted(&scaled, BROAD, None);
-        let own = plain.1;
-        assert!(
-            (own.fwhm_px / 5.0 - 1.0).abs() <= 0.1 && own.from_stars >= 100 && !own.at_floor(),
-            "{own:?}"
-        );
-        let want = detect_digest(&plain);
-        // The widest hint the pool's width still stands against: own = factor * hint.
-        let edge = own.fwhm_px / envelope_floor_factor();
-        for hint in [
-            0.5 * own.fwhm_px,
-            own.fwhm_px,
-            1.2 * own.fwhm_px,
-            0.97 * edge,
-        ] {
-            let (out, logs) = detect_hinted_logged(&scaled, BROAD, Some(hint));
-            assert_eq!(
-                detect_digest(&out),
-                want,
-                "hint {hint}: {:?} vs {own:?}",
-                out.1
-            );
-            assert_eq!(out.1, own, "hint {hint}");
-            assert_eq!(
-                logs.matches(WIDTH_CHOSEN).count(),
-                1,
-                "hint {hint}:\n{logs}"
-            );
-            assert!(logs.contains("reason=\"healthy\""), "hint {hint}:\n{logs}");
-            assert!(!logs.contains(WIDTH_RESCUED), "hint {hint}:\n{logs}");
-        }
-    }
-
-    /// Plan D D1 r3: the pool's width under the hint's envelope floor is what the rescue answers - the report's width
-    /// is then the hint (clamped to the module's range) over the same pool of reads, the seeds are the hinted pass 2's,
-    /// and the rescue is a `warn!` that names the hint, the pool's width and the reason.
-    #[test]
-    fn a_pool_width_under_the_hints_envelope_floor_takes_the_hint() {
-        let scaled = healthy_pool_field();
-        let own = detect_hinted(&scaled, BROAD, None).1;
-        let edge = own.fwhm_px / envelope_floor_factor();
-        for hint in [1.03 * edge, 2.0 * own.fwhm_px, 100.0] {
-            let (out, logs) = detect_hinted_logged(&scaled, BROAD, Some(hint));
-            assert!(!out.0.is_empty(), "hint {hint}");
-            assert_eq!(
-                out.1.fwhm_px,
-                hint.clamp(FIELD_WIDTH_MIN_PX, FIELD_WIDTH_MAX_PX),
-                "hint {hint}"
-            );
-            assert_eq!(
-                out.1.from_stars, own.from_stars,
-                "hint {hint}: the same pool of reads"
-            );
-            assert_eq!(
-                logs.matches(WIDTH_RESCUED).count(),
-                1,
-                "hint {hint}:\n{logs}"
-            );
-            let line = logs.lines().find(|l| l.contains(WIDTH_RESCUED)).unwrap();
-            assert!(
-                line.contains("WARN") && line.contains("reason=\"below_envelope_floor\""),
-                "{line}"
-            );
-            assert!(
-                line.contains(&format!("width_hint_px={hint}")) && line.contains("pool_fwhm_px="),
-                "{line}"
-            );
-        }
-    }
-
-    /// Plan D D1 r3: a pool whose width is at the clamp floor (the single-pixel defects of a plane with no detection
-    /// median, hc11 G) is rescued by a hint that is NOT over the envelope floor by itself - the at-floor condition
-    /// answers on its own.
-    #[test]
-    fn a_pool_at_the_clamp_floor_takes_the_hint() {
-        let size = (1024usize, 1024usize);
-        let sharp = working(&gaussian_stars_field(1.2, 311));
-        let plain = detect_hinted(&sharp, size, None);
-        assert!(
-            plain.1.from_stars >= 20 && plain.1.at_floor(),
-            "{:?}",
-            plain.1
-        );
-        // 1.7 px: over the narrowest read (1.607), and the pool's 1.5 is NOT under 0.715 * 1.7.
-        let hint = 1.7;
-        assert!(plain.1.fwhm_px >= envelope_floor_factor() * hint);
-        let (out, logs) = detect_hinted_logged(&sharp, size, Some(hint));
-        assert_eq!(out.1.fwhm_px, hint);
-        assert_eq!(out.1.from_stars, plain.1.from_stars);
-        assert!(!out.1.at_floor(), "{:?}", out.1);
-        let line = logs
-            .lines()
-            .find(|l| l.contains(WIDTH_RESCUED))
-            .unwrap_or_else(|| panic!("{logs}"));
-        assert!(
-            line.contains("reason=\"at_floor\"") && line.contains("mode_px="),
-            "{line}"
-        );
-    }
-
-    /// Plan D D1 r3: a pool that read nothing has no width to keep; the hint stands (the r2 behaviour, there being
-    /// nothing a hint could replace).
-    #[test]
-    fn a_pool_that_reads_nothing_takes_the_hint() {
-        let (data, w, h) = fixture_field(7, 0.05, 0.002);
-        let scaled = working(&data);
-        let plain = detect_hinted(&scaled, (w, h), None);
-        assert_eq!(
-            (plain.1.from_stars, plain.1.fwhm_px),
-            (0, FIRST_PASS_FWHM_PX)
-        );
-        let (out, logs) = detect_hinted_logged(&scaled, (w, h), Some(4.0));
-        assert_eq!((out.1.fwhm_px, out.1.from_stars), (4.0, 0));
-        assert!(logs.contains("reason=\"no_read\""), "{logs}");
-        // Review r3, n2: the pool's 3 px is the first pass's default, not a read, so the lines do not report it as one.
-        for line in logs.lines().filter(|l| l.contains("reason=\"no_read\"")) {
-            assert!(!line.contains("pool_fwhm_px="), "{line}");
-        }
-        assert_eq!(
-            logs.lines()
-                .filter(|l| l.contains("reason=\"no_read\""))
-                .count(),
-            2,
-            "{logs}"
-        );
-    }
-
-    /// Plan D D1 r3 (review r2, m3): a hint that is no star width is refused with a `warn!` that names it and the plane's
-    /// own width is read, as without a hint, bit for bit - not a number, not positive, or under the narrowest star a
-    /// half-maximum read gives (1.607 px; the rest of the module calls a width below it "at the floor", and a hint there
-    /// would report that without a word).
-    #[test]
-    fn a_hint_that_is_no_star_width_is_refused_by_name() {
-        let scaled = healthy_pool_field();
-        let want = detect_digest(&detect_hinted(&scaled, BROAD, None));
-        for (hint, message) in [
-            (f64::NAN, "is not a positive number"),
-            (f64::INFINITY, "is not a positive number"),
-            (0.0, "is not a positive number"),
-            (-3.0, "is not a positive number"),
-            (1.2, "is under the narrowest star"),
-            (1.6, "is under the narrowest star"),
-        ] {
-            let (out, logs) = detect_hinted_logged(&scaled, BROAD, Some(hint));
-            assert_eq!(detect_digest(&out), want, "hint {hint}");
-            let line = logs
-                .lines()
-                .find(|l| l.contains(message))
-                .unwrap_or_else(|| panic!("hint {hint}: no '{message}' in\n{logs}"));
-            assert!(
-                line.contains("WARN") && line.contains(&format!("width_hint_px={hint}")),
-                "{line}"
-            );
-            assert!(
-                !logs.contains(WIDTH_CHOSEN) && !logs.contains(WIDTH_RESCUED),
-                "hint {hint}:\n{logs}"
-            );
-        }
-        // The narrowest read itself is a star width: it is taken (and stands or rescues like any other).
-        let (_, logs) = detect_hinted_logged(&scaled, BROAD, Some(FIELD_WIDTH_FLOOR_READ_PX));
-        assert!(!logs.contains("is under the narrowest star"), "{logs}");
     }
 
     /// The reference median of `d`'s window at `(x, y)` over its present pixels, by a full sort.
@@ -3542,19 +3323,45 @@ mod tests {
         }
     }
 
-    /// M5: the White digest with a few single-pixel events on the fixture, pinned at the fix head (route E, r1). It
-    /// pins d_M's effect bit for bit, which the event-free `NEW_WHITE_DIGEST` cannot.
-    const EVENTS_WHITE_DIGEST: u64 = 0xf919_0ffb_6e50_1fa9;
+    /// M5: the White digest with a few single-pixel events on the fixture, pinned at the fix head (route E, r1), with
+    /// the event mask off (`unmasked`), and the same plane with the event mask on, as `measure_plane` detects a White
+    /// plane (rule M; `masked`): the events are in-painted before pass 2, the centroids and the knot tests read them.
+    /// The unmasked row pins d_M's effect bit for bit, which the event-free `NEW_WHITE_DIGEST` cannot, and shows the
+    /// mask off is the detector as it was. Rows are keyed `<arch>-<os>` (`std::env::consts`), the masked one pinned at
+    /// the port (task 2); a platform with no row checks determinism and prints its row.
+    fn pinned_event_digests() -> Option<(u64, u64)> {
+        match (std::env::consts::ARCH, std::env::consts::OS) {
+            ("aarch64", "macos") => Some((0xf919_0ffb_6e50_1fa9, 0xb9fc_517f_0e02_9d97)),
+            _ => None,
+        }
+    }
 
     #[test]
     fn the_white_plane_detector_digest_with_single_pixel_events_is_pinned() {
-        let (mut data, w, h) = fixture_field(7, 1.0, 0.002);
-        let placed = add_single_pixel_events(&mut data, (w, h), &[], 0.002, 100.0, 17);
-        assert!(placed >= 30, "{placed}");
-        let out = detect_plane(&working(&data), w, h, None, PixelNoise::White);
-        let digest = detect_digest(&out);
-        assert!(!out.1.at_floor(), "{:?}", out.1);
-        assert_eq!(digest, EVENTS_WHITE_DIGEST, "{digest:#018x}");
+        let run = || {
+            let (mut data, w, h) = fixture_field(7, 1.0, 0.002);
+            let placed = add_single_pixel_events(&mut data, (w, h), &[], 0.002, 100.0, 17);
+            assert!(placed >= 30, "{placed}");
+            let scaled = working(&data);
+            let unmasked = detect_plane_with(&scaled, w, h, None, PixelNoise::White, false);
+            assert!(!unmasked.1.at_floor(), "{:?}", unmasked.1);
+            let masked = detect_plane(&scaled, w, h, None, PixelNoise::White);
+            assert!(!masked.1.at_floor(), "{:?}", masked.1);
+            (detect_digest(&unmasked), detect_digest(&masked))
+        };
+        let (unmasked, masked) = run();
+        println!(
+            "PIN ROW {}-{}: unmasked {unmasked:#018x}, masked {masked:#018x}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
+        match pinned_event_digests() {
+            Some((u, m)) => {
+                assert_eq!(unmasked, u, "unmasked {unmasked:#018x}");
+                assert_eq!(masked, m, "masked {masked:#018x}");
+            }
+            None => assert_eq!((unmasked, masked), run(), "two runs agree"),
+        }
     }
 
     /// M2: a mask that leaves no 3x3 window three present pixels around a present centre (only the R sites of a Bayer
@@ -3638,6 +3445,148 @@ mod tests {
         );
     }
 
+    /// `n` Gaussian stars of FWHM `fwhm` (amplitude 0.3) spread on a 256 x 192 plane, background 0.08, noise 0.002.
+    fn few_star_plane(n: usize, fwhm: f64) -> (Vec<f32>, usize, usize) {
+        let (w, h) = (256usize, 192usize);
+        let stars: Vec<(f64, f64, f64)> = (0..n)
+            .map(|k| (40.3 + 45.0 * k as f64, 60.6 + 23.0 * (k % 3) as f64, 0.3))
+            .collect();
+        let mut data = gaussian_field(w, h, &stars, fwhm / GAUSSIAN_FWHM_PER_SIGMA, 0.08);
+        add_noise(&mut data, 0.002, 11);
+        (data, w, h)
+    }
+
+    #[test]
+    fn a_pool_of_four_reads_takes_the_no_read_path() {
+        let (data, w, h) = few_star_plane(4, 5.0);
+        let scaled = working(&data);
+        // the setup: four stars, all four readable
+        let out = detect_plane(&scaled, w, h, None, PixelNoise::White);
+        let at: Vec<(f64, f64)> = out.0.iter().map(|s| (s.x, s.y)).collect();
+        assert_eq!(readable_widths(&scaled, w, h, &at, None).len(), 4);
+        // the rule: under POOL_N_MIN reads the first pass's width stands, as when no star read
+        assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX, "{:?}", out.1);
+        assert_eq!(out.1.from_stars, 0);
+        assert_eq!(out.2.envelope.fwhm_px, FIRST_PASS_FWHM_PX);
+    }
+
+    #[test]
+    fn a_pool_of_five_reads_keeps_its_width() {
+        let (data, w, h) = few_star_plane(5, 4.0);
+        let scaled = working(&data);
+        let out = detect_plane(&scaled, w, h, None, PixelNoise::White);
+        assert_eq!(out.1.from_stars, POOL_N_MIN, "{:?}", out.1);
+        assert!((out.1.fwhm_px - 4.0).abs() < 0.4, "{:?}", out.1);
+    }
+
+    #[test]
+    fn the_small_pool_rule_runs_on_a_plane_not_stated_white_too() {
+        let (data, w, h) = few_star_plane(4, 5.0);
+        let out = detect_plane(&working(&data), w, h, None, PixelNoise::Mixed);
+        assert_eq!(out.1.from_stars, 0, "{:?}", out.1);
+        assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX);
+    }
+
+    /// Rule R through detection: three stars of FWHM 20 px, fewer than `POOL_N_MIN` readable, so rule W leaves the
+    /// field at its 3 px: pass 2 splits each star into fragments and the knot tests call them structure. Only the
+    /// own-scale rescue (`rescue::rescue`, in `detect_on`) brings back one seed per star.
+    #[test]
+    fn rule_r_gives_a_wide_star_on_the_small_pool_field_one_seed() {
+        let (w, h) = (256usize, 192usize);
+        let at = [(60.3, 60.6, 0.01), (130.3, 110.6, 0.01), (200.3, 70.6, 0.01)];
+        let mut data = gaussian_field(w, h, &at, 20.0 / GAUSSIAN_FWHM_PER_SIGMA, 0.08);
+        add_noise(&mut data, 0.002, 11);
+        let out = detect_plane(&working(&data), w, h, None, PixelNoise::White);
+        assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX, "the small pool leaves the field at 3 px: {:?}", out.1);
+        assert!(out.2.structure_dropped > 0, "pass 2 split the stars into fragments: {:?}", out.2.structure_dropped);
+        assert_eq!(out.0.len(), at.len(), "one seed per star: {:?}", out.0);
+        assert_eq!(stars_found(&out.0, &at), at.len(), "{:?}", out.0);
+        for s in &out.0 {
+            assert!(at.iter().any(|&(x, y, _)| (s.x - x).hypot(s.y - y) < 1.0), "a seed off its star's centre: {s:?}");
+        }
+    }
+
+    /// The list leaves detection in flux order, rescued seeds included: a rescued wide star takes its own scale's flux,
+    /// far above the fragment's it replaced, and two compact stars between the two fluxes sit ahead of it in the list
+    /// unless the list is put back in order (the OSC mosaic's planes reach rule D's block through this list).
+    #[test]
+    fn a_rescued_wide_star_stands_in_flux_order() {
+        let (w, h) = (256usize, 192usize);
+        let at = [
+            (60.3, 60.6, 0.01),   // wide
+            (130.3, 110.6, 0.01), // wide
+            (200.3, 70.6, 0.01),  // wide
+            (30.4, 160.2, 0.1),   // compact, bright
+            (225.6, 150.3, 0.1),  // compact, bright
+        ];
+        let mut data = gaussian_field(w, h, &at[..3], 20.0 / GAUSSIAN_FWHM_PER_SIGMA, 0.08);
+        let compact = gaussian_field(w, h, &at[3..], 4.2 / GAUSSIAN_FWHM_PER_SIGMA, 0.0);
+        for (a, b) in data.iter_mut().zip(&compact) {
+            *a += *b;
+        }
+        add_noise(&mut data, 0.002, 11);
+        let out = detect_plane(&working(&data), w, h, None, PixelNoise::White);
+        assert_eq!(out.1.fwhm_px, FIRST_PASS_FWHM_PX, "the small pool leaves the field at 3 px: {:?}", out.1);
+        assert!(out.2.structure_dropped > 0, "the wide stars were split and called structure: {:?}", out.2.structure_dropped);
+        assert_eq!(out.0.len(), at.len(), "one seed per star: {:?}", out.0);
+        let flux: Vec<f64> = out.0.iter().map(|s| s.flux).collect();
+        assert!(out.0.windows(2).all(|p| p[0].flux >= p[1].flux), "not in flux order: {flux:?}");
+        assert_eq!(out.0.len(), out.2.extended.len());
+        assert_eq!(out.0.len(), out.2.filter_snr.len());
+    }
+
+    /// Eight bright stars (FWHM 4.2 px) and one faint star (peak 12 sigma) at (200.3, 150.6) on a 320 x 240 plane
+    /// of noise 0.002; and the same with a hot pixel two pixels from the faint star's centre.
+    fn field_with_hot_pixel() -> (Vec<f32>, Vec<f32>, usize, usize, (f64, f64)) {
+        let (w, h) = (320usize, 240usize);
+        let sigma = 4.2 / GAUSSIAN_FWHM_PER_SIGMA;
+        let mut stars: Vec<(f64, f64, f64)> = (0..8)
+            .map(|k| (35.4 + 36.0 * k as f64, 40.2 + 70.0 * (k % 3) as f64, 0.3))
+            .collect();
+        stars.push((200.3, 150.6, 0.024));
+        let mut clean = gaussian_field(w, h, &stars, sigma, 0.08);
+        add_noise(&mut clean, 0.002, 5);
+        let mut hot = clean.clone();
+        hot[151 * w + 202] += 0.6;
+        (clean, hot, w, h, (200.3, 150.6))
+    }
+
+    #[test]
+    fn the_mask_runs_only_on_white_planes() {
+        let (_, data, w, h, _) = field_with_hot_pixel();
+        let scaled = working(&data);
+        for noise in [PixelNoise::Mixed, PixelNoise::Unknown] {
+            let on = detect_digest(&detect_plane_with(&scaled, w, h, None, noise, true));
+            let off = detect_digest(&detect_plane_with(&scaled, w, h, None, noise, false));
+            assert_eq!(on, off, "{noise:?}: a plane not stated White is never masked");
+        }
+        // on a White plane the mask is a switch of the caller's: off, the detection is the unmasked one; on, a hot
+        // pixel is in-painted before the centroids read it
+        let off = detect_plane_with(&scaled, w, h, None, PixelNoise::White, false);
+        let on = detect_plane_with(&scaled, w, h, None, PixelNoise::White, true);
+        assert_ne!(detect_digest(&on), detect_digest(&off), "a hot pixel beside a faint star moves its read");
+    }
+
+    #[test]
+    fn a_hot_pixel_beside_a_faint_star_leaves_the_masked_centroid_where_the_clean_plane_has_it() {
+        let (clean, hot, w, h, (sx, sy)) = field_with_hot_pixel();
+        let near = |o: &(Vec<Seed>, FieldWidth, DetectionReport)| {
+            let s = o
+                .0
+                .iter()
+                .min_by(|a, b| (a.x - sx).hypot(a.y - sy).total_cmp(&(b.x - sx).hypot(b.y - sy)))
+                .copied()
+                .expect("the star is seeded");
+            (s.x, s.y)
+        };
+        let clean_at = near(&detect_plane(&working(&clean), w, h, None, PixelNoise::White));
+        let masked = near(&detect_plane_with(&working(&hot), w, h, None, PixelNoise::White, true));
+        let unmasked = near(&detect_plane_with(&working(&hot), w, h, None, PixelNoise::White, false));
+        let off = |a: (f64, f64)| (a.0 - clean_at.0).hypot(a.1 - clean_at.1);
+        assert!(off(masked) < 0.05, "masked {masked:?} clean {clean_at:?}");
+        assert!(off(unmasked) > 3.0 * off(masked), "unmasked {unmasked:?} masked {masked:?}");
+    }
+
     #[test]
     fn a_plane_not_stated_white_detects_as_before() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
@@ -3667,7 +3616,7 @@ mod tests {
     fn matched_filter_finds_every_star_of_the_fixture_and_no_noise_peak() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002); // 150 stars, σ 1.8 px (FWHM 4.24)
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, fw, _) = seeds::detect(
             &scaled,
             w,
@@ -3726,7 +3675,7 @@ mod tests {
             passed, 20,
             "a FWHM-8 star at Fisher SNR 20 is a star, not a hot pixel"
         );
-        let (noise_model, _) = domain::noise_model(&data, w, h, None);
+        let (noise_model, _) = domain::noise_model(&data, w, h, None, None);
         let (seeds, _, _) = seeds::detect(
             &data,
             w,
@@ -3754,7 +3703,7 @@ mod tests {
         let (mut data, w, h) = fixture_field(3, 0.0, 0.002); // the noise field without stars
         data[100 * w + 100] = 0.9;
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, _, _) = seeds::detect(
             &scaled,
             w,
@@ -3939,7 +3888,7 @@ mod tests {
     fn every_seed_carries_its_filtered_snr_above_the_threshold() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, _, rep) = seeds::detect(
             &scaled,
             w,
@@ -3970,7 +3919,7 @@ mod tests {
     fn propagated_detection_noise_is_the_true_noise_on_a_clean_field() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
         let scaled = working(&data);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (seeds, _, rep) = seeds::detect(
             &scaled,
             w,
@@ -4110,7 +4059,7 @@ mod tests {
         let (data, w, h, stars, clipped) = clipped_brightest_field();
         let scaled = working(&data);
         let own = stars_own_width(&scaled, w, h, &stars, &clipped);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (_, field, _) = seeds::detect(
             &scaled,
             w,
@@ -4136,7 +4085,7 @@ mod tests {
         let (data, w, h, sources, is_bump) = bumpy_sky_field();
         let scaled = working(&data);
         let own = stars_own_width(&scaled, w, h, &sources, &is_bump);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (_, field, _) = seeds::detect(
             &scaled,
             w,
@@ -4173,7 +4122,7 @@ mod tests {
                 })
                 .collect();
             let fw = seeds::field_width_of(&scaled, w, h, &given, None);
-            let (noise, _) = domain::noise_model(&scaled, w, h, None);
+            let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
             let (_, detected, _) = seeds::detect(
                 &scaled,
                 w,
@@ -4238,7 +4187,7 @@ mod tests {
         for kind in [PixelNoise::White, PixelNoise::Unknown] {
             let run = |data: &[f32]| {
                 let scaled = working(data);
-                let (noise, _) = domain::noise_model(&scaled, w, h, None);
+                let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
                 let (_, fw, report) = seeds::detect(
                     &scaled,
                     w,
@@ -4378,7 +4327,7 @@ mod tests {
         let (scaled, w, h, at) = textured_white_noise_field(7.0);
         let n = seeds::detection_noise(&scaled, w, h, None, 3.0, PixelNoise::White);
         assert_eq!(n.gain, 1.0);
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (found, _, rep) = seeds::detect(
             &scaled,
             w,
@@ -4411,7 +4360,7 @@ mod tests {
             "premise: gain {}",
             n.gain
         );
-        let (noise, _) = domain::noise_model(&scaled, w, h, None);
+        let (noise, _) = domain::noise_model(&scaled, w, h, None, None);
         let (found, _, rep) = seeds::detect(
             &scaled,
             w,
@@ -4459,7 +4408,7 @@ mod tests {
     }
 
     fn false_seeds(plane: &[f32], w: usize, h: usize, pn: PixelNoise) -> (usize, f64) {
-        let (noise, _) = domain::noise_model(plane, w, h, None);
+        let (noise, _) = domain::noise_model(plane, w, h, None, None);
         let (found, _, rep) = seeds::detect(
             plane,
             w,
@@ -4496,28 +4445,27 @@ mod tests {
         assert!(flood >= read_seeds + 20, "flood {flood} vs {read_seeds}");
     }
 
-    /// Ruling C-10 (b): the default states nothing, and nothing is the read.
+    /// The measurement's own pixel-noise statement on the resampled plane (`up`, native units), as the one path reads it:
+    /// the detection's noise gain.
+    fn measured_noise_gain(pixel_noise: PixelNoise, colour: bool) -> f64 {
+        let (_, _, _, up, w, h) = upsampled_white_noise();
+        let opts = crate::star_measure::MeasureOptions {
+            colour,
+            pixel_noise,
+            ..crate::star_measure::MeasureOptions::with_limit(1000)
+        };
+        let native: Vec<f32> = up.iter().map(|v| v / ADU_SCALE).collect();
+        let m = crate::star_measure::measure_plane(&native, w, h, &opts, None);
+        m.detection.as_ref().expect("detection report").noise_gain
+    }
+
+    /// Ruling C-10 (b): the default states nothing, and nothing is the read. `PixelNoise::default()` is `Unknown`, and the
+    /// one path measuring a resampled plane on that statement reads the gain. (`MeasureOptions::with_limit` states
+    /// `White`, the host's word for a plane it knows; the old driver's default options said `Unknown`.)
     #[test]
     fn the_default_pixel_noise_is_unknown_and_reads_the_gain() {
         assert_eq!(PixelNoise::default(), PixelNoise::Unknown);
-        assert_eq!(
-            crate::star_measure::MeasureOptions::default().pixel_noise,
-            PixelNoise::Unknown
-        );
-        let (_, _, _, up, w, h) = upsampled_white_noise();
-        let m = crate::star_measure::measure_plane(
-            &up.iter().map(|v| v / ADU_SCALE).collect::<Vec<_>>(),
-            w,
-            h,
-            &crate::star_measure::MeasureOptions {
-                seeds: crate::star_measure::SeedSpec::MatchedFilter {
-                    threshold: DEFAULT_THRESHOLD,
-                },
-                ..Default::default()
-            },
-            None,
-        );
-        let g = m.detection.as_ref().expect("detection report").noise_gain;
+        let g = measured_noise_gain(PixelNoise::default(), false);
         assert!(g >= 1.4 && g.is_finite(), "default reads the gain: {g}");
     }
 
@@ -4527,22 +4475,7 @@ mod tests {
         assert_eq!(PixelNoise::White.with_colour(true), PixelNoise::Mixed);
         assert_eq!(PixelNoise::Unknown.with_colour(true), PixelNoise::Mixed);
         assert_eq!(PixelNoise::White.with_colour(false), PixelNoise::White);
-        let (_, _, _, up, w, h) = upsampled_white_noise();
-        let m = crate::star_measure::measure_plane(
-            &up.iter().map(|v| v / ADU_SCALE).collect::<Vec<_>>(),
-            w,
-            h,
-            &crate::star_measure::MeasureOptions {
-                seeds: crate::star_measure::SeedSpec::MatchedFilter {
-                    threshold: DEFAULT_THRESHOLD,
-                },
-                colour: true,
-                pixel_noise: PixelNoise::White,
-                ..Default::default()
-            },
-            None,
-        );
-        let g = m.detection.as_ref().expect("detection report").noise_gain;
+        let g = measured_noise_gain(PixelNoise::White, true);
         assert!(g >= 1.4 && g.is_finite(), "contradiction reads: {g}");
     }
 
@@ -4591,6 +4524,7 @@ mod tests {
                     1.8,
                     f64::INFINITY,
                     p,
+                    p.norm,
                     &FitParams::default(),
                     &mut FitScratch::default(),
                 )

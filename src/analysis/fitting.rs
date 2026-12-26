@@ -1,14 +1,13 @@
-/// Levenberg-Marquardt 2D elliptical Gaussian fitting (7-param).
+/// Levenberg-Marquardt 2D elliptical Moffat fitting.
 /// All internal computations in f64 for numerical stability.
 
-/// Default LM solver parameters for calibration pass (full precision).
-/// Used by the debug binary and tests; the library API passes values explicitly.
-#[allow(dead_code)]
-pub const CALIBRATION_MAX_ITER: usize = 50;
-#[allow(dead_code)]
-pub const CALIBRATION_CONV_TOL: f64 = 1e-6;
-#[allow(dead_code)]
-pub const CALIBRATION_MAX_REJECTS: usize = 5;
+/// The tests' LM solver parameters (full precision); the library's callers pass their own.
+#[cfg(test)]
+const CALIBRATION_MAX_ITER: usize = 50;
+#[cfg(test)]
+const CALIBRATION_CONV_TOL: f64 = 1e-6;
+#[cfg(test)]
+const CALIBRATION_MAX_REJECTS: usize = 5;
 
 /// Result from Levenberg-Marquardt solver: convergence flag + final cost.
 ///
@@ -17,7 +16,6 @@ pub const CALIBRATION_MAX_REJECTS: usize = 5;
 /// pins). Downstream code reads the fields and never builds or exhaustively
 /// destructures the struct, so sealing construction costs nothing and keeps
 /// the next field from being a breaking change.
-#[allow(dead_code)]
 #[non_exhaustive]
 pub struct LmResult {
     pub converged: bool,
@@ -34,309 +32,11 @@ pub struct LmResult {
 /// iteration, on the per-star hot path of Measure, LN and Register.
 const MAX_LM_PARAMS: usize = 8;
 
-/// 2D Gaussian model: f(x,y) = B + A * exp(-0.5 * Q(x,y))
-/// Q(x,y) = u^2/sx^2 + v^2/sy^2
-/// u = (x-x0)*cos(theta) + (y-y0)*sin(theta)
-/// v = -(x-x0)*sin(theta) + (y-y0)*cos(theta)
-/// Params: [B, A, x0, y0, sigma_x, sigma_y, theta]
-#[allow(dead_code)]
-pub struct Gaussian2DResult {
-    pub b: f64,
-    pub a: f64,
-    pub x0: f64,
-    pub y0: f64,
-    pub sigma_x: f64,
-    pub sigma_y: f64,
-    pub theta: f64,
-    pub converged: bool,
-    /// Normalized fit residual: sqrt(cost / n_pixels) / amplitude.
-    /// Lower = better fit. 0 = perfect, ~1 = moments fallback.
-    pub fit_residual: f64,
-}
-
 /// Pixel coordinate + value for 2D fitting.
 pub struct PixelSample {
     pub x: f64,
     pub y: f64,
     pub value: f64,
-}
-
-/// Fit 2D elliptical Gaussian with 7 parameters (including theta).
-/// Caller provides per-axis sigma and theta initialisation from moments.
-///
-/// `max_iter`, `conv_tol`, `max_rejects` control LM solver convergence.
-/// Use `CALIBRATION_*` constants for full-precision calibration fits.
-pub fn fit_gaussian_2d(
-    pixels: &[PixelSample],
-    init_b: f64,
-    init_a: f64,
-    init_x0: f64,
-    init_y0: f64,
-    init_sigma_x: f64,
-    init_sigma_y: f64,
-    init_theta: f64,
-    max_iter: usize,
-    conv_tol: f64,
-    max_rejects: usize,
-) -> Option<Gaussian2DResult> {
-    if pixels.len() < 10 {
-        return None;
-    }
-
-    let mut params = [init_b, init_a, init_x0, init_y0, init_sigma_x, init_sigma_y, init_theta];
-    let LmResult {
-        converged,
-        final_cost,
-        ..
-    } = lm_solve_2d(pixels, &mut params, true, max_iter, conv_tol, max_rejects);
-
-    let sigma_x = params[4].abs();
-    let sigma_y = params[5].abs();
-    if sigma_x < 0.3 || sigma_y < 0.3 || params[1] <= 0.0 {
-        return None;
-    }
-
-    // Normalized residual: RMS per pixel / amplitude (dimensionless)
-    let fit_residual = (final_cost / pixels.len() as f64).sqrt() / params[1].max(1e-10);
-
-    // Normalize theta to [-π/2, π/2]
-    let mut theta = params[6] % std::f64::consts::PI;
-    if theta > std::f64::consts::FRAC_PI_2 {
-        theta -= std::f64::consts::PI;
-    } else if theta < -std::f64::consts::FRAC_PI_2 {
-        theta += std::f64::consts::PI;
-    }
-
-    Some(Gaussian2DResult {
-        b: params[0],
-        a: params[1],
-        x0: params[2],
-        y0: params[3],
-        sigma_x,
-        sigma_y,
-        theta,
-        converged,
-        fit_residual,
-    })
-}
-
-/// LM solver for 2D Gaussian. If `fit_theta` is true, uses 7 params; else 6 (theta=0).
-fn lm_solve_2d(pixels: &[PixelSample], params: &mut [f64], fit_theta: bool, max_iter: usize, conv_tol: f64, max_rejects: usize) -> LmResult {
-    let np = if fit_theta { 7 } else { 6 };
-    let mut lambda = 1e-3_f64;
-    let mut nu = 2.0_f64;
-    let mut best_cost = residual_cost_2d(pixels, params, fit_theta);
-    let mut prev_cost: f64;
-    let mut converged = false;
-    let mut consecutive_rejects: usize = 0;
-
-    // Scratch space for normal equations
-    let mut jtj = vec![0.0_f64; np * np];
-    let mut jtr = vec![0.0_f64; np];
-    let mut j = vec![0.0_f64; np];
-    let mut mat = vec![0.0_f64; np * np];
-    let mut new_params = [0.0_f64; 7];
-    let mut chol_l = [0.0_f64; MAX_LM_PARAMS * MAX_LM_PARAMS];
-    let mut chol_y = [0.0_f64; MAX_LM_PARAMS];
-    let mut delta_buf = [0.0_f64; MAX_LM_PARAMS];
-    let mut iters = 0_usize;
-
-    for _ in 0..max_iter {
-        iters += 1;
-        // Zero out
-        jtj.fill(0.0);
-        jtr.fill(0.0);
-
-        let theta = if fit_theta { params[6] } else { 0.0 };
-        let (cos_t, sin_t) = (theta.cos(), theta.sin());
-        let sx = params[4];
-        let sy = params[5];
-        let inv_sx2 = 1.0 / (sx * sx);
-        let inv_sy2 = 1.0 / (sy * sy);
-
-        for px in pixels {
-            let dx = px.x - params[2];
-            let dy = px.y - params[3];
-            let u = dx * cos_t + dy * sin_t;
-            let v = -dx * sin_t + dy * cos_t;
-            let q = u * u * inv_sx2 + v * v * inv_sy2;
-            let e = (-0.5 * q).exp();
-            let model = params[0] + params[1] * e;
-            let r = px.value - model;
-
-            // Jacobian
-            j[0] = 1.0; // dF/dB
-            j[1] = e; // dF/dA
-            // dF/dx0
-            j[2] = params[1] * e * (cos_t * u * inv_sx2 - sin_t * v * inv_sy2);
-            // dF/dy0
-            j[3] = params[1] * e * (sin_t * u * inv_sx2 + cos_t * v * inv_sy2);
-            // dF/dsigma_x
-            j[4] = params[1] * e * u * u / (sx * sx * sx);
-            // dF/dsigma_y
-            j[5] = params[1] * e * v * v / (sy * sy * sy);
-            if fit_theta {
-                // dF/dtheta
-                j[6] = params[1] * e * u * v * (inv_sy2 - inv_sx2);
-            }
-
-            for p in 0..np {
-                jtr[p] += j[p] * r;
-                for q in p..np {
-                    jtj[p * np + q] += j[p] * j[q];
-                }
-            }
-        }
-
-        // Fill symmetric lower triangle
-        for p in 0..np {
-            for q in 0..p {
-                jtj[p * np + q] = jtj[q * np + p];
-            }
-        }
-
-        // Damped normal equations
-        mat.copy_from_slice(&jtj);
-        for p in 0..np {
-            mat[p * np + p] += lambda * jtj[p * np + p].max(1e-12);
-        }
-
-        let solved = {
-            let mut ok =
-                cholesky_solve_into(&mat, &jtr, np, &mut chol_l, &mut chol_y, &mut delta_buf);
-            if !ok {
-                for _ in 0..3 {
-                    lambda *= 10.0;
-                    for p in 0..np {
-                        mat[p * np + p] = jtj[p * np + p] + lambda * jtj[p * np + p].max(1e-12);
-                    }
-                    ok = cholesky_solve_into(
-                        &mat,
-                        &jtr,
-                        np,
-                        &mut chol_l,
-                        &mut chol_y,
-                        &mut delta_buf,
-                    );
-                    if ok {
-                        break;
-                    }
-                }
-            }
-            ok
-        };
-        if !solved {
-            break;
-        }
-        let delta = &delta_buf[..np];
-
-        new_params[..np].copy_from_slice(&params[..np]);
-        for p in 0..np {
-            new_params[p] += delta[p];
-        }
-        // Keep sigmas positive
-        if new_params[4] <= 0.0 {
-            new_params[4] = params[4] * 0.5;
-        }
-        if new_params[5] <= 0.0 {
-            new_params[5] = params[5] * 0.5;
-        }
-
-        // Reject step if sigma too small or centroid drifts too far
-        if new_params[4] < 0.5 || new_params[5] < 0.5
-            || {
-                let cdx = new_params[2] - params[2];
-                let cdy = new_params[3] - params[3];
-                cdx * cdx + cdy * cdy > 4.0
-            }
-        {
-            lambda *= nu;
-            nu *= 2.0;
-            consecutive_rejects += 1;
-            if consecutive_rejects >= max_rejects {
-                break;
-            }
-            continue;
-        }
-
-        let new_cost = residual_cost_2d(pixels, &new_params[..np], fit_theta);
-
-        // Nielsen gain ratio
-        let predicted: f64 = delta
-            .iter()
-            .enumerate()
-            .map(|(i, d)| d * (lambda * jtj[i * np + i].max(1e-12) * d + jtr[i]))
-            .sum();
-
-        prev_cost = best_cost;
-        let mut step_accepted = false;
-        if predicted > 0.0 {
-            let rho = (best_cost - new_cost) / predicted;
-            if rho > 0.0 {
-                params[..np].copy_from_slice(&new_params[..np]);
-                best_cost = new_cost;
-                lambda *= (1.0_f64 / 3.0).max(1.0 - (2.0 * rho - 1.0).powi(3));
-                nu = 2.0;
-                step_accepted = true;
-                consecutive_rejects = 0;
-            } else {
-                lambda *= nu;
-                nu *= 2.0;
-                consecutive_rejects += 1;
-                if consecutive_rejects >= max_rejects {
-                    break;
-                }
-            }
-        } else {
-            lambda *= nu;
-            nu *= 2.0;
-            consecutive_rejects += 1;
-            if consecutive_rejects >= max_rejects {
-                break;
-            }
-        }
-
-        // Dual convergence criterion
-        let param_norm = params[..np].iter().map(|p| p * p).sum::<f64>().sqrt();
-        let delta_norm = delta.iter().map(|d| d * d).sum::<f64>().sqrt();
-        let param_converged = delta_norm / param_norm.max(1e-12) < conv_tol;
-        let residual_converged = if step_accepted && best_cost > 0.0 {
-            (prev_cost - best_cost).abs() / best_cost < 1e-4
-        } else {
-            false
-        };
-        if param_converged || residual_converged {
-            converged = true;
-            break;
-        }
-    }
-
-    LmResult {
-        converged,
-        final_cost: best_cost,
-        iters,
-    }
-}
-
-fn residual_cost_2d(pixels: &[PixelSample], params: &[f64], fit_theta: bool) -> f64 {
-    let theta = if fit_theta { params[6] } else { 0.0 };
-    let (cos_t, sin_t) = (theta.cos(), theta.sin());
-    let inv_sx2 = 1.0 / (params[4] * params[4]);
-    let inv_sy2 = 1.0 / (params[5] * params[5]);
-
-    pixels
-        .iter()
-        .map(|px| {
-            let dx = px.x - params[2];
-            let dy = px.y - params[3];
-            let u = dx * cos_t + dy * sin_t;
-            let v = -dx * sin_t + dy * cos_t;
-            let q = u * u * inv_sx2 + v * v * inv_sy2;
-            let model = params[0] + params[1] * (-0.5 * q).exp();
-            let r = px.value - model;
-            r * r
-        })
-        .sum()
 }
 
 /// Cholesky decomposition solver for symmetric positive-definite system.
@@ -417,6 +117,7 @@ fn cholesky_solve(mat: &[f64], rhs: &[f64], np: usize) -> Option<Vec<f64>> {
 // 8 parameters: [B, A, x0, y0, alpha_x, alpha_y, theta, beta]
 
 /// Result of 2D elliptical Moffat fit.
+// The library reads the centre, the widths and beta; the tests read every field.
 #[allow(dead_code)]
 pub struct Moffat2DResult {
     pub b: f64,
@@ -443,26 +144,6 @@ impl Moffat2DResult {
     }
 }
 
-/// Fit 2D elliptical Moffat with 8 parameters (free beta).
-///
-/// Initial alpha values are derived from Gaussian sigma: α = σ × √(2^(1/β₀) - 1) / √(2 ln 2)
-/// where β₀ = 3.0 (typical for well-corrected optics).
-pub fn fit_moffat_2d(
-    pixels: &[PixelSample],
-    init_b: f64,
-    init_a: f64,
-    init_x0: f64,
-    init_y0: f64,
-    init_sigma_x: f64,
-    init_sigma_y: f64,
-    init_theta: f64,
-    max_iter: usize,
-    conv_tol: f64,
-    max_rejects: usize,
-) -> Option<Moffat2DResult> {
-    fit_moffat_2d_impl(pixels, init_b, init_a, init_x0, init_y0, init_sigma_x, init_sigma_y, init_theta, BetaParam::FreeLinear, LEGACY_MAX_BETA, max_iter, conv_tol, max_rejects, ThetaColumn::Legacy, GuardedStep::Counted)
-}
-
 /// Fit 2D elliptical Moffat with fixed beta (7 free parameters).
 ///
 /// Beta is held constant during optimization, removing the beta/axis-ratio
@@ -482,23 +163,23 @@ pub fn fit_moffat_2d_fixed_beta(
     conv_tol: f64,
     max_rejects: usize,
 ) -> Option<Moffat2DResult> {
-    fit_moffat_2d_impl(pixels, init_b, init_a, init_x0, init_y0, init_sigma_x, init_sigma_y, init_theta, BetaParam::Fixed(beta), LEGACY_MAX_BETA, max_iter, conv_tol, max_rejects, ThetaColumn::Legacy, GuardedStep::Counted)
+    fit_moffat_2d_impl(pixels, init_b, init_a, init_x0, init_y0, init_sigma_x, init_sigma_y, init_theta, beta, LEGACY_MAX_BETA, max_iter, conv_tol, max_rejects, ThetaColumn::Legacy, GuardedStep::Counted)
 }
 
 /// Fit 2D elliptical Moffat with fixed beta (7 free parameters), the θ column of the Jacobian carrying its correct
 /// sign, `∂Q/∂θ = 2uv·(1/α_x² − 1/α_y²)`.
 ///
-/// [`fit_moffat_2d`] and [`fit_moffat_2d_fixed_beta`] build that column with the opposite sign (every release
+/// [`fit_moffat_2d_fixed_beta`] builds that column with the opposite sign (every release
 /// through 1.3.0). With it the solver's θ step points uphill: once the other parameters have absorbed what they can,
 /// every step is rejected and the fit stops away from the minimum — on a noiseless elliptical star started 5° off,
-/// at 44.8° for a true 30°. Those two entry points keep the column they shipped, so what they return does not
+/// at 44.8° for a true 30°. That entry point keeps the column it shipped, so what it returns does not
 /// change; this one is the corrected fit, otherwise identical (same arguments, same solver, same acceptance rules)
 /// but for its guarded steps (below).
 ///
 /// Named for the conditioned stamps its first caller hands it (centred on the stamp, amplitude-normalised, so every
 /// parameter is O(1)); it is correct on any input.
 ///
-/// Its β has no ceiling: any fixed β ≥ 1 is fitted, where the two older entry points refuse β > 20 — its caller's
+/// Its β has no ceiling: any fixed β ≥ 1 is fitted, where the older entry point refuses β > 20 — its caller's
 /// β is the median of [`fit_moffat_2d_bounded`] fits, which reach the Gaussian limit at large β. Below 20 its output
 /// is what it always was.
 ///
@@ -509,6 +190,7 @@ pub fn fit_moffat_2d_fixed_beta(
 /// (`A` = the clipped maximum), overshoots the guard on its first steps; counted, five such refusals ended the solve
 /// on its start, which this entry point returned. Every other solve runs step for step as before: the two rules part
 /// only in a solve the counted rule ended before its first accepted step, and that solve had returned its start.
+// Only tests call it: the reference fit at a known beta.
 #[allow(dead_code)]
 pub fn fit_moffat_2d_fixed_beta_conditioned(
     pixels: &[PixelSample],
@@ -524,11 +206,10 @@ pub fn fit_moffat_2d_fixed_beta_conditioned(
     conv_tol: f64,
     max_rejects: usize,
 ) -> Option<Moffat2DResult> {
-    fit_moffat_2d_impl(pixels, init_b, init_a, init_x0, init_y0, init_sigma_x, init_sigma_y, init_theta, BetaParam::Fixed(beta), f64::INFINITY, max_iter, conv_tol, max_rejects, ThetaColumn::Corrected, GuardedStep::UncountedBeforeFirstStep)
+    fit_moffat_2d_impl(pixels, init_b, init_a, init_x0, init_y0, init_sigma_x, init_sigma_y, init_theta, beta, f64::INFINITY, max_iter, conv_tol, max_rejects, ThetaColumn::Corrected, GuardedStep::UncountedBeforeFirstStep)
 }
 
 /// Result of [`fit_moffat_2d_bounded`]: the parameters of [`Moffat2DResult`] plus the solver's iteration count.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Moffat2DBoundedResult {
     pub b: f64,
@@ -547,7 +228,6 @@ pub struct Moffat2DBoundedResult {
     pub iters: usize,
 }
 
-#[allow(dead_code)]
 impl Moffat2DBoundedResult {
     /// FWHM = 2α√(2^(1/β) - 1) along each axis.
     pub fn fwhm_x(&self) -> f64 {
@@ -566,7 +246,7 @@ impl Moffat2DBoundedResult {
 /// decides what a bound means; only a non-finite parameter or residual, `α < 0.3`, `A ≤ 0` or a solve that never left its
 /// start refuses it (`None`), as
 /// does fewer than 12 pixels or bounds that are not `0 < lo ≤ hi < ∞`. `init_beta` is clamped into the bounds and
-/// sets the start α from the Gaussian σ as [`fit_moffat_2d`] does from its fixed 3.0. The θ column carries its
+/// sets the start α from the Gaussian σ. The θ column carries its
 /// correct sign, as in [`fit_moffat_2d_fixed_beta_conditioned`].
 ///
 /// Until the solve has accepted a step, a step the solver's guard refuses (α under 0.5, or the centroid moved more
@@ -582,10 +262,6 @@ impl Moffat2DBoundedResult {
 /// `(i + 0.5)/k − 0.5` px in x and in y — the pixel-integrated Moffat. A point model fitted to an undersampled star
 /// (a few pixels across its FWHM) whose pixels integrate the light reads β high, because the integrated core is
 /// flatter; the integrated model does not. k = 0 refuses the fit (`None`).
-///
-/// [`fit_moffat_2d`] (β linear, bounds [1, 20], the legacy θ column) is unchanged: this is a separate entry point
-/// on the same solver.
-#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn fit_moffat_2d_bounded(
     pixels: &[PixelSample],
@@ -675,22 +351,12 @@ enum BetaParam {
     /// β held at this value, carried in `params[7]` (7 free parameters): [`fit_moffat_2d_fixed_beta`] and
     /// [`fit_moffat_2d_fixed_beta_conditioned`].
     Fixed(f64),
-    /// β free, `params[7] = β`: the column `∂M/∂β = A·(1+Q)^(−β)·(−ln(1+Q))`, each step's β clamped to [1.5, 20] and
-    /// the result refused outside [1, 20]. [`fit_moffat_2d`]'s arm, operation for operation what it always ran, so its
-    /// output is bit-identical.
-    FreeLinear,
     /// β free, `params[7] = ln β`: the column `∂M/∂(ln β) = A·(1+Q)^(−β)·(−ln(1+Q))·β` (the chain rule), each step's
     /// ln β clamped to `[ln_min, ln_max]`. [`fit_moffat_2d_bounded`]'s arm.
-    #[allow(dead_code)]
     FreeLn { ln_min: f64, ln_max: f64 },
 }
 
 impl BetaParam {
-    /// The legacy solver's `Option`: `Some(b)` fixed, `None` the linear free arm.
-    #[cfg(test)]
-    fn fixed_or_linear(fixed_beta: Option<f64>) -> Self {
-        fixed_beta.map_or(BetaParam::FreeLinear, BetaParam::Fixed)
-    }
 
     fn is_free(self) -> bool {
         !matches!(self, BetaParam::Fixed(_))
@@ -700,32 +366,25 @@ impl BetaParam {
     #[inline(always)]
     fn beta(self, p7: f64) -> f64 {
         match self {
-            BetaParam::Fixed(_) | BetaParam::FreeLinear => p7,
+            BetaParam::Fixed(_) => p7,
             BetaParam::FreeLn { .. } => p7.exp(),
         }
     }
 
-    /// The β column of one Jacobian row from `a_power = A·(1+Q)^(−β)`, `base = 1 + Q` and β. `FreeLinear` is the
-    /// expression the solver always evaluated, operand for operand (`A·power` first, then `·(−ln base)`).
+    /// The β column of one Jacobian row from `a_power = A·(1+Q)^(−β)`, `base = 1 + Q` and β.
     #[inline(always)]
     fn column(self, a_power: f64, base: f64, beta: f64) -> f64 {
         match self {
             BetaParam::Fixed(_) => 0.0,
-            BetaParam::FreeLinear => a_power * (-base.ln()),
             BetaParam::FreeLn { .. } => a_power * (-base.ln()) * beta,
         }
     }
 
-    /// Keep a step's β (`new_p7`) in range: [1.5, 20] in β for `FreeLinear` (as always), `[ln_min, ln_max]` in ln β for
-    /// `FreeLn`; a fixed β is never stepped.
+    /// Keep a step's β (`new_p7`) in range: `[ln_min, ln_max]` in ln β for `FreeLn`; a fixed β is never stepped.
     #[inline(always)]
     fn clamp_step(self, new_p7: &mut f64) {
         match self {
             BetaParam::Fixed(_) => {}
-            BetaParam::FreeLinear => {
-                if *new_p7 < 1.5 { *new_p7 = 1.5; }
-                if *new_p7 > 20.0 { *new_p7 = 20.0; }
-            }
             BetaParam::FreeLn { ln_min, ln_max } => {
                 if *new_p7 < ln_min { *new_p7 = ln_min; }
                 if *new_p7 > ln_max { *new_p7 = ln_max; }
@@ -742,7 +401,6 @@ enum Sampling<'a> {
     Point,
     /// The pixel-integrated model: the mean of the model (and of each Jacobian column) over the `k × k` midpoint
     /// sub-samples at these `k` offsets (px, the same in x and in y; [`subsample_offsets`]).
-    #[allow(dead_code)]
     Integrated(&'a [f64]),
 }
 
@@ -758,7 +416,6 @@ impl Sampling<'_> {
 
 /// The `k` midpoint sub-sample offsets of a pixel, `(i + 0.5)/k − 0.5` px for `i` in `0..k`: symmetric about the
 /// pixel's centre, `[0.0]` at `k = 1`.
-#[allow(dead_code)]
 fn subsample_offsets(k: usize) -> Vec<f64> {
     (0..k).map(|i| (i as f64 + 0.5) / k as f64 - 0.5).collect()
 }
@@ -775,14 +432,13 @@ fn normalize_theta(t: f64) -> f64 {
 }
 
 /// Which sign the Moffat solver's θ column carries — the one private difference between
-/// [`fit_moffat_2d_fixed_beta_conditioned`] and the two entry points that shipped before it.
+/// [`fit_moffat_2d_fixed_beta_conditioned`] and [`fit_moffat_2d_fixed_beta`], which shipped before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThetaColumn {
-    /// `2uv·(1/α_y² − 1/α_x²)`, the NEGATIVE of `∂Q/∂θ`: what [`fit_moffat_2d`] and [`fit_moffat_2d_fixed_beta`]
-    /// have always built, kept so their output does not move.
+    /// `2uv·(1/α_y² − 1/α_x²)`, the NEGATIVE of `∂Q/∂θ`: what [`fit_moffat_2d_fixed_beta`]
+    /// has always built, kept so its output does not move.
     Legacy,
     /// `∂Q/∂θ = 2uv·(1/α_x² − 1/α_y²)`, from `∂u/∂θ = v`, `∂v/∂θ = −u`.
-    #[allow(dead_code)]
     Corrected,
 }
 
@@ -800,13 +456,13 @@ impl ThetaColumn {
 
 /// What a step the Moffat solver's guard refuses (α under 0.5, or the centroid moved more than 2 px) does to the
 /// reject budget, and whether a solve that accepted no step is a fit — the one private difference between the
-/// branch-new entry points ([`fit_moffat_2d_bounded`], [`fit_moffat_2d_fixed_beta_conditioned`]) and the 1.3.0 ones
+/// branch-new entry points ([`fit_moffat_2d_bounded`], [`fit_moffat_2d_fixed_beta_conditioned`]) and the 1.3.0 one
 /// beside [`BetaParam`], [`ThetaColumn`] and [`Sampling`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuardedStep {
     /// Counted like a step whose cost did not improve: `max_rejects` refused steps in a row end the solve, and a solve
-    /// that ends on its start is returned like any other. What [`fit_moffat_2d`] and [`fit_moffat_2d_fixed_beta`]
-    /// have always done, kept so their output does not move.
+    /// that ends on its start is returned like any other. What [`fit_moffat_2d_fixed_beta`]
+    /// has always done, kept so its output does not move.
     Counted,
     /// Not counted until the solve has accepted a step: from a start far from the data the linearised step overshoots
     /// the guard, and it is too long, not worse, so it raises λ — the next step is shorter — without spending the
@@ -876,7 +532,7 @@ fn solve_moffat_2d(
     let alpha_y = init_sigma_y * 2.3548 / (2.0 * moffat_scale);
     let p7 = match beta_param {
         BetaParam::FreeLn { .. } => beta_init.ln(),
-        BetaParam::Fixed(_) | BetaParam::FreeLinear => beta_init,
+        BetaParam::Fixed(_) => beta_init,
     };
 
     let start = [init_b, init_a, init_x0, init_y0, alpha_x, alpha_y, init_theta, p7];
@@ -896,15 +552,14 @@ fn solve_moffat_2d(
     Some(MoffatSolve { params, lm, moved })
 }
 
-/// The β ceiling [`fit_moffat_2d`] and [`fit_moffat_2d_fixed_beta`] have always applied: a fit whose β is above it is
+/// The β ceiling [`fit_moffat_2d_fixed_beta`] has always applied: a fit whose β is above it is
 /// refused.
 const LEGACY_MAX_BETA: f64 = 20.0;
 
-/// [`fit_moffat_2d`], [`fit_moffat_2d_fixed_beta`] and [`fit_moffat_2d_fixed_beta_conditioned`]: `beta_param` is
-/// `Fixed` or `FreeLinear` (start β 3.0), and the acceptance is the one they always applied — `α < 0.3`, `A ≤ 0`
-/// or β outside [1, `max_beta`] refuses the fit (`max_beta` is [`LEGACY_MAX_BETA`] for the two 1.3.0 entry points,
-/// none for the conditioned one). Under [`GuardedStep::UncountedBeforeFirstStep`] (the conditioned one) a solve that
-/// accepted no step and did not converge is refused too.
+/// [`fit_moffat_2d_fixed_beta`] and [`fit_moffat_2d_fixed_beta_conditioned`]: the acceptance is the one they always
+/// applied — `α < 0.3`, `A ≤ 0` or β outside [1, `max_beta`] refuses the fit (`max_beta` is [`LEGACY_MAX_BETA`] for
+/// the 1.3.0 entry point, none for the conditioned one). Under [`GuardedStep::UncountedBeforeFirstStep`] (the
+/// conditioned one) a solve that accepted no step and did not converge is refused too.
 #[allow(clippy::too_many_arguments)]
 fn fit_moffat_2d_impl(
     pixels: &[PixelSample],
@@ -915,7 +570,7 @@ fn fit_moffat_2d_impl(
     init_sigma_x: f64,
     init_sigma_y: f64,
     init_theta: f64,
-    beta_param: BetaParam,
+    beta: f64,
     max_beta: f64,
     max_iter: usize,
     conv_tol: f64,
@@ -923,14 +578,6 @@ fn fit_moffat_2d_impl(
     theta_column: ThetaColumn,
     guarded_step: GuardedStep,
 ) -> Option<Moffat2DResult> {
-    debug_assert!(
-        !matches!(beta_param, BetaParam::FreeLn { .. }),
-        "the ln-beta arm is fit_moffat_2d_bounded's"
-    );
-    let beta_init = match beta_param {
-        BetaParam::Fixed(b) => b,
-        _ => 3.0,
-    };
     let MoffatSolve {
         params,
         lm: LmResult {
@@ -948,8 +595,8 @@ fn fit_moffat_2d_impl(
         init_sigma_x,
         init_sigma_y,
         init_theta,
-        beta_param,
-        beta_init,
+        BetaParam::Fixed(beta),
+        beta,
         max_iter,
         conv_tol,
         max_rejects,
@@ -964,7 +611,6 @@ fn fit_moffat_2d_impl(
 
     let alpha_x = params[4].abs();
     let alpha_y = params[5].abs();
-    let beta = if beta_param.is_free() { params[7] } else { beta_init };
 
     // Reject non-physical results
     if alpha_x < 0.3 || alpha_y < 0.3 || params[1] <= 0.0
@@ -1120,8 +766,8 @@ impl MoffatRow {
     }
 }
 
-/// LM solver for 2D Moffat. `BetaParam::Fixed(b)` holds β at `b` and optimizes the other 7 parameters; the free
-/// arms optimize all 8, with β (`FreeLinear`) or ln β (`FreeLn`) in `params[7]`.
+/// LM solver for 2D Moffat. `BetaParam::Fixed(b)` holds β at `b` and optimizes the other 7 parameters; `FreeLn` optimizes all
+/// 8, with ln β in `params[7]`.
 #[allow(clippy::too_many_arguments)]
 fn lm_solve_moffat_impl(
     pixels: &[PixelSample],
@@ -1473,7 +1119,7 @@ fn jacobian_pass<const NP: usize>(
     let ay = params[5];
     let beta = match beta_param {
         BetaParam::Fixed(b) => b,
-        BetaParam::FreeLinear | BetaParam::FreeLn { .. } => beta_param.beta(params[7]),
+        BetaParam::FreeLn { .. } => beta_param.beta(params[7]),
     };
     let inv_ax2 = 1.0 / (ax * ax);
     let inv_ay2 = 1.0 / (ay * ay);
@@ -1715,7 +1361,7 @@ fn lm_solve_moffat_with(
     debug_assert!(
         match beta_param {
             BetaParam::Fixed(b) => params[7] == b,
-            BetaParam::FreeLinear | BetaParam::FreeLn { .. } => true,
+            BetaParam::FreeLn { .. } => true,
         },
         "a fixed-beta solve must carry its beta in params[7]: {} != {beta_param:?}",
         params[7]
@@ -2290,180 +1936,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_2d_gaussian_fit_isotropic() {
-        // Generate isotropic 2D Gaussian: B=100, A=5000, x0=10, y0=10, sigma=3
-        let size = 21;
-        let mut pixels = Vec::new();
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f64 - 10.0;
-                let dy = y as f64 - 10.0;
-                let v = 100.0 + 5000.0 * (-0.5 * (dx * dx + dy * dy) / 9.0).exp();
-                pixels.push(PixelSample {
-                    x: x as f64,
-                    y: y as f64,
-                    value: v,
-                });
-            }
-        }
-
-        let result = fit_gaussian_2d(&pixels, 100.0, 5000.0, 10.0, 10.0, 3.0, 3.0, 0.0, CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
-        assert!(result.converged);
-        assert!((result.sigma_x - 3.0).abs() < 0.1, "sx: {}", result.sigma_x);
-        assert!((result.sigma_y - 3.0).abs() < 0.1, "sy: {}", result.sigma_y);
-        assert!((result.x0 - 10.0).abs() < 0.05, "x0: {}", result.x0);
-        assert!((result.y0 - 10.0).abs() < 0.05, "y0: {}", result.y0);
-    }
-
-    #[test]
-    fn test_2d_gaussian_fit_elliptical() {
-        // Elongated: sigma_x=2, sigma_y=5, theta=0.3 rad
-        let size = 25;
-        let theta = 0.3_f64;
-        let (ct, st) = (theta.cos(), theta.sin());
-        let mut pixels = Vec::new();
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f64 - 12.0;
-                let dy = y as f64 - 12.0;
-                let u = dx * ct + dy * st;
-                let v = -dx * st + dy * ct;
-                let q = u * u / 4.0 + v * v / 25.0;
-                let val = 50.0 + 8000.0 * (-0.5 * q).exp();
-                pixels.push(PixelSample {
-                    x: x as f64,
-                    y: y as f64,
-                    value: val,
-                });
-            }
-        }
-
-        let result = fit_gaussian_2d(&pixels, 50.0, 8000.0, 12.0, 12.0, 3.0, 3.0, 0.0, CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
-        assert!(result.converged);
-        let min_s = result.sigma_x.min(result.sigma_y);
-        let max_s = result.sigma_x.max(result.sigma_y);
-        assert!((min_s - 2.0).abs() < 0.2, "min_sigma: {}", min_s);
-        assert!((max_s - 5.0).abs() < 0.3, "max_sigma: {}", max_s);
-    }
-
-    #[test]
-    fn test_2d_gaussian_fit_elliptical_45deg() {
-        // Elongated star at 45 degrees — the exact failure case for two-stage fitting.
-        // sigma_x=2, sigma_y=5, theta=π/4
-        let size = 25;
-        let theta = std::f64::consts::FRAC_PI_4;
-        let (ct, st) = (theta.cos(), theta.sin());
-        let mut pixels = Vec::new();
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f64 - 12.0;
-                let dy = y as f64 - 12.0;
-                let u = dx * ct + dy * st;
-                let v = -dx * st + dy * ct;
-                let q = u * u / 4.0 + v * v / 25.0;
-                let val = 50.0 + 8000.0 * (-0.5 * q).exp();
-                pixels.push(PixelSample {
-                    x: x as f64,
-                    y: y as f64,
-                    value: val,
-                });
-            }
-        }
-
-        // Provide moments-based init: theta=π/4, per-axis sigmas close to truth
-        let result = fit_gaussian_2d(&pixels, 50.0, 8000.0, 12.0, 12.0, 2.0, 5.0, theta, CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
-        assert!(result.converged, "should converge");
-        let min_s = result.sigma_x.min(result.sigma_y);
-        let max_s = result.sigma_x.max(result.sigma_y);
-        assert!(
-            (min_s - 2.0).abs() < 0.2,
-            "min_sigma: {} expected ~2.0",
-            min_s
-        );
-        assert!(
-            (max_s - 5.0).abs() < 0.3,
-            "max_sigma: {} expected ~5.0",
-            max_s
-        );
-        // Eccentricity: sqrt(1 - 4/25) ≈ 0.917
-        let ecc = (1.0 - (min_s * min_s) / (max_s * max_s)).max(0.0).sqrt();
-        assert!(
-            (ecc - 0.917).abs() < 0.05,
-            "eccentricity: {} expected ~0.917",
-            ecc
-        );
-    }
-
-    #[test]
-    fn test_moffat_isotropic() {
-        // Generate isotropic Moffat: B=100, A=5000, x0=15, y0=15, alpha=3, beta=3
-        let size = 31;
-        let alpha = 3.0_f64;
-        let beta = 3.0_f64;
-        let mut pixels = Vec::new();
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f64 - 15.0;
-                let dy = y as f64 - 15.0;
-                let r2 = dx * dx + dy * dy;
-                let v = 100.0 + 5000.0 * (1.0 + r2 / (alpha * alpha)).powf(-beta);
-                pixels.push(PixelSample {
-                    x: x as f64,
-                    y: y as f64,
-                    value: v,
-                });
-            }
-        }
-
-        // Init from Gaussian sigma ≈ FWHM / 2.3548, where Moffat FWHM = 2α√(2^(1/β)-1)
-        let moffat_fwhm = 2.0 * alpha * (2.0_f64.powf(1.0 / beta) - 1.0).sqrt();
-        let init_sigma = moffat_fwhm / 2.3548;
-        let result = fit_moffat_2d(&pixels, 100.0, 5000.0, 15.0, 15.0, init_sigma, init_sigma, 0.0, CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
-
-        assert!(result.converged, "should converge");
-        assert!((result.alpha_x - alpha).abs() < 0.3, "alpha_x: {} expected ~{}", result.alpha_x, alpha);
-        assert!((result.alpha_y - alpha).abs() < 0.3, "alpha_y: {} expected ~{}", result.alpha_y, alpha);
-        assert!((result.beta - beta).abs() < 0.5, "beta: {} expected ~{}", result.beta, beta);
-        assert!((result.x0 - 15.0).abs() < 0.1, "x0: {}", result.x0);
-        assert!((result.y0 - 15.0).abs() < 0.1, "y0: {}", result.y0);
-    }
-
-    #[test]
-    fn test_moffat_fwhm_vs_gaussian() {
-        // A Moffat profile should yield ~5-15% smaller FWHM than a Gaussian fit
-        // to the same data, since Moffat models the wings better.
-        let size = 41;
-        let alpha = 4.0_f64;
-        let beta = 2.5_f64;
-        let mut pixels = Vec::new();
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f64 - 20.0;
-                let dy = y as f64 - 20.0;
-                let r2 = dx * dx + dy * dy;
-                let v = 50.0 + 8000.0 * (1.0 + r2 / (alpha * alpha)).powf(-beta);
-                pixels.push(PixelSample { x: x as f64, y: y as f64, value: v });
-            }
-        }
-
-        let true_fwhm = 2.0 * alpha * (2.0_f64.powf(1.0 / beta) - 1.0).sqrt();
-        let init_sigma = true_fwhm / 2.3548;
-
-        let gauss = fit_gaussian_2d(&pixels, 50.0, 8000.0, 20.0, 20.0, init_sigma, init_sigma, 0.0, CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
-        let moffat = fit_moffat_2d(&pixels, 50.0, 8000.0, 20.0, 20.0, init_sigma, init_sigma, 0.0, CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
-
-        let gauss_fwhm = 2.3548 * (gauss.sigma_x * gauss.sigma_y).sqrt();
-        let moffat_fwhm = (moffat.fwhm_x() * moffat.fwhm_y()).sqrt();
-
-        // Moffat should recover true FWHM more accurately
-        assert!(
-            (moffat_fwhm - true_fwhm).abs() < (gauss_fwhm - true_fwhm).abs(),
-            "Moffat FWHM {:.3} should be closer to true {:.3} than Gaussian {:.3}",
-            moffat_fwhm, true_fwhm, gauss_fwhm
-        );
-    }
-
-    #[test]
     fn test_moffat_fixed_beta() {
         // Generate isotropic Moffat with beta=4, then fit with fixed beta=4.
         // Should converge and recover alpha accurately.
@@ -2511,26 +1983,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cholesky_retry_on_faint_star() {
-        let mut samples = Vec::new();
-        let sigma = 2.0_f64;
-        let amplitude = 5.0_f64;
-        let noise_bg = 100.0_f64;
-        for y in -8..=8 {
-            for x in -8..=8 {
-                let r2 = (x * x + y * y) as f64;
-                let val = noise_bg + amplitude * (-0.5 * r2 / (sigma * sigma)).exp();
-                samples.push(PixelSample { x: x as f64, y: y as f64, value: val });
-            }
-        }
-        let result = fit_gaussian_2d(&samples, noise_bg, amplitude, 0.0, 0.0, sigma, sigma, 0.0, CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS);
-        assert!(result.is_some(), "Faint star should produce a result");
-        let result = result.unwrap();
-        assert!(result.converged, "Faint star should converge");
-        assert!((result.sigma_x - sigma).abs() < 0.5);
-    }
-
-    #[test]
     fn test_evaluate_moffat_2d_center() {
         let params = [100.0, 5000.0, 0.0, 0.0, 3.0, 3.0, 0.0, 3.0];
         let val = evaluate_moffat_2d(&params, 0.0, 0.0);
@@ -2554,25 +2006,6 @@ mod tests {
     }
 
     #[test]
-    fn test_gaussian_fit_residual_near_zero() {
-        // Perfect synthetic Gaussian → fit_residual should be ≈ 0
-        let size = 21;
-        let mut pixels = Vec::new();
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f64 - 10.0;
-                let dy = y as f64 - 10.0;
-                let v = 100.0 + 5000.0 * (-0.5 * (dx * dx + dy * dy) / 9.0).exp();
-                pixels.push(PixelSample { x: x as f64, y: y as f64, value: v });
-            }
-        }
-        let result = fit_gaussian_2d(&pixels, 100.0, 5000.0, 10.0, 10.0, 3.0, 3.0, 0.0,
-            CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
-        assert!(result.fit_residual < 0.001,
-            "Perfect Gaussian fit_residual should be ~0, got {}", result.fit_residual);
-    }
-
-    #[test]
     fn test_moffat_fit_residual_near_zero() {
         // Perfect synthetic Moffat → fit_residual should be ≈ 0
         let size = 31;
@@ -2590,8 +2023,8 @@ mod tests {
         }
         let moffat_fwhm = 2.0 * alpha * (2.0_f64.powf(1.0 / beta) - 1.0).sqrt();
         let init_sigma = moffat_fwhm / 2.3548;
-        let result = fit_moffat_2d(&pixels, 100.0, 5000.0, 15.0, 15.0,
-            init_sigma, init_sigma, 0.0,
+        let result = fit_moffat_2d_fixed_beta(&pixels, 100.0, 5000.0, 15.0, 15.0,
+            init_sigma, init_sigma, 0.0, beta,
             CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
         assert!(result.fit_residual < 0.001,
             "Perfect Moffat fit_residual should be ~0, got {}", result.fit_residual);
@@ -2732,7 +2165,7 @@ mod tests {
         p[1] * std::f64::consts::PI * p[4].abs() * p[5].abs() / (p[7] - 1.0)
     }
 
-    /// The C3 grid's stamp the golden free-β pin reads: [`fixture_stars`]' `r14/a3/amp900` stamp (noisy, elliptical,
+    /// The C3 grid's stamp the bounded fit's golden pin reads: [`fixture_stars`]' `r14/a3/amp900` stamp (noisy, elliptical,
     /// on a 250 background), its pixel coordinates shifted by +15 so the stamp centre sits at (15, 15).
     fn c3_fixture_stamp() -> Vec<PixelSample> {
         let f = fixture_stars()
@@ -2749,7 +2182,7 @@ mod tests {
     fn c3_moffat_arithmetic_delta_against_the_pre_c3_solver() {
         let fixtures = fixture_stars();
         assert!(fixtures.len() >= 30, "fixture count {}", fixtures.len());
-        let modes: [Option<f64>; 5] = [Some(2.5), Some(4.0), Some(6.0), Some(10.0), None];
+        let modes = [2.5_f64, 4.0, 6.0, 10.0];
 
         let mut cases = 0_usize;
         let mut identical = 0_usize;
@@ -2761,14 +2194,14 @@ mod tests {
 
         for f in &fixtures {
             for &fixed_beta in &modes {
-                let init = moffat_init(f, fixed_beta);
-                let tag = format!("{} fixed_beta={fixed_beta:?}", f.label);
+                let init = moffat_init(f, Some(fixed_beta));
+                let tag = format!("{} beta={fixed_beta}", f.label);
 
                 let mut now = init;
                 let r_now = lm_solve_moffat_impl(
                     &f.pixels,
                     &mut now,
-                    BetaParam::fixed_or_linear(fixed_beta),
+                    BetaParam::Fixed(fixed_beta),
                     CALIBRATION_MAX_ITER,
                     CALIBRATION_CONV_TOL,
                     CALIBRATION_MAX_REJECTS,
@@ -2780,7 +2213,7 @@ mod tests {
                 let r_was = reference::lm_solve_moffat(
                     &f.pixels,
                     &mut was,
-                    fixed_beta,
+                    Some(fixed_beta),
                     CALIBRATION_MAX_ITER,
                     CALIBRATION_CONV_TOL,
                     CALIBRATION_MAX_REJECTS,
@@ -2794,10 +2227,8 @@ mod tests {
                     "convergence verdict moved: {tag}"
                 );
 
-                if let Some(b) = fixed_beta {
-                    assert_eq!(now[7], b, "fixed beta left its pin: {tag}");
-                    assert_eq!(now[7], was[7], "fixed beta moved: {tag}");
-                }
+                assert_eq!(now[7], fixed_beta, "fixed beta left its pin: {tag}");
+                assert_eq!(now[7], was[7], "fixed beta moved: {tag}");
 
                 let pos = (now[2] - was[2]).abs().max((now[3] - was[3]).abs());
                 assert!(pos <= 1e-5, "position moved {pos:.3e} px: {tag}");
@@ -2840,11 +2271,11 @@ mod tests {
             }
         }
 
-        // The loop ran: 36 stamps x 5 beta modes. Deliberately NOT an
+        // The loop ran: 36 stamps x 4 beta modes. Deliberately NOT an
         // assertion on how many of them moved — which fits land bit-identical
         // depends on the host's `powf`/`powi`.
         assert_eq!(cases, fixtures.len() * modes.len());
-        assert_eq!(cases, 180, "fixture x mode grid");
+        assert_eq!(cases, 144, "fixture x mode grid");
 
         println!(
             "C3 DELTA over {cases} solves ({identical} bit-identical, \
@@ -3004,7 +2435,7 @@ mod tests {
     fn conditioned_convergence_does_not_stop_on_a_theta_step() {
         // a noiseless elliptical Moffat (αx 2.5, αy 4, θ 30°, β 4) sampled on a 31×31 stamp, started with θ off by 5°
         // and everything else exact: the conditioned solver ends within 1° of 30°; the vector-norm solver is recorded
-        // (`the_legacy_entry_points_are_output_identical_to_1_3_0`: θ 44.84°, not converged)
+        // (`the_legacy_entry_point_is_output_identical_to_1_3_0`: θ 44.84°, not converged)
         let pixels = moffat_stamp(31, 15.0, 15.0, 2.5, 4.0, 30f64.to_radians(), 4.0);
         let r = fit_moffat_2d_fixed_beta_conditioned(
             &pixels,
@@ -3024,12 +2455,12 @@ mod tests {
         assert!((r.theta.to_degrees() - 30.0).abs() < 1.0, "theta {}", r.theta.to_degrees());
     }
 
-    /// A pin, not RED: `fit_moffat_2d_fixed_beta` and `fit_moffat_2d` keep the θ column every release through 1.3.0
-    /// shipped, so their output on the input above is bit for bit what 1.3.0 (8321412) gives — recorded there before
+    /// A pin, not RED: `fit_moffat_2d_fixed_beta` keeps the θ column every release through 1.3.0
+    /// shipped, so its output on the input above is bit for bit what 1.3.0 (8321412) gives — recorded there before
     /// the conditioned entry point was added. The numbers are the stall the legacy column causes: from a 35° start the
     /// fit walks AWAY from the true 30°.
     #[test]
-    fn the_legacy_entry_points_are_output_identical_to_1_3_0() {
+    fn the_legacy_entry_point_is_output_identical_to_1_3_0() {
         let pixels = moffat_stamp(31, 15.0, 15.0, 2.5, 4.0, 30f64.to_radians(), 4.0);
         let fixed = fit_moffat_2d_fixed_beta(
             &pixels,
@@ -3063,37 +2494,6 @@ mod tests {
             "fixed beta",
         );
         assert!(!fixed.converged);
-        let free = fit_moffat_2d(
-            &pixels,
-            0.0,
-            1.0,
-            15.0,
-            15.0,
-            2.5 * 0.6,
-            4.0 * 0.6,
-            35f64.to_radians(),
-            100,
-            1e-5,
-            5,
-        )
-        .unwrap();
-        // θ 48.396°, β 1.87, not converged.
-        assert_bits_pinned(
-            &result_bits(&free),
-            &[
-                0xbf61565c765f8519,
-                0x3fefaedc7e5b15b2,
-                0x402e000000000000,
-                0x402e000000000000,
-                0x3ff8d134924b8a6c,
-                0x40039d13198561fa,
-                0x3feb078330706328,
-                0x3ffdf1d4ebb0f55c,
-                0x3f87d78dba90a921,
-            ],
-            "free beta",
-        );
-        assert!(!free.converged);
     }
 
     /// Ruling C-4 for the corrected column: the shipped solver and the frozen pre-C3 reference, both on the corrected
@@ -3102,17 +2502,17 @@ mod tests {
     #[test]
     fn c3_contract_holds_for_the_corrected_theta_column() {
         let fixtures = fixture_stars();
-        let modes: [Option<f64>; 5] = [Some(2.5), Some(4.0), Some(6.0), Some(10.0), None];
+        let modes = [2.5_f64, 4.0, 6.0, 10.0];
         let mut cases = 0_usize;
         for f in &fixtures {
             for &fixed_beta in &modes {
-                let init = moffat_init(f, fixed_beta);
-                let tag = format!("{} fixed_beta={fixed_beta:?}", f.label);
+                let init = moffat_init(f, Some(fixed_beta));
+                let tag = format!("{} beta={fixed_beta}", f.label);
                 let mut now = init;
                 let r_now = lm_solve_moffat_impl(
                     &f.pixels,
                     &mut now,
-                    BetaParam::fixed_or_linear(fixed_beta),
+                    BetaParam::Fixed(fixed_beta),
                     CALIBRATION_MAX_ITER,
                     CALIBRATION_CONV_TOL,
                     CALIBRATION_MAX_REJECTS,
@@ -3124,7 +2524,7 @@ mod tests {
                 let r_was = reference::lm_solve_moffat(
                     &f.pixels,
                     &mut was,
-                    fixed_beta,
+                    Some(fixed_beta),
                     CALIBRATION_MAX_ITER,
                     CALIBRATION_CONV_TOL,
                     CALIBRATION_MAX_REJECTS,
@@ -3142,7 +2542,7 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 180, "fixture x mode grid");
+        assert_eq!(cases, 144, "fixture x mode grid");
     }
     // ── The bounded free-β fit (ln β, caller bounds; Athenaeum's per-frame β) ──
 
@@ -3168,9 +2568,6 @@ mod tests {
         assert!(r.beta >= 95.0, "beta {}", r.beta);
         let fwhm = 2.0 * r.alpha_x * (2f64.powf(1.0 / r.beta) - 1.0).sqrt();
         assert!((fwhm / (2.0 * 2.354_820_045) - 1.0).abs() < 0.004, "fwhm {fwhm}");
-        // the old entry point on the same stamp: None or β at its own 20 cap — the two arms stay distinct
-        let old = fit_moffat_2d(&pixels, 0.0, 1.0, 20.0, 20.0, 2.0, 2.0, 0.0, 100, 1e-5, 5);
-        assert!(old.as_ref().map_or(true, |o| o.beta >= 19.9), "{:?}", old.as_ref().map(|o| o.beta));
     }
 
     #[test]
@@ -3195,10 +2592,9 @@ mod tests {
     }
 
     /// The β column the solver builds (`BetaParam::column` exactly as `lm_solve_moffat_with` calls it) against a
-    /// central difference of the module's own model in its `params[7]`, pixel by pixel on an elliptical stamp: in ln β
-    /// for `FreeLn`, in β for `FreeLinear`.
+    /// central difference of the module's own model in its `params[7]`, pixel by pixel on an elliptical stamp, in ln β.
     #[test]
-    fn the_solvers_beta_columns_are_the_central_differences_of_the_model() {
+    fn the_solvers_beta_column_is_the_central_difference_of_the_model() {
         let h = 1e-6;
         let ln = BetaParam::FreeLn { ln_min: 1.5f64.ln(), ln_max: 100f64.ln() };
         let mut checked = 0_usize;
@@ -3219,12 +2615,6 @@ mod tests {
                     let fd_ln = (evaluate_moffat_2d(&up, x, y) - evaluate_moffat_2d(&down, x, y)) / (2.0 * h);
                     let col = ln.column(a_power, base, beta);
                     assert!((col - fd_ln).abs() <= 1e-7 * fd_ln.abs().max(1e-3), "ln column {col:e} vs {fd_ln:e}");
-                    let (mut up, mut down) = (params, params);
-                    up[7] += h;
-                    down[7] -= h;
-                    let fd = (evaluate_moffat_2d(&up, x, y) - evaluate_moffat_2d(&down, x, y)) / (2.0 * h);
-                    let col = BetaParam::FreeLinear.column(a_power, base, beta);
-                    assert!((col - fd).abs() <= 1e-7 * fd.abs().max(1e-3), "linear column {col:e} vs {fd:e}");
                     checked += 1;
                 }
             }
@@ -3246,60 +2636,14 @@ mod tests {
         assert!(fit_moffat_2d_bounded(&gauss, 0.0, 1.0, 20.0, 20.0, 2.0, 2.0, 0.0, 4.0, (40.0, 30.0), 100, 1e-5, 5, 1).is_none());
     }
 
-    /// The bounded fit carries the corrected θ column: the elliptical stamp the legacy free fit stalls on
-    /// (`the_legacy_entry_points_are_output_identical_to_1_3_0`: θ 48.4°, β 1.87) is recovered at θ 30°, β 4.
+    /// The bounded fit carries the corrected θ column: the elliptical stamp the legacy column stalls on
+    /// (`the_legacy_entry_point_is_output_identical_to_1_3_0`) is recovered at θ 30°, β 4.
     #[test]
-    fn the_bounded_fit_recovers_the_elliptical_stamp_the_legacy_free_fit_stalls_on() {
+    fn the_bounded_fit_recovers_the_elliptical_stamp_the_legacy_fit_stalls_on() {
         let pixels = moffat_stamp(31, 15.0, 15.0, 2.5, 4.0, 30f64.to_radians(), 4.0);
         let r = fit_moffat_2d_bounded(&pixels, 0.0, 1.0, 15.0, 15.0, 2.5 * 0.6, 4.0 * 0.6, 35f64.to_radians(), 3.0, (1.5, 100.0), 100, 1e-5, 5, 1).unwrap();
         assert!((r.theta.to_degrees() - 30.0).abs() < 1.0, "theta {}", r.theta.to_degrees());
         assert!((r.beta - 4.0).abs() < 0.05, "beta {}", r.beta);
-    }
-
-    /// `fit_moffat_2d`'s free-β output on the C3 stamp, recorded at 197fd93 (= 1.3.0 for this entry point,
-    /// `the_legacy_entry_points_are_output_identical_to_1_3_0`) before `BetaParam` replaced the solver's `Option<f64>`.
-    const C3_GOLDEN_FREE_BETA: (f64, f64, f64, f64, f64) =
-        (2.9776194062739187, 2.9823068067601484, 0.5346392752190088, 2.156163990752592, 0.013907919637681579);
-
-    /// A pin, not RED (ruling F28): `fit_moffat_2d` through `BetaParam::FreeLinear` returns the C3 stamp's exact
-    /// parameters and iteration count recorded before this task (the golden values are read from
-    /// `c3_moffat_arithmetic_delta_against_the_pre_c3_solver`'s fixture at 197fd93 and pasted here).
-    #[test]
-    fn fit_moffat_2d_is_byte_identical_to_before() {
-        let pixels = c3_fixture_stamp();
-        let r = fit_moffat_2d(&pixels, 100.0, 5000.0, 15.0, 15.0, 2.0, 2.0, 0.0, CALIBRATION_MAX_ITER, CALIBRATION_CONV_TOL, CALIBRATION_MAX_REJECTS).unwrap();
-        assert_eq!((r.alpha_x, r.alpha_y, r.theta, r.beta, r.fit_residual), C3_GOLDEN_FREE_BETA);
-        // every field, bit for bit, and the solve's control flow (10 iterations, not converged), recorded alongside
-        assert_eq!(
-            result_bits(&r),
-            [
-                0x406f49199cadc6bf,
-                0x408bc0276d58fd3a,
-                0x402df790873d9301,
-                0x402e368c97d9fe56,
-                0x4007d22a1f8f0d25,
-                0x4007dbc3abcd625d,
-                0x3fe11bc3d3472110,
-                0x40013fd2e808c307,
-                0x3f8c7bc15ffe70c8,
-            ]
-        );
-        assert!(!r.converged);
-        let scale = (2.0_f64.powf(1.0 / 3.0) - 1.0).sqrt();
-        let alpha0 = 2.0 * 2.3548 / (2.0 * scale);
-        let mut p = [100.0, 5000.0, 15.0, 15.0, alpha0, alpha0, 0.0, 3.0];
-        let lm = lm_solve_moffat_impl(
-            &pixels,
-            &mut p,
-            BetaParam::FreeLinear,
-            CALIBRATION_MAX_ITER,
-            CALIBRATION_CONV_TOL,
-            CALIBRATION_MAX_REJECTS,
-            ThetaColumn::Legacy,
-            Sampling::Point,
-            GuardedStep::Counted,
-        );
-        assert_eq!((lm.iters, lm.converged), (10, false));
     }
 
     /// Golden bit patterns in this module are recorded on aarch64, the release machine, and stay exact there. On other
@@ -3698,7 +3042,7 @@ mod tests {
         debug_assert!(
             match beta_param {
                 BetaParam::Fixed(b) => params[7] == b,
-                BetaParam::FreeLinear | BetaParam::FreeLn { .. } => true,
+                BetaParam::FreeLn { .. } => true,
             },
             "a fixed-beta solve must carry its beta in params[7]: {} != {beta_param:?}",
             params[7]
@@ -3750,7 +3094,7 @@ mod tests {
             let ay = params[5];
             let beta = match beta_param {
                 BetaParam::Fixed(b) => b,
-                BetaParam::FreeLinear | BetaParam::FreeLn { .. } => beta_param.beta(params[7]),
+                BetaParam::FreeLn { .. } => beta_param.beta(params[7]),
             };
             let inv_ax2 = 1.0 / (ax * ax);
             let inv_ay2 = 1.0 / (ay * ay);
@@ -4086,12 +3430,10 @@ mod tests {
         assert!(fixtures.len() >= 30);
         let offsets = subsample_offsets(3);
         // (fixed beta or free, ln beta parametrisation, theta column, guard mode, integrated sampling)
-        let arms: [(Option<f64>, bool, ThetaColumn, GuardedStep, bool); 8] = [
+        let arms: [(Option<f64>, bool, ThetaColumn, GuardedStep, bool); 6] = [
             (Some(2.5), false, ThetaColumn::Legacy, GuardedStep::Counted, false),
             (Some(4.0), false, ThetaColumn::Corrected, GuardedStep::UncountedBeforeFirstStep, false),
             (Some(10.0), false, ThetaColumn::Corrected, GuardedStep::UncountedBeforeFirstStep, false),
-            (None, false, ThetaColumn::Legacy, GuardedStep::Counted, false),
-            (None, false, ThetaColumn::Corrected, GuardedStep::UncountedBeforeFirstStep, false),
             (Some(3.2), false, ThetaColumn::Corrected, GuardedStep::UncountedBeforeFirstStep, true),
             // the production arms: the saturation verdict fit (free ln beta, point model) and the beta sample's integrated one
             (None, true, ThetaColumn::Corrected, GuardedStep::UncountedBeforeFirstStep, false),
@@ -4105,7 +3447,7 @@ mod tests {
                 let beta_param = if ln {
                     BetaParam::FreeLn { ln_min: 1.5_f64.ln(), ln_max: 100.0_f64.ln() }
                 } else {
-                    BetaParam::fixed_or_linear(fixed_beta)
+                    BetaParam::Fixed(init[7])
                 };
                 let mut start = init;
                 if ln {
@@ -4135,7 +3477,7 @@ mod tests {
             assert_eq!(got, want, "censored {beta_param:?} integrated {integrated}");
             cases += 1;
         }
-        assert!(cases >= 243, "{cases} cases");
+        assert!(cases >= 183, "{cases} cases");
     }
 
     /// A refused step leaves the parameters where they were, so the next iteration reuses the Jacobian pass instead of
@@ -4153,9 +3495,11 @@ mod tests {
             }
             let far = 1.0 + (k % 5) as f64;
             let init = [4.0, 80.0, 7.0 + far, 7.0 - far, 0.9, 5.5, 0.1 * k as f64, if k % 2 == 0 { 3.0 } else { 4.0 }];
-            for (beta_param, guard) in [
-                (BetaParam::Fixed(init[7]), GuardedStep::UncountedBeforeFirstStep),
-                (BetaParam::FreeLinear, GuardedStep::Counted),
+            let mut ln_init = init;
+            ln_init[7] = init[7].ln();
+            for (beta_param, init, guard) in [
+                (BetaParam::Fixed(init[7]), init, GuardedStep::UncountedBeforeFirstStep),
+                (BetaParam::FreeLn { ln_min: 1.5_f64.ln(), ln_max: 100.0_f64.ln() }, ln_init, GuardedStep::Counted),
             ] {
                 let want = s2b_run_pre(&px, &init, beta_param, ThetaColumn::Corrected, Sampling::Point, guard);
                 JACOBIAN_PASSES.with(|c| c.set(0));
@@ -4186,8 +3530,14 @@ mod tests {
         let mut solves = [0_u64; 2];
         for f in fixtures.iter().take(12) {
             for fixed_beta in [Some(4.0), None] {
-                let init = moffat_init(f, fixed_beta);
-                let beta_param = BetaParam::fixed_or_linear(fixed_beta);
+                let mut init = moffat_init(f, fixed_beta);
+                let beta_param = match fixed_beta {
+                    Some(b) => BetaParam::Fixed(b),
+                    None => {
+                        init[7] = init[7].ln();
+                        BetaParam::FreeLn { ln_min: 1.5_f64.ln(), ln_max: 100.0_f64.ln() }
+                    }
+                };
                 let want = s2b_run_pre(&f.pixels, &init, beta_param, ThetaColumn::Legacy, Sampling::Point, GuardedStep::Counted);
                 let got = s2b_run_new(&f.pixels, &init, beta_param, ThetaColumn::Legacy, Sampling::Point, GuardedStep::Counted);
                 assert_eq!(got, want);
@@ -4253,7 +3603,7 @@ mod tests {
             pw[2] = 0.0;
             pw[9] = 1e-310;
             pw[10] = -0.0;
-            for beta_param in [BetaParam::Fixed(3.7), BetaParam::FreeLinear, BetaParam::FreeLn { ln_min: 1.5_f64.ln(), ln_max: 100.0_f64.ln() }] {
+            for beta_param in [BetaParam::Fixed(3.7), BetaParam::FreeLn { ln_min: 1.5_f64.ln(), ln_max: 100.0_f64.ln() }] {
                 for theta_column in [ThetaColumn::Legacy, ThetaColumn::Corrected] {
                     let beta = if round % 3 == 0 { 100.0 } else { 1.5 + 18.0 * s2b_rng(&mut st) };
                     let k = PointColumns {
@@ -4352,12 +3702,12 @@ mod tests {
         let mut cases = 0_usize;
         for f in fixtures.iter().take(12) {
             for n in 12..=f.pixels.len().min(60) {
-                for (fixed_beta, ln) in [(Some(4.0), false), (None, true), (None, false)] {
+                for (fixed_beta, ln) in [(Some(4.0), false), (None, true)] {
                     let init = moffat_init(f, fixed_beta);
                     let beta_param = if ln {
                         BetaParam::FreeLn { ln_min: 1.5_f64.ln(), ln_max: 100.0_f64.ln() }
                     } else {
-                        BetaParam::fixed_or_linear(fixed_beta)
+                        BetaParam::Fixed(init[7])
                     };
                     let mut start = init;
                     if ln {

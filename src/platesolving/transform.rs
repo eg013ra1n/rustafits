@@ -1,3 +1,5 @@
+//! Least-squares transforms from matched pairs.
+
 use nalgebra::{DMatrix, DVector};
 
 use crate::platesolving::projection::GnomonicProjection;

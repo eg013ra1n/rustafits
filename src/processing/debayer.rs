@@ -1,3 +1,5 @@
+//! Super-pixel debayering and green interpolation of a Bayer mosaic. For a full-resolution colour image see [`super::vng`].
+
 use rayon::prelude::*;
 
 use crate::types::BayerPattern;

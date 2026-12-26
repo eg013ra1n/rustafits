@@ -1,3 +1,5 @@
+//! Channel layout and sample conversions (gray to RGB, `u16` to `f32`), SIMD where the CPU has it.
+
 /// Replicate grayscale u8 to interleaved RGB u8.
 pub fn replicate_gray_to_rgb(gray: &[u8]) -> Vec<u8> {
     let mut rgb = vec![0u8; gray.len() * 3];

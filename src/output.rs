@@ -8,21 +8,9 @@ use image::{ColorType, ImageEncoder};
 
 use crate::types::ProcessedImage;
 
-/// Encode an RGB/RGBA buffer to a baseline JPEG byte stream (4:2:0 chroma
-/// subsampling), in memory.
+/// Encode an RGB or RGBA buffer as a baseline JPEG (4:2:0 chroma subsampling), in memory.
 ///
-/// Pure-Rust encoder with NEON (aarch64) and AVX2/SSE2 (x86_64) code paths and a
-/// scalar fallback — no C toolchain, no cmake/nasm, so cross-compilation and
-/// distro packaging need nothing beyond the Rust toolchain.
-///
-/// `channels` must be 3 (RGB) or 4 (RGBA — the alpha byte is read but ignored
-/// by the encoder, so callers must not pre-strip it).
-///
-/// `quality` is clamped to 1..=100, matching `ImageConverter::with_quality`.
-/// The encoder clamps internally too; doing it here keeps the documented range
-/// a property of this function rather than of whichever backend is underneath.
-/// Note this differs from the old `turbojpeg` binding, which returned an error
-/// for an out-of-range quality instead of clamping.
+/// `channels` is 3 (RGB) or 4 (RGBA; the alpha byte is ignored). `quality` is clamped to 1..=100.
 pub fn encode_jpeg(
     data: &[u8],
     width: usize,
@@ -75,9 +63,7 @@ pub enum OutputFormat {
 }
 
 impl OutputFormat {
-    /// `.png` → PNG; `.jpg`, `.jpeg` or no extension at all → JPEG (case-insensitive).
-    /// Any other extension is an error rather than a JPEG stream under a misleading
-    /// name (`out.tif` used to receive JPEG bytes silently).
+    /// `.png` is PNG; `.jpg`, `.jpeg` or no extension is JPEG (in any case). Any other extension is an error.
     pub fn from_path(path: &Path) -> Result<Self> {
         let Some(ext) = path.extension() else {
             return Ok(OutputFormat::Jpeg);
@@ -101,8 +87,7 @@ impl OutputFormat {
 pub enum PngCompression {
     /// Stored, unfiltered: fastest, largest.
     None,
-    /// The encoder's default (fast DEFLATE, adaptive filter); byte-identical to
-    /// what `save_processed` has always written.
+    /// The default: fast DEFLATE with an adaptive filter.
     #[default]
     Fast,
     /// zlib-default DEFLATE with adaptive filtering.
@@ -137,8 +122,8 @@ impl std::str::FromStr for PngCompression {
     }
 }
 
-/// Encode an RGB (3 ch) or RGBA (4 ch) buffer to a PNG byte stream, in memory.
-/// Same bytes as [`save_image_with`] writes for the same level.
+/// Encode an RGB (3 channels) or RGBA (4 channels) buffer as PNG, in memory. The same bytes as a file saved at the same
+/// level.
 pub fn encode_png(
     data: &[u8],
     width: usize,

@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use fitsio_pure::hdu::{FitsData, Hdu, HduInfo};
 use rayon::prelude::*;
 
+use crate::stored::{Image, Layout, SampleKind};
 use crate::types::{BayerPattern, DataType, FileFormat, HeaderKeyword, ImageHeader, ImageMetadata, PixelData};
 
 const FITS_BLOCK_SIZE: usize = 2880;
@@ -24,34 +25,26 @@ struct FitsHeader {
     xbayroff: i32,
     ybayroff: i32,
     roworder: String,
+    /// Every structural number (`BITPIX`, `NAXIS*`, `BZERO`, `BSCALE`) is a number as a whole.
+    whole: bool,
 }
 
-fn get_keyword_value(card: &str, keyword: &str) -> Option<String> {
-    if !card.starts_with(keyword) {
-        return None;
-    }
-    let eq_pos = card.find('=')?;
-    let val = card[eq_pos + 1..].trim_start();
-    Some(val.to_string())
+/// The value of `card` when its keyword is `keyword` itself, not one that only begins like it (`BZERO1`).
+fn get_keyword_value<'a>(card: &'a str, keyword: &str) -> Option<&'a str> {
+    let (gap, value) = card.strip_prefix(keyword)?.split_once('=')?;
+    gap.trim().is_empty().then(|| value.trim_start())
 }
 
-fn parse_int_keyword(card: &str, keyword: &str) -> Option<i32> {
-    let val = get_keyword_value(card, keyword)?;
-    // Take chars until non-digit (or minus sign)
-    let num_str: String = val
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+')
-        .collect();
-    num_str.parse().ok()
-}
-
-fn parse_float_keyword(card: &str, keyword: &str) -> Option<f64> {
-    let val = get_keyword_value(card, keyword)?;
-    let num_str: String = val
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+' || *c == '.' || *c == 'E' || *c == 'e')
-        .collect();
-    num_str.parse().ok()
+/// The number `card` states for `keyword`, a Fortran `D` exponent included. A value that is no number as a whole is read
+/// by the number it begins with, if any, and clears `whole`.
+fn parse_number(card: &str, keyword: &str, whole: &mut bool) -> Option<f64> {
+    let text = get_keyword_value(card, keyword)?.split('/').next()?.trim();
+    let parse = |s: &str| s.replace(['D', 'd'], "E").parse::<f64>().ok().filter(|v| v.is_finite());
+    parse(text).or_else(|| {
+        *whole = false;
+        let end = text.find(|c: char| !(c.is_ascii_digit() || "+-.Ee".contains(c))).unwrap_or(text.len());
+        parse(&text[..end])
+    })
 }
 
 fn parse_string_keyword(card: &str, keyword: &str) -> Option<String> {
@@ -74,69 +67,9 @@ fn parse_string_keyword(card: &str, keyword: &str) -> Option<String> {
 fn read_fits_header<R: Read>(
     reader: &mut R,
     path: &Path,
-    mut cards_out: Option<&mut Vec<String>>,
+    cards_out: Option<&mut Vec<String>>,
 ) -> Result<FitsHeader> {
-    let mut hdr = FitsHeader {
-        bitpix: 0,
-        naxis: 0,
-        naxis1: 0,
-        naxis2: 0,
-        naxis3: 0,
-        bzero: 0.0,
-        bscale: 1.0,
-        bayerpat: String::new(),
-        xbayroff: 0,
-        ybayroff: 0,
-        roworder: String::new(),
-    };
-
-    let mut block = [0u8; FITS_BLOCK_SIZE];
-    let mut header_bytes: Vec<u8> = Vec::with_capacity(FITS_BLOCK_SIZE);
-    let mut found_end = false;
-
-    while !found_end {
-        reader
-            .read_exact(&mut block)
-            .context("Failed to read FITS header block")?;
-        header_bytes.extend_from_slice(&block);
-
-        for i in 0..(FITS_BLOCK_SIZE / FITS_CARD_SIZE) {
-            let card_bytes = &block[i * FITS_CARD_SIZE..(i + 1) * FITS_CARD_SIZE];
-            let card = std::str::from_utf8(card_bytes).unwrap_or("");
-
-            if card.starts_with("END") && card.as_bytes().get(3).map_or(true, |&b| b == b' ') {
-                found_end = true;
-                break;
-            }
-            if let Some(cards) = cards_out.as_deref_mut() {
-                cards.push(card.to_string());
-            }
-
-            if let Some(v) = parse_int_keyword(card, "BITPIX  ") {
-                hdr.bitpix = v;
-            } else if let Some(v) = parse_int_keyword(card, "NAXIS   ") {
-                hdr.naxis = v;
-            } else if let Some(v) = parse_int_keyword(card, "NAXIS1") {
-                hdr.naxis1 = v as usize;
-            } else if let Some(v) = parse_int_keyword(card, "NAXIS2") {
-                hdr.naxis2 = v as usize;
-            } else if let Some(v) = parse_int_keyword(card, "NAXIS3") {
-                hdr.naxis3 = v as usize;
-            } else if let Some(v) = parse_float_keyword(card, "BZERO") {
-                hdr.bzero = v;
-            } else if let Some(v) = parse_float_keyword(card, "BSCALE") {
-                hdr.bscale = v;
-            } else if let Some(v) = parse_string_keyword(card, "BAYERPAT") {
-                hdr.bayerpat = v;
-            } else if let Some(v) = parse_int_keyword(card, "XBAYROFF") {
-                hdr.xbayroff = v;
-            } else if let Some(v) = parse_int_keyword(card, "YBAYROFF") {
-                hdr.ybayroff = v;
-            } else if let Some(v) = parse_string_keyword(card, "ROWORDER") {
-                hdr.roworder = v;
-            }
-        }
-    }
+    let (mut hdr, header_bytes) = scan_fits_header(reader, cards_out, usize::MAX)?;
 
     // The offsets by the catalog's rule; the integer-prefix values the card loop
     // read stay only if the catalog reader cannot parse this header at all. The
@@ -154,11 +87,116 @@ fn read_fits_header<R: Read>(
         ),
     }
 
+    Ok(hdr)
+}
+
+/// The one card scan of a FITS header: the values the readers decode by and the header blocks they came from, at most
+/// `max_blocks` of them.
+fn scan_fits_header<R: Read>(
+    reader: &mut R,
+    mut cards_out: Option<&mut Vec<String>>,
+    max_blocks: usize,
+) -> Result<(FitsHeader, Vec<u8>)> {
+    let mut hdr = FitsHeader {
+        bitpix: 0,
+        naxis: 0,
+        naxis1: 0,
+        naxis2: 0,
+        naxis3: 1,
+        bzero: 0.0,
+        bscale: 1.0,
+        bayerpat: String::new(),
+        xbayroff: 0,
+        ybayroff: 0,
+        roworder: String::new(),
+        whole: true,
+    };
+
+    let mut bzero_stated = None;
+    let mut whole = true;
+    let mut block = [0u8; FITS_BLOCK_SIZE];
+    let mut header_bytes: Vec<u8> = Vec::with_capacity(FITS_BLOCK_SIZE);
+    let mut found_end = false;
+
+    while !found_end {
+        if header_bytes.len() / FITS_BLOCK_SIZE >= max_blocks {
+            bail!("FITS header over {max_blocks} blocks");
+        }
+        reader
+            .read_exact(&mut block)
+            .context("Failed to read FITS header block")?;
+        header_bytes.extend_from_slice(&block);
+
+        for i in 0..(FITS_BLOCK_SIZE / FITS_CARD_SIZE) {
+            let card_bytes = &block[i * FITS_CARD_SIZE..(i + 1) * FITS_CARD_SIZE];
+            let card = std::str::from_utf8(card_bytes).unwrap_or("");
+
+            if card.starts_with("END") && card.as_bytes().get(3).map_or(true, |&b| b == b' ') {
+                found_end = true;
+                break;
+            }
+            if let Some(cards) = cards_out.as_deref_mut() {
+                cards.push(card.to_string());
+            }
+
+            if let Some(v) = parse_number(card, "BITPIX", &mut whole) {
+                hdr.bitpix = v as i32;
+            } else if let Some(v) = parse_number(card, "NAXIS", &mut whole) {
+                hdr.naxis = v as i32;
+            } else if let Some(v) = parse_number(card, "NAXIS1", &mut whole) {
+                hdr.naxis1 = v as usize;
+            } else if let Some(v) = parse_number(card, "NAXIS2", &mut whole) {
+                hdr.naxis2 = v as usize;
+            } else if let Some(v) = parse_number(card, "NAXIS3", &mut whole) {
+                hdr.naxis3 = v as usize;
+            } else if let Some(v) = parse_number(card, "BZERO", &mut whole) {
+                bzero_stated = Some(v);
+            } else if let Some(v) = parse_number(card, "BSCALE", &mut whole) {
+                hdr.bscale = v;
+            } else if let Some(v) = parse_string_keyword(card, "BAYERPAT") {
+                hdr.bayerpat = v;
+            } else if let Some(v) = parse_number(card, "XBAYROFF", &mut true) {
+                hdr.xbayroff = v as i32;
+            } else if let Some(v) = parse_number(card, "YBAYROFF", &mut true) {
+                hdr.ybayroff = v as i32;
+            } else if let Some(v) = parse_string_keyword(card, "ROWORDER") {
+                hdr.roworder = v;
+            }
+        }
+    }
+
     if hdr.bitpix == 0 {
         bail!("Missing BITPIX keyword in FITS header");
     }
+    hdr.bzero = crate::scale::fits_bzero(hdr.bitpix, bzero_stated, hdr.bscale);
+    hdr.whole = whole;
 
-    Ok(hdr)
+    Ok((hdr, header_bytes))
+}
+
+/// The most header blocks of a file that is read in rows; a longer header takes the whole-frame reader.
+const LAYOUT_MAX_BLOCKS: usize = 65;
+
+/// [`Layout::read`]: the layout of a primary image from the one header scan, or `None`.
+pub(crate) fn plain_layout(reader: &mut impl Read) -> Option<Layout> {
+    let (hdr, header_bytes) = scan_fits_header(reader, None, LAYOUT_MAX_BLOCKS).ok()?;
+    // decoded with no second look, so every number that places or scales the pixels must be one as a whole
+    if !hdr.whole {
+        return None;
+    }
+    // A plain 2-D image, or a 3-D one with one or three planes (a debayered calibrated light).
+    let ok_shape = (hdr.naxis == 2 && hdr.naxis3 == 1) || (hdr.naxis == 3 && matches!(hdr.naxis3, 1 | 3));
+    if !ok_shape || check_dims(&hdr).is_err() {
+        return None;
+    }
+    Some(Layout {
+        data_offset: header_bytes.len() as u64,
+        kind: SampleKind::for_bitpix(hdr.bitpix, hdr.bzero, hdr.bscale)?,
+        axes: hdr.naxis as usize,
+        width: hdr.naxis1,
+        height: hdr.naxis2,
+        planes: hdr.naxis3,
+    })
 }
 
 /// The image dimensions a header must carry for the pixel and header readers.
@@ -168,6 +206,12 @@ fn check_dims(hdr: &FitsHeader) -> Result<()> {
     }
     if hdr.naxis1 == 0 || hdr.naxis2 == 0 {
         bail!("Invalid FITS image dimensions");
+    }
+    // the bytes on disk and the decoded planes (4 bytes a sample) must both have a size
+    let sample = (hdr.bitpix.unsigned_abs() as usize / 8).max(4);
+    let size = [hdr.naxis2, hdr.naxis3.max(1), sample].iter().try_fold(hdr.naxis1, |n, &m| n.checked_mul(m));
+    if size.is_none_or(|n| n > isize::MAX as usize) {
+        bail!("FITS image dimensions {}x{}x{} are too large", hdr.naxis1, hdr.naxis2, hdr.naxis3);
     }
     Ok(())
 }
@@ -328,20 +372,54 @@ pub fn read_fits_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
     let mut reader = BufReader::new(file);
 
     match plain_primary_header(&mut reader, path, None)? {
-        Some(hdr) => read_pixels(path, &hdr, &mut reader),
+        Some(hdr) => read_pixels(&hdr, &mut reader),
         None => {
             let bytes = read_fits_bytes(path)?;
             let (header, data) = image_hdu(&bytes)?;
             let hdr = read_fits_header(&mut header.as_slice(), path, None)?;
-            read_pixels(path, &hdr, &mut &*data)
+            read_pixels(&hdr, &mut &*data)
         }
     }
+}
+
+/// [`crate::stored::read_stored`] for a FITS file: the image [`read_fits_image`] reads, in stored values.
+pub(crate) fn read_fits_stored(path: &Path) -> Result<Image> {
+    let file = File::open(path).context("Failed to open FITS file")?;
+    let mut reader = BufReader::new(file);
+
+    match plain_primary_header(&mut reader, path, None)? {
+        Some(hdr) => stored_pixels(&hdr, &mut reader),
+        None => {
+            let bytes = read_fits_bytes(path)?;
+            let (header, data) = image_hdu(&bytes)?;
+            let hdr = read_fits_header(&mut header.as_slice(), path, None)?;
+            stored_pixels(&hdr, &mut &*data)
+        }
+    }
+}
+
+/// The data unit `reader` is positioned at, in stored values. It is read and decoded a piece at a time, so the raw bytes
+/// of a whole frame are never held beside its samples.
+fn stored_pixels<R: Read>(hdr: &FitsHeader, reader: &mut R) -> Result<Image> {
+    check_dims(hdr)?;
+    let (channels, _, _) = layout(hdr)?;
+    let Some(kind) = SampleKind::for_bitpix(hdr.bitpix, hdr.bzero, hdr.bscale) else {
+        bail!("Unsupported BITPIX value: {}", hdr.bitpix);
+    };
+    const PIECE: usize = 65536;
+    let mut data = vec![0f32; hdr.naxis1 * hdr.naxis2 * channels];
+    let mut raw = vec![0u8; PIECE.min(data.len()) * kind.bytes_per_sample()];
+    for piece in data.chunks_mut(PIECE) {
+        let bytes = &mut raw[..piece.len() * kind.bytes_per_sample()];
+        reader.read_exact(bytes).context("Failed to read FITS data")?;
+        kind.decode_run(bytes, 0, piece);
+    }
+    Ok(Image { width: hdr.naxis1, height: hdr.naxis2, channels, data })
 }
 
 /// Decode the data unit `reader` is positioned at (big-endian, as stored in
 /// a plain FITS file) per `hdr`.
 fn read_pixels<R: Read>(
-    path: &Path,
     hdr: &FitsHeader,
     reader: &mut R,
 ) -> Result<(ImageMetadata, PixelData)> {
@@ -371,50 +449,41 @@ fn read_pixels<R: Read>(
             // value on any host; the loops below auto-vectorize.
             let bzero = hdr.bzero;
             let bscale = hdr.bscale;
-            // BITPIX 16 without BZERO: the stored value is signed. Some writers
-            // store unsigned data shifted by -32768 and omit BZERO; more than 1 %
-            // negative samples marks that case, read it as BZERO 32768. Otherwise
-            // the file is genuinely signed and negatives clamp to 0 (never wrap).
-            let offset_data = bzero == 0.0 && bscale == 1.0 && {
-                // The sign bit of the big-endian sample, before any conversion.
-                let count_neg =
-                    |d: &[u16]| -> usize { d.iter().filter(|v| u16::from_be(**v) & 0x8000 != 0).count() };
-                let negatives: usize = if use_par {
-                    u16_data.par_chunks(CHUNK).map(count_neg).sum()
-                } else {
-                    count_neg(&u16_data)
-                };
-                let offset_data = negatives * 100 > num_pixels;
-                tracing::debug!(
-                    path = %path.display(),
-                    negatives,
-                    samples = num_pixels,
-                    offset_data,
-                    "fits bitpix16 bzero0 sign rule"
-                );
-                offset_data
-            };
-            let convert: &(dyn Fn(&mut [u16]) + Sync) = if (bzero == 32768.0 && bscale == 1.0) || offset_data {
-                // Fast path: signed→unsigned via byte-swap + XOR 0x8000
-                &|d: &mut [u16]| d.iter_mut().for_each(|v| *v = u16::from_be(*v) ^ 0x8000)
-            } else if bzero == 0.0 && bscale == 1.0 {
-                &|d: &mut [u16]| d.iter_mut().for_each(|v| *v = (u16::from_be(*v) as i16).max(0) as u16)
-            } else {
-                &move |d: &mut [u16]| {
-                    for v in d.iter_mut() {
-                        let val = u16::from_be(*v) as i16;
-                        let scaled = bzero + bscale * val as f64;
-                        *v = scaled.clamp(0.0, 65535.0) as u16;
+            if bzero == 0.0 {
+                // BITPIX 16 without a BZERO card (`scale::fits_bzero` lifts a stated 0): signed values as written,
+                // negatives kept.
+                let mut f32_data = vec![0f32; num_pixels];
+                let convert = |s: &[u16], d: &mut [f32]| {
+                    for (v, out) in s.iter().zip(d) {
+                        *out = (bscale * f64::from(u16::from_be(*v) as i16)) as f32;
                     }
+                };
+                if use_par {
+                    u16_data.par_chunks(CHUNK).zip(f32_data.par_chunks_mut(CHUNK)).for_each(|(s, d)| convert(s, d));
+                } else {
+                    convert(&u16_data, &mut f32_data);
                 }
-            };
-            if use_par {
-                u16_data.par_chunks_mut(CHUNK).for_each(convert);
+                (DataType::Float32, PixelData::Float32(f32_data))
             } else {
-                convert(&mut u16_data);
+                let convert: &(dyn Fn(&mut [u16]) + Sync) = if bzero == 32768.0 && bscale == 1.0 {
+                    // Fast path: signed→unsigned via byte-swap + XOR 0x8000
+                    &|d: &mut [u16]| d.iter_mut().for_each(|v| *v = u16::from_be(*v) ^ 0x8000)
+                } else {
+                    &move |d: &mut [u16]| {
+                        for v in d.iter_mut() {
+                            let val = u16::from_be(*v) as i16;
+                            let scaled = bzero + bscale * val as f64;
+                            *v = scaled.clamp(0.0, 65535.0) as u16;
+                        }
+                    }
+                };
+                if use_par {
+                    u16_data.par_chunks_mut(CHUNK).for_each(convert);
+                } else {
+                    convert(&mut u16_data);
+                }
+                (DataType::Uint16, PixelData::Uint16(u16_data))
             }
-
-            (DataType::Uint16, PixelData::Uint16(u16_data))
         }
         -32 | 32 => {
             let mut f32_data = vec![0f32; num_pixels];
@@ -1052,20 +1121,20 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// Writes a BITPIX 16, BZERO 0 FITS (width x height, mono) with the given
-    /// stored samples (big-endian signed).
-    fn write_bitpix16_bzero0(path: &Path, width: usize, height: usize, stored: &[i16]) {
+    /// Writes a BITPIX 16 FITS (width x height, mono) with the given stored samples (big-endian signed) and the
+    /// `BZERO` card `bzero`, or none.
+    fn write_bitpix16(path: &Path, width: usize, height: usize, stored: &[i16], bzero: Option<i32>) {
         assert_eq!(stored.len(), width * height);
-        let cards = vec![
+        let mut cards = vec![
             make_card("SIMPLE", "T"),
             make_card("BITPIX", 16),
             make_card("NAXIS", 2),
             make_card("NAXIS1", width),
             make_card("NAXIS2", height),
-            make_card("BZERO", 0),
             make_card("BSCALE", 1),
             make_card("ROWORDER", "'TOP-DOWN'"),
         ];
+        cards.extend(bzero.map(|z| make_card("BZERO", z)));
         let mut bytes = build_header_block(&cards);
         for v in stored {
             bytes.extend(v.to_be_bytes());
@@ -1077,47 +1146,40 @@ mod tests {
         std::fs::write(path, bytes).expect("failed to write synthetic FITS test file");
     }
 
-    fn read_u16(path: &Path) -> Vec<u16> {
-        let result = read_fits_image(path);
-        let _ = std::fs::remove_file(path);
-        match result.expect("read failed").1 {
-            PixelData::Uint16(v) => v,
-            _ => panic!("expected Uint16 pixels"),
+    /// BITPIX 16 with no BZERO: the stored signed values as written, however many are negative.
+    #[test]
+    fn bitpix16_without_bzero_reads_the_signed_values_as_written() {
+        for (name, stored) in [
+            ("mostly_negative", (0..1000).map(|i| -30000 + i as i16).collect::<Vec<i16>>()),
+            ("few_negative", (0..1000).map(|i| if i % 250 == 3 { -5 } else { 100 + (i % 901) as i16 }).collect()),
+            ("ends", (0..1000).map(|i| [i16::MIN, -1, 0, i16::MAX][i % 4]).collect()),
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("rustafits_test_b16z0_{name}_{}.fits", std::process::id()));
+            write_bitpix16(&path, 100, 10, &stored, None);
+            let result = read_fits_image(&path);
+            let _ = std::fs::remove_file(&path);
+            let PixelData::Float32(out) = result.expect("read failed").1 else { panic!("{name}: expected Float32") };
+            assert!(out.iter().zip(&stored).all(|(&got, &v)| got == f32::from(v)), "{name}: {:?}", &out[..5]);
         }
     }
 
+    /// A stated BZERO 0 is data stored less 32768: the same u16 samples as its BZERO 32768 twin.
     #[test]
-    fn bitpix16_bzero0_offset_data_reads_with_32768() {
-        let path = std::env::temp_dir()
-            .join(format!("rustafits_test_b16z0_offset_{}.fits", std::process::id()));
-        // 1000 samples, mostly negative (offset-stored unsigned data).
-        let mut stored: Vec<i16> = (0..1000).map(|i| -30000 + i as i16).collect();
-        stored[0] = -30000;
-        stored[1] = 0;
-        stored[2] = 32767;
-        write_bitpix16_bzero0(&path, 100, 10, &stored);
-        let out = read_u16(&path);
-        assert_eq!(out[0], 2768);
-        assert_eq!(out[1], 32768);
-        assert_eq!(out[2], 65535);
-        assert_eq!(out[3], (-30000i32 + 3 + 32768) as u16);
-    }
-
-    #[test]
-    fn bitpix16_bzero0_signed_data_clamps_negatives() {
-        let path = std::env::temp_dir()
-            .join(format!("rustafits_test_b16z0_signed_{}.fits", std::process::id()));
-        let mut stored: Vec<i16> = (0..1000).map(|i| 100 + (i % 901) as i16).collect();
-        for i in [3usize, 100, 400, 700, 999] {
-            stored[i] = -5;
-        }
-        write_bitpix16_bzero0(&path, 100, 10, &stored);
-        let out = read_u16(&path);
-        for (i, v) in stored.iter().enumerate() {
-            let want = (*v).max(0) as u16;
-            assert_eq!(out[i], want, "sample {i}");
-        }
-        assert_eq!(out[3], 0);
+    fn bitpix16_stated_bzero0_reads_as_bzero32768() {
+        let stored: Vec<i16> = (0..1000).map(|i| [i16::MIN, -1, 0, i16::MAX, -28913][i % 5]).collect();
+        let read = |zero: i32| {
+            let path = std::env::temp_dir().join(format!("rustafits_test_b16_{zero}_{}.fits", std::process::id()));
+            write_bitpix16(&path, 100, 10, &stored, Some(zero));
+            let pixels = read_fits_image(&path).expect("read failed").1;
+            let header = read_fits_header_info(&path).expect("header failed");
+            let _ = std::fs::remove_file(&path);
+            let PixelData::Uint16(out) = pixels else { panic!("BZERO {zero}: expected Uint16") };
+            (out, header.sample_type)
+        };
+        let (zero, twin) = (read(0), read(32768));
+        assert_eq!(zero, twin);
+        assert_eq!((zero.1, &zero.0[..5]), ("u16", &[0, 32767, 32768, 65535, 3855][..]));
     }
 
     /// Stored samples of a synthetic image, as a plain FITS data unit holds them.
@@ -1421,15 +1483,15 @@ mod tests {
     }
 
     #[test]
-    fn compressed_and_extension_bitpix16_bzero0_match_plain() {
-        // No BZERO and mostly negative samples: the offset-data rule applies alike.
+    fn compressed_and_extension_bitpix16_without_bzero_match_plain() {
+        // No BZERO: the signed values as written, alike in every form.
         let img = Synthetic {
             naxes: vec![100, 10],
             cards: vec![],
             stored: Stored::I16((0..1000).map(|i| -30000 + i as i16).collect()),
         };
         let (_, pixels) = assert_other_forms_match_plain("b16z0", &img);
-        assert!(matches!(pixels, PixelData::Uint16(ref v) if v[0] == 2768));
+        assert!(matches!(pixels, PixelData::Float32(ref v) if v[0] == -30000.0));
     }
 
     #[test]

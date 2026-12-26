@@ -48,6 +48,10 @@ use super::HeaderFormat;
     derive(serde::Serialize, serde::Deserialize),
     serde(rename_all = "camelCase", default)
 )]
+/// The facts of a frame, as its header states them. `None` where it states nothing usable.
+///
+/// The struct is `#[non_exhaustive]`: start from [`FrameFacts::default`] to build one. With `serde`, a document that lacks a
+/// field decodes with `None` there.
 #[non_exhaustive]
 pub struct FrameFacts {
     /// The header's format.
@@ -60,8 +64,8 @@ pub struct FrameFacts {
     pub planes: Option<i64>,
     /// FITS `BITPIX`; XISF: the `sampleFormat` as a `BITPIX`.
     pub bitpix: Option<i64>,
-    /// The frame type, normalized as Athenaeum's `ImageType` names it (`Light`, `Dark`, `Flat`, `Bias`, `DarkFlat`,
-    /// `MasterLight`, `MasterDark`, `MasterFlat`, `MasterBias`, `MasterDarkFlat`).
+    /// The frame type under one spelling: `Light`, `Dark`, `Flat`, `Bias`, `DarkFlat`, `MasterLight`, `MasterDark`,
+    /// `MasterFlat`, `MasterBias` or `MasterDarkFlat`.
     pub imagetyp: Option<String>,
     /// Exposure, seconds (the `Exptime` chain).
     pub exptime_s: Option<f64>,
@@ -69,8 +73,7 @@ pub struct FrameFacts {
     pub gain: Option<f64>,
     /// Camera offset setting (the `Offset` chain).
     pub offset: Option<f64>,
-    /// `EGAIN`, e- per ADU (FITS: `FitsHeader::get_f64` on the key as written, the first card winning; XISF:
-    /// [`HeaderKeyMap::number`]).
+    /// `EGAIN`, electrons per ADU of the sensor.
     pub egain: Option<f64>,
     /// Sensor temperature, °C (the `CcdTemp` chain).
     pub ccd_temp: Option<f64>,
@@ -94,11 +97,11 @@ pub struct FrameFacts {
     pub xbinning: Option<i64>,
     /// `YBINNING` (XISF: then the camera `<Property>`).
     pub ybinning: Option<i64>,
-    /// `DATE-OBS`, the text the scanner parses, unparsed.
+    /// `DATE-OBS`, the text as written.
     pub date_obs: Option<String>,
-    /// `TIME-OBS`, the text the scanner parses with `DATE-OBS`, unparsed.
+    /// `TIME-OBS`, the text as written.
     pub time_obs: Option<String>,
-    /// `BAYERPAT` (XISF: else `<ColorFilterArray pattern>`), as the catalog stores it: not folded with the offsets.
+    /// `BAYERPAT` (XISF: else `<ColorFilterArray pattern>`) as the file states it: the offsets are not applied to it.
     pub bayerpat: Option<String>,
     /// `XBAYROFF`, the CFA phase offset; absent stays `None`.
     pub xbayroff: Option<i64>,
@@ -112,8 +115,8 @@ pub struct FrameFacts {
     pub calstat: Option<String>,
 }
 
-/// The facts of the FITS or XISF file at `path`, read by the catalog's scanner lines under the default rules. Reads
-/// the header only (a gzipped FITS file is inflated to find its image header).
+/// The facts of the FITS or XISF file at `path`. Reads the header only (a gzipped FITS file is inflated to find its image
+/// header).
 pub fn read_frame_facts(path: &Path) -> Result<FrameFacts> {
     let facts = match detect_format(path) {
         HeaderFormat::Fits => facts_from_fits_header(&fits_header(path)?),

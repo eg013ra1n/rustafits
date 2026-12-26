@@ -114,9 +114,9 @@ jobs:
           Priority: optional
           Architecture: amd64
           Maintainer: Vilen Sharifov <vilen.sharifov@gmail.com>
-          Description: High-performance FITS/XISF to JPEG converter
-           FITS/XISF to JPEG converter for astronomical images with PixInsight STF-
-           compatible auto-stretch and Bayer debayering. Pure Rust, no C dependencies.
+          Description: Convert FITS and XISF astronomical images and measure their stars
+           Turns FITS and XISF images into stretched JPEG or PNG, lists their headers
+           and measures their stars (FWHM, HFR, eccentricity, SNR).
           EOF
 
           dpkg-deb --build debian-pkg

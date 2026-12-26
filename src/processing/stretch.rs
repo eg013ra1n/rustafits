@@ -1,3 +1,5 @@
+//! The automatic stretch: a midtones transfer whose parameters come from the image's median and MAD.
+
 use rayon::prelude::*;
 
 use crate::processing::color;
@@ -83,12 +85,15 @@ pub(crate) fn find_median(data: &mut [f32]) -> f32 {
     quickselect(data, k)
 }
 
+/// The parameters of a midtones transfer, on the 0 to 1 scale.
 pub struct StretchParams {
     pub shadows: f32,
     pub highlights: f32,
     pub midtones: f32,
 }
 
+/// The stretch parameters of an image from its median and MAD, over at most 500 000 samples. `max_input` is the value that
+/// stands for 1.0. Non-finite samples are left out; when there are no others the parameters change nothing.
 pub fn compute_stretch_params(data: &[f32], max_input: f32) -> StretchParams {
     const MAX_SAMPLES: usize = 500_000;
 

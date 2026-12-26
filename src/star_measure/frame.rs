@@ -1,14 +1,12 @@
-//! Frame aggregates over the accepted fits (math reference §1.1; spec 2026-10-07 §2.1 `frame`): the PSF-signal totals
-//! `TFlux` / `TMeanFlux` and the residual-weighted frame FWHM and eccentricity. Moved verbatim from `psf_signal` (Plan
-//! A Task 2). F-3 (Task 8): the frame FWHM and eccentricity are the residual-weighted means over the accepted
-//! UNSATURATED fits (the statistic's population; F-10, Task 10b: nor extended); the signal totals still sum every
-//! accepted fit.
+//! The figures of a frame from its accepted fits: [`FrameAggregates`] over the voters, and the flux totals
+//! ([`signal_totals`]).
 
 use super::fit::StarFit;
 
 /// Chauvenet's criterion, the rejection limit for the mean-flux vector.
 pub const RCR_LIMIT: f64 = 0.5;
 
+/// The summed fluxes of a frame's stars.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SignalTotals {
     /// `Σ signal_i` over every accepted fit.
@@ -30,8 +28,8 @@ fn kahan_sum(it: impl Iterator<Item = f64>) -> f64 {
     s
 }
 
-/// `TFlux` and `TMeanFlux` (math reference §1.1): the mean-flux vector is
-/// cleaned by RCR (limit 0.5) and Winsorized so nothing leaves the sum.
+/// The summed flux of the fits and the summed mean flux. Outliers among the mean fluxes are found by [`super::robust::rcr`]
+/// and replaced by the nearest value kept, so no star leaves the sum.
 pub fn signal_totals(fits: &[StarFit]) -> SignalTotals {
     if fits.is_empty() {
         return SignalTotals {
@@ -59,61 +57,6 @@ pub fn signal_totals(fits: &[StarFit]) -> SignalTotals {
     }
 }
 
-/// Frame FWHM and eccentricity: residual-weighted means over the fits
-/// (`ω_i = res_min / res_i`, residuals floored at 1e-6). `None` without fits.
-/// Any iterator of fits (Task 8: [`FrameAggregates::of`] hands it the unsaturated ones); it is walked twice.
-pub fn frame_shape<'a, I>(fits: I) -> Option<(f64, f64)>
-where
-    I: IntoIterator<Item = &'a StarFit>,
-    I::IntoIter: Clone,
-{
-    let fits = fits.into_iter();
-    if fits.clone().next().is_none() {
-        return None;
-    }
-    let res_min = fits
-        .clone()
-        .map(|f| f.residual.max(1e-6))
-        .fold(f64::INFINITY, f64::min);
-    let (mut sw, mut sf, mut se) = (0.0, 0.0, 0.0);
-    for f in fits {
-        let w = res_min / f.residual.max(1e-6);
-        sw += w;
-        sf += w * f.fwhm();
-        se += w * f.eccentricity();
-    }
-    Some((sf / sw, se / sw))
-}
-
-/// The frame aggregates one plane's accepted fits give (spec 2026-10-07 §2.1 `frame`), in the module's working units.
-/// `fwhm_px`/`eccentricity` are the residual-weighted means over the accepted fits flagged neither
-/// [`super::StarFlags::SATURATED`] (F-3, Task 8) nor [`super::StarFlags::EXTENDED`] (F-10, Task 10b ruling P3), `None`
-/// exactly where [`frame_shape`] is `None` (no such fit); the stacking adapter maps that to `0.0`, as its `unwrap_or((0.0, 0.0))` always has (which passes
-/// `select_frames`'s `max_fwhm_px`; the plan gate's and the UI's reading of `stars_unsaturated = 0` is Plan C's, M-12).
-#[derive(Debug, Clone, PartialEq)]
-pub struct FrameAggregates {
-    pub fwhm_px: Option<f64>,
-    pub eccentricity: Option<f64>,
-    /// Every accepted fit, saturated ones included (M-4).
-    pub stars_fitted: usize,
-    /// The accepted fits not flagged saturated (F-3). The frame statistic's population also leaves the extended ones
-    /// out (F-10, P3); this count keeps its meaning.
-    pub stars_unsaturated: usize,
-    /// [`SignalTotals::tflux`].
-    pub tflux: f64,
-    /// [`SignalTotals::tmean_flux`].
-    pub tmean_flux: f64,
-    /// [`SignalTotals::rejected`].
-    pub mean_flux_rejected: usize,
-    /// The median aperture SNR (F-6, Task 11, ruling R11-5) over the fits the frame statistic counts
-    /// ([`super::StarFlags::in_statistic`]: neither saturated nor extended) whose SNR is finite; `None` when there is
-    /// none (a star without a ring reads NaN and is left out, and counted in `PlaneMeasurement::snr_missing`). Counting
-    /// the flagged stars too would lift it by 4 to 24 % on the lab and real frames measured.
-    pub snr_median: Option<f64>,
-    /// The median half-flux radius (px) over the same population with a finite HFR.
-    pub hfr_median: Option<f64>,
-}
-
 /// The median of the finite values of `it` (the mean of the two middle values for an even count); `None` when there
 /// is none.
 #[doc(hidden)]
@@ -131,73 +74,61 @@ pub fn finite_median(it: impl Iterator<Item = f64>) -> Option<f64> {
     })
 }
 
+/// The fewest voters a frame needs for any of its figures. Under this the frame is *not measured*, and each figure is
+/// absent, never 0.
+pub const MIN_VOTERS: usize = 10;
+
+/// The figures of a frame, read from its voters: the fits that carry [`super::StarFlags::VOTER`]. The figures of the voters
+/// are `None` under [`MIN_VOTERS`] of them ([`FrameAggregates::measured`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FrameAggregates {
+    /// The fits that vote.
+    pub voters: usize,
+    /// The frame's FWHM, px: the median of the voters' effective widths, the fitted profile convolved with the 1 x 1 px pixel
+    /// (Anderson & King 2000). A weighted median when the star limit left stars out.
+    pub fwhm_px: Option<f64>,
+    /// The median of the voters' fitted widths without the pixel's own width. For diagnosis; [`Self::fwhm_px`] is the frame's
+    /// FWHM.
+    pub fwhm_prepixel_px: Option<f64>,
+    /// The median β of the shape voters.
+    pub beta: Option<f64>,
+    /// The median eccentricity of the shape voters, with the bias that noise adds taken off.
+    pub eccentricity: Option<f64>,
+    /// How much longer than wide the stars are, px: the median over the shape voters of the long FWHM less the short one, with
+    /// the bias that noise adds taken off. A round star reads 0. `None` exactly where `eccentricity` is.
+    pub elongation_px: Option<f64>,
+    /// The number of shape voters (the voters bright enough for shapes), and how many of them had an error estimate from their
+    /// own fit.
+    pub shape_n: usize,
+    pub shape_cov: usize,
+    /// The medians over the voters of the half-flux radius, the aperture SNR, the flux and the peak. Each is `None` where no
+    /// voter has a finite value.
+    pub hfr_median: Option<f64>,
+    pub snr_median: Option<f64>,
+    pub flux_median: Option<f64>,
+    pub peak_median: Option<f64>,
+    /// `snr_weight` is (median flux)² / (noise² · background), `psf_signal` the median peak over the noise, both in working
+    /// units. `None` where a term is absent or the noise or the background is not positive, as on a calibrated frame whose sky
+    /// was subtracted. `None` means not measured: do not read it as a weight of 0.
+    pub snr_weight: Option<f64>,
+    pub psf_signal: Option<f64>,
+    /// How many of the plane's seeds the detection flagged extended, and their share of all its seeds (a verdict
+    /// signal, not a vote rule).
+    pub extended_seeds: usize,
+    pub extended_share: f64,
+    /// Evidence of a trail: the modulus of the mean ellipticity over the shape voters, with their count (`None` under 3); and
+    /// the median axis ratio of the 200 brightest seeds, a single satellite's line set aside, with theirs. Read whether or not
+    /// the frame is measured.
+    pub chi: Option<f64>,
+    pub chi_n: usize,
+    pub top_axis: Option<f64>,
+    pub top_n: usize,
+}
+
 impl FrameAggregates {
-    /// [`signal_totals`] over every fit and [`frame_shape`] over the ones neither saturated (F-3) nor extended (F-10),
-    /// the two calls the stacking Measure stage has always made.
-    pub fn of(fits: &[StarFit]) -> FrameAggregates {
-        Self::of_timed(fits, None)
-    }
-
-    /// [`Self::of`] with the signal totals (and the RCR inside them) timed into `sub` (Plan A Task 13b, 13-P). Timers
-    /// only: the numbers are [`Self::of`]'s.
-    pub fn of_timed(fits: &[StarFit], sub: Option<&super::SubSteps>) -> FrameAggregates {
-        Self::build(fits, None, sub)
-    }
-
-    /// [`Self::of_timed`] with the frame statistic - the residual-weighted FWHM and eccentricity and the F-6 medians -
-    /// read over population (a) alone (Plan A Task 13b; probe / lab only, the stacking Measure runs `Mode::All`):
-    /// `in_statistic[k]` says whether `fits[k]` is in it, and it must be as long as `fits`. The signal totals are
-    /// [`signal_totals`] over the FITTED set (the probe's `fittedTotals`): they are NOT the stacking weight (R13b-11
-    /// found a totals estimator over the complete detection defective). The counts read the accepted fits.
-    pub fn of_population(
-        fits: &[StarFit],
-        in_statistic: &[bool],
-        sub: Option<&super::SubSteps>,
-    ) -> FrameAggregates {
-        debug_assert_eq!(fits.len(), in_statistic.len());
-        Self::build(fits, Some(in_statistic), sub)
-    }
-
-    fn build(
-        fits: &[StarFit],
-        population: Option<&[bool]>,
-        sub: Option<&super::SubSteps>,
-    ) -> FrameAggregates {
-        let totals_of = || signal_totals(fits);
-        let totals = match sub {
-            Some(s) if s.is_on() => {
-                super::substeps::take_rcr();
-                let totals = {
-                    let _t = s.span(super::Step::SignalTotals);
-                    super::substeps::rcr_timing(true, totals_of)
-                };
-                let (wall_ns, cpu_ns) = super::substeps::take_rcr();
-                s.add_wall(super::Step::Rcr, std::time::Duration::from_nanos(wall_ns));
-                s.add_cpu_ns(super::Step::Rcr, cpu_ns);
-                totals
-            }
-            _ => totals_of(),
-        };
-        let unsaturated = || fits.iter().filter(|f| !f.flags.saturated());
-        // The fits the frame statistic counts: neither saturated nor extended, and in population (a) where there is one.
-        let counted = || {
-            fits.iter()
-                .enumerate()
-                .filter(move |(k, f)| f.flags.in_statistic() && population.map_or(true, |p| p[*k]))
-                .map(|(_, f)| f)
-        };
-        let shape = frame_shape(counted());
-        FrameAggregates {
-            fwhm_px: shape.map(|(f, _)| f),
-            eccentricity: shape.map(|(_, e)| e),
-            stars_fitted: fits.len(),
-            stars_unsaturated: unsaturated().count(),
-            tflux: totals.tflux,
-            tmean_flux: totals.tmean_flux,
-            mean_flux_rejected: totals.rejected,
-            snr_median: finite_median(counted().map(|f| f.snr)),
-            hfr_median: finite_median(counted().map(|f| f.hfr)),
-        }
+    /// The frame has at least [`MIN_VOTERS`] voters: its figures exist.
+    pub fn measured(&self) -> bool {
+        self.voters >= MIN_VOTERS
     }
 }
 
@@ -224,10 +155,14 @@ mod tests {
             sky_ring: f64::NAN,
             sky_ring_sigma: f64::NAN,
             sky_ring_n: 0,
-            ap_sum: f64::NAN,
+            ap: [f64::NAN; crate::star_measure::photometry::DISC_STEPS],
             snr: f64::NAN,
             hfr: f64::NAN,
             flags: crate::star_measure::StarFlags::default(),
+            fwhm_eff: None,
+            pre_snr: None,
+            sigma_d: None,
+            weight: 1.0,
         }
     }
 
@@ -259,60 +194,5 @@ mod tests {
         assert!(t.tmean_flux.is_finite());
         assert!((t.tmean_flux - 3.0).abs() < 1e-9, "{}", t.tmean_flux);
         assert!((t.tflux - 30.0).abs() < 1e-9, "{}", t.tflux);
-    }
-
-    #[test]
-    fn frame_shape_weights_by_residual() {
-        let mut a = fit_with(1.0);
-        a.fwhm_x = 4.0;
-        a.fwhm_y = 4.0;
-        a.residual = 0.01;
-        let mut b = fit_with(1.0);
-        b.fwhm_x = 8.0;
-        b.fwhm_y = 2.0;
-        b.residual = 0.03;
-        // ω = 1 and 1/3: FWHM = (4 + 4/3)/(4/3) = 4; ecc = (0 + 0.96825/3)/(4/3) = 0.24206
-        let (fwhm, ecc) = frame_shape(&[a, b]).unwrap();
-        assert!((fwhm - 4.0).abs() < 1e-9, "{fwhm}");
-        assert!((ecc - 0.24206).abs() < 1e-4, "{ecc}");
-        assert!(frame_shape(&[]).is_none());
-    }
-
-    #[test]
-    fn frame_medians_read_finite_unflagged_stars_only() {
-        // F-6 (Task 11, ruling R11-5): the frame SNR and HFR are the medians over the fits the frame statistic counts
-        // (neither saturated nor extended) whose value is finite. A NaN (no ring) is left out; flagged stars, which
-        // read high, never lift them.
-        let with = |snr: f64, hfr: f64, flags: crate::star_measure::StarFlags| {
-            let mut f = fit_with(1.0);
-            f.snr = snr;
-            f.hfr = hfr;
-            f.flags = flags;
-            f
-        };
-        let none = crate::star_measure::StarFlags::default();
-        let mut fits: Vec<StarFit> = [10.0, 20.0, 30.0, 40.0]
-            .iter()
-            .map(|&v| with(v, v / 10.0, none))
-            .collect();
-        fits.push(with(f64::NAN, f64::NAN, none));
-        fits.push(with(900.0, 9.0, crate::star_measure::StarFlags::SATURATED));
-        fits.push(with(
-            1000.0,
-            10.0,
-            crate::star_measure::StarFlags::SATURATED,
-        ));
-        fits.push(with(800.0, 8.0, crate::star_measure::StarFlags::EXTENDED));
-        let agg = FrameAggregates::of(&fits);
-        assert_eq!(agg.snr_median, Some(25.0));
-        assert_eq!(agg.hfr_median, Some(2.5));
-        let flagged: Vec<StarFit> = fits[5..].to_vec();
-        let agg = FrameAggregates::of(&flagged);
-        assert_eq!((agg.snr_median, agg.hfr_median), (None, None));
-        let agg = FrameAggregates::of(&[]);
-        assert_eq!((agg.snr_median, agg.hfr_median), (None, None));
-        // a lone NaN star leaves the frame without a value, not with NaN
-        let agg = FrameAggregates::of(&[with(f64::NAN, f64::NAN, none)]);
-        assert_eq!((agg.snr_median, agg.hfr_median), (None, None));
     }
 }
