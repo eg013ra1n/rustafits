@@ -56,8 +56,8 @@ Fields and helpers that were reached only through a removed item are not listed 
   `given_extended`.
 - **`PlaneMeasurement::stars` holds one `SeedOutcome` per detected star**, in flux order, fitted or not: its seed, its
   fit, the reason it was refused, whether it votes. `accepted()` gives the accepted ones. The measurement also carries
-  `found`, `candidates`, `visited`, `whole`, `gain`, `gain_source`, `sat_level`, `rho` and the streak and ring counts
-  below. Gone: `beta`, `beta_source`, `field_width`, `detected`, `diagnostics`, `budget`, `population`, `timings`,
+  `found`, `candidates`, `visited`, `whole`, `gain`, `gain_source`, `sat_level`, `sat_evidence`, `rho`,
+  `seed_extended`, `lm_iters`, `lm_evals` and the streak and ring counts below. Gone: `beta`, `beta_source`, `field_width`, `detected`, `diagnostics`, `budget`, `population`, `timings`,
   `sub_steps`; the verdict fields `trailed`, `trail_share`, `defocused`, `defocus_donuts`, `verdict_fit_failed`; and the
   counters `cross_flags`, `snr_missing`, `snr_noise`, `point_source_screened`, `aperture_below_snr`, `aperture_rescued`,
   `aperture_ratios`, `ring_sky_missing`. `snr_gain` is now `gain`; `aperture_stars` is `Option<usize>`.
