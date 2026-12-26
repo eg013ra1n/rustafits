@@ -10,10 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 A breaking release. Star measurement (`star_measure`) is one path now: a matched filter lists the stars, a star limit
 picks the stars that vote, one kind of fit runs on each, and the frame's figures are read from the voters.
 `MEASURE_VERSION` goes from 8 to 16: every number a fit, a star or a frame carries is recomputed. The analyzer
-deprecated in 1.8.0 (`ImageAnalyzer::analyze*`) is removed. Fast detection (`detect_fast*`) lists the same stars, bit
-for bit.
+deprecated in 1.8.0 (`ImageAnalyzer::analyze*`) is removed. Fast detection (`detect_fast*`) lists the same stars,
+bit for bit, on the same pixels; a file whose reading changed (see `BITPIX` 16 without `BZERO` below) gives other pixels.
 
 ### Removed
+
+Fields and helpers that were reached only through a removed item are not listed one by one.
 
 - **`ImageAnalyzer::analyze`, `analyze_data`, `analyze_raw` and `analyze_batch`**, deprecated since 1.8.0. Use
   `star_measure::analysis_mode` (`raw::read_measurement_frame`, `measure_raw_frame`, `FrameSummary`);
@@ -30,7 +32,7 @@ for bit.
   - the examples `fastdump`, `trail_test` and `bg_bench`.
 - **The other ways to measure in `star_measure`**: `PsfModel`, `Mode`, `SeedSpec`, `BetaSource`, `frame_beta`,
   `frame_shape`, `prepare_plane`, `finish_plane`, `plane_beta`, `PlanePrep`, `cross_plane_flags`, `sibling_seeds`,
-  `point_like_sibling_seeds`, `measure_raw_frame_with`, `green::native_seed`, the modules `beta`, `budget` and
+  `point_like_sibling_seeds`, `measure_raw_frame_with`, `green::native_seed`, `CROSS_PLANE_MATCH_PX`, the modules `beta`, `budget` and
   `population` with their types, `fit::fit_stars`, `fit_stars_with_beta` and `fit_stars_with_model`, and
   `FrameAggregates::of*`. `seeds::detect`, `seeds::field_width_of` and `FieldWidth` are private.
 - **Types and fields nothing fills any more**: `FitDiagnostics` (the record of a seed is `SeedOutcome`); `Outcome` and
@@ -42,7 +44,8 @@ for bit.
   blended star is still refused (`RefusalReason::Blend`).
 - **`StarFit::ap_sum`**, `AP_SUM_RADIUS_PER_FWHM`, `HfrScan` and `hfr_scan`. `StarFit::ap` takes the sum's place (see
   Added); `hfr` stays.
-- **`photometry`**: `NearIndex`, `point_source_match_px`, `ApertureScreens::point_source` and `rescued`.
+- **`fit`**: `trail_share` and the `TRAIL_*` constants. **`photometry`**: `NearIndex`, `point_source_match_px`, the
+  `POINT_SOURCE_MATCH_*` constants, `ApertureScreens::point_source` and `rescued`.
 - **`PlanePrep::zero_timings`** of the `test-support` feature.
 
 ### Changed
@@ -54,7 +57,12 @@ for bit.
 - **`PlaneMeasurement::stars` holds one `SeedOutcome` per detected star**, in flux order, fitted or not: its seed, its
   fit, the reason it was refused, whether it votes. `accepted()` gives the accepted ones. The measurement also carries
   `found`, `candidates`, `visited`, `whole`, `gain`, `gain_source`, `sat_level`, `rho` and the streak and ring counts
-  below, and loses the frame beta, the field width and the plane-level trailed and defocused verdicts.
+  below. Gone: `beta`, `beta_source`, `field_width`, `detected`, `diagnostics`, `budget`, `population`, `timings`,
+  `sub_steps`; the verdict fields `trailed`, `trail_share`, `defocused`, `defocus_donuts`, `verdict_fit_failed`; and the
+  counters `cross_flags`, `snr_missing`, `snr_noise`, `point_source_screened`, `aperture_below_snr`, `aperture_rescued`,
+  `aperture_ratios`, `ring_sky_missing`. `snr_gain` is now `gain`; `aperture_stars` is `Option<usize>`.
+- **`FrameAggregates`** loses `stars_fitted`, `stars_unsaturated`, `tflux`, `tmean_flux` and `mean_flux_rejected`: a host
+  sums them over the stars it takes. `ListMeasurement::beta` is `Option<f64>`.
 - **`fit_stars_at` and `correct_at_ring` take the plane in its own units**, stated by `FitStarsOptions::domain`
   (`[0, 1]` for `Domain::Calibrated`, ADU for `Domain::RawAdu`), and `full_scale` in the same units; the gain is in
   working units. Before, the two calls read `full_scale` in different units. A caller that handed `correct_at_ring` a
@@ -62,12 +70,13 @@ for bit.
   `domain`, `colour`, `scale_estimator` and `sat_level` and loses `fit`, `field_width`, `diagnostics`,
   `defocus_verdict` and `trail_verdict`; `FitOutcome` gains `field_fwhm` and loses `beta`, `beta_source`,
   `field_width`, `diagnostics` and the verdict fields.
-- **`analysis_mode`.** `FrameOptions` is `detection_threshold` and `max_stars` (the star limit, 1000 by default, 10 to
-  1 000 000; was a budget of 500, 10 to 2000). The figures of `FrameSummary` are `Option`: a frame with fewer than 10
+- **`analysis_mode`.** `FrameOptions` is `detection_threshold` and `max_stars` (the star limit, 1000 by default; was
+  a budget of 500). The figures of `FrameSummary` are `Option`: a frame with fewer than 10
   voters is not measured and has none. New fields: `measured`, `voters`, `whole`, `chi`, `chi_n`, `top_axis`, `top_n`,
   `extended_share`, `ring_tested`, `rings`, `gain_source`. `median_beta` is the voters' median, not only under a free
   profile. `FrameSummary::verdict` and `analysis_mode::Verdict` are gone: `star_measure::verdict` judges.
-- **A star the fit never ran on is not counted as refused**: `RefusalReason::Unfitted`, `RefusalCounts::unfitted()`.
+- **A star the fit never ran on is not counted as refused**: `RefusalReason::Unfitted`, `RefusalCounts::unfitted()`;
+  `RefusalCounts::total()` leaves it out.
   `RefusalReason` has new reasons for the new fit (`NoConverge`, `Amp`, `Line`, `Runaway`, `Quality`, `Clipped`,
   `SkyNotFlat`, `WideFaint`, `Border`, `NoFlux`).
 - **A clipped star stays in the list, flagged `SATURATED`, and never votes.** Each star is judged at the clip level of
@@ -95,7 +104,9 @@ for bit.
 - **`OverlayStar`s come from every accepted fit** (`StarOverlay::from_measurement`), more stars than the budget drew.
 - **Command line.** `analyze` prints 23 columns (`possibly_trailed` and `psf_model` are gone, so columns after them move);
   a figure a frame does not have is an empty cell, `null` in JSON; a frame with fewer than 10 voters reads `no_stars`.
-  `--max-stars` is the star limit (default 1000, 10 to 1 000 000). `--psf-model` is accepted, warns and does nothing.
+  It no longer says that a frame is trailed or defocused (`frame_verdict` in CSV and JSON, the table's verdict): a library
+  user asks `star_measure::verdict`. `--max-stars` is the star limit, here and for `--annotate` of the converter (default
+  1000, was 500; 10 to 1 000 000, was 10 to 2000). `--psf-model` is accepted, warns and does nothing.
 
 ### Added
 
