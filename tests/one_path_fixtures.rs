@@ -19,6 +19,8 @@
 //!   detection report, refusal counts, clip floor, `rho`, shot spread), per fixture and N, in rows keyed `<arch>-<os>`
 //!   (as `starloom/tests/stage_goldens.rs` keeps its rows). A platform with no row checks that two runs agree and prints
 //!   the row it would record; the Linux and Windows rows come from CI logs (Task 9).
+//! - `the_mosaics_aperture_sums_are_pinned_per_platform`: the digest of the OSC crop's `ap_sum` alone (Athenaeum issue
+//!   #83). The digests above are taken with that sum left out, so their rows, recorded before it existed, still hold.
 
 #[path = "../examples/star_dump.rs"]
 #[allow(dead_code, unused)]
@@ -513,25 +515,69 @@ fn fnv1a(parts: &[String]) -> u64 {
     h
 }
 
+/// The measurement of fixture `set` as it was before Athenaeum issue #83: a mosaic's stars carried no aperture sum. Every row
+/// below was recorded then and holds since, on every platform: nothing but that sum moved. The sums have their own row
+/// ([`pinned_mosaic_sums`]).
+fn before_83(set: &str, pm: &PlaneMeasurement) -> PlaneMeasurement {
+    let mut pm = pm.clone();
+    if set == MOSAIC_SET {
+        pm.stars.iter_mut().for_each(|o| o.fit.ap_sum = f64::NAN);
+    }
+    pm
+}
+
+/// The one fixture of `SETS` that is a Bayer mosaic.
+const MOSAIC_SET: &str = "osc_lab_512";
+
+/// The digest of the mosaic fixture's aperture sums (Athenaeum issue #83), at both N, keyed `<arch>-<os>`; copied from the
+/// test's output, never computed by hand. The other platforms' rows wait for their runs.
+fn pinned_mosaic_sums() -> HashMap<&'static str, [u64; 2]> {
+    HashMap::from([
+        // linrunner1 (Ubuntu 26.04), 2026-12-26
+        ("x86_64-linux", [0x8dbc199d67de317e, 0x1ae493299f0d925a]),
+    ])
+}
+
+#[test]
+fn the_mosaics_aperture_sums_are_pinned_per_platform() {
+    let key = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let sums = |n: usize| {
+        let pm = measure(MOSAIC_SET, n).pm;
+        let (kept, rest): (Vec<_>, Vec<_>) = pm.stars.iter().partition(|o| o.reason.is_none() && o.fitted);
+        assert!(rest.iter().all(|o| o.fit.ap_sum.is_nan()));
+        let finite = kept.iter().filter(|o| o.fit.ap_sum.is_finite()).count();
+        assert!(finite > 20 && 10 * finite > 9 * kept.len(), "{finite} sums of {} stars", kept.len());
+        fnv1a(&kept.iter().map(|o| bits(o.fit.ap_sum)).collect::<Vec<_>>())
+    };
+    let digests = || LIMITS.map(sums).to_vec();
+    let got = digests();
+    let row: Vec<String> = got.iter().map(|d| format!("0x{d:016x}")).collect();
+    println!("row of the mosaic's sums for {key}: [{}]", row.join(", "));
+    match pinned_mosaic_sums().get(key.as_str()) {
+        Some(want) => assert_eq!(&got[..], &want[..], "the mosaic's sums moved on {key}; the row it would record: [{}]", row.join(", ")),
+        None => assert_eq!(got, digests(), "two runs on {key} disagree"),
+    }
+}
+
 /// The digests of the fixtures at both N, in the order of `SETS` at N 1000000, then at N 20.
 fn digests() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of(&before_35(&measure(s, n).pm))))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of(&before_83(s, &before_35(&measure(s, n).pm)))))).collect()
 }
 
 /// The same digests over every field but the seven the ring pass fills ([`without_ring_fields`]), and without `elongation_px`
 /// (recorded before it existed).
 fn digests_but_ring() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_35(&measure(s, n).pm), without_ring_fields, false)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_83(s, &before_35(&measure(s, n).pm)), without_ring_fields, false)))).collect()
 }
 
 /// The same digests over every field but `peak5` ([`without_peak5`]), and without `elongation_px` (recorded before it existed).
 fn digests_but_peak5() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_35(&measure(s, n).pm), without_peak5, false)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_83(s, &before_35(&measure(s, n).pm)), without_peak5, false)))).collect()
 }
 
 /// The same digests over every field but the frame's `elongation_px` (Athenaeum #29 part 2).
 fn digests_but_elongation() -> Vec<u64> {
-    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_35(&measure(s, n).pm), whole, false)))).collect()
+    LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| fnv1a(&bits_of_view(&before_83(s, &before_35(&measure(s, n).pm)), whole, false)))).collect()
 }
 
 /// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9). The aarch64-macos row was

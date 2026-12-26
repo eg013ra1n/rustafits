@@ -1940,7 +1940,8 @@ pub struct HfrScan {
     /// ([`AP_SUM_RADIUS_PER_FWHM`]) of the fitted centre, `B_i` the star's stored ring sky, in the pixels' units, summed in
     /// row-major order. It is the sum of the very pixels the HFR walk already collects (the walk reaches `5 * ring_fwhm`),
     /// added in the one pass over them the HFR's ordering makes: the image is read once, and neither `signal` nor `c` is in
-    /// it. NaN where the 3 F disc is not whole: a pixel centre of it
+    /// it. A Bayer mosaic's disc is never whole here; its stars' sum is `mosaic_ap_sum`'s.
+    /// NaN where the 3 F disc is not whole: a pixel centre of it
     /// outside the plane, or a non-finite or masked pixel in it (review M3 of D2b: a partial sum is not a flux), no ring
     /// sky, no ring width, or no pixel.
     pub ap_sum: f64,
@@ -2106,6 +2107,50 @@ pub fn hfr_scan(
             ap_sum,
         }
     })
+}
+
+/// The 3 F aperture sum of a star on a Bayer mosaic ([`StarFit::ap_sum`], Athenaeum issue #83), what [`hfr_scan`]'s
+/// `ap_sum` is on a full plane: the light above the star's ring sky `B_i` on the pixel centres within `r` px of the fitted
+/// centre (the caller's radius: [`AP_SUM_RADIUS_PER_FWHM`] times the ring width). `mask` marks the sites that hold the star's colour (the green
+/// ones); no other site is read. `S = 2 * sum_green (v - B_i)`: the green sites are a checkerboard, every second pixel, so
+/// each stands for itself and one absent site.
+///
+/// The error is `sum (-1)^(x + y) f` over the disc, the star's Fourier transform at half a cycle per pixel both ways: up to
+/// some 10 % of the light at FWHM 1.25 px, 3 % at 1.5 px, 1 % at 1.9 px, less above. Its sign follows where the centre falls
+/// on the checkerboard, so it leaves a median over stars and stays in one sharp star: the sum is for medians over stars.
+/// No star model is in it. A hot green site counts twice, a hot site of another colour not at all.
+///
+/// NaN as [`hfr_scan`]'s: a pixel centre of the disc outside the plane, a non-finite green site in it (a partial sum is
+/// not a flux), no ring sky, no radius, or no green site in the disc.
+pub(crate) fn mosaic_ap_sum(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    f: &StarFit,
+    r: f64,
+    mask: &[bool],
+) -> f64 {
+    if !(f.sky_ring.is_finite() && r.is_finite() && r > 0.0 && w > 0 && h > 0) || !disc_inside_plane(f.x, f.y, r, w, h) {
+        return f64::NAN;
+    }
+    let r2 = r * r;
+    let (mut green, mut n) = (0.0f64, 0usize);
+    for py in (f.y - r).ceil() as usize..=(f.y + r).floor() as usize {
+        let dy2 = (py as f64 - f.y).powi(2);
+        for px in (f.x - r).ceil() as usize..=(f.x + r).floor() as usize {
+            let i = py * w + px;
+            if mask[i] && (px as f64 - f.x).powi(2) + dy2 <= r2 {
+                green += data[i] as f64 - f.sky_ring;
+                n += 1;
+            }
+        }
+    }
+    // a non-finite green site leaves the sum non-finite
+    if n > 0 && green.is_finite() {
+        2.0 * green
+    } else {
+        f64::NAN
+    }
 }
 
 /// [`hfr_scan`]'s first ordering round takes this many smallest keys (the following rounds double it).
@@ -4229,6 +4274,91 @@ mod snr_hfr_tests {
         assert_eq!(s.ap_sum.to_bits(), whole.to_bits());
         // No ring width: nothing.
         assert!(hfr_scan(&data, w, h, &f, f64::NAN, None).ap_sum.is_nan());
+    }
+
+    /// One star drawn on a full plane, every pixel integrated (Moffat `beta`, geometric-mean FWHM `fwhm`, axis ratio `q`,
+    /// angle 0.4), over a sky of 1000, and the fit that would describe it exactly.
+    fn drawn_star(n: usize, x: f64, y: f64, fwhm: f64, beta: f64, q: f64) -> (Vec<f32>, StarFit) {
+        let mut f = StarFit::test_at(x, y, 1.0);
+        (f.amplitude, f.beta, f.theta) = (20000.0, beta, 0.4);
+        (f.fwhm_x, f.fwhm_y) = (fwhm * q.sqrt(), fwhm / q.sqrt());
+        f.sky_ring = 1000.0;
+        let model = PointModel::new(&f);
+        let sub = 9;
+        let at = |k: usize| (k as f64 + 0.5) / sub as f64 - 0.5;
+        let data = (0..n * n)
+            .map(|i| {
+                let (px, py) = ((i % n) as f64, (i / n) as f64);
+                let sum: f64 = (0..sub * sub).map(|k| model.at(px + at(k % sub), py + at(k / sub))).sum();
+                (1000.0 + sum / (sub * sub) as f64) as f32
+            })
+            .collect();
+        (data, f)
+    }
+
+    fn checkerboard(n: usize, parity: usize) -> Vec<bool> {
+        (0..n * n).map(|i| (i % n + i / n) % 2 == parity).collect()
+    }
+
+    /// Issue #83: a mosaic star's sum is the full plane's. The two places a star can fall on the checkerboard miss it by the
+    /// same amount to either side, so their mean is the full sum to rounding at any width; from 1.9 px FWHM up one star
+    /// is within 1.5 %. Neither the fitted shape nor a site of another colour is read.
+    #[test]
+    fn a_mosaic_stars_sum_is_the_full_planes() {
+        for (fwhm, n) in [(0.8, 32usize), (1.25, 32), (1.9, 32), (3.0, 48), (5.0, 64)] {
+            for beta in [1.6, 2.5, 1e4] {
+                for q in [1.0, 1.5] {
+                    let mut worst = 0.0f64;
+                    for k in 0..16 {
+                        let c = (n / 2) as f64;
+                        let (x, y) = (c + (k % 4) as f64 * 0.25 - 0.4, c + (k / 4) as f64 * 0.25 - 0.4);
+                        let (data, f) = drawn_star(n, x, y, fwhm, beta, q);
+                        let full = hfr_scan(&data, n, n, &f, fwhm, None).ap_sum;
+                        assert!(full.is_finite() && full > 0.0);
+                        let sums = [0, 1].map(|parity| {
+                            let mask = checkerboard(n, parity);
+                            let s = mosaic_ap_sum(&data, n, n, &f, 3.0 * fwhm, &mask);
+                            let g = StarFit { amplitude: 7.0, beta: 3.3, theta: 1.0, fwhm_x: 9.0, fwhm_y: 2.0, signal: -1.0, ..f };
+                            assert_eq!(mosaic_ap_sum(&data, n, n, &g, 3.0 * fwhm, &mask).to_bits(), s.to_bits());
+                            let holed: Vec<f32> = data.iter().zip(&mask).map(|(&v, &m)| if m { v } else { f32::NAN }).collect();
+                            assert_eq!(mosaic_ap_sum(&holed, n, n, &f, 3.0 * fwhm, &mask).to_bits(), s.to_bits());
+                            worst = worst.max((s / full - 1.0).abs());
+                            s
+                        });
+                        assert!((0.5 * (sums[0] + sums[1]) / full - 1.0).abs() < 1e-9, "F {fwhm} at {x} {y}: {sums:?} vs {full}");
+                    }
+                    assert!(fwhm < 1.9 || worst < 0.015, "F {fwhm} beta {beta} q {q}: worst {worst}");
+                    assert!(fwhm > 1.0 || worst > 0.1, "premise: the checkerboard bites a sharp star, {worst}");
+                }
+            }
+        }
+    }
+
+    /// Issue #83: the mosaic's sum is NaN where the full plane's is: a disc past the edge, a non-finite green site inside
+    /// it (not one past it), no ring sky, no ring width; and where no green site is in the disc.
+    #[test]
+    fn a_mosaic_stars_sum_is_nan_where_the_full_planes_is() {
+        let (n, fwhm) = (48usize, 2.5);
+        let (data, f) = drawn_star(n, 24.3, 23.8, fwhm, 2.5, 1.0);
+        let mask = checkerboard(n, 0);
+        let sum = |d: &[f32], f: &StarFit, r: f64| mosaic_ap_sum(d, n, n, f, 3.0 * r, &mask);
+        let whole = sum(&data, &f, fwhm);
+        assert!(whole.is_finite());
+        for (x, y) in [(5.0, 24.0), (24.0, 5.0), (n as f64 - 6.0, 24.0), (24.0, n as f64 - 6.0)] {
+            let g = StarFit { x, y, ..f };
+            assert!(hfr_scan(&data, n, n, &g, fwhm, None).ap_sum.is_nan(), "premise {x} {y}");
+            assert!(sum(&data, &g, fwhm).is_nan(), "{x} {y}");
+        }
+        let at = |dx: usize| 24 * n + 24 + dx;
+        assert!(mask[at(2)] && mask[at(10)]);
+        let mut holed = data.clone();
+        holed[at(10)] = f32::NAN;
+        assert_eq!(sum(&holed, &f, fwhm).to_bits(), whole.to_bits(), "a hole past 3 F");
+        holed[at(2)] = f32::INFINITY;
+        assert!(sum(&holed, &f, fwhm).is_nan(), "a hole inside 3 F");
+        assert!(sum(&data, &StarFit { sky_ring: f64::NAN, ..f }, fwhm).is_nan());
+        assert!(sum(&data, &f, f64::NAN).is_nan() && sum(&data, &f, 0.0).is_nan());
+        assert!(mosaic_ap_sum(&data, n, n, &f, 3.0 * fwhm, &vec![false; n * n]).is_nan());
     }
 
     /// Through [`measure_plane`], on a plane whose noise is smoothed by [1/4, 1/2, 1/4] both ways and stated mixed: the

@@ -272,11 +272,14 @@ impl SnrNoise {
 /// voters' figure) reads the plane's noise correlation `kappa(A)` and the debayer's shot spreading again. Planes stated
 /// `Mixed` or `Unknown` move (debayered colour files and integrated masters); a mono light and a Bayer mosaic, stated
 /// white, measure bit for bit as at 14.
+/// 16 = Athenaeum issue #83: a star of a Bayer mosaic carries an aperture sum ([`StarFit::ap_sum`],
+/// `photometry::mosaic_ap_sum`), NaN until 15. Nothing else moves: every other figure of a mosaic and every figure of a
+/// mono or a 3-plane image measures bit for bit as at 15.
 ///
 /// Policy: ONE bump per merged plan that changes what a fit accepts or
 /// measures, never one per task; Plan C = 7 (6 is burnt, never released),
 /// Plan D = 8. `AnalysisConfig::config_hash` is Plan D's.
-pub const MEASURE_VERSION: u32 = 15;
+pub const MEASURE_VERSION: u32 = 16;
 
 /// Wall time per phase [`domain::noise_model`] and its kin report (the background residual, the MRS estimate).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -559,8 +562,8 @@ mod tests {
     /// unmasked pixels, whichever blocks the parallel scan cuts the plane into (the maximum sits in the last block, in
     /// the first, in several, in none; a masked or non-finite pixel is above it).
     #[test]
-    fn measure_version_is_15() {
-        assert_eq!(MEASURE_VERSION, 15);
+    fn measure_version_is_16() {
+        assert_eq!(MEASURE_VERSION, 16);
     }
 
     /// A raw plane's `norm` is its `full_scale` up to 65535 and the smallest `2^k - 1` at or above it beyond (#35 A9);

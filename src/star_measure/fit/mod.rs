@@ -335,7 +335,9 @@ pub struct StarFit {
     /// `3 * ring_fwhm` of the fitted centre (the frame's ring width: one radius for every fit of the plane, no fit width
     /// in it), the star's ring sky, in the fit's units. It is read in [`hfr_pass`]'s walk
     /// ([`super::photometry::hfr_scan`]); NaN where the 3 F disc leaves the plane or holds a non-finite or masked pixel, and
-    /// without a ring sky. It carries neither `signal`'s model nor `c`: the common-set weight reads it
+    /// without a ring sky. On a Bayer mosaic it is twice the sum over the disc's green sites
+    /// (`photometry::mosaic_ap_sum`, Athenaeum issue #83): the same light, for medians over stars (one star at
+    /// 1.25 px FWHM can be 10 % off by where it falls on the checkerboard). It carries neither `signal`'s model nor `c`: the common-set weight reads it
     /// ([`crate::stacking::common_set`]); every other reader keeps `signal`. The SNR stays at 1.5 F. Persisted in the `fits`
     /// artifact (version 3).
     #[cfg_attr(feature = "serde", serde(skip, default = "not_measured"))]
@@ -1371,7 +1373,8 @@ pub(super) struct Correction<'a> {
     pub(super) split: Option<NeighbourSplit<'a>>,
     /// Measure `c` on the masked growth (a Bayer mosaic read on its green sites) and hand it back apart
     /// ([`FitOutcome::reported_aperture`]) without applying it: no fit's `signal`, no `aperture_correction`, no ratio
-    /// moves (OSC zero point, spec §5.1, O3). Set by [`super::green::measure_green_sites`] alone; `false` = as before.
+    /// moves (OSC zero point, spec §5.1, O3). It also gives every fit the mosaic's aperture sum
+    /// (`photometry::mosaic_ap_sum`). Set by [`super::green::measure_green_sites`] alone; `false` = as before.
     pub(super) report_aperture: bool,
 }
 
@@ -1612,6 +1615,7 @@ fn snr_pass(
 /// (aperture-corrected) `signal`, at the ring width `ring_fwhm` the rings were read at (`None` = no ring anywhere:
 /// every fit reads NaN). Read AFTER the aperture correction: the half-flux target is half of `signal`. The same pixel
 /// walk gives each fit's aperture sum at 3 `ring_fwhm` ([`StarFit::ap_sum`], Plan D D2c, PD-30; it reads no `signal`).
+/// `mosaic`: the plane is a Bayer mosaic read on its green sites (`mask`), whose sum is `photometry::mosaic_ap_sum`'s.
 /// `pool` as the fit's.
 #[allow(clippy::too_many_arguments)]
 fn hfr_pass(
@@ -1621,13 +1625,20 @@ fn hfr_pass(
     h: usize,
     kept: &mut [(usize, StarFit)],
     ring_fwhm: Option<f64>,
+    mosaic: bool,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
     let body = || {
         kept.par_iter_mut().for_each(|(_, f)| {
             let scan = ring_fwhm.map(|r| super::photometry::hfr_scan(data, w, h, f, r, mask));
             f.hfr = scan.map_or(f64::NAN, |s| s.hfr);
-            f.ap_sum = scan.map_or(f64::NAN, |s| s.ap_sum);
+            f.ap_sum = match (mosaic, mask, ring_fwhm) {
+                (true, Some(green), Some(ring)) => {
+                    let r = super::photometry::AP_SUM_RADIUS_PER_FWHM * ring;
+                    super::photometry::mosaic_ap_sum(data, w, h, f, r, green)
+                }
+                _ => scan.map_or(f64::NAN, |s| s.ap_sum),
+            };
         })
     };
     super::install_in_span(pool, body);
@@ -1674,7 +1685,7 @@ pub(super) fn correct_at_ring(
         }
     }
     // F-6 (Task 11): B_i and `signal` moved, so the HFR is read again (the SNR, read from the new B_i, is already in).
-    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, pool);
+    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, correction.report_aperture, pool);
     outcome.fits = kept.into_iter().map(|(_, f)| f).collect();
     outcome.aperture_correction = c;
     outcome.aperture_stars = stars;

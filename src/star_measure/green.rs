@@ -7,7 +7,8 @@
 //! native pixels, and those the matched filter flagged
 //! extended (knots, R-PC-8) are handed to the fit flagged: fitted, and kept out of the frame statistic as on the mono
 //! path; the fit runs on the native mosaic with the green-site mask; the plane's sky and noise are read from one
-//! green phase. `c` is not applied here (Analysis star fluxes on an OSC frame stay uncorrected, PC-4); since the OSC zero point it is
+//! green phase. A star's 3 F aperture sum is twice its light on the green sites of the disc
+//! (`photometry::mosaic_ap_sum`, Athenaeum issue #83). `c` is not applied here (Analysis star fluxes on an OSC frame stay uncorrected, PC-4); since the OSC zero point it is
 //! measured on the green sites and reported apart (`PlaneMeasurement::reported_aperture_correction`).
 //!
 //! Positions are in FILE row order (the pattern addresses that order, see `raw::RawPlanes`): the caller flips them
@@ -535,10 +536,7 @@ mod tests {
         assert_eq!(ma.seeds, mb.seeds);
         let (fa, fb) = (ma.frame.fwhm_px.expect("frame width"), mb.frame.fwhm_px.expect("frame width"));
         assert!((fa / fb - 1.0).abs() < 1e-5, "{fa} vs {fb}");
-        // The 3 F aperture sum (Plan D D2c, PD-30) is NaN on a mosaic by design: its disc holds the absent R / B sites. A NaN
-        // is not equal to itself, so it is checked on both sides and left out of the comparison of the rest.
         let (sa, sb) = (accepted(&ma), accepted(&mb));
-        assert!(sa.iter().chain(&sb).all(|f| f.ap_sum.is_nan()));
         assert_eq!(sa.len(), sb.len());
         for (a, b) in sa.iter().zip(&sb) {
             assert!(
@@ -546,6 +544,8 @@ mod tests {
                     && ((a.fwhm_x + a.fwhm_y) / (b.fwhm_x + b.fwhm_y) - 1.0).abs() < 1e-3,
                 "{a:?} vs {b:?}"
             );
+            // the 3 F aperture sum reads the green sites only (issue #83)
+            assert!(a.ap_sum.is_nan() == b.ap_sum.is_nan() && !((a.ap_sum / b.ap_sum - 1.0).abs() > 1e-2), "{a:?} vs {b:?}");
         }
     }
 
@@ -1042,8 +1042,8 @@ mod tests {
         assert_eq!((a.lm_iters, a.lm_evals), (b.lm_iters, b.lm_evals), "{what}: solver work");
     }
 
-    /// Task 8y: a mosaic's accepted fits carry the ring pass's fields as a mono plane's do (`ap_sum` is NaN by design: the
-    /// 3 F disc holds absent sites), and `signal` is the model flux in the FWTM times the green sites' `c`, applied or not.
+    /// Task 8y: a mosaic's accepted fits carry the ring pass's fields as a mono plane's do (`ap_sum` among them since issue
+    /// #83; every disc of this field is inside the plane), and `signal` is the model flux in the FWTM times the green sites' `c`, applied or not.
     #[test]
     fn a_mosaics_accepted_fits_carry_the_ring_passs_fields() {
         let (m, _) = integrated_mosaic(2.4, (1.0, 0.98), 3.0, 77);
@@ -1052,12 +1052,47 @@ mod tests {
         assert!(fits.len() >= 10, "{} accepted", fits.len());
         for f in fits {
             assert!(f.signal > 0.0 && f.area > 0.0 && f.sky_ring.is_finite() && f.sky_ring_n > 0 && f.hfr.is_finite(), "{f:?}");
-            assert!(f.ap_sum.is_nan());
+            assert!(f.ap_sum.is_finite() && f.ap_sum > 0.0, "{f:?}");
+        }
+    }
+
+    /// Issue #83: through the whole path a mosaic star's `ap_sum` is the light of the full scene in the same disc, less the
+    /// same sky, on all four layouts. The bar per star is 5 sigma of the noise (4 per site; twice the sum over N / 2 sites:
+    /// `4 sqrt(2 N)`) and 1.5 % for the checkerboard; on a sharp field the checkerboard's error is larger and of either
+    /// sign, and the median over the stars is the light to 1 %.
+    #[test]
+    fn a_mosaics_aperture_sum_is_the_full_scenes_light() {
+        use crate::test_support::{integrated_field, IntegratedProfile};
+        let (w, h) = (400usize, 400usize);
+        for (fwhm, beta) in [(1.25, 2.5), (1.9, 2.5), (2.4, 1.8), (3.6, 4.0)] {
+            let mut ratios = Vec::new();
+            for p in LAYOUTS {
+                let (_, stars) = integrated_mosaic_beta(fwhm, beta, (1.0, 1.0), 0.0, 77);
+                let scene = integrated_field(w, h, &stars, IntegratedProfile::Moffat { fwhm, beta }, 5, 1000.0);
+                let mut m: Vec<f32> =
+                    (0..w * h).map(|i| if site(p, i % w, i / w) == 'G' { scene[i] } else { 0.4 * scene[i] + 300.0 }).collect();
+                add_noise(&mut m, 4.0, 5);
+                let pm = measure_green_sites(&m, w, h, p, &base(), None);
+                let fits = accepted(&pm);
+                let r = 3.0 * crate::star_measure::photometry::ring_fwhm_of(fits.iter().copied()).expect("a ring width");
+                for f in fits.iter().filter(|f| stars.iter().any(|s| (s.0 - f.x).hypot(s.1 - f.y) < 1.0)) {
+                    let disc: Vec<usize> = (0..w * h)
+                        .filter(|i| ((i % w) as f64 - f.x).powi(2) + ((i / w) as f64 - f.y).powi(2) <= r * r)
+                        .collect();
+                    let light: f64 = disc.iter().map(|&i| scene[i] as f64 - f.sky_ring).sum();
+                    let bar = 5.0 * 4.0 * (2.0 * disc.len() as f64).sqrt() + 0.015 * light;
+                    assert!(fwhm < 1.9 || (f.ap_sum - light).abs() < bar, "{p:?} F {fwhm}: {} vs {light}, bar {bar}", f.ap_sum);
+                    ratios.push(f.ap_sum / light);
+                }
+            }
+            assert!(ratios.len() >= 80, "F {fwhm}: {} stars", ratios.len());
+            let med = crate::star_measure::robust::median_f64(&mut ratios);
+            assert!((med - 1.0).abs() < 0.01, "F {fwhm}: median {med}");
         }
     }
 
     /// OSC zero point, O3: reporting `c` moves nothing. One mosaic through the reporting path and through the path with
-    /// the report off: every star (`ap_sum` NaN on both), the frame aggregates and every other output equal; the same for
+    /// the report off: every star but for its `ap_sum` (the mosaic's sum comes with the report, issue #83), the frame aggregates and every other output equal; the same for
     /// a mono plane and a debayered 3-plane file, where the reporting path is not selected.
     #[test]
     fn reporting_moves_no_fit() {
@@ -1065,10 +1100,11 @@ mod tests {
         use crate::star_measure::raw::{RawFrame, RawPlanes};
         let p = BayerPattern::Rggb;
         let (m, _) = integrated_mosaic(2.4, (1.0, 0.98), 3.0, 77);
-        let new = measure_green_sites(&m, 400, 400, p, &base(), None);
+        let mut new = measure_green_sites(&m, 400, 400, p, &base(), None);
         let old = measure_green_unreported(&m, 400, 400, p, &base());
         assert!(!accepted(&new).is_empty());
-        assert!(accepted(&new).iter().chain(&accepted(&old)).all(|f| f.ap_sum.is_nan()));
+        assert!(accepted(&new).iter().all(|f| f.ap_sum.is_finite()) && accepted(&old).iter().all(|f| f.ap_sum.is_nan()));
+        new.stars.iter_mut().for_each(|s| s.fit.ap_sum = f64::NAN);
         assert_same_but_the_report(&new, &old, "mosaic");
         assert!(new.reported_aperture_correction.is_some());
         assert_eq!(
