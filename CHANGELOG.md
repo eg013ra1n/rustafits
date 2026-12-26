@@ -114,8 +114,7 @@ Fields and helpers that were reached only through a removed item are not listed 
   ADU, a float file a calibrated one, a colour file is measured on its G plane.
 - **`star_measure::verdict`**: `judge` says from one frame's own figures whether it is Not measured, Trailed or
   Defocused, and why (`Reason`), by fixed limits; it never compares frames. A satellite across the frame does not make
-  it Trailed. `Verdict::withholds` is true for Not measured only. `focus_reference` gives the reference FWHM of a set of
-  nights.
+  it Trailed. `Verdict::withholds` is true for Not measured only.
 - **Ring stars** (`MeasureOptions::ring_census`, on in `analysis_mode`): `ring_tested` and `rings` count the brightest
   stars that are images of the telescope's pupil, the sign of a defocused frame.
 - **Streak facts**: `judged`, `streak_share` and `streak_cover` of a `PlaneMeasurement`, and the module

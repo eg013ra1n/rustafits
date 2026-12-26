@@ -51,12 +51,6 @@ pub const TRAIL_TOP_AXIS: f64 = 0.47;
 pub const DEFOCUS_MIN_RINGS: u32 = 5;
 /// Defocused: the ring stars are at least this share of the frame's testable stars (a quarter; exactly a quarter fires).
 pub const DEFOCUS_RING_SHARE: f64 = 0.25;
-/// The focus reference of a night's figure: the percentile (nearest rank) of the night figures of one setup, filter and binning. A figure
-/// only, no note: there is no judgement of a night as soft.
-pub const FOCUS_BEST_PERCENTILE: usize = 20;
-/// [`focus_reference`] needs at least this many nights.
-const MIN_NIGHTS: usize = 5;
-
 /// One frame's signals. `None` (or a non-finite value) is a missing signal.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameSignals {
@@ -147,20 +141,6 @@ pub struct Judgement {
 
 fn finite(x: Option<f64>) -> Option<f64> {
     x.filter(|v| v.is_finite())
-}
-
-/// The reference of a night's figure: the [`FOCUS_BEST_PERCENTILE`]th percentile of the night figures of one setup, filter and binning by
-/// nearest rank (the value at rank ceil(p / 100 x n) of the sorted figures; integer arithmetic, so 20 % of 15 nights is exactly rank 3). `None`
-/// under five nights; a value that is not a finite figure is no night. There is no judgement of a night as soft: the figure is shown
-/// beside the reference and the user judges (owner, 2026-12-13).
-pub fn focus_reference(night_figures: &[f64]) -> Option<f64> {
-    let mut v: Vec<f64> = night_figures.iter().copied().filter(|x| x.is_finite()).collect();
-    if v.len() < MIN_NIGHTS {
-        return None;
-    }
-    v.sort_by(f64::total_cmp);
-    let rank = (FOCUS_BEST_PERCENTILE * v.len()).div_ceil(100);
-    Some(v[rank.max(1) - 1])
 }
 
 /// The ring census says the frame's stars are rings: at least [`DEFOCUS_MIN_RINGS`] of them and at least [`DEFOCUS_RING_SHARE`] of the
@@ -363,25 +343,6 @@ mod tests {
     fn the_defocused_frame_keeps_its_figures_and_is_unusable() {
         assert!(!Verdict::Defocused.withholds());
         assert!(Verdict::Defocused.makes_unusable());
-    }
-
-    #[test]
-    fn the_focus_reference_is_the_20th_percentile_nearest_rank_and_none_under_five_nights() {
-        assert_eq!(FOCUS_BEST_PERCENTILE, 20);
-        assert_eq!(focus_reference(&[]), None);
-        assert_eq!(focus_reference(&[2.0, 1.0, 3.0, 4.0]), None);
-        // five nights: rank ceil(0.2 x 5) = 1, the smallest
-        assert_eq!(focus_reference(&[5.0, 3.0, 4.0, 2.0, 6.0]), Some(2.0));
-        // six nights: rank ceil(1.2) = 2; ten: 2; eleven: ceil(2.2) = 3; fifteen: exactly 3 (no float rounding up to 4)
-        assert_eq!(focus_reference(&[6.0, 5.0, 4.0, 3.0, 2.0, 1.0]), Some(2.0));
-        let ten: Vec<f64> = (1..=10).rev().map(f64::from).collect();
-        assert_eq!(focus_reference(&ten), Some(2.0));
-        let eleven: Vec<f64> = (1..=11).map(f64::from).collect();
-        assert_eq!(focus_reference(&eleven), Some(3.0));
-        let fifteen: Vec<f64> = (1..=15).map(f64::from).collect();
-        assert_eq!(focus_reference(&fifteen), Some(3.0));
-        // a value that is not a figure is no night: four finite figures and a NaN stay under five
-        assert_eq!(focus_reference(&[1.0, 2.0, 3.0, 4.0, f64::NAN]), None);
     }
 
     #[test]
