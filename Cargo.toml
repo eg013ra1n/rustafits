@@ -94,6 +94,11 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # `star_measure::raw`'s tests write their FITS / XISF files into a scratch directory.
 tempfile = "3"
 
+# The tests compare the last bits of the measured numbers, recorded at this level: a plain `cargo test` of an
+# unoptimised build fails six of them.
+[profile.dev]
+opt-level = 2
+
 [profile.release]
 lto = true
 codegen-units = 1
