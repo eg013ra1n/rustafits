@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use astroimage::star_measure::analysis_mode::{FrameOptions, DEFAULT_STAR_LIMIT};
 use astroimage::{
-    annotate_image_with, encode_jpeg, encode_png, same_file, AnnotationConfig, ImageConverter, OutputFormat,
-    PngCompression, ProcessedImage, StarOverlay, ThreadPool,
+    annotate_image_with, encode_jpeg, encode_png, same_file, write_file, AnnotationConfig, ImageConverter,
+    OutputFormat, PngCompression, ProcessedImage, StarOverlay, ThreadPool,
 };
 use clap::{Args, ValueEnum};
 
@@ -507,18 +507,11 @@ fn encode(image: &ProcessedImage, format: OutputFormat, args: &ConvertArgs) -> R
     }
 }
 
-/// Write via a temporary file in the same directory and rename it into place,
-/// so an interrupted run never leaves a truncated image that `--skip-existing`
-/// would then take for done.
+/// Write via a temporary file in the same directory that is renamed into place
+/// ([`write_file`]), so an interrupted run never leaves a truncated image that
+/// `--skip-existing` would then take for done. The directory is made if need be.
 fn write_atomically(out: &Path, bytes: &[u8]) -> Result<()> {
     let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("cannot create directory {}", dir.display()))?;
-    let tmp = dir.join(format!(".{}.{}.tmp", file_name(out), std::process::id()));
-    let result = std::fs::write(&tmp, bytes)
-        .and_then(|_| std::fs::rename(&tmp, out))
-        .with_context(|| format!("cannot write {}", out.display()));
-    if result.is_err() {
-        std::fs::remove_file(&tmp).ok();
-    }
-    result
+    write_file(out, bytes).with_context(|| format!("cannot write {}", out.display()))
 }

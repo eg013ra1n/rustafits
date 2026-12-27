@@ -69,6 +69,9 @@ cargo build --release
 | FITS | `.fits`, `.fit`, `.fts`; gzipped `.fits.gz`; tile-compressed `.fz` (RICE_1, GZIP_1, GZIP_2, HCOMPRESS_1, PLIO_1) | 8, 16 and 32-bit integer, 32 and 64-bit float |
 | XISF | `.xisf`, plain or compressed with zlib, LZ4, LZ4-HC or Zstandard | UInt8, UInt16, UInt32, Float32, Float64 |
 
+A damaged file is an error with its reason. One case has no check: an HCOMPRESS_1 image may compress to a few bytes whatever its
+size, so a damaged header that states a huge one makes the reader ask for that much memory first.
+
 ## The command line
 
 ### Convert

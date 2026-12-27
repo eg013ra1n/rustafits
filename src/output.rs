@@ -56,7 +56,8 @@ pub fn encode_jpeg(
 }
 
 /// Whether two paths name one existing file: by another spelling, a link, or another letter case on a volume that ignores
-/// it. Shared with the `rustafits` program; not covered by semantic versioning.
+/// it. Windows does not tell two hard links of one file from two files; [`write_file`] keeps the other name's file whole.
+/// Shared with the `rustafits` program; not covered by semantic versioning.
 #[doc(hidden)]
 pub fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
@@ -188,18 +189,37 @@ pub fn save_image_with(
         // the RGB buffer is pinned by `tests/jpeg_encoder.rs::rgba_input_encodes_identically_to_hand_stripped_rgb`.
         OutputFormat::Jpeg => encode_jpeg(&image.data, width, height, channels, quality)?,
     };
-    let mut file = File::create(path).context("Failed to create output file")?;
-    if let Err(e) = file.write_all(&bytes) {
-        // half a picture is no picture; a device or a pipe is not ours to remove
-        if file.metadata().is_ok_and(|m| m.is_file()) {
-            drop(file);
-            if let Err(e) = std::fs::remove_file(path) {
-                tracing::warn!(path = %path.display(), error = %e, "unfinished output file not removed");
-            }
-        }
-        return Err(e).context("Failed to write the output file");
+    write_file(path, &bytes).context("Failed to write the output file")
+}
+
+/// Write `bytes` as the file `path`: into a new file beside it that then takes its name, so an interrupted or failed write
+/// leaves no part of a picture, and a file that has `path` as one of its names (a hard link, a symbolic link) stays whole
+/// under the others. A device or a pipe is written directly. Shared with the `rustafits` program; not covered by semantic
+/// versioning.
+#[doc(hidden)]
+pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return File::create(path)?.write_all(bytes);
     }
-    Ok(())
+    let mut n = 0u32;
+    let (temporary, mut file) = loop {
+        let name = path.with_file_name(format!(".rustafits-{}-{n}.tmp", std::process::id()));
+        // `create_new`: never a file that is there already, nor through a link of that name
+        match File::options().write(true).create_new(true).open(&name) {
+            Ok(file) => break (name, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        if let Err(e) = std::fs::remove_file(&temporary) {
+            tracing::warn!(path = %temporary.display(), error = %e, "unfinished output file not removed");
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -373,5 +393,43 @@ mod tests {
             assert!(save_image(&image(8, 8), &path, 90).is_err(), "{name}: no room on the disk");
             assert!(std::fs::symlink_metadata(&path).is_ok(), "{name}: only a plain file is taken away");
         }
+    }
+
+    /// Another name of the frame (a hard link: no system tells the two apart by path) is replaced, not written into.
+    #[test]
+    fn a_save_does_not_write_into_another_name_of_the_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("frame.fits");
+        std::fs::write(&frame, "the frame").unwrap();
+        for name in ["hard.jpg", "hard.png"] {
+            let path = dir.path().join(name);
+            std::fs::hard_link(&frame, &path).unwrap();
+            save_image(&synth_image(8, 8), &path, 90).unwrap();
+            assert_eq!(std::fs::read(&frame).unwrap(), b"the frame", "{name}");
+            assert!(std::fs::read(&path).unwrap().len() > 100, "{name}: the picture");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3, "nothing is left beside them");
+    }
+
+    /// A file or a link that has the name of the temporary file is left alone.
+    #[test]
+    fn the_temporary_file_is_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("frame.fits");
+        std::fs::write(&frame, "the frame").unwrap();
+        let name = |n: u32| dir.path().join(format!(".rustafits-{}-{n}.tmp", std::process::id()));
+        std::fs::hard_link(&frame, name(0)).unwrap();
+        std::fs::write(name(1), "not ours").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&frame, name(2)).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), name(3)).unwrap();
+        }
+        let path = dir.path().join("out.jpg");
+        write_file(&path, b"picture").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"picture");
+        assert_eq!(std::fs::read(&frame).unwrap(), b"the frame");
+        assert_eq!(std::fs::read(name(1)).unwrap(), b"not ours");
+        assert!(!dir.path().join("nowhere").exists());
     }
 }

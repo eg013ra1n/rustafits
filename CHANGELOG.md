@@ -42,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit (it panicked). A pixel without a value (NaN) near a star no longer spoils its fit in `with_centroid_refine`.
 - A picture that cannot be written to the end is an error and leaves no file. A full disk went unnoticed for a small JPEG,
   and a PNG left its first bytes behind.
+- **Saving replaces a file, it no longer writes into it.** An output that was a hard link to the frame, which Windows does not
+  tell from another file, was the frame overwritten. The picture goes into a new file that then takes the name, in the library
+  as in the command, so the folder must be writable and a link at that name is replaced. The new file is never one that is
+  there already.
+- A tile-compressed FITS file with a tile that has no data, or fewer samples than its size, is an error. The missing part came
+  back as zeros.
+- A `BSCALE` or `BZERO` card that states no finite number is an error that names it, it was read as 1 or 0. The rest of the
+  header still reads.
 - Annotation: a star at a NaN, infinite or very far position is not drawn (it left a dot in the corner, or panicked), and a
   `min_radius` above `max_radius` does not panic.
 - arm64: white is 255 in pictures of float and colour images, it was 254. Other tones may differ by one step from 2.1.
@@ -55,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   yourself any more. The header and `sky_to_pixel` both take every term of `AP` / `BP`, linear ones too.
 - `WcsSolution::sky_to_pixel` gives NaN for a position 90 degrees or more away, it panicked. `field_rotation_deg` is
   documented as what it is, FITS `CROTA2`.
+- The last digits of `fit_pixel` and `fit_wcs` can differ from 2.1: the least squares are solved another way.
 - `build_quads_multi` uses all the stars of a field smaller than `group_size` and passes over a star at NaN.
   `RansacFilter::filter` gives nothing for fewer than 3 matches, it never returned. `ProperMotionCorrector` moves a star over
   the pole; elsewhere positions change by hundredths of an arcsecond, more within a degree of a pole.
