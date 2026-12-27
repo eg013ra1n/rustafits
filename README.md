@@ -176,7 +176,7 @@ rustafits analyze night1/ --detection-threshold 4                # fainter stars
 | `ECC` | Eccentricity: 0 is round, towards 1 is elongated |
 | `SNR` | Signal-to-noise ratio of the middle star |
 | `WEIGHT` | A weight for stacking, from the signal and noise of the frame |
-| `BG`, `NOISE` | Sky level and noise, in one unit: the camera's (ADU) for a raw frame, 1/65535 of full scale for a calibrated frame (values 0 to 1). In CSV and JSON they are `sky` and `noise`; `background` is the sky in the file's own values |
+| `BG`, `NOISE` | Sky level and noise, in one unit: the camera's (ADU) for a raw frame, 1/65535 of full scale for a calibrated frame (values 0 to 1). In CSV and JSON they are `sky` and `noise`; `background` is the sky on the scale the frame is read on: ADU for an integer file, 0 to 1 for a float file, also when its values are in ADU |
 | `VERDICT` | `no stars` when there are too few stars to measure, else `-` |
 
 How the numbers are made: the program finds the stars, fits a profile to them, and takes the median over the good ones.

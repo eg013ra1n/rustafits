@@ -14,9 +14,9 @@ its value, and `MEASURE_VERSION` stays 16.
 
 - **`FrameSummary::sky` and `FrameSummary::sky_snr`**: the sky level in the unit of `noise`, and the sky over the noise.
   The unit is one on every kind of frame: ADU for an integer file, 1/65535 of full scale for a float file (values 0 to
-  1). `background` stays in the frame's own values and `frame_snr` stays `background / noise`, which on a calibrated
-  frame is 65535 times too small: use `sky_snr` instead. If you multiplied `frame_snr` by 65535 yourself, that still
-  works, and `sky_snr` is the same number.
+  1). `background` stays on the scale the frame is read on (0 to 1 for a float file) and `frame_snr` stays
+  `background / noise`, which on a calibrated frame is 65535 times too small: use `sky_snr` instead. If you multiplied
+  `frame_snr` by 65535 yourself, that still works, and `sky_snr` is the same number.
 - `PlaneMeasurement::working_scale`: what takes the plane's own values to the unit of its noise.
 - `rustafits analyze --csv` and `--json` end with two more fields, `sky` and `sky_snr`.
 

@@ -306,7 +306,7 @@ fn format_weight(v: f64) -> String {
 /// The columns of the CSV and the keys of the JSON, in the order this command always had them less the two the one
 /// path has no meaning for any more (`possibly_trailed` and `psf_model`). A figure the frame does not have (fewer than
 /// 10 voters) is an empty cell, `null` in JSON. `sky` and `sky_snr` are in the unit of `noise` on every file;
-/// `background` and `frame_snr` keep the file's own values.
+/// `background` and `frame_snr` stay on the scale the frame is read on: 0 to 1 for a float file.
 const COLUMNS: [&str; 25] = [
     "file", "width", "height", "stars_detected", "stars_measured", "median_fwhm", "median_hfr",
     "median_eccentricity", "median_snr", "median_beta", "snr_weight", "psf_signal", "frame_snr",
