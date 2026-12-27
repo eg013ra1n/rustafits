@@ -254,6 +254,7 @@ impl ImageAnalyzer {
         height: usize,
         channels: usize,
     ) -> Result<FastAnalysisResult> {
+        check_len(data.len(), width, height, channels)?;
         let run = || {
             let unit = counts_per_unit(data, width, height, channels, BayerPattern::None);
             self.run_fast_detection(data, width, height, channels, unit)
@@ -323,6 +324,7 @@ impl ImageAnalyzer {
         meta: &ImageMetadata,
         pixels: &PixelData,
     ) -> Result<FastAnalysisResult> {
+        check_len(pixels.len(), meta.width, meta.height, meta.channels)?;
         let (f32_data, unit) = match pixels {
             PixelData::Float32(d) => (
                 std::borrow::Cow::Borrowed(d.as_slice()),
@@ -540,6 +542,13 @@ impl ImageAnalyzer {
 
 }
 
+/// An error when `len` samples do not hold the image.
+fn check_len(len: usize, width: usize, height: usize, channels: usize) -> Result<()> {
+    let need = width.checked_mul(height).and_then(|n| n.checked_mul(channels.max(1)));
+    anyhow::ensure!(need.is_some_and(|need| len >= need), "{len} samples are too few for an image of {width}x{height}x{channels}");
+    Ok(())
+}
+
 /// The camera counts one unit of a float plane stands for: 65535 when [`mod@crate::scale::float`] reads it in the range 0 to 1,
 /// from above and from below, else 1. A plane whose sky lies far below zero is in counts, though its few stars are the only
 /// values above 2; and so is a plane of whole numbers, however dark it is.
@@ -638,6 +647,8 @@ fn refine_centroid_moffat(
             y: sy as f64,
             value: stamp[sy * stamp_w + sx] as f64,
         })
+        // one sample without a value would make every step of the fit worse than its start
+        .filter(|p| p.value.is_finite())
         .collect();
 
     if pixels.len() < 12 {
@@ -653,8 +664,9 @@ fn refine_centroid_moffat(
             let dx = sx as f64 - cx64;
             let dy = sy as f64 - cy64;
             let r_sq = dx * dx + dy * dy;
-            if r_sq > fitting_radius_sq && r_sq <= bg_outer_sq {
-                annulus_vals.push(stamp[sy * stamp_w + sx] as f64);
+            let value = stamp[sy * stamp_w + sx] as f64;
+            if r_sq > fitting_radius_sq && r_sq <= bg_outer_sq && value.is_finite() {
+                annulus_vals.push(value);
             }
         }
     }
@@ -719,9 +731,6 @@ fn refine_centroid_moffat(
     Some((rx, ry, rsx, rsy, rfwhm))
 }
 
-/// Build a boolean mask marking green CFA pixel positions.
-///
-/// Returns a `Vec<bool>` of length `width * height` where `true` marks pixels
 /// Extract luminance from planar RGB data: L = 0.2126R + 0.7152G + 0.0722B
 pub fn extract_luminance(data: &[f32], width: usize, height: usize) -> Vec<f32> {
     use rayon::prelude::*;
@@ -1103,6 +1112,64 @@ mod tests {
                     "low-SNR star (snr={:.1}) should not be refined (sx != 0)", s.snr
                 );
             }
+        }
+    }
+
+    /// Four stars on a flat sky.
+    fn four_stars() -> Vec<f32> {
+        let stars = [(40.3, 41.7, 9000.0), (120.6, 50.2, 7000.0), (50.4, 130.8, 8000.0), (140.1, 140.6, 6000.0)];
+        make_synthetic_field(192, 192, &stars, 2.0, 100.0)
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_the_image_is_an_error() {
+        let data = vec![1.0f32; 10];
+        let finder = ImageAnalyzer::new();
+        assert!(finder.detect_fast_data(&data, 64, 64, 1).is_err());
+        assert!(finder.detect_fast_data(&vec![1.0; 64 * 64], 64, 64, 3).is_err());
+        assert!(finder.detect_fast_data(&data, usize::MAX, 2, 1).is_err());
+        for bayer_pattern in [BayerPattern::None, BayerPattern::Rggb] {
+            let meta = ImageMetadata {
+                width: 64,
+                height: 64,
+                channels: 1,
+                dtype: crate::types::DataType::Float32,
+                bayer_pattern,
+                flip_vertical: false,
+            };
+            assert!(finder.detect_fast_raw(&meta, &PixelData::Float32(data.clone())).is_err());
+            assert!(finder.detect_fast_raw(&meta, &PixelData::Uint16(vec![1; 10])).is_err());
+        }
+    }
+
+    /// Any count is a count: as many stars as asked for, and no limit is no limit.
+    #[test]
+    fn the_star_count_is_the_one_asked_for() {
+        let data = four_stars();
+        let count = |n| ImageAnalyzer::new().with_max_stars(n).detect_fast_data(&data, 192, 192, 1).unwrap().stars;
+        let all = count(8);
+        assert_eq!(all.len(), 4);
+        for n in 1..=4 {
+            let some = count(n);
+            assert_eq!(some.len(), n);
+            assert!(some.iter().zip(&all).all(|(a, b)| (a.x, a.y) == (b.x, b.y)), "the brightest {n}");
+        }
+        for n in [usize::MAX, usize::MAX / 100, usize::MAX / 6] {
+            assert_eq!(count(n).len(), 4, "{n}");
+        }
+    }
+
+    /// A pixel without a value near a star is left out of its fit.
+    #[test]
+    fn a_nan_near_a_star_does_not_stop_its_fit() {
+        let clean = four_stars();
+        let mut holed = clean.clone();
+        holed[46 * 192 + 46] = f32::NAN;
+        let refined = |data: &[f32]| ImageAnalyzer::new().with_centroid_refine(true).detect_fast_data(data, 192, 192, 1).unwrap().stars;
+        let (clean, holed) = (refined(&clean), refined(&holed));
+        assert_eq!((clean.len(), holed.len()), (4, 4));
+        for (a, b) in clean.iter().zip(&holed) {
+            assert!((a.fwhm - b.fwhm).abs() < 0.05 && (a.x - b.x).abs() < 0.05, "{a:?} {b:?}");
         }
     }
 }

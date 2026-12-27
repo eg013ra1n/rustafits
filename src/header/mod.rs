@@ -21,8 +21,12 @@
 //! # Rules
 //!
 //! - **A repeated keyword**: the first FITS card wins; in an XISF file the last `<FITSKeyword>` wins.
+//! - **An XISF file with several images**: the keywords are those of the whole file, `BAYERPAT` among them; the size, the
+//!   sample format and `<ColorFilterArray>` are of the image that is read (the largest). The pixel reader takes `BAYERPAT`
+//!   from that image alone.
 //! - **Bayer offsets** (`XBAYROFF`, `YBAYROFF`) are read by these rules everywhere in the crate, so the picture and the
-//!   measurement agree on the pattern.
+//!   measurement agree on the pattern. In an XISF file they count wherever their `<FITSKeyword>` stands, and shift every
+//!   pattern, one of a `<ColorFilterArray>` too.
 //! - **A gzipped or tile-compressed FITS file, or one whose image is in an extension**, is read by the header of the image
 //!   itself. For a tile-compressed image that is the header the image had before compression (`ZBITPIX` as `BITPIX` and so
 //!   on; the cards of the table that holds the tiles are left out).

@@ -136,7 +136,7 @@ pub fn run(args: AnalyzeArgs) -> Result<bool> {
         warn_ignored("--psf-model", "2.0.0", PSF_MODEL_WHY);
     }
 
-    let inputs = batch::collect_inputs(&args.paths, args.recursive)?;
+    let (inputs, all_read) = batch::collect_inputs(&args.paths, args.recursive)?;
     let pool = batch::thread_pool(args.threads)?;
     let workers = batch::workers(args.jobs, DEFAULT_MAX_JOBS_ANALYSIS, inputs.len());
     let bar = batch::progress_bar(inputs.len(), args.quiet);
@@ -160,7 +160,7 @@ pub fn run(args: AnalyzeArgs) -> Result<bool> {
         },
     );
 
-    let ok = results.iter().all(Result::is_ok);
+    let ok = all_read && results.iter().all(Result::is_ok);
     let mut rows: Vec<Row> = inputs
         .iter()
         .zip(results)

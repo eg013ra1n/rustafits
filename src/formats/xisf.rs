@@ -33,7 +33,17 @@ enum XisfSampleFormat {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum XisfLocation {
     Attachment,
+    /// In the image's `<Data>` element.
     Embedded,
+    /// In the image's own text.
+    Inline(XisfEncoding),
+}
+
+/// How a data block inside the XML header is written as text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum XisfEncoding {
+    Base64,
+    Hex,
 }
 
 /// XISF 1.0 §7.2.2 allows a sample's stored byte order to be declared per
@@ -67,6 +77,35 @@ struct XisfImageInfo {
     /// formats only): `None` when the file states none, `Some(None)` when it
     /// does not parse. The pixel reader takes `0:1` for both.
     bounds: Option<Option<(f64, f64)>>,
+    /// The data block's text, for an image that holds it in the header.
+    text: Option<(XisfEncoding, String)>,
+}
+
+impl XisfEncoding {
+    fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "base64" => Ok(XisfEncoding::Base64),
+            "hex" => Ok(XisfEncoding::Hex),
+            _ => bail!("Unknown XISF data encoding: {s}"),
+        }
+    }
+
+    fn decode(self, text: &str) -> Result<Vec<u8>> {
+        let text: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        match self {
+            XisfEncoding::Base64 => {
+                base64::engine::general_purpose::STANDARD.decode(text).context("Base64 decode failed")
+            }
+            XisfEncoding::Hex => {
+                let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
+                let pairs = text.chunks(2).map(|pair| match *pair {
+                    [high, low] => Some(digit(high)? << 4 | digit(low)?),
+                    _ => None,
+                });
+                pairs.collect::<Option<_>>().context("Hexadecimal decode failed")
+            }
+        }
+    }
 }
 
 impl XisfSampleFormat {
@@ -135,6 +174,8 @@ fn parse_location(s: &str) -> Result<(XisfLocation, u64, u64)> {
         Ok((XisfLocation::Attachment, pos, size))
     } else if s == "embedded" {
         Ok((XisfLocation::Embedded, 0, 0))
+    } else if let Some(encoding) = s.strip_prefix("inline:") {
+        Ok((XisfLocation::Inline(XisfEncoding::parse(encoding)?), 0, 0))
     } else {
         bail!("Unsupported XISF location: {}", s);
     }
@@ -201,6 +242,7 @@ fn default_image_info() -> XisfImageInfo {
         flip_vertical: false,
         byte_order: XisfByteOrder::Little,
         bounds: None,
+        text: None,
     }
 }
 
@@ -269,12 +311,15 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
     Ok(info)
 }
 
-/// Read only the selected Image's direct children. A pattern in an object
+/// Read only the selected Image's own text and direct children: its Bayer
+/// pattern, and the data block a header can hold. A pattern in an object
 /// name, a comment, a thumbnail or another Image does not describe its pixels.
 ///
 /// PixInsight's property of the mosaic an image came from is the last resort, and only for one channel: a debayered image
 /// keeps it.
-fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>, channels: usize) -> Result<BayerPattern> {
+fn read_image_content(reader: &mut Reader<&[u8]>, image: &mut XisfImageInfo) -> Result<()> {
+    let channels = image.channels;
+    let mut inline = String::new();
     let mut bayerpat = None;
     let mut cfa = None;
     let mut source = None;
@@ -282,11 +327,16 @@ fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>, channels: usize) -> Resu
         let event = reader.read_event()?;
         match &event {
             Event::Start(e) | Event::Empty(e) => {
-                match e.name().as_ref() {
+                match e.local_name().as_ref() {
                     b"FITSKeyword" if xisf_attr(e, b"name").as_deref() == Some("BAYERPAT") => {
                         bayerpat = xisf_attr(e, b"value");
                     }
                     b"ColorFilterArray" => cfa = xisf_attr(e, b"pattern"),
+                    b"Data" if image.location == XisfLocation::Embedded && matches!(event, Event::Start(_)) => {
+                        let encoding = xisf_attr(e, b"encoding").map_or(Ok(XisfEncoding::Base64), |s| XisfEncoding::parse(&s))?;
+                        image.text = Some((encoding, reader.read_text(e.name())?.xml10_content()?.into_owned()));
+                        continue;
+                    }
                     b"Property" if channels == 1 && xisf_attr(e, b"id").as_deref() == Some("PCL:CFASourcePattern") => {
                         source = xisf_attr(e, b"value");
                         if source.is_none() && matches!(event, Event::Start(_)) {
@@ -300,9 +350,13 @@ fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>, channels: usize) -> Resu
                     reader.read_to_end(e.name())?;
                 }
             }
+            Event::Text(text) if matches!(image.location, XisfLocation::Inline(_)) => inline.push_str(&text.xml10_content()?),
             Event::End(_) | Event::Eof => break,
             _ => {}
         }
+    }
+    if let XisfLocation::Inline(encoding) = image.location {
+        image.text = Some((encoding, inline));
     }
 
     // As in header::FrameFacts, the last BAYERPAT wins unless it is blank.
@@ -314,13 +368,14 @@ fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>, channels: usize) -> Resu
         .map(str::trim)
         .find(|pattern| !pattern.is_empty())
         .unwrap_or_default();
-    Ok(match pattern.to_ascii_uppercase().as_str() {
+    image.bayer_pattern = match pattern.to_ascii_uppercase().as_str() {
         "RGGB" => BayerPattern::Rggb,
         "BGGR" => BayerPattern::Bggr,
         "GBRG" => BayerPattern::Gbrg,
         "GRBG" => BayerPattern::Grbg,
         _ => BayerPattern::None,
-    })
+    };
+    Ok(())
 }
 
 fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
@@ -350,7 +405,7 @@ fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
     loop {
         let event = reader.read_event().map_err(|e| anyhow::anyhow!("XML parse error: {e}"))?;
         match &event {
-            Event::Empty(e) | Event::Start(e) if e.name().as_ref() == b"Image" => {
+            Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == b"Image" => {
                 let mut candidate = match parse_image_attrs(e) {
                     Ok(c) => c,
                     Err(err) => {
@@ -367,7 +422,7 @@ fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
                 };
                 if keep {
                     if matches!(event, Event::Start(_)) {
-                        candidate.bayer_pattern = read_image_bayer_pattern(&mut reader, candidate.channels)?;
+                        read_image_content(&mut reader, &mut candidate)?;
                     }
                     info = Some(candidate);
                 }
@@ -750,7 +805,7 @@ fn parse_xisf_keywords(xml: &str) -> Result<Vec<HeaderKeyword>> {
         match &event {
             Event::Start(e) | Event::Empty(e) => {
                 let attr = |name: &[u8]| xisf_attr(e, name);
-                match e.name().as_ref() {
+                match e.local_name().as_ref() {
                     b"FITSKeyword" => {
                         let value = attr(b"value").unwrap_or_default();
                         let value = value.trim();
@@ -784,7 +839,7 @@ fn parse_xisf_keywords(xml: &str) -> Result<Vec<HeaderKeyword>> {
                     kw.value.push_str(&t.xml10_content().unwrap_or_default());
                 }
             }
-            Event::End(e) if e.name().as_ref() == b"Property" => {
+            Event::End(e) if e.local_name().as_ref() == b"Property" => {
                 if let Some(mut kw) = open_property.take() {
                     kw.value = kw.value.trim().to_string();
                     out.push(kw);
@@ -883,12 +938,9 @@ fn read_xisf_units(path: &Path, units: Units) -> Result<(ImageMetadata, Vec<f32>
                 .context("Failed to read attachment data")?;
             data
         }
-        XisfLocation::Embedded => {
-            // Find base64 content in XML between <Data ...>...</Data> or after Image element
-            let b64_content = extract_embedded_data(&xml)?;
-            base64::engine::general_purpose::STANDARD
-                .decode(b64_content.as_bytes())
-                .context("Base64 decode failed")?
+        XisfLocation::Embedded | XisfLocation::Inline(_) => {
+            let (encoding, text) = info.text.as_ref().context("The XISF image holds no data")?;
+            encoding.decode(text)?
         }
     };
 
@@ -939,22 +991,6 @@ fn read_xisf_units(path: &Path, units: Units) -> Result<(ImageMetadata, Vec<f32>
     };
 
     Ok((meta, float_data))
-}
-
-fn extract_embedded_data(xml: &str) -> Result<String> {
-    // Look for <Data> element content
-    if let Some(start) = xml.find("<Data") {
-        if let Some(gt) = xml[start..].find('>') {
-            let content_start = start + gt + 1;
-            if let Some(end) = xml[content_start..].find("</") {
-                let data = &xml[content_start..content_start + end];
-                // Strip whitespace
-                let clean: String = data.chars().filter(|c| !c.is_whitespace()).collect();
-                return Ok(clean);
-            }
-        }
-    }
-    bail!("Failed to find embedded data in XISF")
 }
 
 #[cfg(test)]
@@ -1737,5 +1773,83 @@ mod tests {
             let attrs = format!(r#"geometry="3:2:{channels}" sampleFormat="UInt16" pixelStorage="Normal""#);
             assert_eq!(read_block("normal", &attrs, &u16_le_bytes(&stored)).unwrap(), want, "{channels} channels");
         }
+    }
+
+    /// A block in the header: the image's own `<Data>` or its text, in either encoding, wherever else data stands.
+    #[test]
+    fn a_block_in_the_header_is_the_images_own() {
+        use base64::Engine;
+        let path = scratch_path("in_header");
+        let values = [100u16, 1097, 2094, 3091];
+        let bytes = u16_le_bytes(&values);
+        let base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let other = r#"<Metadata><Property id="p" type="ByteArray" location="embedded"><Data encoding="base64">qqqqqqqqqqo=</Data></Property></Metadata>"#;
+        let image = |location: &str, content: &str| {
+            format!(r#"{other}<Image geometry="2:2:1" sampleFormat="UInt16" location="{location}">{content}</Image>"#)
+        };
+        for (what, tag) in [
+            ("base64", image("embedded", &format!(r#"<Data encoding="base64">{base64}</Data>"#))),
+            ("no encoding", image("embedded", &format!("<Data>{base64}</Data>"))),
+            ("hex", image("embedded", &format!("\n<Data encoding=\"hex\">\n{} {}\n</Data>\n", &hex[..6], &hex[6..]))),
+            ("inline base64", image("inline:base64", &base64)),
+            ("inline hex", image("inline:hex", &format!("{hex}<Resolution horizontal=\"72\"/>"))),
+        ] {
+            write_xisf_header_and_attachments(&path, &[tag], &[]);
+            let PixelData::Float32(got) = read_xisf_image(&path).unwrap_or_else(|e| panic!("{what}: {e:#}")).1 else { panic!() };
+            assert_eq!(got, values.map(f32::from), "{what}");
+        }
+        for tag in [
+            image("embedded", ""),
+            image("embedded", r#"<Data encoding="ascii85">abc</Data>"#),
+            image("embedded", r#"<Data encoding="hex">6x</Data>"#),
+            image("inline:hex", &hex[..15]),
+            image("inline:rot13", &hex),
+        ] {
+            write_xisf_header_and_attachments(&path, std::slice::from_ref(&tag), &[]);
+            assert!(read_xisf_image(&path).is_err(), "{tag}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Elements of the XISF namespace under a prefix are the same elements.
+    #[test]
+    fn a_namespace_prefix_is_read() {
+        let path = scratch_path("prefix");
+        let xml = concat!(
+            r#"<?xml version="1.0"?><x:xisf version="1.0" xmlns:x="http://www.pixinsight.com/xisf">"#,
+            r#"<x:Image geometry="2:1:1" sampleFormat="UInt16" location="attachment:4096:4">"#,
+            r#"<x:FITSKeyword name="BAYERPAT" value="'RGGB'" comment=""/><x:FITSKeyword name="GAIN" value="100" comment=""/>"#,
+            r#"</x:Image></x:xisf>"#,
+        );
+        let mut bytes = [&XISF_SIGNATURE[..], &(xml.len() as u32).to_le_bytes(), &[0; 4], xml.as_bytes()].concat();
+        bytes.resize(4096, 0);
+        bytes.extend([1, 0, 2, 0]);
+        std::fs::write(&path, bytes).unwrap();
+        let (meta, pixels) = read_xisf_image(&path).unwrap();
+        let facts = crate::header::read_frame_facts(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let PixelData::Float32(v) = pixels else { panic!() };
+        assert_eq!((v, meta.bayer_pattern), (vec![1.0, 2.0], BayerPattern::Rggb));
+        assert_eq!((facts.width, facts.gain, facts.bayerpat.as_deref()), (Some(2), Some(100.0), Some("RGGB")));
+    }
+
+    /// The facts describe the image the pixels come from, as the listing does.
+    #[test]
+    fn the_facts_are_of_the_image_that_is_read() {
+        let path = scratch_path("facts_of_the_largest");
+        let tags = [
+            r#"<Image geometry="4:2:1" sampleFormat="UInt16" location="attachment:4096:16"><FITSKeyword name="EXPTIME" value="300"/></Image>"#,
+            r#"<Image geometry="2:1:3" sampleFormat="Float32" location="attachment:8192:24"><ColorFilterArray pattern="RGGB" width="2" height="2"/></Image>"#,
+            r#"<Image geometry="4:2:1" sampleFormat="Float32" location="attachment:8192:32"/>"#,
+        ]
+        .map(String::from);
+        write_xisf_header_and_attachments(&path, &tags, &[(8192, &[0; 32])]);
+        let facts = crate::header::read_frame_facts(&path).unwrap();
+        let info = read_xisf_header_info(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!((info.width, info.sample_type, info.bayer_pattern), (4, "u16", BayerPattern::None));
+        assert_eq!((facts.width, facts.height, facts.planes, facts.bitpix), (Some(4), Some(2), Some(1), Some(16)));
+        assert_eq!((facts.bayerpat, facts.exptime_s), (None, Some(300.0)));
     }
 }

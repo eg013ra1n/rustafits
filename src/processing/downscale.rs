@@ -10,7 +10,7 @@ pub fn downscale_u16(input: &[u16], width: usize, height: usize, factor: usize) 
     let mut output = vec![0u16; new_w * new_h];
 
     output
-        .par_chunks_mut(new_w)
+        .par_chunks_mut(new_w.max(1))
         .enumerate()
         .for_each(|(y, row)| {
             let src_y = y * factor;
@@ -30,7 +30,7 @@ pub fn downscale_f32(input: &[f32], width: usize, height: usize, factor: usize) 
     let mut output = vec![0f32; new_w * new_h];
 
     output
-        .par_chunks_mut(new_w)
+        .par_chunks_mut(new_w.max(1))
         .enumerate()
         .for_each(|(y, row)| {
             let src_y = y * factor;
@@ -50,6 +50,7 @@ pub fn downscale_f32_planar(
     channels: usize,
     factor: usize,
 ) -> (Vec<f32>, usize, usize) {
+    super::check_len(input.len(), width, height, channels);
     let new_w = width / factor;
     let new_h = height / factor;
     let plane_in = width * height;
@@ -57,12 +58,12 @@ pub fn downscale_f32_planar(
     let mut output = vec![0f32; plane_out * channels];
 
     output
-        .par_chunks_mut(plane_out)
+        .par_chunks_mut(plane_out.max(1))
         .enumerate()
         .for_each(|(c, dst_plane)| {
             let src = &input[c * plane_in..];
             dst_plane
-                .par_chunks_mut(new_w)
+                .par_chunks_mut(new_w.max(1))
                 .enumerate()
                 .for_each(|(y, row)| {
                     let src_y = y * factor;
@@ -77,6 +78,34 @@ pub fn downscale_f32_planar(
                 });
         });
 
+    (output, new_w, new_h)
+}
+
+/// Every `factor`-th pixel of the full-size image, from the super-pixel colour planes of a `mosaic_w` x `mosaic_h` mosaic
+/// (half its size): the pixel at `x * factor` lies in super-pixel `x * factor / 2`. A factor under 2 is the planes as they
+/// are.
+pub fn downscale_super_pixel(
+    planes: Vec<f32>,
+    mosaic_w: usize,
+    mosaic_h: usize,
+    factor: usize,
+) -> (Vec<f32>, usize, usize) {
+    let (w, h) = (mosaic_w / 2, mosaic_h / 2);
+    if factor <= 2 {
+        return (planes, w, h);
+    }
+    if factor.is_multiple_of(2) {
+        return downscale_f32_planar(&planes, w, h, 3, factor / 2);
+    }
+    let (new_w, new_h) = (mosaic_w / factor, mosaic_h / factor);
+    let mut output = vec![0f32; 3 * new_w * new_h];
+    output.par_chunks_mut(new_w.max(1)).enumerate().for_each(|(i, row)| {
+        let (channel, y) = (i / new_h, i % new_h);
+        let src = &planes[(channel * h + y * factor / 2) * w..];
+        for (x, dst) in row.iter_mut().enumerate() {
+            *dst = src[x * factor / 2];
+        }
+    });
     (output, new_w, new_h)
 }
 
@@ -116,5 +145,27 @@ fn downscale_row_2x(src: &[f32], dst: &mut [f32]) {
     // Scalar remainder
     for i in x..n {
         dst[i] = src[i * 2];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows are read through raw pointers: a slice shorter than the image must stop here, not be read past its end.
+    #[test]
+    #[should_panic(expected = "samples")]
+    fn a_short_slice_is_refused() {
+        // the slice lies in a larger buffer, so that the test itself reads nothing foreign
+        let buffer = [7.0f32; 256];
+        downscale_f32_planar(&buffer[..32], 16, 4, 1, 2);
+    }
+
+    #[test]
+    fn an_image_smaller_than_the_factor_gives_nothing() {
+        assert_eq!(downscale_u16(&[1; 300], 3, 100, 4), (vec![], 0, 25));
+        assert_eq!(downscale_f32(&[1.0; 300], 3, 100, 4), (vec![], 0, 25));
+        assert_eq!(downscale_f32_planar(&[1.0; 300], 100, 1, 3, 4), (vec![], 25, 0));
+        assert_eq!(downscale_super_pixel(vec![1.0; 3 * 2 * 50], 4, 100, 5), (vec![], 0, 20));
     }
 }

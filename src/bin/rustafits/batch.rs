@@ -1,6 +1,7 @@
 //! What every subcommand shares: turning paths into input files, the thread
 //! pool, the per-file worker loop and the progress bar.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,12 +21,15 @@ pub struct Input {
 
 /// Files as given, directories expanded (`recursive` descends; entries sorted).
 /// A missing path is an error; an empty directory a warning; nothing at all an error.
-pub fn collect_inputs(paths: &[PathBuf], recursive: bool) -> Result<Vec<Input>> {
+/// The flag is false when a subdirectory could not be read: it is reported and
+/// the rest carry on, as for a file that fails.
+pub fn collect_inputs(paths: &[PathBuf], recursive: bool) -> Result<(Vec<Input>, bool)> {
     let mut inputs = Vec::new();
+    let mut all_read = true;
     for path in paths {
         if path.is_dir() {
             let before = inputs.len();
-            collect_dir(path, path, recursive, &mut inputs)?;
+            all_read &= collect_dir(path, path, recursive, &mut HashSet::new(), &mut inputs)?;
             if inputs.len() == before {
                 eprintln!("warning: no FITS/XISF files in {}", path.display());
             }
@@ -38,10 +42,21 @@ pub fn collect_inputs(paths: &[PathBuf], recursive: bool) -> Result<Vec<Input>> 
     if inputs.is_empty() {
         bail!("no FITS/XISF input files");
     }
-    Ok(inputs)
+    Ok((inputs, all_read))
 }
 
-fn collect_dir(root: &Path, dir: &Path, recursive: bool, out: &mut Vec<Input>) -> Result<()> {
+/// `visited` holds the real paths of the directories read, so a link back to a parent is not walked again.
+fn collect_dir(
+    root: &Path,
+    dir: &Path,
+    recursive: bool,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<Input>,
+) -> Result<bool> {
+    if !visited.insert(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())) {
+        return Ok(true);
+    }
+    let mut all_read = true;
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect::<std::io::Result<_>>())
         .with_context(|| format!("cannot read directory {}", dir.display()))?;
@@ -49,14 +64,18 @@ fn collect_dir(root: &Path, dir: &Path, recursive: bool, out: &mut Vec<Input>) -
     for path in entries {
         if path.is_dir() {
             if recursive {
-                collect_dir(root, &path, recursive, out)?;
+                all_read &= collect_dir(root, &path, recursive, visited, out).unwrap_or_else(|e| {
+                    eprintln!("error: {e:#}");
+                    false
+                });
             }
-        } else if has_extension(&path, INPUT_EXTENSIONS) {
+        // `._name.fits` is what macOS keeps beside `name.fits` on a volume that is not its own
+        } else if has_extension(&path, INPUT_EXTENSIONS) && !file_name(&path).starts_with("._") {
             let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
             out.push(Input { path, rel });
         }
     }
-    Ok(())
+    Ok(all_read)
 }
 
 pub fn has_extension(path: &Path, exts: &[&str]) -> bool {

@@ -1,17 +1,24 @@
 //! Proper motion between two epochs.
+//!
+//! # References
+//!
+//! ESA, *The Hipparcos and Tycho Catalogues*, ESA SP-1200 (1997), volume 1, section 1.5.5 (rigorous propagation on the unit
+//! vector; here without parallax and radial velocity).
+
+use crate::platesolving::projection::wrap_ra;
 
 /// Proper motion correction: propagate star positions across epochs.
 pub struct ProperMotionCorrector;
 
 impl ProperMotionCorrector {
-    /// Propagate a star position from one epoch to another using linear proper motion.
+    /// Propagate a star position from one epoch to another: the star moves on its great circle, over a pole too.
     ///
     /// - `ra`, `dec`: position in degrees at `epoch_from`
     /// - `pmra_mas_yr`: proper motion in RA in milliarcseconds/year (includes cos(dec) factor)
     /// - `pmdec_mas_yr`: proper motion in Dec in milliarcseconds/year
     /// - `epoch_from`, `epoch_to`: Julian epoch (e.g. 2000.0, 2016.0, 2025.5)
     ///
-    /// Returns (ra', dec') in degrees at `epoch_to`.
+    /// Returns (ra', dec') in degrees at `epoch_to`, RA in 0..360.
     pub fn propagate(
         ra: f64,
         dec: f64,
@@ -21,31 +28,20 @@ impl ProperMotionCorrector {
         epoch_to: f64,
     ) -> (f64, f64) {
         let dt = epoch_to - epoch_from;
-        if dt.abs() < 1e-10 {
+        if dt.abs() < 1e-10 || (pmra_mas_yr == 0.0 && pmdec_mas_yr == 0.0) {
             return (ra, dec);
         }
 
-        // pmra already includes cos(dec) factor per IAU convention,
-        // so we divide by cos(dec) to get the actual RA shift.
-        let cos_dec = dec.to_radians().cos();
-        let ra_shift_deg = if cos_dec.abs() > 1e-10 {
-            pmra_mas_yr * dt / (cos_dec * 3_600_000.0)
-        } else {
-            0.0
-        };
-        let dec_shift_deg = pmdec_mas_yr * dt / 3_600_000.0;
+        // The unit vector plus the motion along the east and north directions at the star; pmra carries cos(dec) already.
+        let ((sin_ra, cos_ra), (sin_dec, cos_dec)) = (ra.to_radians().sin_cos(), dec.to_radians().sin_cos());
+        let east = (pmra_mas_yr * dt / 3_600_000.0).to_radians();
+        let north = (pmdec_mas_yr * dt / 3_600_000.0).to_radians();
+        let outward = cos_dec - north * sin_dec;
+        let x = outward * cos_ra - east * sin_ra;
+        let y = outward * sin_ra + east * cos_ra;
+        let z = sin_dec + north * cos_dec;
 
-        let mut new_ra = ra + ra_shift_deg;
-        let new_dec = (dec + dec_shift_deg).clamp(-90.0, 90.0);
-
-        if new_ra < 0.0 {
-            new_ra += 360.0;
-        }
-        if new_ra >= 360.0 {
-            new_ra -= 360.0;
-        }
-
-        (new_ra, new_dec)
+        (wrap_ra(y.atan2(x).to_degrees()), z.atan2(x.hypot(y)).to_degrees())
     }
 }
 
@@ -108,5 +104,21 @@ mod tests {
             ProperMotionCorrector::propagate(0.001, 0.0, -10000.0, 0.0, 2000.0, 2025.0);
         // shift = -10000 * 25 / 3600000 = -0.0694° → 0.001 - 0.0694 < 0 → wraps
         assert!(ra > 359.0, "RA should wrap around, got {ra}");
+    }
+
+    /// Beside a pole a star moves along its great circle, over the pole if the way leads there.
+    #[test]
+    fn a_star_beside_the_pole_moves_over_it() {
+        for sign in [1.0, -1.0] {
+            let move_by = |ra_mas, dec_mas| ProperMotionCorrector::propagate(10.0, sign * 89.9999, ra_mas, sign * dec_mas, 2000.0, 2025.0);
+            // 0.36" from the pole and 25" towards it: 24.64" beyond
+            let (ra, dec) = move_by(0.0, 1000.0);
+            assert!((ra - 190.0).abs() < 1e-6 && (dec - sign * (90.0 - 24.64 / 3600.0)).abs() < 1e-8, "{ra} {dec}");
+            // 25" along the parallel: a right triangle with the pole
+            let (ra, dec) = move_by(1000.0, 0.0);
+            let far = 25f64.hypot(0.36) / 3600.0;
+            assert!((ra - (10.0 + 25f64.atan2(0.36).to_degrees())).abs() < 1e-5, "{ra}");
+            assert!((dec - sign * (90.0 - far)).abs() < 1e-8, "{dec}");
+        }
     }
 }

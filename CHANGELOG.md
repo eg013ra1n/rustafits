@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An output that is one of the inputs is refused**, by any spelling of its path, link or letter case. A FITS file named
+  `.jpg` was replaced by its own picture, and the frame was lost. `ImageConverter::convert` refuses it too.
+- `rustafits DIR -r` reports a subfolder it cannot read and goes on (the exit code is 1), and does not walk a link back to
+  a parent folder again.
+- The `._name.fits` files macOS leaves beside frames are not taken from a folder.
+- Two inputs whose outputs differ only in letter case are refused on Windows and macOS. One replaced the other.
+- `rustafits info` passes over a blank keyword to the next one that has the value.
+- An odd `--downscale` or `with_downscale` factor holds for a debayered image: 3 gave half the size, not a third.
+- The example `analyze_batch` without files prints how to call it.
+- **A damaged FITS file is an error with its reason.** A wrong size in a gzipped, compressed or extension file panicked, a
+  tile-compressed file could keep the reader busy forever, take gigabytes of memory or give an empty image, and a file
+  without an `END` card was read into memory whole.
+- A FITS file with a character outside ASCII in a comment (a Latin-1 degree sign) reads in every form. The card was lost,
+  and the gzipped or compressed file was refused.
+- A FITS image is read when a later extension of the file is cut short. An image with a real fourth axis is refused; its
+  first plane was read as the whole.
+- `BLANK` pixels of an integer FITS image are NaN in `read_stored` and in a `Float32` result of `read_raw`. An 8-bit image
+  with values below 0 or above 255 (`BZERO` -128) keeps them, as `Float32`.
+- The first of a repeated FITS card counts for the pixels too, as in the `header` module. `BAYERPAT` is read in any letter
+  case.
+- `ImageHeader::keywords` lists a FITS string of several cards (`CONTINUE`) as one keyword, and the `header` module keeps
+  the blank between the pieces. A repeated keyword no longer adds to the first, and a `HIERARCH` string continues too.
+- An XISF image whose data stands in the header is read from its own `<Data>`, in base64 or hexadecimal, or inline. The
+  first data of the whole header was taken. XISF elements under a namespace prefix are read.
+- `FrameFacts` of an XISF file with several images states the size, the sample format and the `ColorFilterArray` of the
+  image that is read. A `<Property>` with an end tag is read.
+- An integer keyword that is `NaN`, infinite or over 64 bits is absent. It read as 0 or as the largest integer.
+- **Pixels fewer than the stated width and height are refused.** `process_data` and `detect_fast_data` / `detect_fast_raw`
+  return an error, and the functions of `processing` panic, where some read memory past the end of the slice.
+- `ImageAnalyzer::with_max_stars` takes any number: under 8 it gives that many stars (it gave 8), and `usize::MAX` is no
+  limit (it panicked). A pixel without a value (NaN) near a star no longer spoils its fit in `with_centroid_refine`.
+- A picture that cannot be written to the end is an error and leaves no file. A full disk went unnoticed for a small JPEG,
+  and a PNG left its first bytes behind.
+- **Saving replaces a file, it no longer writes into it.** An output that was a hard link to the frame, which Windows does not
+  tell from another file, was the frame overwritten. The picture goes into a new file that then takes the name, in the library
+  as in the command, so the folder must be writable and a link at that name is replaced. The new file is never one that is
+  there already.
+- A tile-compressed FITS file with a tile that has no data, or fewer samples than its size, is an error. The missing part came
+  back as zeros.
+- A `BSCALE` or `BZERO` card that states no finite number is an error that names it, it was read as 1 or 0. The rest of the
+  header still reads.
+- Annotation: a star at a NaN, infinite or very far position is not drawn (it left a dot in the corner, or panicked), and a
+  `min_radius` above `max_radius` does not panic.
+- arm64: white is 255 in pictures of float and colour images, it was 254. Other tones may differ by one step from 2.1.
+- `processing`: an image narrower than the downscale factor gives an empty result, not a panic, and
+  `super_pixel_debayer_u16` without a pattern gives zeros as its `f32` twin does.
+- `scale`: a negative value with a fraction marks an integer frame as fractional, so it states no shift and no ceiling.
+- **`platesolving::TransformFitter::fit_wcs` gives the right place.** It put the median star at the image centre, tens to
+  hundreds of pixels off for real star lists. `CRVAL` is now fitted. A SIP fit takes up the whole distortion of its order; it
+  left most of it. Stars on one line, a NaN and a star on the other half of the sky are errors.
+- **`WcsSolution::to_fits_headers` writes `CRPIX` + 1**: positions in this crate count from 0, FITS counts from 1. Do not add 1
+  yourself any more. The header and `sky_to_pixel` both take every term of `AP` / `BP`, linear ones too.
+- `WcsSolution::sky_to_pixel` gives NaN for a position 90 degrees or more away, it panicked. `field_rotation_deg` is
+  documented as what it is, FITS `CROTA2`.
+- The last digits of `fit_pixel` and `fit_wcs` can differ from 2.1: the least squares are solved another way.
+- `build_quads_multi` uses all the stars of a field smaller than `group_size` and passes over a star at NaN.
+  `RansacFilter::filter` gives nothing for fewer than 3 matches, it never returned. `ProperMotionCorrector` moves a star over
+  the pole; elsewhere positions change by hundredths of an arcsecond, more within a degree of a pole.
+
+## [Unreleased]
+
 `MEASURE_VERSION` goes from 16 to 17: measure frames of a one-shot-colour camera again. The figures of mono and
 debayered frames stay the same, except `trail_r_squared` as described below.
 

@@ -202,7 +202,7 @@ fn the_key_map_of_a_file_equals_the_key_map_of_its_stored_text() {
     }
     let f = read_header_key_map(&fits).unwrap();
     assert_eq!(f.number("EGAIN"), Some(1.5), "FITS: the first card wins");
-    assert_eq!(f.get("FILTER"), Some("Long filter  two"));
+    assert_eq!(f.get("FILTER"), Some("Long filter   two"));
     let x = read_header_key_map(&xisf).unwrap();
     assert_eq!(x.number("EGAIN"), Some(2.5), "XISF: the last element wins");
     assert_eq!(x.get("FILTER"), Some("Ha / 7nm"));
@@ -333,7 +333,7 @@ fn xisf_number_and_offset_read_as_the_catalog_reads_them() {
     assert!(map.number("D").is_some_and(f64::is_nan), "NaN as written");
     // A fraction is cut, not rounded. Changed: 0.6 was 1: sk-x16, xv-06, xv-12.
     assert_eq!(xisf_bayer_offsets(&xml, None), (Some(0), Some(-1)));
-    for (value, want) in [("1D0", None), ("nan", Some(0)), ("1.5", Some(1)), ("-0.6", Some(0)), ("x", None), ("", None)] {
+    for (value, want) in [("1D0", None), ("nan", None), ("inf", None), ("1e300", None), ("1.5", Some(1)), ("-0.6", Some(0)), ("x", None), ("", None)] {
         assert_eq!(xisf_x(&kw("XBAYROFF", value)), want, "XBAYROFF {value:?}");
     }
 }

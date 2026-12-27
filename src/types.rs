@@ -66,6 +66,16 @@ pub enum PixelData {
     Float32(Vec<f32>),
 }
 
+impl PixelData {
+    /// The number of samples.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            PixelData::Uint16(v) => v.len(),
+            PixelData::Float32(v) => v.len(),
+        }
+    }
+}
+
 /// The shape of an image and what its pixels are.
 #[derive(Clone)]
 #[allow(dead_code)]

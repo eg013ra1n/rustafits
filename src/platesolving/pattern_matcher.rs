@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 use nalgebra::{DMatrix, DVector};
 
+use crate::platesolving::transform::LeastSquares;
+
 /// Stars in a quad.
 pub const QUAD_SIZE: usize = 4;
 /// Distances between the stars of a quad: 6, the pairs of 4.
@@ -99,7 +101,7 @@ fn push_quad_from_indices(
     let cy =
         (stars[idx[0]].1 + stars[idx[1]].1 + stars[idx[2]].1 + stars[idx[3]].1) / 4.0;
 
-    // Legacy center dedup (preserves original build_quads output exactly).
+    // Two quads of other stars with one centre: the first stays (kept so that the lists of ordinary fields do not change).
     if quads.iter().any(|q: &Quad| {
         (q.center.0 - cx).abs() < dedup_epsilon && (q.center.1 - cy).abs() < dedup_epsilon
     }) {
@@ -114,7 +116,7 @@ fn push_quad_from_indices(
             k += 1;
         }
     }
-    dists.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    dists.sort_by(f64::total_cmp);
 
     let longest = dists[NUM_EDGES - 1];
     if longest < 1e-15 {
@@ -140,17 +142,24 @@ fn push_quad_from_indices(
 ///
 /// Each of the `max_stars` brightest stars forms a group with its `group_size - 1` nearest neighbours, and every four stars
 /// of the group give a quad: 1 per star for a group of 4, 5 for a group of 5, 15 for a group of 6. With few stars in common
-/// between an image and a catalogue, one quad per star seldom finds a match. Repeated quads are dropped.
+/// between an image and a catalogue, one quad per star seldom finds a match.
+///
+/// A group is of 6 stars at most, and of all the stars when there are fewer than `group_size`. A star whose position is not
+/// finite is passed over. Repeated quads are dropped, and so is a quad whose centre lies within 1e-6, in the unit of `stars`,
+/// of an earlier one's in both axes: give positions in radians in a finer unit when the field has under 0.1" per pixel.
 pub fn build_quads_multi(
     stars: &[(f64, f64)],
     max_stars: usize,
     group_size: usize,
 ) -> Vec<Quad> {
-    let n = stars.len().min(max_stars);
-    let g = group_size.max(QUAD_SIZE);
+    let usable: Vec<usize> =
+        (0..stars.len().min(max_stars)).filter(|&i| stars[i].0.is_finite() && stars[i].1.is_finite()).collect();
+    let n = usable.len();
     if n < QUAD_SIZE {
         return Vec::new();
     }
+    let mut group = [0usize; 6];
+    let g = group_size.clamp(QUAD_SIZE, group.len().min(n));
 
     let mut quads = Vec::with_capacity(n);
     let mut seen: HashSet<[usize; QUAD_SIZE]> = HashSet::new();
@@ -160,39 +169,32 @@ pub fn build_quads_multi(
     // Scratch buffer of (index, dist) reused per star.
     let mut nbrs: Vec<(usize, f64)> = Vec::with_capacity(n.saturating_sub(1));
 
-    for i in 0..n {
+    for &i in &usable {
         nbrs.clear();
-        for j in 0..n {
+        for &j in &usable {
             if i == j {
                 continue;
             }
             nbrs.push((j, distance(stars[i], stars[j])));
         }
-        if nbrs.len() < n_neighbors {
-            continue;
-        }
         // Partial selection: the `n_neighbors` smallest distances, then sort
         // those so group membership is deterministic. For group_size == 4
         // this yields exactly the original [i, n0, n1, n2] (the 3 nearest).
-        nbrs.select_nth_unstable_by(n_neighbors - 1, |a, b| {
-            a.1.partial_cmp(&b.1).unwrap()
-        });
+        nbrs.select_nth_unstable_by(n_neighbors - 1, |a, b| a.1.total_cmp(&b.1));
         nbrs.truncate(n_neighbors);
-        nbrs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        nbrs.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         // Local group: center star + its nearest neighbors.
-        let mut group = [0usize; 6]; // g ≤ 6 in practice; clamp below
-        let gsz = g.min(group.len());
         group[0] = i;
-        for (slot, &(idx, _)) in nbrs.iter().take(gsz - 1).enumerate() {
+        for (slot, &(idx, _)) in nbrs.iter().enumerate() {
             group[slot + 1] = idx;
         }
 
         // Emit every 4-subset of the group.
-        for a in 0..gsz {
-            for b in (a + 1)..gsz {
-                for c in (b + 1)..gsz {
-                    for d in (c + 1)..gsz {
+        for a in 0..g {
+            for b in (a + 1)..g {
+                for c in (b + 1)..g {
+                    for d in (c + 1)..g {
                         push_quad_from_indices(
                             stars,
                             [group[a], group[b], group[c], group[d]],
@@ -251,7 +253,7 @@ pub fn match_quads(
     // Outlier removal: filter by scale_ratio consistency
     if matches.len() >= 3 {
         let mut scale_ratios: Vec<f64> = matches.iter().map(|m| m.scale_ratio).collect();
-        scale_ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        scale_ratios.sort_by(f64::total_cmp);
         let median = scale_ratios[scale_ratios.len() / 2];
 
         if median > 1e-15 {
@@ -270,7 +272,8 @@ pub fn match_quads(
 /// Xref = a1*x + b1*y + c1
 /// Yref = a2*x + b2*y + c2
 ///
-/// Sanity check: (a1²+b1²)/(a2²+b2²) must be in [0.9, 1.1].
+/// `None` for fewer than 3 matches, for centres that lie on one line (of the image or of the catalogue: they fix no
+/// transform), and when the axes differ in scale: (a1²+b1²)/(a2²+b2²) must be in [0.9, 1.1].
 pub fn fit_affine_from_centers(matches: &[QuadMatch]) -> Option<AffineTransform> {
     let n = matches.len();
     if n < 3 {
@@ -281,8 +284,7 @@ pub fn fit_affine_from_centers(matches: &[QuadMatch]) -> Option<AffineTransform>
     // [x, y, 1] · [a, b, c]ᵀ = target. Solve via SVD pseudo-inverse instead
     // of normal-equation LU: the condition number of AᵀA is the SQUARE of
     // A's, so LU on AᵀA is numerically unstable whenever points are
-    // near-collinear. SVD degrades gracefully and returns the minimum-norm
-    // solution even in rank-deficient cases.
+    // near-collinear.
     let mut a_mat = DMatrix::zeros(n, 3);
     let mut b_vec_x = DVector::zeros(n);
     let mut b_vec_y = DVector::zeros(n);
@@ -293,6 +295,13 @@ pub fn fit_affine_from_centers(matches: &[QuadMatch]) -> Option<AffineTransform>
         a_mat[(i, 2)] = 1.0;
         b_vec_x[i] = m.catalog_center.0;
         b_vec_y[i] = m.catalog_center.1;
+    }
+
+    let mut catalog = a_mat.clone();
+    catalog.set_column(0, &b_vec_x);
+    catalog.set_column(1, &b_vec_y);
+    if LeastSquares::new(a_mat.clone()).is_none() || LeastSquares::new(catalog).is_none() {
+        return None;
     }
 
     let svd = a_mat.clone().svd(true, true);
@@ -448,5 +457,49 @@ mod tests {
             (yr - expected_y).abs() < 0.01,
             "Y: expected {expected_y}, got {yr}"
         );
+    }
+
+    /// Stars of no pattern, as (x, y).
+    fn scattered(n: usize) -> Vec<(f64, f64)> {
+        (0..n as u32).map(|i| (f64::from(i * 7919 % 1000), f64::from(i * 6101 % 997))).collect()
+    }
+
+    fn sets(quads: &[Quad]) -> Vec<[usize; QUAD_SIZE]> {
+        quads.iter().map(|q| q.star_indices).collect()
+    }
+
+    /// A group is never larger than the field or than 6.
+    #[test]
+    fn a_small_field_uses_all_its_stars() {
+        for (n, group, like) in [(4, 5, 4), (5, 6, 5), (6, 8, 6), (7, 8, 6), (20, 8, 6)] {
+            let stars = scattered(n);
+            let quads = sets(&build_quads_multi(&stars, n, group));
+            assert!(!quads.is_empty(), "{n} stars, groups of {group}");
+            assert_eq!(quads, sets(&build_quads_multi(&stars, n, like)), "{n} stars, groups of {group}");
+        }
+        assert!(build_quads_multi(&scattered(3), 3, 6).is_empty());
+    }
+
+    /// A star without a position is passed over; the others keep their numbers.
+    #[test]
+    fn a_star_without_a_position_is_passed_over() {
+        let good = scattered(12);
+        let mut holed = good.clone();
+        holed.insert(3, (f64::NAN, 5.0));
+        holed.insert(8, (5.0, f64::INFINITY));
+        let numbers = |i: usize| if i < 3 { i } else if i < 7 { i + 1 } else { i + 2 };
+        for group in [4, 6] {
+            let want: Vec<_> = sets(&build_quads_multi(&good, 12, group)).iter().map(|q| q.map(numbers)).collect();
+            assert_eq!(sets(&build_quads_multi(&holed, 14, group)), want);
+        }
+    }
+
+    #[test]
+    fn centres_on_one_line_give_no_transform() {
+        let matches: Vec<QuadMatch> = (0..5)
+            .map(|i| f64::from(i) * 100.0)
+            .map(|x| QuadMatch { image_center: (x, x), catalog_center: (x * 1e-5, x * 1e-5), scale_ratio: 1e-5 })
+            .collect();
+        assert!(fit_affine_from_centers(&matches).is_none());
     }
 }

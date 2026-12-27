@@ -38,12 +38,16 @@ struct CardAccumulator {
 }
 
 impl CardAccumulator {
-    /// First occurrence wins; the key joins `order` when first inserted.
-    fn insert_first(&mut self, key: String, value: String) {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.keywords.entry(key) {
-            self.order.push(e.key().clone());
+    /// First occurrence wins; the key joins `order` when first inserted. A string that ends in `&` (`open`) goes on in
+    /// the CONTINUE cards after it.
+    fn insert_first(&mut self, key: String, value: String, open: bool) {
+        self.last_had_continuation = false;
+        if let std::collections::hash_map::Entry::Vacant(e) = self.keywords.entry(key.clone()) {
+            self.order.push(key.clone());
             e.insert(value);
+            self.last_had_continuation = open;
         }
+        self.last_keyword = Some(key);
     }
 
     /// Feed one card image. Returns true once the END card has been consumed.
@@ -88,10 +92,8 @@ impl CardAccumulator {
         }
 
         if keyword == "HIERARCH" {
-            if let Some((key, value)) = parse_hierarch_card(card) {
-                self.last_keyword = Some(key.clone());
-                self.last_had_continuation = false;
-                self.insert_first(key, value);
+            if let Some((key, value, has_amp)) = parse_hierarch_card(card) {
+                self.insert_first(key, value, has_amp);
                 return false;
             }
         }
@@ -107,14 +109,10 @@ impl CardAccumulator {
 
         if value_area.starts_with('\'') {
             let (value, has_amp) = parse_quoted_string(value_area);
-            self.last_keyword = Some(keyword.clone());
-            self.last_had_continuation = has_amp;
-            self.insert_first(keyword, value);
+            self.insert_first(keyword, value, has_amp);
         } else {
             let value = extract_value_before_comment(value_area);
-            self.last_keyword = Some(keyword.clone());
-            self.last_had_continuation = false;
-            self.insert_first(keyword, value);
+            self.insert_first(keyword, value, false);
         }
         false
     }
@@ -141,10 +139,10 @@ impl FitsHeader {
         let mut acc = CardAccumulator::default();
         let mut buf = [0u8; BLOCK_SIZE];
 
-        loop {
+        for _ in 0..MAX_BLOCKS {
             let bytes_read = read_exact_or_eof(reader, &mut buf)?;
             if bytes_read == 0 {
-                anyhow::bail!("FITS header not terminated with END card");
+                break;
             }
 
             let block = &buf[..bytes_read];
@@ -160,6 +158,7 @@ impl FitsHeader {
                 card_offset += CARD_SIZE;
             }
         }
+        anyhow::bail!("FITS header not terminated with END card");
     }
 
     /// Rebuild a header from the text `to_header_text` stored (one card per line). Same card
@@ -224,7 +223,7 @@ impl FitsHeader {
             let s = v.trim();
             // Try i64 first (handles large values), then truncate to i32
             s.parse::<i64>().ok().map(|n| n as i32)
-                .or_else(|| parse_fits_f64(s).map(|f| f as i32))
+                .or_else(|| parse_fits_f64(s).and_then(whole_part).map(|n| n as i32))
         })
     }
 
@@ -279,12 +278,13 @@ fn parse_quoted_string(s: &str) -> (String, bool) {
     // Check for continuation marker '&' at end (before trimming)
     let has_continuation = result.ends_with('&');
     if has_continuation {
-        result.pop(); // strip '&'
+        result.pop(); // strip '&'; a space before it belongs to the text
+        return (result, true);
     }
 
     // Trim trailing spaces (FITS convention)
     let trimmed = result.trim_end().to_string();
-    (trimmed, has_continuation)
+    (trimmed, false)
 }
 
 /// Extract value portion before the comment delimiter '/'.
@@ -299,7 +299,8 @@ fn extract_value_before_comment(s: &str) -> String {
 }
 
 /// Parse a HIERARCH card: "HIERARCH long.key.name = value / comment"
-fn parse_hierarch_card(card: &str) -> Option<(String, String)> {
+/// and whether the value ends in the continuation marker.
+fn parse_hierarch_card(card: &str) -> Option<(String, String, bool)> {
     // Find " = " after "HIERARCH "
     let after_hierarch = card.get(9..)?; // skip "HIERARCH "
     let eq_pos = after_hierarch.find(" = ")?;
@@ -307,11 +308,11 @@ fn parse_hierarch_card(card: &str) -> Option<(String, String)> {
     let value_area = after_hierarch[eq_pos + 3..].trim_start();
 
     if value_area.starts_with('\'') {
-        let (value, _) = parse_quoted_string(value_area);
-        Some((key, value))
+        let (value, has_amp) = parse_quoted_string(value_area);
+        Some((key, value, has_amp))
     } else {
         let value = extract_value_before_comment(value_area);
-        Some((key, value))
+        Some((key, value, false))
     }
 }
 
@@ -325,9 +326,50 @@ pub(crate) fn parse_fits_f64(s: &str) -> Option<f64> {
     normalized.trim().parse::<f64>().ok()
 }
 
+/// A number without its fraction, when an `i64` holds it: not NaN, an infinity or 1e300.
+pub(crate) fn whole_part(f: f64) -> Option<i64> {
+    (f.abs() < 9_223_372_036_854_775_808.0).then_some(f as i64)
+}
+
+/// The most header blocks read in search of END (147 456 cards, more than any program writes): a file without the card is
+/// not read to its end.
+const MAX_BLOCKS: usize = 4096;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A piece keeps the blank before its '&', and a repeated card adds nothing to the first.
+    #[test]
+    fn a_long_string_keeps_its_blanks() {
+        let h = FitsHeader::parse_header(&block_of(&[
+            "LONGSTR = 'over more cards &'",
+            "CONTINUE  'than one, &'",
+            "CONTINUE  'really'",
+            "FILTER  = 'Ha'",
+            "HIERARCH ESO OBS NAME = 'one &' / a comment",
+            "CONTINUE  'two'",
+            "FILTER  = 'other &'",
+            "CONTINUE  'text'",
+            "END",
+        ]))
+        .unwrap();
+        assert_eq!(h.get_str("LONGSTR").as_deref(), Some("over more cards than one, really"));
+        assert_eq!(h.get_str("FILTER").as_deref(), Some("Ha"));
+        assert_eq!(h.get_str("ESO OBS NAME").as_deref(), Some("one two"));
+    }
+
+    #[test]
+    fn an_integer_is_a_number_that_has_one() {
+        let h = FitsHeader::parse_header(&block_of(&["B       = NAN", "C       = 'inf'", "D       = 1e300", "E       = -2.9", "END"])).unwrap();
+        assert_eq!(["B", "C", "D", "E"].map(|k| h.get_i32(k)), [None, None, None, Some(-2)]);
+    }
+
+    #[test]
+    fn a_file_without_end_is_given_up() {
+        let e = FitsHeader::parse_from_reader(&mut std::io::repeat(b' ')).err().unwrap();
+        assert!(e.to_string().contains("not terminated with END"), "{e}");
+    }
 
     #[test]
     fn test_parse_quoted_string_simple() {
@@ -346,7 +388,7 @@ mod tests {
     #[test]
     fn test_parse_quoted_string_continuation() {
         let (val, cont) = parse_quoted_string("'This is a long string &'");
-        assert_eq!(val, "This is a long string");
+        assert_eq!(val, "This is a long string ");
         assert!(cont);
     }
 
@@ -475,7 +517,7 @@ mod tests {
             b.keywords_in_order().collect::<Vec<_>>()
         );
         assert_eq!(b.get_str("OBJECT").as_deref(), Some("O'Brien"));
-        assert_eq!(b.get_str("FILTER").as_deref(), Some("Long filter  two"));
+        assert_eq!(b.get_str("FILTER").as_deref(), Some("Long filter   two"));
         assert_eq!(b.get_f64("GAIN"), Some(100.0), "first duplicate wins");
         assert_eq!(b.get_f64("ESO DET TEMP"), Some(-7.25));
     }

@@ -9,15 +9,16 @@ use crate::platesolving::types::{ImageStar, ProjectedStar, RansacConfig, StarMat
 pub struct RansacFilter;
 
 impl RansacFilter {
-    /// The largest consistent set of `matches`; empty when there are fewer than `config.min_inliers` of them. The random
-    /// sequence starts from a fixed seed, so the same input gives the same answer.
+    /// The largest consistent set of `matches`; empty when there are fewer than `config.min_inliers` of them, or
+    /// fewer than 3. The random sequence starts from a fixed seed, so the same input gives the same answer.
     pub fn filter(
         matches: &[StarMatch],
         image_stars: &[ImageStar],
         catalog_stars: &[ProjectedStar],
         config: &RansacConfig,
     ) -> Vec<StarMatch> {
-        if matches.len() < config.min_inliers {
+        // three pairs fix an affine transform
+        if matches.len() < config.min_inliers.max(3) {
             return Vec::new();
         }
 
@@ -215,5 +216,19 @@ mod tests {
             "Should keep most inliers, got {}",
             filtered.len()
         );
+    }
+
+    /// Fewer than three pairs fix no transform, whatever `min_inliers` says.
+    #[test]
+    fn fewer_than_three_matches_give_nothing() {
+        let stars = [ImageStar { x: 1.0, y: 2.0, flux: 1.0 }, ImageStar { x: 5.0, y: 9.0, flux: 1.0 }];
+        let sky = [0.1, 0.2].map(|v| ProjectedStar { xi: v, eta: v, mag: 1.0, ra: 0.0, dec: 0.0 });
+        let matches = [0, 1].map(|i| StarMatch { image_idx: i, catalog_idx: i, residual_px: 0.0 });
+        for n in 0..=2 {
+            for min_inliers in 0..=n {
+                let config = RansacConfig { min_inliers, ..RansacConfig::default() };
+                assert!(RansacFilter::filter(&matches[..n], &stars, &sky, &config).is_empty());
+            }
+        }
     }
 }
