@@ -175,6 +175,8 @@ pub fn compute_overlay(
 
     let scale_x = output_width as f32 / overlay.width as f32;
     let scale_y = output_height as f32 / overlay.height as f32;
+    // not `clamp`, which panics on a minimum above the maximum: the maximum wins
+    let radius = |fwhm: f32| (fwhm * config.ellipse_scale).max(config.min_radius).min(config.max_radius);
 
     overlay
         .stars
@@ -191,8 +193,8 @@ pub fn compute_overlay(
             // The star list guarantees fwhm_x >= fwhm_y with theta along the major axis.
             let raw_a = star.fwhm_x * scale_x;
             let raw_b = star.fwhm_y * scale_y;
-            let semi_major = (raw_a * config.ellipse_scale).clamp(config.min_radius, config.max_radius);
-            let semi_minor = (raw_b * config.ellipse_scale).clamp(config.min_radius, config.max_radius);
+            let semi_major = radius(raw_a);
+            let semi_minor = radius(raw_b);
 
             let color = star_color(config, star.eccentricity, star.fwhm, overlay.median_fwhm);
 
@@ -227,7 +229,7 @@ pub fn create_overlay_layer(
     let annotations = compute_overlay(overlay, output_width, output_height, flip_vertical, config);
     let lw = config.line_width;
 
-    for ann in &annotations {
+    for ann in annotations.iter().filter(|ann| is_somewhere(ann)) {
         draw_ellipse_rgba(&mut layer, output_width, output_height, ann, lw);
         if config.show_direction_tick && ann.eccentricity > 0.15 {
             draw_direction_tick_rgba(&mut layer, output_width, output_height, ann, lw);
@@ -255,7 +257,7 @@ pub fn annotate_image_with(
     let bpp = image.channels as usize;
     let lw = config.line_width;
 
-    for ann in &annotations {
+    for ann in annotations.iter().filter(|ann| is_somewhere(ann)) {
         draw_ellipse_rgb(&mut image.data, image.width, image.height, bpp, ann, lw);
         if config.show_direction_tick && ann.eccentricity > 0.15 {
             draw_direction_tick_rgb(&mut image.data, image.width, image.height, bpp, ann, lw);
@@ -264,6 +266,22 @@ pub fn annotate_image_with(
 }
 
 // ── Drawing primitives (private) ──
+
+/// Whether a star has a place and a shape to draw: a NaN would be drawn at pixel (0, 0).
+fn is_somewhere(ann: &StarAnnotation) -> bool {
+    [ann.x, ann.y, ann.semi_major, ann.semi_minor, ann.theta].iter().all(|v| v.is_finite())
+}
+
+/// The pixel a coordinate falls on. The bound is far outside any image and keeps the line arithmetic inside `i32`.
+fn to_pixel(v: f32) -> i32 {
+    v.round().clamp(-5e8, 5e8) as i32
+}
+
+/// Whether a line, up to 2 pixels thicker on each side, cannot touch the image.
+fn misses(width: usize, height: usize, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let outside = |a: i32, b: i32, size: usize| a.max(b) < -2 || i64::from(a.min(b)) > size as i64 + 1;
+    outside(x0, x1, width) || outside(y0, y1, height)
+}
 
 /// Bounds-checked single pixel write on an RGB/RGBA buffer.
 #[inline]
@@ -327,6 +345,9 @@ fn set_pixel_rgba(buf: &mut [u8], width: usize, height: usize, x: i32, y: i32, c
 
 /// Bresenham line drawing on an RGB/RGBA buffer with thickness.
 fn draw_line(buf: &mut [u8], width: usize, height: usize, bpp: usize, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], lw: u8) {
+    if misses(width, height, x0, y0, x1, y1) {
+        return;
+    }
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
@@ -356,6 +377,9 @@ fn draw_line(buf: &mut [u8], width: usize, height: usize, bpp: usize, x0: i32, y
 
 /// Bresenham line drawing on an RGBA buffer with thickness.
 fn draw_line_rgba(buf: &mut [u8], width: usize, height: usize, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], lw: u8) {
+    if misses(width, height, x0, y0, x1, y1) {
+        return;
+    }
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
@@ -396,8 +420,8 @@ fn draw_ellipse_rgb(buf: &mut [u8], width: usize, height: usize, bpp: usize, ann
         let ey = ann.semi_minor * t.sin();
         let rx = ex * ct - ey * st + ann.x;
         let ry = ex * st + ey * ct + ann.y;
-        let px = rx.round() as i32;
-        let py = ry.round() as i32;
+        let px = to_pixel(rx);
+        let py = to_pixel(ry);
 
         if i > 0 {
             draw_line(buf, width, height, bpp, prev_x, prev_y, px, py, ann.color, lw);
@@ -420,8 +444,8 @@ fn draw_ellipse_rgba(buf: &mut [u8], width: usize, height: usize, ann: &StarAnno
         let ey = ann.semi_minor * t.sin();
         let rx = ex * ct - ey * st + ann.x;
         let ry = ex * st + ey * ct + ann.y;
-        let px = rx.round() as i32;
-        let py = ry.round() as i32;
+        let px = to_pixel(rx);
+        let py = to_pixel(ry);
 
         if i > 0 {
             draw_line_rgba(buf, width, height, prev_x, prev_y, px, py, ann.color, lw);
@@ -446,8 +470,8 @@ fn draw_direction_tick_rgb(buf: &mut [u8], width: usize, height: usize, bpp: usi
     let end_y = start_y + tick_len * st;
 
     draw_line(buf, width, height, bpp,
-        start_x.round() as i32, start_y.round() as i32,
-        end_x.round() as i32, end_y.round() as i32,
+        to_pixel(start_x), to_pixel(start_y),
+        to_pixel(end_x), to_pixel(end_y),
         ann.color, lw);
 
     // Opposite side
@@ -457,8 +481,8 @@ fn draw_direction_tick_rgb(buf: &mut [u8], width: usize, height: usize, bpp: usi
     let end_y2 = start_y2 - tick_len * st;
 
     draw_line(buf, width, height, bpp,
-        start_x2.round() as i32, start_y2.round() as i32,
-        end_x2.round() as i32, end_y2.round() as i32,
+        to_pixel(start_x2), to_pixel(start_y2),
+        to_pixel(end_x2), to_pixel(end_y2),
         ann.color, lw);
 }
 
@@ -476,8 +500,8 @@ fn draw_direction_tick_rgba(buf: &mut [u8], width: usize, height: usize, ann: &S
     let end_y = start_y + tick_len * st;
 
     draw_line_rgba(buf, width, height,
-        start_x.round() as i32, start_y.round() as i32,
-        end_x.round() as i32, end_y.round() as i32,
+        to_pixel(start_x), to_pixel(start_y),
+        to_pixel(end_x), to_pixel(end_y),
         ann.color, lw);
 
     let start_x2 = ann.x - ann.semi_major * ct;
@@ -486,8 +510,8 @@ fn draw_direction_tick_rgba(buf: &mut [u8], width: usize, height: usize, ann: &S
     let end_y2 = start_y2 - tick_len * st;
 
     draw_line_rgba(buf, width, height,
-        start_x2.round() as i32, start_y2.round() as i32,
-        end_x2.round() as i32, end_y2.round() as i32,
+        to_pixel(start_x2), to_pixel(start_y2),
+        to_pixel(end_x2), to_pixel(end_y2),
         ann.color, lw);
 }
 
@@ -876,5 +900,30 @@ mod tests {
         let anns = compute_overlay(&overlay, 100, 50, false, &config);
         assert_eq!(anns.len(), 1);
         assert_eq!(anns[0].color, [0, 255, 0]);
+    }
+
+    /// Stars that are nowhere draw nothing, and one far outside does no harm.
+    #[test]
+    fn a_star_without_a_place_is_not_drawn() {
+        let star = make_star(50.0, 50.0, 5.0, 0.5);
+        let config = AnnotationConfig { line_width: 3, ..AnnotationConfig::default() };
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3e9, -3e9];
+        let mut stars: Vec<_> = bad.iter().flat_map(|&v| [OverlayStar { x: v, ..star }, OverlayStar { y: v, ..star }]).collect();
+        stars.push(OverlayStar { theta: f32::NAN, ..star });
+        let layer = create_overlay_layer(&overlay_of(stars.clone()), 100, 100, false, &config);
+        assert!(layer.iter().all(|&v| v == 0));
+        let mut image =
+            ProcessedImage { data: vec![0; 30_000], width: 100, height: 100, is_color: true, channels: 3, flip_vertical: true };
+        annotate_image_with(&mut image, &overlay_of(stars), &config);
+        assert!(image.data.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn radii_in_the_wrong_order_do_not_panic() {
+        for (min_radius, max_radius) in [(10.0, 5.0), (f32::NAN, 5.0), (2.0, f32::NAN)] {
+            let config = AnnotationConfig { min_radius, max_radius, ..AnnotationConfig::default() };
+            let drawn = compute_overlay(&overlay_of(vec![make_star(50.0, 50.0, 4.0, 0.5)]), 100, 100, false, &config);
+            assert!(drawn[0].semi_major.is_finite());
+        }
     }
 }

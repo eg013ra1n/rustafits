@@ -18,6 +18,10 @@ pub fn process_image_data(
     config: &ProcessConfig,
 ) -> Result<ProcessedImage> {
     check_drawn_size(&meta, config)?;
+    let (have, need) = (pixels.len(), [meta.height, meta.channels].iter().try_fold(meta.width, |n, &m| n.checked_mul(m)));
+    if need.is_none_or(|need| have < need) {
+        bail!("{have} samples are too few for an image of {}x{}x{}", meta.width, meta.height, meta.channels);
+    }
     match pixels {
         PixelData::Uint16(data) if meta.channels >= 3 => process_u16_rgb(data, meta, config),
         PixelData::Uint16(data) => process_u16(data, meta, config),
@@ -32,7 +36,7 @@ fn check_drawn_size(meta: &ImageMetadata, config: &ProcessConfig) -> Result<()> 
         // the super-pixel is a factor of 2 itself
         config.downscale_factor.max(2)
     } else if config.preview_mode && meta.channels < 3 && !mosaic {
-        2 * config.downscale_factor
+        config.downscale_factor.saturating_mul(2)
     } else {
         config.downscale_factor
     };
@@ -578,8 +582,7 @@ mod tests {
             (1, BayerPattern::None, false, true, 14),
             (3, BayerPattern::None, false, true, 7),
             (3, bayer, false, false, 7),
-            // a super-pixel halves and the rest of the factor is 3
-            (1, bayer, false, false, 6),
+            (1, bayer, false, false, 7),
             (1, bayer, true, false, 7),
         ] {
             for (width, height) in [(5, 5), (least - 1, 20), (20, least - 1), (least, least), (20, least)] {
@@ -610,5 +613,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Pixels fewer than the size in the metadata are an error on every path.
+    #[test]
+    fn a_short_pixel_buffer_is_an_error() {
+        for (channels, bayer_pattern) in [(1, BayerPattern::Rggb), (1, BayerPattern::None), (3, BayerPattern::None)] {
+            let n = 16 * 16 * channels - 1;
+            for converter in [ImageConverter::new(), ImageConverter::new().with_downscale(2), ImageConverter::new().with_preview_mode()] {
+                for pixels in [PixelData::Uint16(vec![9; n]), PixelData::Float32(vec![9.0; n])] {
+                    let meta = ImageMetadata { channels, bayer_pattern, ..cfa_meta(16, 16, DataType::Uint16) };
+                    let e = converter.process_data(meta, pixels).err().expect("an error");
+                    assert!(format!("{e:#}").contains("samples"), "{e:#}");
+                }
+            }
+        }
+        let huge = ImageMetadata { bayer_pattern: BayerPattern::None, ..cfa_meta(usize::MAX / 2, 4, DataType::Uint16) };
+        assert!(ImageConverter::new().process_data(huge, PixelData::Uint16(vec![0; 8])).is_err());
     }
 }

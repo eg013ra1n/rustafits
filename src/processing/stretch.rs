@@ -507,10 +507,8 @@ fn apply_stretch_neon(
             let numerator = vmulq_f32(input_floored, v_k1);
             let denominator = vsubq_f32(vmulq_f32(input_floored, v_k2), v_midtones);
 
-            // Newton-Raphson reciprocal
-            let recip = vrecpeq_f32(denominator);
-            let recip = vmulq_f32(vrecpsq_f32(denominator, recip), recip);
-            let output_val = vmulq_f32(numerator, recip);
+            // A true division: a reciprocal estimate lands just under a whole level, and white came out as 254.
+            let output_val = vdivq_f32(numerator, denominator);
 
             let result = vbslq_f32(mask_low, v_zero, output_val);
             let result = vbslq_f32(mask_high, v_255, result);
@@ -541,9 +539,8 @@ fn apply_stretch_neon(
 /// Pixels per parallel work unit for the whole-frame stretch passes below.
 ///
 /// Must be a multiple of 8, the widest SIMD body. The SIMD bodies and their
-/// scalar tails do not round alike (x86: the vector path rounds to nearest,
-/// the scalar tail truncates; NEON: a refined reciprocal estimate instead of
-/// a division), so *which* pixels land in a tail is part of the output. With
+/// scalar tails do not round alike on x86 (the vector path rounds to nearest,
+/// the scalar tail truncates), so *which* pixels land in a tail is part of the output. With
 /// chunk starts on the same 8-pixel grid as one pass over the whole channel,
 /// every chunk but the last is pure SIMD body and the last one carries exactly
 /// the original tail: byte-identical to the single pass for any width.
@@ -991,5 +988,19 @@ mod tests {
         data.push(7.0);
         let p = compute_stretch_params(&data, 65536.0);
         assert!(p.shadows.is_finite() && p.midtones.is_finite() && p.highlights > p.shadows);
+    }
+
+    /// Where the exact level is a whole number the vector body and the scalar code give the same one: white is 255.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_neon_body_divides_like_the_scalar_code() {
+        let data: Vec<f32> = (0..65536).map(|v| v as f32).collect();
+        for m in [0.0f32, 0.01, 0.2, 0.5] {
+            let (k1, k2) = ((m - 1.0) * 255.0 / 65536.0, (2.0 * m - 1.0) / 65536.0);
+            let mut neon = vec![0u8; data.len()];
+            apply_stretch_neon(&data, &mut neon, 0, 1, 0.0, 65536.0, k1, k2, m);
+            let scalar: Vec<u8> = data.iter().map(|&v| stretch_pixel(v, 0.0, 65536.0, k1, k2, m)).collect();
+            assert_eq!(neon, scalar, "midtones {m}");
+        }
     }
 }

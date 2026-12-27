@@ -305,3 +305,24 @@ fn xisf_pixels_and_record_read_one_bounds() {
     write_xisf(&p, "Int32", 8, 8, None, &data);
     assert!(of_path(&p).unwrap_err().to_string().contains("Int32"));
 }
+
+/// A negative value with a fraction is no level either: the frame states neither a shift nor a ceiling.
+#[test]
+fn a_fraction_below_zero_is_a_fraction() {
+    let facts = Facts {
+        encoding: Encoding::Integer { bits: 16 },
+        width: 4,
+        height: 2,
+        channels: 1,
+        pattern: crate::BayerPattern::None,
+        combined: false,
+    };
+    let scale = |values: &[f32]| {
+        let mut acc = Accumulator::new(facts);
+        acc.push_f32(0, values);
+        let s = acc.finish();
+        (s.shift, s.ceiling)
+    };
+    assert_eq!(scale(&[0.0, 0.0, 16.0, 32.0, 48.0, 48.0, 48.0, 48.0]).0, 4);
+    assert_eq!(scale(&[-0.5, -1.5, 16.0, 32.0, 48.0, 48.0, 48.0, 48.0]), (0, None));
+}

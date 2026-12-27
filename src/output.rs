@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -180,48 +180,25 @@ pub fn save_image_with(
     quality: u8,
     png_compression: PngCompression,
 ) -> Result<()> {
-    match OutputFormat::from_path(path)? {
-        OutputFormat::Png => {
-            let file = File::create(path).context("Failed to create output file")?;
-            let writer = BufWriter::new(file);
-            let color_type = if image.channels == 4 {
-                ColorType::Rgba8
-            } else {
-                ColorType::Rgb8
-            };
-            let (compression, filter) = png_compression.encoder_settings();
-            let encoder = PngEncoder::new_with_quality(writer, compression, filter);
-            encoder
-                .write_image(
-                    &image.data,
-                    image.width as u32,
-                    image.height as u32,
-                    color_type.into(),
-                )
-                .context("PNG encoding failed")?;
+    let (width, height, channels) = (image.width, image.height, image.channels as usize);
+    // Encoded in memory first: an image the encoder refuses leaves no file.
+    let bytes = match OutputFormat::from_path(path)? {
+        OutputFormat::Png => encode_png(&image.data, width, height, channels, png_compression)?,
+        // RGBA is handed to the encoder as-is: it reads 4 bytes per pixel and discards alpha itself. Byte-equality with
+        // the RGB buffer is pinned by `tests/jpeg_encoder.rs::rgba_input_encodes_identically_to_hand_stripped_rgb`.
+        OutputFormat::Jpeg => encode_jpeg(&image.data, width, height, channels, quality)?,
+    };
+    let mut file = File::create(path).context("Failed to create output file")?;
+    if let Err(e) = file.write_all(&bytes) {
+        // half a picture is no picture; a device or a pipe is not ours to remove
+        if file.metadata().is_ok_and(|m| m.is_file()) {
+            drop(file);
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!(path = %path.display(), error = %e, "unfinished output file not removed");
+            }
         }
-        OutputFormat::Jpeg => {
-            // RGBA is handed to the encoder as-is — it reads 4 bytes per pixel
-            // and discards alpha itself, so the old de-interleaving Vec
-            // allocation (W*H*3 bytes per frame) is gone. Byte-equality of the
-            // two paths is pinned by
-            // `tests/jpeg_encoder.rs::rgba_input_encodes_identically_to_hand_stripped_rgb`.
-            let jpeg_data = encode_jpeg(
-                &image.data,
-                image.width,
-                image.height,
-                image.channels as usize,
-                quality,
-            )?;
-
-            let file = File::create(path).context("Failed to create output file")?;
-            let mut writer = BufWriter::new(file);
-            writer
-                .write_all(&jpeg_data)
-                .context("Failed to write JPEG data")?;
-        }
+        return Err(e).context("Failed to write the output file");
     }
-
     Ok(())
 }
 
@@ -370,5 +347,31 @@ mod tests {
         let rgb = synth_rgb(8, 8);
         assert!(encode_jpeg(&rgb, 8, 8, 2, 90).is_err());
         assert!(encode_jpeg(&rgb[..10], 8, 8, 3, 90).is_err());
+    }
+
+    /// A picture that cannot be encoded, or written to the end, leaves no file and is an error in both formats.
+    #[test]
+    fn a_failed_save_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = |width, height| ProcessedImage {
+            data: synth_rgb(width, height),
+            width,
+            height,
+            is_color: true,
+            channels: 3,
+            flip_vertical: false,
+        };
+        for name in ["empty.png", "empty.jpg"] {
+            let path = dir.path().join(name);
+            assert!(save_image(&image(4, 0), &path, 90).is_err(), "{name}");
+            assert!(!path.exists(), "{name}");
+        }
+        #[cfg(target_os = "linux")]
+        for name in ["full.png", "full.jpg"] {
+            let path = dir.path().join(name);
+            std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+            assert!(save_image(&image(8, 8), &path, 90).is_err(), "{name}: no room on the disk");
+            assert!(std::fs::symlink_metadata(&path).is_ok(), "{name}: only a plain file is taken away");
+        }
     }
 }

@@ -269,8 +269,8 @@ fn star_levels(
                 a
             },
         );
-    let factor = (6 * max_stars) as u64;
-    let factor2 = (24 * max_stars) as u64;
+    let factor = max_stars.saturating_mul(6) as u64;
+    let factor2 = max_stars.saturating_mul(24) as u64;
     let mut cum = 0u64;
     let mut level1 = backgr;
     let mut level2 = backgr;
@@ -746,10 +746,12 @@ pub fn detect_stars_adaptive(
     if width < 8 || height < 8 {
         return Vec::new();
     }
+    // The levels are budgeted for 8 stars at least; the list is cut to the count asked for.
+    let asked = max_stars;
     let max_stars = max_stars.max(8);
     // Per-scan safety bound: well above any real frame's star count at the
     // ladder levels, only there to bound memory on pathological input.
-    let scan_budget = (max_stars * 64).max(8192);
+    let scan_budget = max_stars.saturating_mul(64).max(8192);
     let (bg, noise) =
         precomputed_bg_noise.unwrap_or_else(|| background_and_noise(lum, width, height, 0.0));
     // `scan_region` compares `lum[i] - bg` against its level, so both
@@ -769,7 +771,7 @@ pub fn detect_stars_adaptive(
     let caller_levels = !matches!(levels, DetectionLevels::RankBudget);
 
     let mut mask = vec![0u8; width * height];
-    let mut stars: Vec<Star> = Vec::with_capacity(max_stars);
+    let mut stars: Vec<Star> = Vec::new();
 
     // retries 4 → 1, stop once we have enough or the ladder is exhausted.
     // A caller-chosen level stops after the two arms it asked for (4 and 3):
@@ -859,7 +861,7 @@ pub fn detect_stars_adaptive(
     stars.sort_by(|a, b| {
         b.flux.partial_cmp(&a.flux).unwrap_or(std::cmp::Ordering::Equal)
     });
-    stars.truncate(max_stars);
+    stars.truncate(asked);
 
     // Shape, for every survivor. The fast path used to leave
     // `eccentricity` at zero, which made a trail indistinguishable from a star

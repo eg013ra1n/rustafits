@@ -36,6 +36,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FrameFacts` of an XISF file with several images states the size, the sample format and the `ColorFilterArray` of the
   image that is read. A `<Property>` with an end tag is read.
 - An integer keyword that is `NaN`, infinite or over 64 bits is absent. It read as 0 or as the largest integer.
+- **Pixels fewer than the stated width and height are refused.** `process_data` and `detect_fast_data` / `detect_fast_raw`
+  return an error, and the functions of `processing` panic, where some read memory past the end of the slice.
+- `ImageAnalyzer::with_max_stars` takes any number: under 8 it gives that many stars (it gave 8), and `usize::MAX` is no
+  limit (it panicked). A pixel without a value (NaN) near a star no longer spoils its fit in `with_centroid_refine`.
+- A picture that cannot be written to the end is an error and leaves no file. A full disk went unnoticed for a small JPEG,
+  and a PNG left its first bytes behind.
+- Annotation: a star at a NaN, infinite or very far position is not drawn (it left a dot in the corner, or panicked), and a
+  `min_radius` above `max_radius` does not panic.
+- arm64: white is 255 in pictures of float and colour images, it was 254. Other tones may differ by one step from 2.1.
+- `processing`: an image narrower than the downscale factor gives an empty result, not a panic, and
+  `super_pixel_debayer_u16` without a pattern gives zeros as its `f32` twin does.
+- `scale`: a negative value with a fraction marks an integer frame as fractional, so it states no shift and no ceiling.
 
 ## [Unreleased]
 
