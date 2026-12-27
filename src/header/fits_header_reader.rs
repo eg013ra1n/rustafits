@@ -8,6 +8,7 @@
 
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -151,7 +152,7 @@ impl FitsHeader {
             let mut card_offset = 0;
             while card_offset + CARD_SIZE <= block.len() {
                 let card_bytes = &block[card_offset..card_offset + CARD_SIZE];
-                let card_str = String::from_utf8_lossy(card_bytes);
+                let card_str = card_text(card_bytes);
                 if acc.push_card(card_str.as_ref()) {
                     return Ok(acc.finish());
                 }
@@ -248,31 +249,30 @@ fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
     Ok(total)
 }
 
+/// The text of a card: UTF-8 when its bytes are UTF-8 (a character cut off by the end of the card aside), else Latin-1. The
+/// standard allows ASCII only; programs write names in either.
+pub(crate) fn card_text(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Err(e) if e.error_len().is_some() => bytes.iter().map(|&b| char::from(b)).collect(),
+        _ => String::from_utf8_lossy(bytes),
+    }
+}
+
 /// Parse a quoted string value from FITS card value area.
 /// Returns (value, has_continuation_marker).
 fn parse_quoted_string(s: &str) -> (String, bool) {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes[0] != b'\'' {
+    let Some(text) = s.strip_prefix('\'') else {
         return (String::new(), false);
-    }
+    };
 
     let mut result = String::new();
-    let mut i = 1; // skip opening quote
-
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            // Check for escaped quote ''
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                result.push('\'');
-                i += 2;
-            } else {
-                // Closing quote
-                break;
-            }
-        } else {
-            result.push(bytes[i] as char);
-            i += 1;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        // '' is a quote of the text, a single one closes it
+        if c == '\'' && chars.next_if_eq(&'\'').is_none() {
+            break;
         }
+        result.push(c);
     }
 
     // Check for continuation marker '&' at end (before trimming)
@@ -363,6 +363,27 @@ mod tests {
     fn an_integer_is_a_number_that_has_one() {
         let h = FitsHeader::parse_header(&block_of(&["B       = NAN", "C       = 'inf'", "D       = 1e300", "E       = -2.9", "END"])).unwrap();
         assert_eq!(["B", "C", "D", "E"].map(|k| h.get_i32(k)), [None, None, None, Some(-2)]);
+    }
+
+    /// A name in UTF-8 and one in Latin-1, a comment cut inside a character, and the stored text reads as the file.
+    #[test]
+    fn a_name_outside_ascii_is_read() {
+        let mut block = block_of(&["OBJECT  = 'x'", "FILTER  = 'x'", "TELESCOP= 'x'", "END"]);
+        let mut card = |n: usize, text: &[u8]| {
+            block[n * CARD_SIZE..(n + 1) * CARD_SIZE].fill(b' ');
+            block[n * CARD_SIZE..][..text.len()].copy_from_slice(text);
+        };
+        card(0, "OBJECT  = 'Туманность Ориона Hα'".as_bytes());
+        card(1, b"FILTER  = 'S\xe3o ''\xe9t\xe9''' / 20 \xb0C");
+        let long = format!("TELESCOP= 'Телескоп' / {}", "ж".repeat(CARD_SIZE));
+        assert!(!long.is_char_boundary(CARD_SIZE), "the card ends inside a character");
+        card(2, &long.as_bytes()[..CARD_SIZE]);
+        let h = FitsHeader::parse_header(&block).unwrap();
+        for h in [&h, &FitsHeader::from_header_text(&h.to_header_text())] {
+            assert_eq!(h.get_str("OBJECT").as_deref(), Some("Туманность Ориона Hα"));
+            assert_eq!(h.get_str("FILTER").as_deref(), Some("São 'été'"));
+            assert_eq!(h.get_str("TELESCOP").as_deref(), Some("Телескоп"));
+        }
     }
 
     #[test]

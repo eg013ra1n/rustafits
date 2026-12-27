@@ -123,7 +123,19 @@ pub(crate) fn xisf_xml_slice(content: &[u8]) -> Result<&[u8]> {
     Ok(&content[xml_start..xml_end])
 }
 
-/// `(name, value)` of one `<FITSKeyword/>` element, the value's outer `'…'` stripped; `None`
+/// A `<FITSKeyword>` value as text, from the value as the header (and the stored dump) writes it: the XML entities decoded,
+/// quotes written as entities stripped. With an `&` that is no entity the value stays as written.
+pub(crate) fn xisf_value(raw: &str) -> String {
+    let text = match quick_xml::escape::unescape(raw) {
+        Ok(std::borrow::Cow::Owned(text)) => text,
+        _ => return raw.to_string(),
+    };
+    let unquoted = text.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).map(str::to_string);
+    unquoted.unwrap_or(text)
+}
+
+/// `(name, value)` of one `<FITSKeyword/>` element, the value's outer `'…'` stripped, its entities as written
+/// ([`xisf_value`] decodes them); `None`
 /// when the element has no name. The one reading of the element, shared by the frame builder,
 /// the header text and the stored-text key map.
 pub(crate) fn xisf_keyword_element(e: &quick_xml::events::BytesStart) -> Option<(String, String)> {
