@@ -108,7 +108,7 @@ let pm = measure_raw_frame(&frame, &opts, Some(&pool));
 | `sky_snr` | `f64` | `sky / noise`, 0 when the sky is not positive |
 | `background` | `f64` | The sky level on the scale the frame is read on: ADU for an integer file, 0 to 1 for a float file, also when its values are in ADU (they are divided by the full scale) |
 | `frame_snr` | `f64` | `background / noise`, kept for older code: 65535 times too small for a calibrated frame. Use `sky_snr` |
-| `trail_r_squared` | `Option<f64>` | Rayleigh statistic of the voters' angles. 0 = no preferred direction, 1 = all aligned |
+| `trail_r_squared` | `Option<f64>` | Rayleigh statistic of the voters' angles. 0 = no preferred direction, 1 = all aligned. `None` with fewer than 20 stars or stars narrower than 2 px |
 | `chi`, `top_axis`, `ring_tested`, `rings`, `extended_share` | | What `star_measure::verdict::judge` reads to call a frame trailed or defocused, and the share of extended objects |
 | `gain_source` | `GainSource` | Where the gain came from: the header, the pixels, or nowhere |
 | `stars_refused` | `usize` | Stars whose fit was refused |

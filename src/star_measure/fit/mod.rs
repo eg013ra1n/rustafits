@@ -257,7 +257,8 @@ pub struct StarFit {
     #[cfg_attr(feature = "serde", serde(skip, default = "no_disc_sums"))]
     pub ap: [f64; super::photometry::DISC_STEPS],
     /// The star's half-flux radius, px ([`super::photometry::hfr`]). NaN without a ring, or when the disc of `5F` holds less
-    /// than half of `signal`.
+    /// than half of `signal`. On a Bayer mosaic it is the same radius, read on the green sites: they hold half of the light,
+    /// and the aperture correction the mosaic reports is counted in (1 when it has none).
     #[cfg_attr(feature = "serde", serde(skip, default = "not_measured"))]
     pub hfr: f64,
     /// What is special about the star.
@@ -1526,6 +1527,8 @@ pub(crate) fn no_disc_sums() -> [f64; super::photometry::DISC_STEPS] {
 /// every fit reads NaN). Read AFTER the aperture correction: the half-flux target is half of `signal`. Beside it each
 /// fit's disc sums ([`StarFit::ap`]; they read neither `signal` nor the ring width): `mosaic` = the plane is a Bayer
 /// mosaic whose green sites are `mask`; on any other plane a mask names the present pixels (a stack on a larger canvas).
+///
+/// `green_c` is a mosaic's aperture correction ([`super::photometry::hfr_on_green_sites`]).
 /// `pool` as the fit's.
 #[allow(clippy::too_many_arguments)]
 fn hfr_pass(
@@ -1536,11 +1539,15 @@ fn hfr_pass(
     kept: &mut [(usize, StarFit)],
     ring_fwhm: Option<f64>,
     mosaic: bool,
+    green_c: Option<f64>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
     let body = || {
         kept.par_iter_mut().for_each(|(_, f)| {
-            f.hfr = ring_fwhm.map_or(f64::NAN, |r| super::photometry::hfr(data, w, h, f, r, mask));
+            f.hfr = ring_fwhm.map_or(f64::NAN, |r| match (mosaic, mask) {
+                (true, Some(green)) => super::photometry::hfr_on_green_sites(data, w, h, f, r, green, green_c),
+                _ => super::photometry::hfr(data, w, h, f, r, mask),
+            });
             f.ap = match (mosaic, mask) {
                 (false, None) => super::photometry::disc_sums(data, w, h, f.x, f.y, None),
                 (true, Some(green)) => super::photometry::disc_sums(data, w, h, f.x, f.y, Some(green)),
@@ -1593,7 +1600,7 @@ pub(super) fn correct_at_ring(
         }
     }
     // F-6 (Task 11): B_i and `signal` moved, so the HFR is read again (the SNR, read from the new B_i, is already in).
-    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, correction.report_aperture, pool);
+    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, correction.report_aperture, reported.correction, pool);
     outcome.fits = kept.into_iter().map(|(_, f)| f).collect();
     outcome.aperture_correction = c;
     outcome.aperture_stars = stars;

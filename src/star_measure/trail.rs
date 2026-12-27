@@ -1,17 +1,17 @@
 //! Trail R²: the Rayleigh statistic of the stars' orientations. 0 means no common direction, 1 that all point the same way.
 
-/// Fewer measured angles than this read 0.0.
+/// With fewer measured angles than this it is not computed.
 const MIN_ANGLES: usize = 20;
-/// A field FWHM below this (px) reads 0.0 (pixel-grid quantization).
+/// A field FWHM below this (px) it is not computed (pixel-grid quantization).
 const MIN_FIELD_FWHM: f64 = 2.0;
 
 /// Rayleigh R² of the doubled angles, `|Σ e^{2iθ}|² / n²`.
 ///
-/// Returns 0.0 with fewer than 20 angles or a field FWHM under 2 px.
+/// NaN, not computed, with fewer than 20 angles or a field FWHM under 2 px.
 pub fn trail_r_squared(thetas: &[f64], field_fwhm: f64) -> f64 {
     let n = thetas.len();
     if n < MIN_ANGLES || !(field_fwhm >= MIN_FIELD_FWHM) {
-        return 0.0;
+        return f64::NAN;
     }
     let (c, s) = thetas.iter().fold((0.0f64, 0.0f64), |(c, s), &t| {
         let a = 2.0 * t;
@@ -33,13 +33,13 @@ mod tests {
     }
 
     #[test]
-    fn nineteen_angles_read_zero() {
-        assert_eq!(trail_r_squared(&[0.3; 19], 3.0), 0.0);
+    fn nineteen_angles_are_not_computed() {
+        assert!(trail_r_squared(&[0.3; 19], 3.0).is_nan());
     }
 
     #[test]
-    fn a_field_fwhm_below_two_reads_zero() {
-        assert_eq!(trail_r_squared(&[0.3; 30], 1.9), 0.0);
+    fn a_field_fwhm_below_two_is_not_computed() {
+        assert!(trail_r_squared(&[0.3; 30], 1.9).is_nan());
     }
 
     #[test]

@@ -219,8 +219,14 @@ impl SnrNoise {
 ///
 /// Store it beside the numbers you keep. Numbers of two versions are not comparable: measure the frame again.
 ///
-/// Releases 1.7 to 1.10 have version 8, release 2.0 has version 16. The versions between were never released.
-pub const MEASURE_VERSION: u32 = 16;
+/// Releases 1.7 to 1.10 have version 8, releases 2.0 and 2.1 version 16. The versions between were never released.
+///
+/// Version 17 changes three figures. The half-flux radius of a Bayer mosaic is the radius that holds half of the star's
+/// light, as on every other plane; before, the green sites' half of the light was held against the whole star's, and it
+/// read about 1.8 times too large. A clipped star of a mosaic is no longer taken for an extended object and left out of the
+/// star count. The trail statistic is absent where it was not computed; it was 0. No other figure of a plane that is not a
+/// mosaic moves.
+pub const MEASURE_VERSION: u32 = 17;
 
 /// Wall time of the two phases [`domain::noise_model`] runs: the background and the noise estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -482,7 +488,7 @@ mod tests {
     /// the first, in several, in none; a masked or non-finite pixel is above it).
     #[test]
     fn measure_version_is_16() {
-        assert_eq!(MEASURE_VERSION, 16);
+        assert_eq!(MEASURE_VERSION, 17);
     }
 
     /// A raw plane's `norm` is its `full_scale` up to 65535 and the smallest `2^k - 1` at or above it beyond (#35 A9);

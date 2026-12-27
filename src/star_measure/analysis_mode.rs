@@ -439,6 +439,7 @@ pub struct FrameSummary {
     /// sky at or below zero.
     pub sky_snr: f64,
     /// Rayleigh R² of the voters' θ ([`super::trail::trail_r_squared`]) as the solver left them, at the frame's fitted (pre-pixel) width.
+    /// `None` when it was not computed: the frame is not measured, has fewer than 20 voters, or is narrower than 2 px.
     pub trail_r_squared: Option<f64>,
     /// The shape voters' median β: `None` where no shape voter has one (a Gaussian-limit frame) or the frame is not
     /// measured.
