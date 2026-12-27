@@ -5,6 +5,14 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- XISF images stay monochrome when an object name or comment contains a word such as `RGGB`.
+  The reader takes the Bayer pattern from the selected image's `BAYERPAT` keyword or, when that
+  keyword is missing or blank, its `ColorFilterArray` element ([#19](https://github.com/eg013ra1n/rustafits/issues/19)).
+
 ## [2.1.0] — 2026-12-27
 
 `rustafits analyze` shows the real sky level of a calibrated frame, in the unit of its noise. Everything else is as in
