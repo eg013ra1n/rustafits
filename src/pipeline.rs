@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use rayon::prelude::*;
 
 use crate::formats;
@@ -17,11 +17,29 @@ pub fn process_image_data(
     pixels: PixelData,
     config: &ProcessConfig,
 ) -> Result<ProcessedImage> {
+    check_drawn_size(&meta, config)?;
     match pixels {
         PixelData::Uint16(data) if meta.channels >= 3 => process_u16_rgb(data, meta, config),
         PixelData::Uint16(data) => process_u16(data, meta, config),
         PixelData::Float32(data) => process_f32(data, meta, config),
     }
+}
+
+/// The picture keeps at least one pixel at the asked size.
+fn check_drawn_size(meta: &ImageMetadata, config: &ProcessConfig) -> Result<()> {
+    let mosaic = meta.channels < 3 && meta.bayer_pattern != BayerPattern::None;
+    let shrink = if mosaic && config.apply_debayer && !config.vng_debayer {
+        // the super-pixel is a factor of 2 itself
+        2 * (config.downscale_factor / 2).max(1)
+    } else if config.preview_mode && meta.channels < 3 && !mosaic {
+        2 * config.downscale_factor
+    } else {
+        config.downscale_factor
+    };
+    if meta.width.min(meta.height) < shrink {
+        bail!("image {}x{} is too small to be drawn {shrink} times smaller", meta.width, meta.height);
+    }
+    Ok(())
 }
 
 /// Three integer colour planes (a plane after them is alpha and is not drawn), as [`process_f32`] draws them but without a
@@ -559,6 +577,49 @@ mod tests {
                 let want = render(3, BayerPattern::None, PixelData::Float32(planes.clone()), converter());
                 assert_eq!((got.width, got.height, got.channels), (want.width, want.height, want.channels));
                 assert!(got.data == want.data, "factor {factor}, rgba {rgba}");
+            }
+        }
+    }
+
+    /// A picture that has no pixel left at the asked size is an error on every path; one that keeps a pixel is drawn.
+    #[test]
+    fn a_frame_smaller_than_the_downscale_factor_is_an_error() {
+        let bayer = BayerPattern::Rggb;
+        for (channels, pattern, vng, preview, least) in [
+            (1, BayerPattern::None, false, false, 7),
+            (1, BayerPattern::None, false, true, 14),
+            (3, BayerPattern::None, false, true, 7),
+            (3, bayer, false, false, 7),
+            // a super-pixel halves and the rest of the factor is 3
+            (1, bayer, false, false, 6),
+            (1, bayer, true, false, 7),
+        ] {
+            for (width, height) in [(5, 5), (least - 1, 20), (20, least - 1), (least, least), (20, least)] {
+                for float in [false, true] {
+                    let n = width * height * channels;
+                    let pixels = if float { PixelData::Float32(vec![9.0; n]) } else { PixelData::Uint16(vec![9; n]) };
+                    let meta =
+                        ImageMetadata { width, height, channels, dtype: DataType::Float32, bayer_pattern: pattern, flip_vertical: true };
+                    let mut converter = ImageConverter::new().with_downscale(7);
+                    if vng {
+                        converter = converter.with_vng_debayer();
+                    }
+                    if preview {
+                        converter = converter.with_preview_mode();
+                    }
+                    let what = format!("{width}x{height}x{channels} {pattern:?} vng {vng} preview {preview} float {float}");
+                    match converter.process_data(meta, pixels) {
+                        Ok(image) => {
+                            assert!(width.min(height) >= least, "{what}: drawn");
+                            assert_eq!(image.data.len(), image.width * image.height * 3, "{what}");
+                            assert!(!image.data.is_empty(), "{what}");
+                        }
+                        Err(e) => {
+                            assert!(width.min(height) < least, "{what}: {e:#}");
+                            assert!(format!("{e:#}").contains(&format!("{width}x{height}")), "{e:#}");
+                        }
+                    }
+                }
             }
         }
     }
