@@ -368,7 +368,8 @@ fn raw_frame_from(
 /// [`super::measure_plane`].
 ///
 /// # Errors
-/// The file cannot be read or decoded, it has other than one or three channels, or it states a Bayer pattern on three.
+/// The file cannot be read or decoded, or it has other than one or three channels. A Bayer pattern stated on three channels
+/// is no error: the colours are already there, and the file is read as [`RawPlanes::Rgb`].
 pub fn read_measurement_frame(path: &Path) -> Result<RawFrame> {
     read_measurement_inner(path).map_err(|e| {
         tracing::error!(path = %path.display(), error = %format!("{e:#}"), "measurement frame read failed");

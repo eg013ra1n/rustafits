@@ -180,9 +180,11 @@ pub enum Measured {
     Skipped,
 }
 
-/// Read and measure the file at `path` as the example does. `runs` is `--runs N`; `Err` is a table with no column for a
+/// Read and measure the file at `path` as the example does. `gain` stands for a raw file's own, e- per ADU; `None` = as the
+/// measurement finds it. `runs` is `--runs N`; `Err` is a table with no column for a
 /// refusal, never a file that cannot be read.
-pub fn measure_file(label: &str, path: &str, ceiling: Option<f64>, config: &str, max_stars: usize, cfa_only: bool, runs: Option<usize>) -> Result<Measured> {
+#[allow(clippy::too_many_arguments)]
+pub fn measure_file(label: &str, path: &str, ceiling: Option<f64>, gain: Option<f64>, config: &str, max_stars: usize, cfa_only: bool, runs: Option<usize>) -> Result<Measured> {
     let frame = match read_measurement_frame(Path::new(path)) {
         Ok(r) => r,
         Err(e) => {
@@ -197,6 +199,9 @@ pub fn measure_file(label: &str, path: &str, ceiling: Option<f64>, config: &str,
     let mut domain = frame.domain;
     if let (Some(c), Domain::Calibrated { ceiling: stated, .. }) = (ceiling, &mut domain) {
         *stated = Some(c);
+    }
+    if let (Some(g), Domain::RawAdu { gain_e_per_adu, .. }) = (gain, &mut domain) {
+        *gain_e_per_adu = Some(g);
     }
     let opts = MeasureOptions { domain, pixel_noise: PixelNoise::White, ring_census: true, ..MeasureOptions::with_limit(max_stars) };
     let plane = match &frame.planes {
@@ -443,7 +448,7 @@ fn main() -> Result<()> {
             Some((path, c)) => (path, Some(c.trim().parse::<f64>().with_context(|| format!("{label}: the ceiling {c}"))?)),
             None => (rest, None),
         };
-        let run = match measure_file(label, path, ceiling, &config, max_stars, cfa_only, runs)? {
+        let run = match measure_file(label, path, ceiling, None, &config, max_stars, cfa_only, runs)? {
             Measured::Run(r) => r,
             Measured::Left => continue,
             Measured::Skipped => {

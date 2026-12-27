@@ -26,6 +26,7 @@
 //!   Application to Photographic Photometry. *Astronomy and Astrophysics*, 3, 455. (No DOI; the profile whose wing's
 //!   fall [`EDGE_SLOPE`] and [`EDGE_POST`] are drawn from.)
 
+use crate::star_measure::nearest_px;
 use super::Seed;
 
 /// The smallest window half-size, px.
@@ -220,7 +221,7 @@ pub(crate) fn growth(
         sc.sum.resize(nr, 0.0);
         sc.cnt.clear();
         sc.cnt.resize(nr, 0);
-        let (cx, cy) = (s.x.round() as i64, s.y.round() as i64);
+        let (cx, cy) = (nearest_px(s.x), nearest_px(s.y));
         let (x0, x1) = ((cx - nr as i64).max(0), (cx + nr as i64).min(w as i64 - 1));
         let (y0, y1) = ((cy - nr as i64).max(0), (cy + nr as i64).min(h as i64 - 1));
         for y in y0..=y1 {
@@ -378,7 +379,7 @@ pub(crate) fn window_of(
         return Window { s_half: f64::NAN, bg, half: 0, status: WindowStatus::NoFlux };
     }
     let half = half_size(sh);
-    let status = if crosses_edge(s.x.round() as i64, s.y.round() as i64, half, w, h) {
+    let status = if crosses_edge(nearest_px(s.x), nearest_px(s.y), half, w, h) {
         WindowStatus::Border
     } else {
         WindowStatus::Ok

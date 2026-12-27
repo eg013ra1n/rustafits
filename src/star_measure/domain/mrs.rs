@@ -223,7 +223,8 @@ fn mad_of(samples: &[f32]) -> f32 {
 /// layer's support. A NaN finest coefficient is no sample. A NaN coarser one judges nothing: near the coverage's edge a
 /// pixel is judged significant by the layers that are read there. The sample grid's stride follows the count of present
 /// pixels, so a small covered area on a large canvas is sampled as densely as the same area alone. Under 100 samples the
-/// estimate stays at its floor, as on a constant plane, and the caller says so.
+/// estimate stays at its floor, as on a constant plane, and the caller says so. So it does on a plane under 3 px wide or
+/// tall.
 pub(super) fn estimate_noise_mrs(
     data: &[f32],
     width: usize,
@@ -231,7 +232,8 @@ pub(super) fn estimate_noise_mrs(
     noise_layers: usize,
     mask: Option<&[bool]>,
 ) -> f32 {
-    if data.is_empty() {
+    // the first layer reaches 2 px from a pixel and folds back at the edge
+    if data.is_empty() || width < 3 || height < 3 {
         return 0.001;
     }
 

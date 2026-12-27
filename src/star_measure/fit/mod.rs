@@ -1528,7 +1528,8 @@ pub(crate) fn no_disc_sums() -> [f64; super::photometry::DISC_STEPS] {
 /// fit's disc sums ([`StarFit::ap`]; they read neither `signal` nor the ring width): `mosaic` = the plane is a Bayer
 /// mosaic whose green sites are `mask`; on any other plane a mask names the present pixels (a stack on a larger canvas).
 ///
-/// `green_c` is a mosaic's aperture correction ([`super::photometry::hfr_on_green_sites`]).
+/// `missing_c` is the aperture correction the fits' `signal` does not carry: a mosaic's, and on any plane without a
+/// measured one the profiles' own ([`super::photometry::model_correction`]). `None` stands for 1.
 /// `pool` as the fit's.
 #[allow(clippy::too_many_arguments)]
 fn hfr_pass(
@@ -1539,14 +1540,17 @@ fn hfr_pass(
     kept: &mut [(usize, StarFit)],
     ring_fwhm: Option<f64>,
     mosaic: bool,
-    green_c: Option<f64>,
+    missing_c: Option<f64>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
     let body = || {
         kept.par_iter_mut().for_each(|(_, f)| {
             f.hfr = ring_fwhm.map_or(f64::NAN, |r| match (mosaic, mask) {
-                (true, Some(green)) => super::photometry::hfr_on_green_sites(data, w, h, f, r, green, green_c),
-                _ => super::photometry::hfr(data, w, h, f, r, mask),
+                (true, Some(green)) => super::photometry::hfr_on_green_sites(data, w, h, f, r, green, missing_c),
+                _ => {
+                    let whole = StarFit { signal: f.signal * missing_c.unwrap_or(1.0), ..*f };
+                    super::photometry::hfr(data, w, h, &whole, r, mask)
+                }
             });
             f.ap = match (mosaic, mask) {
                 (false, None) => super::photometry::disc_sums(data, w, h, f.x, f.y, None),
@@ -1600,7 +1604,15 @@ pub(super) fn correct_at_ring(
         }
     }
     // F-6 (Task 11): B_i and `signal` moved, so the HFR is read again (the SNR, read from the new B_i, is already in).
-    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, correction.report_aperture, reported.correction, pool);
+    // Half of a star's light is half of all of it: where no correction was measured the target takes the one the
+    // profiles state, and `signal` stays without one.
+    let measured = if correction.report_aperture { reported.correction } else { c };
+    let stated = match measured {
+        Some(_) => None,
+        None => super::photometry::model_correction(&kept.iter().map(|(_, f)| *f).collect::<Vec<_>>(), ring_fwhm),
+    };
+    let missing_c = if correction.report_aperture { reported.correction.or(stated) } else { stated };
+    hfr_pass(data, mask, w, h, &mut kept, ring_fwhm, correction.report_aperture, missing_c, pool);
     outcome.fits = kept.into_iter().map(|(_, f)| f).collect();
     outcome.aperture_correction = c;
     outcome.aperture_stars = stars;

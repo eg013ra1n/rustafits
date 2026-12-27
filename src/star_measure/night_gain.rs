@@ -35,22 +35,13 @@ use std::sync::Arc;
 use rayon::prelude::*;
 
 use super::fit::window::median;
-use super::gain::{line_gain, CELL_PX, DIFF_CLIP_SIGMA, MAD_TO_SIGMA};
+use super::gain::{line_gain, CellStars, CELL_PX, DIFF_CLIP_SIGMA, MAD_TO_SIGMA, MIN_DIFFS};
 use super::raw::{RawFrame, RawPlanes};
 use super::Domain;
 use crate::processing::cfa::green_phase;
 
 /// The version of the figure: a change that moves it raises this, and a host measures its nights again.
 pub const NIGHT_GAIN_VERSION: u32 = 1;
-
-/// A pixel of the pair's smoothed mean this many σ over its cell's median is a star's.
-const MASK_SIGMA: f64 = 3.0;
-/// The mask is grown by this many pixels on every side.
-const MASK_GROW: usize = 6;
-/// The margin read around a cell: the mask's growth and the smoothing's one pixel.
-const MARGIN: usize = MASK_GROW + 1;
-/// The fewest neighbour differences a cell's variance is read from: a tenth of its pixels.
-const MIN_DIFFS: usize = CELL_PX * CELL_PX / 10;
 
 /// One background cell of a pair: its level and its pixel variance, in the file's ADU.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,10 +105,11 @@ fn raw_plane(frame: &RawFrame) -> Option<(Cow<'_, [f32]>, usize, usize)> {
     }
 }
 
-/// The plane's maximum when two pixels or more sit at it, else infinite: nothing is clipped.
+/// The maximum of the plane's finite pixels when two or more sit at it, else infinite: nothing is clipped.
 fn clipped_level(plane: &[f32]) -> f32 {
     let (max, ties) = plane
         .par_iter()
+        .filter(|v| v.is_finite())
         .fold(|| (f32::NEG_INFINITY, 0usize), |acc, &v| join(acc, (v, 1)))
         .reduce(|| (f32::NEG_INFINITY, 0), join);
     if ties >= 2 {
@@ -140,10 +132,7 @@ fn join(a: (f32, usize), b: (f32, usize)) -> (f32, usize) {
 /// A worker's scratch space, over a cell and its margin.
 #[derive(Default)]
 struct Buffers {
-    mean: Vec<f64>,
-    smooth: Vec<f64>,
-    star: Vec<bool>,
-    row_star: Vec<bool>,
+    stars: CellStars,
     values: Vec<f64>,
     diffs: Vec<f64>,
 }
@@ -160,55 +149,7 @@ fn cell(
     clip_b: f32,
     buf: &mut Buffers,
 ) -> Option<PairCell> {
-    // the cell with its margin, inside the plane
-    let (wx0, wy0) = (x0.saturating_sub(MARGIN), y0.saturating_sub(MARGIN));
-    let (wx1, wy1) = ((x0 + CELL_PX + MARGIN).min(w), (y0 + CELL_PX + MARGIN).min(h));
-    let (ww, wh) = (wx1 - wx0, wy1 - wy0);
-    let (cx, cy) = (x0 - wx0, y0 - wy0);
-
-    buf.mean.clear();
-    for y in wy0..wy1 {
-        let r = y * w;
-        buf.mean.extend((wx0..wx1).map(|x| 0.5 * (f64::from(a[r + x]) + f64::from(b[r + x]))));
-    }
-    buf.smooth.clear();
-    for y in 0..wh {
-        for x in 0..ww {
-            let (mut sum, mut n) = (0.0, 0.0);
-            for yy in y.saturating_sub(1)..(y + 2).min(wh) {
-                for xx in x.saturating_sub(1)..(x + 2).min(ww) {
-                    sum += buf.mean[yy * ww + xx];
-                    n += 1.0;
-                }
-            }
-            buf.smooth.push(sum / n);
-        }
-    }
-
-    // the stars: over the cell's own median and scatter, grown
-    let inside = |v: &[f64], out: &mut Vec<f64>| {
-        out.clear();
-        for y in cy..cy + CELL_PX {
-            out.extend_from_slice(&v[y * ww + cx..y * ww + cx + CELL_PX]);
-        }
-    };
-    inside(&buf.smooth, &mut buf.values);
-    let sky = median(&mut buf.values);
-    buf.values.iter_mut().for_each(|v| *v = (*v - sky).abs());
-    let bar = sky + MASK_SIGMA * MAD_TO_SIGMA * median(&mut buf.values);
-    buf.row_star.clear();
-    for y in 0..wh {
-        let row = &buf.smooth[y * ww..(y + 1) * ww];
-        buf.row_star.extend((0..CELL_PX).map(|x| {
-            let x = cx + x;
-            row[x.saturating_sub(MASK_GROW)..(x + MASK_GROW + 1).min(ww)].iter().any(|&v| v > bar)
-        }));
-    }
-    buf.star.clear();
-    for y in cy..cy + CELL_PX {
-        let rows = y.saturating_sub(MASK_GROW)..(y + MASK_GROW + 1).min(wh);
-        buf.star.extend((0..CELL_PX).map(|x| rows.clone().any(|yy| buf.row_star[yy * CELL_PX + x])));
-    }
+    buf.stars.find(w, h, x0, y0, |i| 0.5 * (f64::from(a[i]) + f64::from(b[i])));
 
     // the level, and the frames' difference between horizontal neighbours
     buf.values.clear();
@@ -217,7 +158,7 @@ fn cell(
         let r = (y0 + y) * w + x0;
         let mut left: Option<f64> = None;
         for x in 0..CELL_PX {
-            if buf.star[y * CELL_PX + x] {
+            if buf.stars.star[y * CELL_PX + x] {
                 left = None;
                 continue;
             }
