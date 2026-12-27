@@ -56,7 +56,8 @@ fn a_header_is_read_by_whole_keywords_and_whole_numbers() {
     ] {
         assert_eq!(layout_with(cards), plane, "{cards:?}");
     }
-    assert_eq!(layout_with(&["NAXIS1  =                1.0E3"]).unwrap().width, 1000);
+    let cards = PLANE.map(|card| if card.starts_with("NAXIS1") { "NAXIS1  =                1.0E3" } else { card });
+    assert_eq!(Layout::read(&mut header(&cards).as_slice()).unwrap().width, 1000);
 }
 
 /// Dimensions whose product has no size are refused by every reader, not wrapped (Athenaeum issue #73, Codex r2).

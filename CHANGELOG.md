@@ -18,6 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rustafits info` passes over a blank keyword to the next one that has the value.
 - An odd `--downscale` or `with_downscale` factor holds for a debayered image: 3 gave half the size, not a third.
 - The example `analyze_batch` without files prints how to call it.
+- **A damaged FITS file is an error with its reason.** A wrong size in a gzipped, compressed or extension file panicked, a
+  tile-compressed file could keep the reader busy forever, take gigabytes of memory or give an empty image, and a file
+  without an `END` card was read into memory whole.
+- A FITS file with a character outside ASCII in a comment (a Latin-1 degree sign) reads in every form. The card was lost,
+  and the gzipped or compressed file was refused.
+- A FITS image is read when a later extension of the file is cut short. An image with a real fourth axis is refused; its
+  first plane was read as the whole.
+- `BLANK` pixels of an integer FITS image are NaN in `read_stored` and in a `Float32` result of `read_raw`. An 8-bit image
+  with values below 0 or above 255 (`BZERO` -128) keeps them, as `Float32`.
+- The first of a repeated FITS card counts for the pixels too, as in the `header` module. `BAYERPAT` is read in any letter
+  case.
+- `ImageHeader::keywords` lists a FITS string of several cards (`CONTINUE`) as one keyword, and the `header` module keeps
+  the blank between the pieces. A repeated keyword no longer adds to the first, and a `HIERARCH` string continues too.
+- An XISF image whose data stands in the header is read from its own `<Data>`, in base64 or hexadecimal, or inline. The
+  first data of the whole header was taken. XISF elements under a namespace prefix are read.
+- `FrameFacts` of an XISF file with several images states the size, the sample format and the `ColorFilterArray` of the
+  image that is read. A `<Property>` with an end tag is read.
+- An integer keyword that is `NaN`, infinite or over 64 bits is absent. It read as 0 or as the largest integer.
 
 ## [Unreleased]
 
