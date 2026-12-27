@@ -48,6 +48,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `processing`: an image narrower than the downscale factor gives an empty result, not a panic, and
   `super_pixel_debayer_u16` without a pattern gives zeros as its `f32` twin does.
 - `scale`: a negative value with a fraction marks an integer frame as fractional, so it states no shift and no ceiling.
+- **`platesolving::TransformFitter::fit_wcs` gives the right place.** It put the median star at the image centre, tens to
+  hundreds of pixels off for real star lists. `CRVAL` is now fitted. A SIP fit takes up the whole distortion of its order; it
+  left most of it. Stars on one line, a NaN and a star on the other half of the sky are errors.
+- **`WcsSolution::to_fits_headers` writes `CRPIX` + 1**: positions in this crate count from 0, FITS counts from 1. Do not add 1
+  yourself any more. The header and `sky_to_pixel` both take every term of `AP` / `BP`, linear ones too.
+- `WcsSolution::sky_to_pixel` gives NaN for a position 90 degrees or more away, it panicked. `field_rotation_deg` is
+  documented as what it is, FITS `CROTA2`.
+- `build_quads_multi` uses all the stars of a field smaller than `group_size` and passes over a star at NaN.
+  `RansacFilter::filter` gives nothing for fewer than 3 matches, it never returned. `ProperMotionCorrector` moves a star over
+  the pole; elsewhere positions change by hundredths of an arcsecond, more within a degree of a pole.
 
 ## [Unreleased]
 

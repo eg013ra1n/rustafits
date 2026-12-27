@@ -110,7 +110,9 @@ pub enum FitModel {
 /// SIP polynomial coefficients (max order 5).
 #[derive(Clone, Debug)]
 pub struct SipCoefficients {
+    /// The highest `i + j`; a number above 5 counts as 5, the size of the table.
     pub order: u8,
+    /// `coeffs[i][j]` belongs to `u^i·v^j`.
     pub coeffs: [[f64; 6]; 6],
 }
 
@@ -127,18 +129,25 @@ impl SipCoefficients {
         }
     }
 
-    /// The polynomial at `(u, v)`: the sum of `coeffs[i][j]·u^i·v^j` over `2 <= i + j <= order`.
+    /// The polynomial at `(u, v)`: the sum of `coeffs[i][j]·u^i·v^j` over `i + j <= order`, constant and linear terms
+    /// included. The SIP convention has none of these in `A` and `B`, but `AP` and `BP` may hold them.
     pub fn evaluate(&self, u: f64, v: f64) -> f64 {
         let mut result = 0.0;
-        for i in 0..=(self.order as usize) {
-            for j in 0..=(self.order as usize) {
-                if i + j >= 2 && i + j <= self.order as usize {
-                    result += self.coeffs[i][j] * u.powi(i as i32) * v.powi(j as i32);
-                }
-            }
+        for (i, j) in sip_terms(self.table_order()) {
+            result += self.coeffs[i][j] * u.powi(i as i32) * v.powi(j as i32);
         }
         result
     }
+
+    /// `order`, at most 5: the fields are public and the table holds no more.
+    pub(super) fn table_order(&self) -> usize {
+        usize::from(self.order.min(5))
+    }
+}
+
+/// The powers `(i, j)` of a polynomial of this order: every `i + j <= order`.
+pub(super) fn sip_terms(order: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..=order).flat_map(move |i| (0..=order - i).map(move |j| (i, j)))
 }
 
 /// A star detected in an image, in pixels.

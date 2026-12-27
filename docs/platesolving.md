@@ -74,9 +74,12 @@ is preserved exactly as the `group_size = 4` case, so switching to `_multi` with
 Two behaviours to know:
 
 - `group_size` is clamped to **6** (the group buffer is fixed at 6), and raised to
-  `QUAD_SIZE` if smaller — asking for 8 silently gives you 6.
+  `QUAD_SIZE` if smaller — asking for 8 silently gives you 6. A field with fewer
+  stars than `group_size` uses all of them.
 - Quads are deduplicated by their index set, so subsets shared between
-  neighbouring centre stars are emitted once.
+  neighbouring centre stars are emitted once. A quad whose centre lies within
+  1e-6, in the unit of the input, of an earlier one's in both axes is dropped too:
+  nothing is lost in pixels, a few quads in radians under about 0.1" per pixel.
 
 The cost is quadratic in pool size on both sides — `match_quads` is a nested loop —
 so densify deliberately.
@@ -120,18 +123,23 @@ fitting. Defaults (`RansacConfig`):
 | ---- | ---- | ---- |
 | `threshold_px` | `2.5` | Inlier residual ceiling, pixels |
 | `max_iterations` | `100` | Sampling rounds |
-| `min_inliers` | `6` | Below this the result is rejected outright |
+| `min_inliers` | `6` | Below this the result is rejected outright; under 3 counts as 3 |
 
 ## Transform fitting
 
 `TransformFitter` turns surviving correspondences into geometry:
 
-- `fit_wcs(...)` — least squares for the CD matrix:
+- `fit_wcs(...)` — least squares for the CD matrix and `CRVAL`:
   `xi_deg = CD1_1 * u + CD1_2 * v`, `eta_deg = CD2_1 * u + CD2_2 * v`, where
-  `u = x - crpix_x` and `v = y - crpix_y`.
-- SIP distortion — fit the linear CD matrix first, then the polynomial
-  correction on top (`FitModel::Sip { order }`, coefficients in
-  `SipCoefficients { order, coeffs: [[f64; 6]; 6] }`).
+  `u = x - crpix_x` and `v = y - crpix_y`. `CRPIX` is the image centre you pass;
+  the stars may stand anywhere in the frame.
+- SIP distortion (`FitModel::Sip { order }`, order 2 to 5) — the CD matrix and the
+  polynomial are fitted together (coefficients in
+  `SipCoefficients { order, coeffs: [[f64; 6]; 6] }`), the way back on a grid over
+  the area of the stars. With fewer than 7, 11, 16 or 22 pairs (orders 2 to 5) the
+  answer is the linear solution, and `sip_forward` is `None`.
+- `FitModel::Projective` gives `fit_wcs` the affine solution: a WCS has no
+  projective model. `fit_pixel` fits it.
 - `fit_pixel(...)` — a pixel-to-pixel `PixelTransform` with no sky coordinates at
   all, for registration rather than solving.
 
@@ -143,10 +151,13 @@ reverse SIP coefficients, and answers the questions a caller actually asks:
 | Method | Returns |
 | ---- | ---- |
 | `pixel_to_sky(x, y)` | `(ra, dec)` in degrees |
-| `sky_to_pixel(ra, dec)` | `(x, y)` in pixels |
+| `sky_to_pixel(ra, dec)` | `(x, y)` in pixels; NaN for a position 90 degrees or more away |
 | `pixel_scale_arcsec()` | arcsec per pixel |
-| `field_rotation_deg()` | field rotation |
+| `field_rotation_deg()` | FITS `CROTA2`, 0 to 360: 360 minus the position angle of +Y |
 | `to_fits_headers()` | `Vec<(String, String)>` ready to write into a header |
+
+Pixel positions are 0-based, as everywhere in this crate; `to_fits_headers()` writes
+`CRPIX` + 1, because FITS counts pixels from 1.
 
 `ProperMotionCorrector::propagate` moves catalogue positions between epochs
 before projection, which matters as soon as the catalogue epoch and the frame
