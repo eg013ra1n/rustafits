@@ -400,11 +400,12 @@ fn analyze_csv(dir: &Path, args: &[&str]) -> (Vec<String>, Vec<Vec<String>>) {
 
 /// The CSV header: the columns the CLI always had, in their order, less `possibly_trailed` and `psf_model` (the one
 /// path has neither a trailed verdict nor a PSF model to choose), then the ones `analysis_mode` adds.
-const CSV_COLUMNS: [&str; 23] = [
+const CSV_COLUMNS: [&str; 25] = [
     "file", "width", "height", "stars_detected", "stars_measured", "median_fwhm", "median_hfr",
     "median_eccentricity", "median_snr", "median_beta", "snr_weight", "psf_signal", "frame_snr",
     "background", "noise", "trail_r_squared", "median_fwhm_arcsec", "median_hfr_arcsec",
     "channels", "stars_refused", "frame_verdict", "measure_version", "detection_threshold",
+    "sky", "sky_snr",
 ];
 
 /// What the library says about `path`: `read_measurement_frame` + `measure_raw_frame` +
@@ -460,6 +461,8 @@ fn lib_row(file: &str, path: &Path, opts: &FrameOptions) -> Vec<String> {
         if s.measured { "" } else { "no_stars" }.to_string(),
         MEASURE_VERSION.to_string(),
         opts.detection_threshold.to_string(),
+        s.sky.to_string(),
+        s.sky_snr.to_string(),
     ]
 }
 
@@ -576,6 +579,39 @@ fn write_noise_frame(path: &Path) {
         h ^= h >> 32;
         1000.0 + ((h % 61) as f64 - 30.0) * 1.5
     });
+}
+
+/// Athenaeum issue #131: a calibrated frame (float, 0 to 1) shows its sky in the unit of its noise, the numbers of the same
+/// scene in 16-bit ADU; the table once printed a `BG` of 0.
+#[test]
+fn a_calibrated_frame_shows_its_sky_in_the_unit_of_its_noise() {
+    let dir = scratch("analyze-calibrated");
+    let (w, h) = (320usize, 240usize);
+    write_star_field(&dir.join("adu.fits"), 1.2, &[]);
+    let cards = ["SIMPLE  = T", "BITPIX  = -32", "NAXIS   = 2", "NAXIS1  = 320", "NAXIS2  = 240", "END"];
+    let header: String = cards.iter().map(|c| format!("{c:<80}")).collect();
+    let mut bytes = format!("{header:<2880}").into_bytes();
+    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+        let v = (star_field_pixel(x, y, 1.2).round() / 65_535.0) as f32;
+        bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    bytes.resize(bytes.len().next_multiple_of(2880), 0);
+    std::fs::write(dir.join("unit.fits"), bytes).unwrap();
+
+    let o = run(&dir, &["analyze", "adu.fits", "unit.fits", "--quiet"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let table = stdout(&o);
+    let bg: Vec<f64> = table.lines().skip(1).map(|l| l.split_whitespace().nth(7).unwrap().parse().unwrap()).collect();
+    assert!(bg.len() == 2 && (bg[0] - 1000.0).abs() < 20.0 && (bg[1] - bg[0]).abs() <= 1.0, "{table}");
+
+    let (_, rows) = analyze_csv(&dir, &["unit.fits"]);
+    assert_row_eq(&rows[0], &lib_row("unit.fits", &dir.join("unit.fits"), &FrameOptions::default()), "unit range");
+    let cell = |name: &str| rows[0][CSV_COLUMNS.iter().position(|c| *c == name).unwrap()].parse::<f64>().unwrap();
+    assert!((cell("sky") / cell("noise") / cell("sky_snr") - 1.0).abs() < 1e-9, "{:?}", rows[0]);
+    assert!(cell("background") < 0.1, "the file's own values: {:?}", rows[0]);
+
+    let json = stdout(&run(&dir, &["analyze", "unit.fits", "--json", "--quiet"]));
+    assert!(json.contains(&format!("\"sky\": {}, \"sky_snr\": {}}}", cell("sky"), cell("sky_snr"))), "{json}");
 }
 
 #[test]

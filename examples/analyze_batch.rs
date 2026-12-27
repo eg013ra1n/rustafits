@@ -98,7 +98,7 @@ fn main() -> Result<ExitCode> {
                     f(s.median_hfr, 2),
                     f(s.snr_weight, 3),
                     f(s.psf_signal, 1),
-                    s.frame_snr,
+                    s.sky_snr,
                     r.w,
                     r.h,
                     f(s.trail_r_squared, 3),

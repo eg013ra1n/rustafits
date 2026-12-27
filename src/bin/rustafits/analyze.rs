@@ -283,7 +283,7 @@ fn print_summary(rows: &[Row], ctx: &Context) {
                 fixed_opt(s.median_eccentricity, 3),
                 fixed_opt(s.median_snr, 1),
                 s.snr_weight.map_or("-".into(), format_weight),
-                fixed(s.background, 0),
+                fixed(s.sky, 0),
                 fixed(s.noise, 1),
                 verdict_cell(s.measured).into(),
             ]);
@@ -305,12 +305,14 @@ fn format_weight(v: f64) -> String {
 
 /// The columns of the CSV and the keys of the JSON, in the order this command always had them less the two the one
 /// path has no meaning for any more (`possibly_trailed` and `psf_model`). A figure the frame does not have (fewer than
-/// 10 voters) is an empty cell, `null` in JSON.
-const COLUMNS: [&str; 23] = [
+/// 10 voters) is an empty cell, `null` in JSON. `sky` and `sky_snr` are in the unit of `noise` on every file;
+/// `background` and `frame_snr` stay on the scale the frame is read on: 0 to 1 for a float file.
+const COLUMNS: [&str; 25] = [
     "file", "width", "height", "stars_detected", "stars_measured", "median_fwhm", "median_hfr",
     "median_eccentricity", "median_snr", "median_beta", "snr_weight", "psf_signal", "frame_snr",
     "background", "noise", "trail_r_squared", "median_fwhm_arcsec", "median_hfr_arcsec",
     "channels", "stars_refused", "frame_verdict", "measure_version", "detection_threshold",
+    "sky", "sky_snr",
 ];
 
 /// Every scalar metric, unrounded (`{}` of the f64), for CSV. A figure the frame does not have is an empty cell.
@@ -344,6 +346,8 @@ fn full_precision(rows: &[Row], ctx: &Context) -> (Vec<&'static str>, Vec<Vec<St
                 verdict_key(s.measured).unwrap_or_default().to_string(),
                 MEASURE_VERSION.to_string(),
                 ctx.detection_threshold.to_string(),
+                s.sky.to_string(),
+                s.sky_snr.to_string(),
             ]
         })
         .collect();
@@ -361,7 +365,8 @@ fn print_json(rows: &[Row], ctx: &Context) {
              \"median_beta\": {}, \"snr_weight\": {}, \"psf_signal\": {}, \"frame_snr\": {}, \
              \"background\": {}, \"noise\": {}, \"trail_r_squared\": {}, \
              \"median_fwhm_arcsec\": {}, \"median_hfr_arcsec\": {}, \"channels\": {}, \"stars_refused\": {}, \
-             \"frame_verdict\": {}, \"measure_version\": {}, \"detection_threshold\": {}}}{}",
+             \"frame_verdict\": {}, \"measure_version\": {}, \"detection_threshold\": {}, \
+             \"sky\": {}, \"sky_snr\": {}}}{}",
             json_str(file),
             m.frame_w,
             m.frame_h,
@@ -385,6 +390,8 @@ fn print_json(rows: &[Row], ctx: &Context) {
             verdict_key(s.measured).map_or("null".to_string(), json_str),
             MEASURE_VERSION,
             json_num(ctx.detection_threshold),
+            json_num(s.sky),
+            json_num(s.sky_snr),
             if i + 1 < rows.len() { "," } else { "" }
         );
     }

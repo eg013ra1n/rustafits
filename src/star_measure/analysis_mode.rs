@@ -402,8 +402,12 @@ fn in_place_on<'scope, R>(
 /// The figures of a frame.
 ///
 /// A figure read from the voters is `None` when the frame is not measured (fewer than [`super::MIN_VOTERS`] voters) or
-/// when it cannot be computed: absent, never 0. `background` is the sky median in the units of the measured plane, `noise`
-/// its σ in working units; both are 0 when they are not finite.
+/// when it cannot be computed: absent, never 0.
+///
+/// `sky`, `noise` and `sky_snr` are the sky, its σ and their ratio in one unit on every kind of plane, the *working unit*:
+/// the file's own ADU for a raw plane (an integer file, calibrated or not), and 1/65535 of full scale for a calibrated one
+/// (a float file, values 0 to 1), which is the ADU of a 16-bit camera. A mosaic's are those of its green sites.
+/// `background` and `frame_snr` are the older figures, in the plane's own values. All five are 0 when they are not finite.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct FrameSummary {
@@ -417,16 +421,23 @@ pub struct FrameSummary {
     /// The voters' median aperture SNR and half-flux radius.
     pub median_snr: Option<f64>,
     pub median_hfr: Option<f64>,
-    /// `background` over `noise`; 0 without noise or with a sky at or below zero. For a calibrated plane the two are in
-    /// different units: multiply by 65535 ([`super::domain::ADU_SCALE`]).
+    /// `background` over `noise` as they are stored: on a calibrated plane 65535 times too small, because the two are in
+    /// different units there. Use [`Self::sky_snr`]. 0 without noise or with a sky at or below zero.
     pub frame_snr: f64,
     /// (median flux)² / (noise² · background) over the voters, in working units.
     pub snr_weight: Option<f64>,
     /// Median amplitude / noise over the voters.
     pub psf_signal: Option<f64>,
-    /// The sky median and the noise σ, non-finite written 0.0.
+    /// The sky median in the plane's own values: 0 to 1 on a calibrated plane, ADU on a raw one. [`Self::sky`] is the same
+    /// level in the unit of `noise`.
     pub background: f64,
+    /// The noise σ in working units.
     pub noise: f64,
+    /// The sky median in working units, the unit of `noise`. It can be negative on a calibrated plane.
+    pub sky: f64,
+    /// The sky over the noise, both in working units: how far the sky stands above its own noise. 0 without noise or with a
+    /// sky at or below zero.
+    pub sky_snr: f64,
     /// Rayleigh R² of the voters' θ ([`super::trail::trail_r_squared`]) as the solver left them, at the frame's fitted (pre-pixel) width.
     pub trail_r_squared: Option<f64>,
     /// The shape voters' median β: `None` where no shape voter has one (a Gaussian-limit frame) or the frame is not
@@ -503,6 +514,9 @@ impl FrameSummary {
             psf_signal: if measured { finite(f.psf_signal) } else { None },
             background,
             noise,
+            sky: background * pm.working_scale,
+            // the ratio times the scale, in this order: the bits Athenaeum has stored since its issue #87
+            sky_snr: frame_snr * pm.working_scale,
             trail_r_squared,
             median_beta: if measured { finite(f.beta) } else { None },
             stars_refused: pm.refused.total(),
@@ -615,7 +629,13 @@ mod tests {
         ] {
             assert!(v.map_or(true, f64::is_finite), "{name} = {v:?}");
         }
-        for (name, v) in [("frame_snr", a.frame_snr), ("background", a.background), ("noise", a.noise)] {
+        for (name, v) in [
+            ("frame_snr", a.frame_snr),
+            ("background", a.background),
+            ("noise", a.noise),
+            ("sky", a.sky),
+            ("sky_snr", a.sky_snr),
+        ] {
             assert!(v.is_finite(), "{name} = {v}");
         }
     }
@@ -632,6 +652,39 @@ mod tests {
     fn frame_options_default_to_the_analysis_limit_1000() {
         assert_eq!(DEFAULT_STAR_LIMIT, 1000);
         assert_eq!(FrameOptions::default().max_stars, DEFAULT_STAR_LIMIT);
+    }
+
+    /// Athenaeum issue #131: one scene as a raw plane in ADU and as a calibrated one in 0 to 1 has one `sky`, `noise` and
+    /// `sky_snr`, on a mono plane, a mosaic and a debayered file; `background` and `frame_snr` keep the plane's own values.
+    #[test]
+    fn the_sky_and_the_noise_are_in_one_unit_on_every_kind_of_plane() {
+        let adu = mono_frame(300, 1024, 768, 1000.0, 7);
+        let RawPlanes::Mono(scene) = &adu.planes else { unreachable!() };
+        let unit: Vec<f32> = scene.iter().map(|v| v / crate::star_measure::ADU_SCALE).collect();
+        let o = FrameOptions::default();
+        let layouts: [(&str, fn(Vec<f32>) -> RawPlanes, usize); 3] = [
+            ("mono", RawPlanes::Mono, 1),
+            ("mosaic", |p| RawPlanes::Cfa { mosaic: p, pattern: BayerPattern::Rggb }, 1),
+            ("debayered", |p| RawPlanes::Rgb([p.clone(), p.clone(), p]), 3),
+        ];
+        for (what, planes, channels) in layouts {
+            let summary = |p: &Vec<f32>, domain: Domain| {
+                let frame = RawFrame { planes: planes(p.clone()), w: adu.w, h: adu.h, domain, flip_vertical: false, channels };
+                FrameSummary::from_measurement(&measure_raw_frame(&frame, &o, None), &o)
+            };
+            let raw = summary(scene, RAW);
+            let cal = summary(&unit, Domain::default());
+            // a raw plane's own values are the working unit: the new figures are the old ones
+            assert_eq!((raw.sky, raw.sky_snr), (raw.background, raw.frame_snr), "{what}");
+            assert!((raw.sky - 1000.0).abs() < 10.0 && raw.sky_snr > 100.0, "{what}: {raw:?}");
+            for (name, r, c) in [("sky", raw.sky, cal.sky), ("noise", raw.noise, cal.noise), ("sky_snr", raw.sky_snr, cal.sky_snr)] {
+                assert!((c / r - 1.0).abs() < 0.01, "{what}: {name} raw {r}, calibrated {c}");
+            }
+            assert!((cal.sky / cal.noise / cal.sky_snr - 1.0).abs() < 1e-12, "{what}: {cal:?}");
+            // the older figures of a calibrated plane do not move
+            assert!((cal.background - 1000.0 / 65535.0).abs() < 1e-3, "{what}: {cal:?}");
+            assert_eq!(cal.frame_snr, cal.background / cal.noise, "{what}");
+        }
     }
 
     #[test]

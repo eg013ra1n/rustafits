@@ -5,6 +5,26 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] — 2026-12-27
+
+`rustafits analyze` shows the real sky level of a calibrated frame, in the unit of its noise. Everything else is as in
+2.0.0: no field, column or figure changes its meaning or its value, and frames need no new measurement
+(`MEASURE_VERSION` stays 16).
+
+### Added
+
+- **`FrameSummary::sky` and `FrameSummary::sky_snr`**: the sky level in the unit of `noise`, and the sky over the noise.
+  The unit is one on every kind of frame: ADU for an integer file, 1/65535 of full scale for a float file (values 0 to
+  1). `background` stays on the scale the frame is read on (0 to 1 for a float file) and `frame_snr` stays
+  `background / noise`, which on a calibrated frame is 65535 times too small: use `sky_snr` instead. If you multiplied
+  `frame_snr` by 65535 yourself, that still works, and `sky_snr` is the same number.
+- `PlaneMeasurement::working_scale`: what takes the plane's own values to the unit of its noise.
+- `rustafits analyze --csv` and `--json` end with two more fields, `sky` and `sky_snr`.
+
+### Fixed
+
+- The table of `rustafits analyze` shows the sky of a calibrated frame (`BG`) in the unit of `NOISE`. It showed 0.
+
 ## [2.0.0] — 2026-12-27
 
 **What you gain**

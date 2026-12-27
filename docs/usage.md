@@ -26,7 +26,7 @@ println!("Stars detected: {}", s.stars_detected);
 if s.measured {
     println!("Median FWHM:    {:.2} px", s.median_fwhm.unwrap());
     println!("Median HFR:     {:.2} px", s.median_hfr.unwrap());
-    println!("Frame SNR:      {:.1}", s.frame_snr);
+    println!("Frame SNR:      {:.1}", s.sky_snr);
 }
 ```
 
@@ -104,8 +104,10 @@ let pm = measure_raw_frame(&frame, &opts, Some(&pool));
 | `median_beta` | `Option<f64>` | Median exponent β of the fitted Moffat profile; `None` too when the stars are Gaussian |
 | `snr_weight` | `Option<f64>` | SNR weight for stacking; `None` when the sky is not positive |
 | `psf_signal` | `Option<f64>` | Median star amplitude over the noise |
-| `frame_snr` | `f64` | `background / noise`, 0 when the sky is not positive. For a calibrated frame (values 0 to 1) multiply it by 65535: the two are in different units there |
-| `background`, `noise` | `f64` | Sky level and noise σ. Both in ADU for a raw frame. For a calibrated frame (values 0 to 1) `background` is in the frame's own values and `noise` is times 65535 |
+| `sky`, `noise` | `f64` | Sky level and noise σ, in one unit: ADU for an integer file, 1/65535 of full scale (the ADU of a 16-bit camera) for a float file |
+| `sky_snr` | `f64` | `sky / noise`, 0 when the sky is not positive |
+| `background` | `f64` | The sky level on the scale the frame is read on: ADU for an integer file, 0 to 1 for a float file, also when its values are in ADU (they are divided by the full scale) |
+| `frame_snr` | `f64` | `background / noise`, kept for older code: 65535 times too small for a calibrated frame. Use `sky_snr` |
 | `trail_r_squared` | `Option<f64>` | Rayleigh statistic of the voters' angles. 0 = no preferred direction, 1 = all aligned |
 | `chi`, `top_axis`, `ring_tested`, `rings`, `extended_share` | | What `star_measure::verdict::judge` reads to call a frame trailed or defocused, and the share of extended objects |
 | `gain_source` | `GainSource` | Where the gain came from: the header, the pixels, or nowhere |
