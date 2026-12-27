@@ -29,6 +29,27 @@ Background for the ladder comes from the **histogram mode**, not a mean: a mean
 chases the bright extended light of a nebula, the mode does not. Noise is a
 3-sigma-clipped RMS about that background.
 
+### Any unit is read as camera counts
+
+The levels, the histogram (bins 1 to 64999) and the smallest noise are in 16-bit counts. An image in another unit is
+brought to counts first, by one factor and, where needed, one offset; `peak`, `flux`, `background` and `noise` are given
+back in the image's own unit.
+
+- **Values from 0 to 1** are multiplied by 65535. Whether a float image is in that range is told from its values: it is in
+  counts when more than 1 pixel in 1000 stands above 2 (the rule of `scale::float`), when more than 1 in 1000 stands below
+  -2, or when all are whole numbers. The rule's limit: a float image in counts whose sky lies within 2 counts of 0, with
+  fractions and so little noise and so few stars that neither share is reached, reads as 0 to 1. Its stars are found all
+  the same, but their SNR is computed for another count, so the faintest of the list may differ. `detect_fast` reads an
+  XISF file as counts whatever its values are, since the reader has scaled it; `detect_fast_raw` and `detect_fast_data`
+  get pixels only and go by the values.
+- **A sky at or above 65000** that covers at least half of the image is scaled into the middle of the histogram.
+- **A sky less than 3 sigma above zero**, or below it, in an image with negative values is lifted by a pedestal. The pixels of
+  exactly 0 then get the level of the sky where they would stand out above it.
+
+The sky and its noise are the median and the MAD of about 65000 pixels. An image whose sky lies inside the range is read
+as it is. Pixels of exactly 0 (the empty border of an aligned frame) and pixels that are no finite number are not counted.
+An integer image clipped at 0 has lost the lower half of its noise: its background and noise stay a little off.
+
 ### The star cap is applied after a full scan
 
 `max_stars` caps the *result*, not the scan. Each ladder level completes its

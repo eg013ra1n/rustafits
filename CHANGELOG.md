@@ -17,6 +17,11 @@ debayered frames stay the same, except `trail_r_squared` as described below.
 - **Clipped stars of an undebayered colour frame** are counted in `stars_detected`. Some were taken for extended objects.
 - **`FrameSummary::trail_r_squared` is `None` when it was not computed** (fewer than 20 stars measured, or stars narrower
   than 2 px). It was 0, which reads as "no common direction". `star_measure::trail::trail_r_squared` returns NaN there.
+- `ImageAnalyzer::detect_fast*` finds the stars of a FITS file whose values run from 0 to 1 (it found none), so a plate
+  solver works on such files. An image whose sky lies above 65000 or around zero (a sum of frames, 32-bit integers, a
+  calibrated frame without a pedestal) gets its real background and noise, and one above 65000 is no longer very slow.
+  Infinite pixels no longer spoil the noise. `peak`, `flux`, `background` and `noise` are in the image's own unit, and
+  so are the levels of `DetectionLevels::Absolute`. An image in camera counts lists the same stars as before.
 
 ## [2.1.1] — 2026-12-27
 
