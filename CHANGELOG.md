@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Names outside ASCII are read right.** A FITS card is UTF-8 when its bytes are, else Latin-1 (`Hα` came out as one
+  character for each byte), and the `header` module decodes the XML entities of XISF values (`M81 &amp; M82`).
+- `FrameFacts` states the type of a DWARF light, whose header has none (`Light`, told by the name the telescope gives the
+  file; its darks, flats, biases and stacks stay without a type), and the camera of a Seestar S50 Pro, which only
+  `CREATOR` names.
 - **An output that is one of the inputs is refused**, by any spelling of its path, link or letter case. A FITS file named
   `.jpg` was replaced by its own picture, and the frame was lost. `ImageConverter::convert` refuses it too.
 - `rustafits DIR -r` reports a subfolder it cannot read and goes on (the exit code is 1), and does not walk a link back to

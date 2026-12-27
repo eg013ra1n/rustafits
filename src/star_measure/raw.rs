@@ -1433,9 +1433,9 @@ mod tests {
         assert_eq!(gain(keyword("EGAIN", "'1.5' / e-/ADU")), None);
         // An unclosed quote drops the line (gain 1.5).
         assert_eq!(gain(keyword("EGAIN", "'1.5")), None);
-        // The name is trimmed and upper-cased; a character reference stays text (gain 1.5).
+        // The name is trimmed and upper-cased; a character reference is the character (gain 1.5).
         assert_eq!(gain(keyword(" egain", "1.5")), Some(1.5));
-        assert_eq!(gain(keyword("EGAIN", "1&#46;5")), None);
+        assert_eq!(gain(keyword("EGAIN", "1&#46;5")), Some(1.5));
         // A `<Property>` is not a keyword (gain 1.5), and neither is a start / end pair (gain 1.5).
         assert_eq!(gain(r#"<Property id="EGAIN" type="Float32" value="1.5"/>"#.to_string()), None);
         assert_eq!(gain(r#"<FITSKeyword name="EGAIN" value="1.5"></FITSKeyword>"#.to_string()), None);

@@ -1574,8 +1574,8 @@ mod tests {
             // The name is the one written: the catalog's column does not find ` XBAYROFF` (was Grbg: the old rule
             // trimmed the name; pinned inputs sk-x07, xu-09).
             ("leading blank in the name", kw(" XBAYROFF", "1"), Rggb),
-            // The raw attribute is read, a character reference stays text.
-            ("character reference", kw("XBAYROFF", "&#49;"), Rggb),
+            // A character reference is the character (was Rggb: the raw attribute was read).
+            ("character reference", kw("XBAYROFF", "&#49;"), Grbg),
             // Empty elements only.
             (
                 "start and end tag",

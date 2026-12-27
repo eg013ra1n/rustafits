@@ -36,7 +36,10 @@ use anyhow::Result;
 use super::chains::{resolve_default, HeaderField};
 use super::fits_header_reader::{whole_part, FitsHeader};
 use super::keys::HeaderKeyMap;
-use super::text::{detect_format, fits_header, read_xisf_header, xisf_keyword_element, xisf_keyword_pairs, xisf_xml_slice};
+use super::smart_scopes::is_dwarf_light;
+use super::text::{
+    detect_format, fits_header, read_xisf_header, xisf_keyword_element, xisf_keyword_pairs, xisf_value, xisf_xml_slice,
+};
 use super::HeaderFormat;
 
 /// What a frame's header says, read by the catalog's rules (see the module docs of [`super`]).
@@ -84,7 +87,7 @@ pub struct FrameFacts {
     pub filter: Option<String>,
     /// Target name (the `Object` chain).
     pub object: Option<String>,
-    /// Camera name (the `Instrume` chain).
+    /// Camera name (the `Instrume` chain, then a Seestar's `CREATOR`).
     pub instrume: Option<String>,
     /// Telescope name (the `Telescop` chain).
     pub telescop: Option<String>,
@@ -121,7 +124,7 @@ pub struct FrameFacts {
 /// header).
 pub fn read_frame_facts(path: &Path) -> Result<FrameFacts> {
     let facts = match detect_format(path) {
-        HeaderFormat::Fits => facts_from_fits_header(&fits_header(path)?),
+        HeaderFormat::Fits => facts_from_fits_header(&fits_header(path)?, path),
         HeaderFormat::Xisf => facts_from_xisf_xml(&read_xisf_header(path)?, path)?,
     };
     tracing::debug!(path = %path.display(), format = ?facts.format, "frame facts read");
@@ -239,12 +242,12 @@ pub(crate) fn xisf_bayer_offsets(xml: &str, path: Option<&Path>) -> (Option<i64>
 
 /// [`xisf_bayer_offsets`] over the `<FITSKeyword>` pairs in document order.
 fn xisf_offsets_of_pairs(pairs: &[(String, String)]) -> (Option<i64>, Option<i64>) {
-    let last = |key: &str| pairs.iter().rev().find(|(name, _)| name == key).and_then(|(_, v)| parse_offset(v));
+    let last = |key: &str| pairs.iter().rev().find(|(name, _)| name == key).and_then(|(_, v)| parse_offset(&xisf_value(v)));
     (last("XBAYROFF"), last("YBAYROFF"))
 }
 
-/// The facts of a FITS header (`build_frame_from_header`'s lines).
-pub(crate) fn facts_from_fits_header(header: &FitsHeader) -> FrameFacts {
+/// The facts of a FITS header (`build_frame_from_header`'s lines). `path`: the name tells a DWARF light.
+pub(crate) fn facts_from_fits_header(header: &FitsHeader, path: &Path) -> FrameFacts {
     let keys = HeaderKeyMap::from_fits_header(header).with_format(HeaderFormat::Fits);
     let int = |key: &str| header.get_i32(key).map(i64::from);
     let bayer_offsets = fits_bayer_offsets(header);
@@ -259,7 +262,8 @@ pub(crate) fn facts_from_fits_header(header: &FitsHeader) -> FrameFacts {
         height: int("NAXIS2"),
         planes,
         bitpix: int("BITPIX"),
-        imagetyp: frame_type(header.get_str("IMAGETYP").as_deref(), header.get_str("FRAME").as_deref()),
+        imagetyp: frame_type(header.get_str("IMAGETYP").as_deref(), header.get_str("FRAME").as_deref())
+            .or_else(|| is_dwarf_light(&keys, path).then(|| "Light".to_string())),
         exptime_s: number(&keys, HeaderField::Exptime),
         gain: number(&keys, HeaderField::Gain),
         offset: number(&keys, HeaderField::Offset),
@@ -355,8 +359,8 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
         match event {
             Ok(Event::Empty(ref e)) if e.local_name().as_ref() == b"FITSKeyword" => {
                 if let Some((name, value)) = xisf_keyword_element(e) {
-                    keyword_pairs.push((name.clone(), value.clone()));
-                    fits_keywords.insert(name, value);
+                    fits_keywords.insert(name.clone(), xisf_value(&value));
+                    keyword_pairs.push((name, value));
                 }
             }
             // Parse <Image geometry="w:h:c"> for NAXIS1/NAXIS2 fallback: the size of the image the pixel reader takes

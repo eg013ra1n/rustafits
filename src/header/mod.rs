@@ -31,6 +31,11 @@
 //!   itself. For a tile-compressed image that is the header the image had before compression (`ZBITPIX` as `BITPIX` and so
 //!   on; the cards of the table that holds the tiles are left out).
 //!
+//! - **Text outside ASCII**: a FITS card is UTF-8 when its bytes are, else Latin-1. The XML entities of an XISF value are
+//!   decoded; [`header_text`] keeps them as written.
+//! - **Smart telescopes**: a DWARF light, whose header has no type, is a `Light` by the name the telescope gave the file (its
+//!   darks, flats, biases and stacks have no type). A Seestar without `INSTRUME` is named by its `CREATOR`.
+//!
 //! [`crate::ImageConverter::read_header`] is another reader: it lists every keyword in file order, as the pixel decoder
 //! sees them.
 //!
@@ -46,12 +51,14 @@ mod chains;
 mod facts;
 mod fits_header_reader;
 mod keys;
+mod smart_scopes;
 #[cfg(test)]
 mod tests;
 mod text;
 
 pub use chains::{resolve_default, HeaderField, HeaderValue};
 pub(crate) use facts::{fits_bayer_offsets_of_blocks, xisf_bayer_offsets};
+pub(crate) use fits_header_reader::card_text;
 pub(crate) use text::fits_header;
 pub use facts::{read_frame_facts, FrameFacts};
 pub use keys::{header_key_map, normalize_keyword, HeaderKeyMap};

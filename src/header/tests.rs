@@ -48,6 +48,35 @@ fn kw(name: &str, value: &str) -> String {
     format!(r#"<FITSKeyword name="{name}" value="{value}" comment=""/>"#)
 }
 
+/// The names of issue #21 (R24) and the smart telescopes: the facts and the key map agree, the text keeps the entities.
+#[test]
+fn entities_are_decoded_and_smart_telescopes_named() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("names.xisf");
+    let names = [("OBJECT", "'M81 &amp; M82'"), ("FILTER", "&apos;H&#945; &lt;7 nm&gt;&apos;"), ("TELESCOP", "'A & B &amp; C'")];
+    write_xisf(&path, "2:2:1", &names.map(|(k, v)| kw(k, v)).concat(), 4);
+    let facts = read_frame_facts(&path).unwrap();
+    let keys = read_header_key_map(&path).unwrap();
+    let (format, text) = header_text(&path).unwrap();
+    assert!(text.contains("OBJECT = M81 &amp; M82\n"), "{text}");
+    for keys in [keys, header_key_map(format, &text)] {
+        assert_eq!(keys.get("OBJECT"), Some("M81 & M82"));
+        assert_eq!(keys.get("FILTER"), Some("Hα <7 nm>"));
+        assert_eq!(keys.get("TELESCOP"), Some("A & B &amp; C"), "a bare & leaves the value as written");
+    }
+    assert_eq!((facts.object.as_deref(), facts.filter.as_deref()), (Some("M81 & M82"), Some("Hα <7 nm>")));
+
+    let mut cards = ["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 2", "NAXIS2  = 2"].map(String::from).to_vec();
+    cards.extend(["ORIGIN  = 'DWARFLAB'", "CREATOR = 'ZWO Seestar S50 Pro'"].map(String::from));
+    for (name, imagetyp) in [("M17_60s60_Astro_20250523-031603960_15C.fits", Some("Light")), ("raw_15s_60_0000.fits", None)] {
+        let path = dir.path().join(name);
+        write_fits(&path, &cards, &[0; 4]);
+        let facts = read_frame_facts(&path).unwrap();
+        assert_eq!(facts.imagetyp.as_deref(), imagetyp, "{name}");
+        assert_eq!(facts.instrume.as_deref(), Some("Seestar S50 Pro"));
+    }
+}
+
 /// Every keyword name of a header text, read by the card rule.
 fn fits_keys(text: &str) -> Vec<String> {
     fits_header_reader::FitsHeader::from_header_text(text)
@@ -294,8 +323,8 @@ fn xisf_rule_pins_the_catalogs_results() {
     // sk-x08, xu-09, xv-13.
     assert_eq!(xisf_x(&kw(" XBAYROFF", "1")), None);
     assert_eq!(xisf_x(&kw("xbayroff", "1")), None);
-    // The raw attribute is read, a character reference stays text.
-    assert_eq!(xisf_x(&kw("XBAYROFF", "&#49;")), None);
+    // A character reference is the character. Changed: was None (the raw attribute was read).
+    assert_eq!(xisf_x(&kw("XBAYROFF", "&#49;")), Some(1));
     // The last element of a name wins. Changed: was 0 (the first non-empty value won): sk-x10, xv-15; xv-14 (1 then 0).
     assert_eq!(xisf_x(&format!("{}{}", kw("XBAYROFF", "0"), kw("XBAYROFF", "1"))), Some(1));
     assert_eq!(xisf_x(&format!("{}{}", kw("XBAYROFF", "1"), kw("XBAYROFF", "0"))), Some(0));
@@ -436,7 +465,7 @@ fn fits_bayer_offsets_are_the_catalogs_columns() {
 /// lower-case HIERARCH card is not `EGAIN`), as Athenaeum's stacker reads it; an XISF one is the key map's number.
 #[test]
 fn the_egain_fact_of_a_fits_header_is_read_on_the_key_as_written() {
-    let egain = |cards: &[&str]| facts::facts_from_fits_header(&fits_header_of(cards)).egain;
+    let egain = |cards: &[&str]| facts::facts_from_fits_header(&fits_header_of(cards), Path::new("x.fits")).egain;
     assert_eq!(egain(&["EGAIN   = 1.5", "EGAIN   = 2.5"]), Some(1.5));
     assert_eq!(egain(&["HIERARCH EGAIN = 1.5"]), Some(1.5));
     assert_eq!(egain(&["HIERARCH egain = 1.5"]), None);

@@ -134,8 +134,7 @@ fn scan_fits_header<R: Read>(
 
         for i in 0..(FITS_BLOCK_SIZE / FITS_CARD_SIZE) {
             let card_bytes = &block[i * FITS_CARD_SIZE..(i + 1) * FITS_CARD_SIZE];
-            // a byte that is no UTF-8 (a Latin-1 degree sign in a comment) must not lose the card
-            let card = &*String::from_utf8_lossy(card_bytes);
+            let card = &*crate::header::card_text(card_bytes);
 
             if card.starts_with("END") && card.as_bytes().get(3).map_or(true, |&b| b == b' ') {
                 found_end = true;
