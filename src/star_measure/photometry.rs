@@ -1845,6 +1845,8 @@ pub fn star_snr(
 /// The present pixels within `5 * ring_fwhm` ([`GROWTH_RADIUS_PER_FWHM`]) are added up in order of distance, each less the
 /// star's sky, and the radius is interpolated between the two pixels where the sum passes one half.
 ///
+/// With a `mask` only the marked pixels are added up, so `signal` must be the light those pixels hold.
+///
 /// NaN without a sky ring, a positive `signal` or a ring width, or when the disc holds less than half of the signal. A
 /// saturated star reads too wide: its pixels are clipped and its `signal`, the model's, is not.
 pub fn hfr(

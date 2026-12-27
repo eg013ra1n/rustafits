@@ -1087,8 +1087,9 @@ pub(crate) fn detect(
 
 /// [`detect`] on the plane's one background mesh when the caller already computed it ([`super::measure_plane`],
 /// ruling Q4: [`domain::background_mesh`] over the same present pixels, with its noise map; moved in, so its
-/// background map is freed once the plane is background-subtracted) and with the plane's saturation inputs (the knot
-/// tests' near-clip exemption); `None` = the mesh computed here, no exemption.
+/// background map is freed once the plane is background-subtracted) and with the knot tests' near-clip exemption
+/// (`near_clip` says whether a seed, in this plane's pixels, stands near the clip); `None` = the mesh computed here, no
+/// exemption.
 ///
 /// `event_mask` (spec §4.2, rule M): the plane is a mono plane, so its single-pixel events (a hot pixel, one pixel of a
 /// hot pair, a cosmic-ray hit) are in-painted before pass 2, the width reads, the centroids and the knot tests read it
@@ -1107,7 +1108,7 @@ pub(crate) fn detect_with(
     pool: Option<&Arc<rayon::ThreadPool>>,
     pixel_noise: PixelNoise,
     mesh: Option<BackgroundMesh>,
-    saturation: Option<&SaturationPlane>,
+    near_clip: Option<&NearClip<'_>>,
     event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
     if plane.len() != w * h || mask.is_some_and(|m| m.len() != w * h) || w < 3 || h < 3 {
@@ -1159,7 +1160,7 @@ pub(crate) fn detect_with(
             mask,
             pixel_noise,
             mesh,
-            saturation,
+            near_clip,
             event_mask,
         )
     };
@@ -1177,7 +1178,7 @@ fn detect_on(
     mask: Option<&[bool]>,
     pixel_noise: PixelNoise,
     mesh: BackgroundMesh,
-    saturation: Option<&SaturationPlane>,
+    near_clip: Option<&NearClip<'_>>,
     event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
     let present_at = |i: usize| plane[i].is_finite() && mask.map_or(true, |m| m[i]);
@@ -1439,7 +1440,7 @@ fn detect_on(
                 &m,
                 bounds,
                 threshold,
-                near_clip(plane, mask, w, h, s, saturation),
+                near_clip.is_some_and(|near| near(s)),
             )
         })
         .collect();
@@ -1553,20 +1554,20 @@ impl KnotSigma<'_> {
     }
 }
 
+/// Whether a seed of the plane under detection stands near the clip ([`near_clip`] on the plane that carries the clip).
+pub(super) type NearClip<'a> = dyn Fn(&Seed) -> bool + Sync + 'a;
+
 /// The knot exemption (ruling A3; Task 8's owned range, never a new maximum): the brightest present pixel of the 3×3
 /// about the seed stands within the plateau band of the clip ([`SaturationPlane::near_clip`], the same function the
-/// saturation verdict's near-clip clause calls). No saturation plane (a standalone [`detect`]): no seed is near the clip.
+/// saturation verdict's near-clip clause calls).
 pub(super) fn near_clip(
     plane: &[f32],
     mask: Option<&[bool]>,
     w: usize,
     h: usize,
     s: &Seed,
-    saturation: Option<&SaturationPlane>,
+    sat: &SaturationPlane,
 ) -> bool {
-    let Some(sat) = saturation else {
-        return false;
-    };
     let (cx, cy) = (s.x.round() as i64, s.y.round() as i64);
     let mut vals = [f64::NAN; 9];
     let mut k = 0;
@@ -4531,7 +4532,7 @@ mod tests {
                 .expect("a verdict")
             };
             let v = verdict(&at_band);
-            let seeds_says = near_clip(&data, None, w, h, &seed, Some(&plane));
+            let seeds_says = near_clip(&data, None, w, h, &seed, &plane);
             assert_eq!(v.by_near_clip, seeds_says && !v.plateau, "top {top}: {v:?}");
             let v = verdict(&at_clip);
             assert!(

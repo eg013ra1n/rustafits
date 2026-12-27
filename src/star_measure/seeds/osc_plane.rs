@@ -42,7 +42,7 @@ use crate::star_measure::green::SUPERPIXEL_CENTRE_OFFSET;
 use crate::star_measure::{domain, install_in_span, PixelNoise};
 
 use super::event_mask::{median16, median8, EventOverlay, MAD_SIGMA, THETA, Z};
-use super::{detect_with, DetectionReport, FieldWidth};
+use super::{detect_with, near_clip, DetectionReport, FieldWidth, SaturationPlane};
 
 /// The grid's cell, native pixels (128 lattice pixels).
 pub(crate) const CELL: usize = 256;
@@ -375,14 +375,21 @@ pub(crate) fn patch_super_sum(
 /// brightest first, with the detection's field width (in super-pixel units: the caller doubles it) and its report.
 /// The events are found on the mosaic and reach the plane as a patch; the plane is then detected as a white-noise mono
 /// plane without the mono mask (its events are already out).
+///
+/// `green` is the green sites' mask and the saturation plane read on them: a seed near the clip is no extended object,
+/// as on a mono plane. It is judged on the mosaic's own green pixels, since the clip is a pixel's and not a sum's.
 pub(crate) fn detect_osc(
     working: &[f32],
     w: usize,
     h: usize,
     threshold: f64,
     max_stars: usize,
+    green: Option<(&[bool], &SaturationPlane)>,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
+    let near = |s: &Seed| {
+        green.is_some_and(|(mask, sat)| near_clip(working, Some(mask), w, h, &to_native(s), sat))
+    };
     let events = install_in_span(pool, || native_events(working, w, h));
     let (mut sum, sw, sh) = super_sum(working, w, h);
     patch_super_sum(&mut sum, sw, sh, &events, working, w);
@@ -400,7 +407,7 @@ pub(crate) fn detect_osc(
         pool,
         PixelNoise::White,
         None,
-        None,
+        Some(&near),
         false,
     );
     (found.iter().map(to_native).collect(), width, report)
@@ -559,7 +566,7 @@ mod tests {
         let (w, h) = (512, 384);
         let at = [(120.0, 120.0, 40.0, 10.0), (260.0, 220.0, 40.0, 10.0), (400.0, 140.0, 40.0, 10.0)];
         let m = scene(w, h, &at, 5);
-        let (seeds, width, report) = detect_osc(&m, w, h, 6.0, 24576, None);
+        let (seeds, width, report) = detect_osc(&m, w, h, 6.0, 24576, None, None);
         assert_eq!(width.fwhm_px, 3.0, "the small pool leaves the field at 3 px (super-pixel units): {width:?}");
         assert!(report.structure_dropped > 0, "pass 2 split the stars into fragments: {}", report.structure_dropped);
         assert_eq!(seeds.len(), at.len(), "one seed per star: {seeds:?}");

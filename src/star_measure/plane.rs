@@ -1191,7 +1191,7 @@ pub(crate) fn measure_plane_by(
             pool,
             pixel_noise,
             mesh.take(),
-            Some(&saturation),
+            Some(&|s: &Seed| seeds::near_clip(&working, mask, w, h, s, &saturation)),
             pixel_noise == PixelNoise::White,
         );
         let extended = report.extended.clone();

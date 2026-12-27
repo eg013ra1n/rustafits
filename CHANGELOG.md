@@ -5,6 +5,19 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+`MEASURE_VERSION` goes from 16 to 17: measure frames of a one-shot-colour camera again. The figures of mono and
+debayered frames stay the same, except `trail_r_squared` as described below.
+
+### Fixed
+
+- **The HFR of an undebayered colour frame** was about 1.8 times too large. It is now the radius that holds half of the
+  star's light, as on a mono frame.
+- **Clipped stars of an undebayered colour frame** are counted in `stars_detected`. Some were taken for extended objects.
+- **`FrameSummary::trail_r_squared` is `None` when it was not computed** (fewer than 20 stars measured, or stars narrower
+  than 2 px). It was 0, which reads as "no common direction". `star_measure::trail::trail_r_squared` returns NaN there.
+
 ## [2.1.1] — 2026-12-27
 
 ### Fixed
