@@ -235,8 +235,8 @@ impl ImageAnalyzer {
     /// The centroids are good to about 0.3 to 0.5 px. No profile is fitted unless [`Self::with_centroid_refine`] asks. For
     /// widths, shapes and frame figures use [`crate::star_measure::analysis_mode`].
     ///
-    /// The unit of the file does not matter: a float image is read as 0 to 1 or as counts by its own values
-    /// ([`mod@crate::scale::float`] says what that rule cannot tell).
+    /// The unit of the file does not matter: a float image is read as 0 to 1 or as counts by its own values (it is in counts
+    /// when more than 1 in 1000 of them stand above 2 or below -2, or when all are whole numbers).
     pub fn detect_fast<P: AsRef<Path>>(&self, path: P) -> Result<FastAnalysisResult> {
         let path = path.as_ref();
         match &self.thread_pool {
@@ -406,7 +406,7 @@ impl ImageAnalyzer {
 
         let t_bg = std::time::Instant::now();
         let (background, noise) =
-            adaptive_detection::background_and_noise(&lum, width, height, to_counts.offset);
+            adaptive_detection::background_and_noise(&lum, width, height, to_counts.blank);
         let background_ms = t_bg.elapsed().as_secs_f64() * 1000.0;
         tracing::debug!(
             stage = "background",
@@ -541,11 +541,14 @@ impl ImageAnalyzer {
 }
 
 /// The camera counts one unit of a float plane stands for: 65535 when [`mod@crate::scale::float`] reads it in the range 0 to 1,
-/// else 1. A plane of whole numbers is in counts, however dark it is.
+/// from above and from below, else 1. A plane whose sky lies far below zero is in counts, though its few stars are the only
+/// values above 2; and so is a plane of whole numbers, however dark it is.
 fn counts_per_unit(data: &[f32], width: usize, height: usize, channels: usize, pattern: BayerPattern) -> f32 {
     use crate::scale::float::{measured_float_scale, FloatFamily};
-    let family = measured_float_scale(data, 1.0, width, height, channels, pattern).family;
-    if family == FloatFamily::Unit && data.iter().any(|v| v.is_finite() && v.fract() != 0.0) {
+    // a divisor of -1 reads the values below zero by the same rule
+    let in_unit_range =
+        |sign: f32| measured_float_scale(data, sign, width, height, channels, pattern).family == FloatFamily::Unit;
+    if in_unit_range(1.0) && in_unit_range(-1.0) && data.iter().any(|v| v.is_finite() && v.fract() != 0.0) {
         65535.0
     } else {
         1.0

@@ -32,13 +32,15 @@ struct Star {
     snr: f32,
 }
 
-/// How the values of a plane are brought to camera counts, the unit every level below is written in: `v * factor + offset`.
+/// How the values of a plane are brought to camera counts, the unit every level below is written in: `v * factor + offset`,
+/// and `blank` for a pixel of exactly 0, which is no data.
 ///
-/// It is `(1, 0)` for a plane whose sky lies inside the 16-bit range, and such a plane is read as it is.
+/// It is `(1, 0, 0)` for a plane whose sky lies inside the 16-bit range, and such a plane is read as it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ToCounts {
     pub factor: f32,
     pub offset: f32,
+    pub blank: f32,
 }
 
 /// The end of the background histogram: a sky at or above it is not seen.
@@ -52,25 +54,33 @@ const SKY_SAMPLES: usize = 1 << 16;
 impl ToCounts {
     /// `unit`: the counts one unit of the plane stands for (65535 for a plane in the range 0 to 1, else 1).
     ///
-    /// The sky (median) and its noise (MAD) are read from a sample of the finite pixels; a pixel of exactly 0 is no data.
-    /// - A sky at or above the histogram's end is scaled into its middle.
+    /// The sky (median) and its noise (MAD) are read from a sample of the finite pixels that are not 0.
+    /// - A sky at or above the histogram's end is scaled into its middle. It covers half of the finite pixels at least:
+    ///   clipped stars on a black sky of 0 are no sky.
     /// - A sky less than 3 sigma above zero, in a plane that has negative values, is lifted by a pedestal: the histogram
     ///   starts at 1 and would see only the upper half of the noise. A noise wider than the pedestal is scaled into it.
+    ///   Where 0 is more than 3 sigma above the sky, the pixels of 0 are put on the sky: they would stand above it as one
+    ///   bright field.
     pub(crate) fn of(lum: &[f32], unit: f32) -> ToCounts {
         let stride = (lum.len() / SKY_SAMPLES) | 1;
-        let mut v: Vec<f32> =
-            lum.iter().step_by(stride).filter(|v| v.is_finite() && **v != 0.0).map(|v| v * unit).collect();
+        let mut v: Vec<f32> = lum.iter().step_by(stride).filter(|v| v.is_finite()).map(|v| v * unit).collect();
+        let finite = v.len();
+        v.retain(|&v| v != 0.0);
+        let covers_half = v.len() * 2 >= finite;
         let negative = v.iter().any(|&v| v < 0.0);
         let sky = median(&mut v);
         v.iter_mut().for_each(|v| *v = (*v - sky).abs());
         let reach = 3.0 * 1.4826 * median(&mut v);
-        if sky >= SKY_LIMIT {
-            ToCounts { factor: unit * (SKY_MIDDLE / (sky + reach)), offset: 0.0 }
+        if sky >= SKY_LIMIT && covers_half {
+            ToCounts { factor: unit * (SKY_MIDDLE / (sky + reach)), offset: 0.0, blank: 0.0 }
         } else if negative && sky < reach.max(f32::MIN_POSITIVE) {
             let shrink = (PEDESTAL / reach).min(1.0);
-            ToCounts { factor: unit * shrink, offset: (PEDESTAL + (reach - sky) * shrink).round() }
+            let offset = (PEDESTAL + (reach - sky) * shrink).round();
+            // half a count beside the sky: no pixel of a plane of whole numbers has that value
+            let blank = if sky < -reach { sky * shrink + offset + 0.5 } else { offset };
+            ToCounts { factor: unit * shrink, offset, blank }
         } else {
-            ToCounts { factor: unit, offset: 0.0 }
+            ToCounts { factor: unit, offset: 0.0, blank: 0.0 }
         }
     }
 
@@ -80,12 +90,12 @@ impl ToCounts {
 
     pub(crate) fn apply(self, lum: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
-        lum.par_iter().map(|v| v * self.factor + self.offset).collect()
+        lum.par_iter().map(|&v| if v == 0.0 { self.blank } else { v * self.factor + self.offset }).collect()
     }
 }
 
 /// Histogram-mode background + sigma-clipped global noise σ, of a plane in
-/// camera counts; pixels of the value `blank` (0, or where [`ToCounts`] put it) are no data. The histogram
+/// camera counts; pixels of the value `blank` ([`ToCounts::blank`]) are no data. The histogram
 /// mode is robust to the bright extended light of a nebula/galaxy (which a
 /// mean would chase); the noise is a 3σ-clipped RMS about that background.
 pub(crate) fn background_and_noise(
