@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use astroimage::star_measure::analysis_mode::{FrameOptions, DEFAULT_STAR_LIMIT};
 use astroimage::{
-    annotate_image_with, encode_jpeg, encode_png, AnnotationConfig, ImageConverter, OutputFormat,
+    annotate_image_with, encode_jpeg, encode_png, same_file, AnnotationConfig, ImageConverter, OutputFormat,
     PngCompression, ProcessedImage, StarOverlay, ThreadPool,
 };
 use clap::{Args, ValueEnum};
@@ -84,7 +84,7 @@ pub struct ConvertArgs {
     png_compression: PngLevel,
 
     /// Integer downscale factor. Bayer images: the 2x2 debayer already counts
-    /// as 2, so 2 = debayer only, 4 = debayer + 2x
+    /// as 2, so 1 and 2 = debayer only, 4 = debayer + 2x
     #[arg(short, long, default_value_t = 1, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     downscale: u32,
 
@@ -192,13 +192,13 @@ struct Tally {
     failed: usize,
 }
 
-/// `Ok(false)`: the run happened but at least one file failed.
+/// `Ok(false)`: the run happened but at least one file failed or one subdirectory could not be read.
 pub fn run(args: ConvertArgs) -> Result<bool> {
     // An old script keeps running; the flag is said once, even with --quiet.
     if args.measure_cap.is_some() {
         warn_ignored("--measure-cap", "1.8.0", MEASURE_CAP_WHY);
     }
-    let jobs = plan(&args)?;
+    let (jobs, all_read) = plan(&args)?;
     let pool = batch::thread_pool(args.threads)?;
     let default_jobs = if args.annotate { DEFAULT_MAX_JOBS_ANALYSIS } else { DEFAULT_MAX_JOBS };
     let workers = batch::workers(args.jobs, default_jobs, jobs.len());
@@ -246,21 +246,22 @@ pub fn run(args: ConvertArgs) -> Result<bool> {
         }
         eprintln!("{summary} in {:.1} s", started.elapsed().as_secs_f64());
     }
-    Ok(t.failed == 0)
+    Ok(t.failed == 0 && all_read)
 }
 
 // ---------------------------------------------------------------- planning
 
 /// Resolve inputs and output paths, and reject everything that can be caught
 /// before any pixel work: missing inputs, unsupported output extensions,
-/// two inputs mapping to one output, `-` with several inputs.
-fn plan(args: &ConvertArgs) -> Result<Vec<Job>> {
+/// two inputs mapping to one output, an output that is an input, `-` with several
+/// inputs. The flag is [`batch::collect_inputs`]'s.
+fn plan(args: &ConvertArgs) -> Result<(Vec<Job>, bool)> {
     let (input_paths, positional_output) = split_positionals(&args.paths);
     let output = match (positional_output, &args.output) {
         (Some(_), Some(_)) => bail!("output given twice: as the second path and with -o"),
         (p, o) => p.or(o.clone()),
     };
-    let mut inputs = batch::collect_inputs(&input_paths, args.recursive)?;
+    let (mut inputs, all_read) = batch::collect_inputs(&input_paths, args.recursive)?;
 
     let format = args.format.unwrap_or(Format::Jpg);
     let derived = |base: &Path| base.with_extension(format.extension());
@@ -302,10 +303,16 @@ fn plan(args: &ConvertArgs) -> Result<Vec<Job>> {
             .collect(),
     };
 
-    let mut seen: HashMap<&Path, &Path> = HashMap::new();
+    let mut seen: HashMap<PathBuf, &Path> = HashMap::new();
     for job in &jobs {
         if let Target::File(out) = &job.target {
-            if let Some(first) = seen.insert(out, &job.input) {
+            // An existing output may be any of the inputs, one named .jpg or .png among them.
+            if out.exists() {
+                if let Some(input) = jobs.iter().map(|j| &j.input).find(|i| same_file(i, out)) {
+                    bail!("the output {} would replace the input {}", out.display(), input.display());
+                }
+            }
+            if let Some(first) = seen.insert(output_key(out), &job.input) {
                 bail!(
                     "{} and {} would both be written to {}",
                     first.display(),
@@ -315,7 +322,19 @@ fn plan(args: &ConvertArgs) -> Result<Vec<Job>> {
             }
         }
     }
-    Ok(jobs)
+    Ok((jobs, all_read))
+}
+
+/// One key for every spelling of an output that may not exist yet. Windows and macOS ignore letter case unless a volume is
+/// set up otherwise, so it is ignored there.
+fn output_key(out: &Path) -> PathBuf {
+    let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).join(out.file_name().unwrap_or_default());
+    if cfg!(any(windows, target_os = "macos")) {
+        key.to_string_lossy().to_lowercase().into()
+    } else {
+        key
+    }
 }
 
 /// The classic `rustafits in.fits out.jpg`: with exactly two paths, the second

@@ -97,12 +97,12 @@ rustafits osc.fits full.jpg --vng             # colour at the full size of the s
 ```
 
 Inputs are `.fits`, `.fit`, `.fts`, `.fz` and `.xisf` files, or folders holding them. A `.fits.gz` is read when you name
-it, but not picked up from a folder. With exactly two paths, the second is the output if it is `-`, ends in `.jpg`,
+it, but not picked up from a folder, and neither are the `._name.fits` files macOS leaves beside a frame. With exactly two paths, the second is the output if it is `-`, ends in `.jpg`,
 `.jpeg` or `.png`, or does not exist yet.
 
-A batch shows a progress bar and a summary on stderr. A file that fails is reported and the others carry on; the exit
-code is 1 if any failed. Output names are checked before any work starts: an unsupported extension, two inputs with the
-same output, or `-` with several inputs is an error. Each output is written under a temporary name and renamed, so an
+A batch shows a progress bar and a summary on stderr. A file that fails, or a subfolder that cannot be read, is reported
+and the others carry on; the exit code is 1 if any failed. Output names are checked before any work starts: an unsupported
+extension, two inputs with the same output, an output that is one of the inputs, or `-` with several inputs is an error. Each output is written under a temporary name and renamed, so an
 interrupted run leaves no half-written image under the final name.
 
 | Option | Default | Meaning |
@@ -115,7 +115,7 @@ interrupted run leaves no half-written image under the final name.
 | `--threads <N>` | all cores | Threads for pixel work, shared by all jobs |
 | `-q, --quality <Q>` | 95 | JPEG quality, 1 to 100 |
 | `--png-compression <LEVEL>` | fast | `none`, `fast`, `balanced` or `high`. `balanced` makes files less than half the size of `fast`, but takes many times longer |
-| `-d, --downscale <N>` | 1 | Whole-number factor. For a Bayer image the 2x2 debayer already counts as 2: `2` is the debayer only, `4` the debayer and another 2 |
+| `-d, --downscale <N>` | 1 | Whole-number factor. For a Bayer image the 2x2 debayer already counts as 2: `1` and `2` are the debayer only, `4` the debayer and another 2 |
 | `-p, --preview` | off | 2x2 binning for mono images |
 | `--no-debayer` | off | Keep the raw Bayer mosaic, as a grey image |
 | `--vng` | off | Debayer at full resolution (VNG) instead of 2x2 blocks; slower |

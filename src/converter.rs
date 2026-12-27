@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::formats;
 use crate::output::{self, PngCompression};
@@ -48,7 +48,7 @@ impl ImageConverter {
     }
 
     /// Shrink by an integer factor (1 = full size; 0 counts as 1). The super-pixel debayer already halves a Bayer image, so for
-    /// one 2 means the debayer alone and 4 the debayer and a further factor 2.
+    /// one 1 and 2 both mean the debayer alone, and 4 the debayer and a further factor 2.
     pub fn with_downscale(mut self, factor: usize) -> Self {
         // Factor 0 would divide-by-zero in the downscale kernels.
         self.downscale = factor.max(1);
@@ -177,7 +177,7 @@ impl ImageConverter {
             .context("Image save failed")
     }
 
-    /// Process a FITS/XISF image and save the result as JPEG or PNG.
+    /// Process a FITS/XISF image and save the result as JPEG or PNG. An output that is the input file itself is an error.
     pub fn convert<P: AsRef<Path>, Q: AsRef<Path>>(
         &self,
         input_path: P,
@@ -185,6 +185,9 @@ impl ImageConverter {
     ) -> Result<()> {
         // Reject an unsupported output extension before the (expensive) processing.
         output::OutputFormat::from_path(output_path.as_ref())?;
+        if output::same_file(input_path.as_ref(), output_path.as_ref()) {
+            bail!("the output {} would replace the input", output_path.as_ref().display());
+        }
         let image = self.process(&input_path)?;
 
         output::save_image_with(&image, output_path.as_ref(), self.quality, self.png_compression)

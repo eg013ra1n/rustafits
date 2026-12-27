@@ -87,6 +87,8 @@ pub use converter::ImageConverter;
 /// — alpha is discarded by the encoder, so callers must not pre-strip it.
 pub use output::encode_jpeg;
 pub use output::{encode_png, OutputFormat, PngCompression};
+#[doc(hidden)]
+pub use output::same_file;
 pub use rayon::{ThreadPool, ThreadPoolBuilder};
 /// The Moffat LM solve counters (feature `lm-counters`; zero numeric effect).
 #[cfg(feature = "lm-counters")]

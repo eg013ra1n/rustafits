@@ -55,8 +55,7 @@ const COLUMNS: &[(&str, &[&str])] = &[
 ];
 
 pub fn run(args: InfoArgs) -> Result<bool> {
-    let inputs = batch::collect_inputs(&args.paths, args.recursive)?;
-    let mut ok = true;
+    let (inputs, mut ok) = batch::collect_inputs(&args.paths, args.recursive)?;
     if args.facts {
         for input in &inputs {
             let file = input.path.display().to_string();
@@ -112,7 +111,7 @@ pub fn run(args: InfoArgs) -> Result<bool> {
 }
 
 fn first_of(h: &ImageHeader, keys: &[&str]) -> String {
-    keys.iter().find_map(|k| h.get(k)).filter(|v| !v.is_empty()).unwrap_or("-").to_string()
+    keys.iter().filter_map(|k| h.get(k)).find(|v| !v.trim().is_empty()).unwrap_or("-").to_string()
 }
 
 /// One `--facts` line: the file as given, then the `FrameFacts` fields.

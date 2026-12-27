@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An output that is one of the inputs is refused**, by any spelling of its path, link or letter case. A FITS file named
+  `.jpg` was replaced by its own picture, and the frame was lost. `ImageConverter::convert` refuses it too.
+- `rustafits DIR -r` reports a subfolder it cannot read and goes on (the exit code is 1), and does not walk a link back to
+  a parent folder again.
+- The `._name.fits` files macOS leaves beside frames are not taken from a folder.
+- Two inputs whose outputs differ only in letter case are refused on Windows and macOS. One replaced the other.
+- `rustafits info` passes over a blank keyword to the next one that has the value.
+- An odd `--downscale` or `with_downscale` factor holds for a debayered image: 3 gave half the size, not a third.
+- The example `analyze_batch` without files prints how to call it.
+
+## [Unreleased]
+
 `MEASURE_VERSION` goes from 16 to 17: measure frames of a one-shot-colour camera again. The figures of mono and
 debayered frames stay the same, except `trail_r_squared` as described below.
 

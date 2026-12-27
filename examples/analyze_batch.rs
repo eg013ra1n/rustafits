@@ -2,8 +2,8 @@
 //!
 //!     cargo run --example analyze_batch --release -- tests/mono.fits tests/osc.fits
 //!
-//! With no paths it reads every `.fits` in `tests/no_trails`. Two files are measured at a time (a large frame is
-//! hundreds of MB); each measurement runs on one shared pool, as `rustafits analyze` does.
+//! Two files are measured at a time (a large frame is hundreds of MB); each measurement runs on one shared pool, as
+//! `rustafits analyze` does.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -40,24 +40,12 @@ fn measure(path: &Path, opts: &FrameOptions, pool: &Arc<ThreadPool>) -> Result<R
     })
 }
 
-/// The paths on the command line, else the `.fits` files of `tests/no_trails`, sorted.
-fn input_paths() -> Result<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    if files.is_empty() {
-        let dir = "tests/no_trails";
-        files = std::fs::read_dir(dir)
-            .with_context(|| format!("cannot read {dir}"))?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "fits"))
-            .collect();
-        files.sort();
-    }
-    Ok(files)
-}
-
 fn main() -> Result<ExitCode> {
-    let files = input_paths()?;
+    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if files.is_empty() {
+        eprintln!("usage: analyze_batch FILE...");
+        return Ok(ExitCode::from(2));
+    }
     let opts = FrameOptions::default();
     let measure_pool = Arc::new(ThreadPoolBuilder::new().build().context("failed to create the measurement pool")?);
     let file_pool = ThreadPoolBuilder::new()

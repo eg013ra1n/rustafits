@@ -30,7 +30,7 @@ fn check_drawn_size(meta: &ImageMetadata, config: &ProcessConfig) -> Result<()> 
     let mosaic = meta.channels < 3 && meta.bayer_pattern != BayerPattern::None;
     let shrink = if mosaic && config.apply_debayer && !config.vng_debayer {
         // the super-pixel is a factor of 2 itself
-        2 * (config.downscale_factor / 2).max(1)
+        config.downscale_factor.max(2)
     } else if config.preview_mode && meta.channels < 3 && !mosaic {
         2 * config.downscale_factor
     } else {
@@ -92,32 +92,21 @@ fn process_u16(
     if config.apply_debayer && meta.bayer_pattern != BayerPattern::None {
         // Debayer first: u16 mono → f32 planar RGB.
         //
-        // The two debayers reduce differently, and that is what `extra` below
-        // is about. Super-pixel folds each 2x2 Bayer tile into one pixel, so it
-        // *is* a 2x downscale and only the remainder of `downscale_factor` is
-        // left to apply. VNG keeps the native grid, so the whole factor still
-        // has to be applied.
-        let (mut rgb, mut ow, mut oh) = if config.vng_debayer {
+        // The two debayers reduce differently: super-pixel folds each 2x2 Bayer
+        // tile into one pixel, so it *is* a 2x downscale and only the rest of
+        // `downscale_factor` is left to apply. VNG keeps the native grid, so
+        // the whole factor still has to be applied.
+        let (rgb, ow, oh) = if config.vng_debayer {
             let cfa = color::u16_to_f32(&data);
             // The u16 plane is dead from here on; release it before VNG
             // allocates its 12-bytes-per-pixel planar RGB output.
             drop(std::mem::take(&mut data));
             let rgb = vng::vng_debayer_f32(&cfa, width, height, meta.bayer_pattern);
-            (rgb, width, height)
+            shrink_native(rgb, width, height, config.downscale_factor)
         } else {
-            debayer::super_pixel_debayer_u16(&data, width, height, meta.bayer_pattern)
+            let (rgb, _, _) = debayer::super_pixel_debayer_u16(&data, width, height, meta.bayer_pattern);
+            downscale::downscale_super_pixel(rgb, width, height, config.downscale_factor)
         };
-        let extra = if config.vng_debayer {
-            config.downscale_factor
-        } else {
-            config.downscale_factor / 2
-        };
-        if extra > 1 {
-            let (d, nw, nh) = downscale::downscale_f32_planar(&rgb, ow, oh, 3, extra);
-            rgb = d;
-            ow = nw;
-            oh = nh;
-        }
         width = ow;
         height = oh;
         float_data = rgb;
@@ -169,26 +158,16 @@ fn process_f32(
 
     if channels == 1 && config.apply_debayer && meta.bayer_pattern != BayerPattern::None {
         // Debayer first: f32 mono → f32 planar RGB. See `process_u16` for why
-        // `extra` differs between the two debayers.
-        let (mut rgb, mut ow, mut oh) = if config.vng_debayer {
+        // the downscale differs between the two debayers.
+        let (rgb, ow, oh) = if config.vng_debayer {
             let rgb = vng::vng_debayer_f32(&data, width, height, meta.bayer_pattern);
             // The CFA plane is dead from here on — see `process_u16`.
             drop(std::mem::take(&mut data));
-            (rgb, width, height)
+            shrink_native(rgb, width, height, config.downscale_factor)
         } else {
-            debayer::super_pixel_debayer_f32(&data, width, height, meta.bayer_pattern)
+            let (rgb, _, _) = debayer::super_pixel_debayer_f32(&data, width, height, meta.bayer_pattern);
+            downscale::downscale_super_pixel(rgb, width, height, config.downscale_factor)
         };
-        let extra = if config.vng_debayer {
-            config.downscale_factor
-        } else {
-            config.downscale_factor / 2
-        };
-        if extra > 1 {
-            let (d, nw, nh) = downscale::downscale_f32_planar(&rgb, ow, oh, 3, extra);
-            rgb = d;
-            ow = nw;
-            oh = nh;
-        }
         width = ow;
         height = oh;
         float_data = rgb;
@@ -227,6 +206,15 @@ fn process_f32(
     }
 
     apply_stretch_and_finalize(float_data, width, height, is_color, num_channels, &meta, config)
+}
+
+/// The whole `factor` on three planes of full size.
+fn shrink_native(rgb: Vec<f32>, width: usize, height: usize, factor: usize) -> (Vec<f32>, usize, usize) {
+    if factor > 1 {
+        downscale::downscale_f32_planar(&rgb, width, height, 3, factor)
+    } else {
+        (rgb, width, height)
+    }
 }
 
 fn compute_stretch_coefficients_u16(channel_data: &[u16]) -> stretch::StretchCoeffs {

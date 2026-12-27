@@ -55,6 +55,21 @@ pub fn encode_jpeg(
     .map_err(|e| anyhow::anyhow!("JPEG encoding failed: {e}"))
 }
 
+/// Whether two paths name one existing file: by another spelling, a link, or another letter case on a volume that ignores
+/// it. Shared with the `rustafits` program; not covered by semantic versioning.
+#[doc(hidden)]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
 /// Output file format, chosen from the output path's extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
