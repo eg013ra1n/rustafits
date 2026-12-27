@@ -29,6 +29,22 @@ Background for the ladder comes from the **histogram mode**, not a mean: a mean
 chases the bright extended light of a nebula, the mode does not. Noise is a
 3-sigma-clipped RMS about that background.
 
+### Any unit is read as camera counts
+
+The levels, the histogram (bins 1 to 64999) and the smallest noise are in 16-bit counts. An image in another unit is
+brought to counts first, by one factor and, where needed, one offset; `peak`, `flux`, `background` and `noise` are given
+back in the image's own unit.
+
+- **Values from 0 to 1** are multiplied by 65535. Whether a float image is in that range is told from its values
+  (`scale::float`); an image of whole numbers is in counts. The rule's limit: a float FITS in counts with its sky at 0 and
+  no more than 1 pixel in 1000 above 2 reads as 0 to 1.
+- **A sky at or above 65000** is scaled into the middle of the histogram.
+- **A sky less than 3 sigma above zero**, or below it, in an image with negative values is lifted by a pedestal.
+
+The sky and its noise are the median and the MAD of about 65000 pixels. An image whose sky lies inside the range is read
+as it is. Pixels of exactly 0 (the empty border of an aligned frame) and pixels that are no finite number are not counted.
+An integer image clipped at 0 has lost the lower half of its noise: its background and noise stay a little off.
+
 ### The star cap is applied after a full scan
 
 `max_stars` caps the *result*, not the scan. Each ladder level completes its

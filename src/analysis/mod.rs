@@ -66,11 +66,11 @@ pub struct FastStar {
     /// Pass-1 (intensity-weighted) centroid Y — always the unrefined value.
     /// See [`FastStar::raw_x`] for the full contract.
     pub raw_y: f32,
-    /// Background-subtracted peak value (ADU).
+    /// Background-subtracted peak value, in the unit of the pixels read (as `flux`, `background` and `noise` are).
     pub peak: f32,
-    /// Background-subtracted total flux (ADU).
+    /// Background-subtracted total flux.
     pub flux: f32,
-    /// Aperture-photometry SNR (`flux / sqrt(flux + π r² σ²)`). Discriminates
+    /// Aperture-photometry SNR (`flux / sqrt(flux + π r² σ²)`, in camera counts). Discriminates
     /// compact point sources from extended structure that has high flux but
     /// is spread over a large aperture (galaxy/nebula knots).
     pub snr: f32,
@@ -119,9 +119,10 @@ pub struct FastAnalysisResult {
     pub height: usize,
     /// Stars sorted by flux descending, capped at `max_stars`.
     pub stars: Vec<FastStar>,
-    /// Global background level (ADU).
+    /// Global background level, in the unit of the pixels read: a FITS file's own, camera counts (0 to 65535) for an XISF
+    /// file in the range 0 to 1.
     pub background: f32,
-    /// Background noise sigma (ADU).
+    /// Background noise sigma, in the same unit.
     pub noise: f32,
     /// Per-stage timing breakdown.
     pub timing: FastDetectTiming,
@@ -233,6 +234,9 @@ impl ImageAnalyzer {
     ///
     /// The centroids are good to about 0.3 to 0.5 px. No profile is fitted unless [`Self::with_centroid_refine`] asks. For
     /// widths, shapes and frame figures use [`crate::star_measure::analysis_mode`].
+    ///
+    /// The unit of the file does not matter: a float image is read as 0 to 1 or as counts by its own values
+    /// ([`mod@crate::scale::float`] says what that rule cannot tell).
     pub fn detect_fast<P: AsRef<Path>>(&self, path: P) -> Result<FastAnalysisResult> {
         let path = path.as_ref();
         match &self.thread_pool {
@@ -250,11 +254,13 @@ impl ImageAnalyzer {
         height: usize,
         channels: usize,
     ) -> Result<FastAnalysisResult> {
+        let run = || {
+            let unit = counts_per_unit(data, width, height, channels, BayerPattern::None);
+            self.run_fast_detection(data, width, height, channels, unit)
+        };
         match &self.thread_pool {
-            Some(pool) => pool.install(|| {
-                self.run_fast_detection(data, width, height, channels)
-            }),
-            None => self.run_fast_detection(data, width, height, channels),
+            Some(pool) => pool.install(run),
+            None => run(),
         }
     }
 
@@ -282,9 +288,16 @@ impl ImageAnalyzer {
             "fast detection stage timing"
         );
 
-        let f32_data = match pixel_data {
-            PixelData::Float32(d) => d,
-            PixelData::Uint16(d) => u16_to_f32(&d),
+        let (f32_data, unit) = match pixel_data {
+            PixelData::Float32(d) => {
+                let mut unit = counts_per_unit(&d, meta.width, meta.height, meta.channels, meta.bayer_pattern);
+                // the XISF reader gives counts already, however dark the image
+                if unit != 1.0 && formats::read_header(path)?.format == crate::FileFormat::Xisf {
+                    unit = 1.0;
+                }
+                (d, unit)
+            }
+            PixelData::Uint16(d) => (u16_to_f32(&d), 1.0),
         };
 
         let mut data = f32_data;
@@ -299,7 +312,7 @@ impl ImageAnalyzer {
             data = debayer::interpolate_green_f32(&data, width, height, meta.bayer_pattern);
         }
 
-        let mut result = self.run_fast_detection(&data, width, height, channels)?;
+        let mut result = self.run_fast_detection(&data, width, height, channels, unit)?;
         result.timing.read_ms = read_ms;
         result.timing.total_ms += read_ms;
         Ok(result)
@@ -310,9 +323,12 @@ impl ImageAnalyzer {
         meta: &ImageMetadata,
         pixels: &PixelData,
     ) -> Result<FastAnalysisResult> {
-        let f32_data = match pixels {
-            PixelData::Float32(d) => std::borrow::Cow::Borrowed(d.as_slice()),
-            PixelData::Uint16(d) => std::borrow::Cow::Owned(u16_to_f32(d)),
+        let (f32_data, unit) = match pixels {
+            PixelData::Float32(d) => (
+                std::borrow::Cow::Borrowed(d.as_slice()),
+                counts_per_unit(d, meta.width, meta.height, meta.channels, meta.bayer_pattern),
+            ),
+            PixelData::Uint16(d) => (std::borrow::Cow::Owned(u16_to_f32(d)), 1.0),
         };
 
         let mut data = f32_data.into_owned();
@@ -327,7 +343,7 @@ impl ImageAnalyzer {
             data = debayer::interpolate_green_f32(&data, width, height, meta.bayer_pattern);
         }
 
-        self.run_fast_detection(&data, width, height, channels)
+        self.run_fast_detection(&data, width, height, channels, unit)
     }
 
     /// Fast detection pipeline used by plate solving — luminance extraction
@@ -342,12 +358,16 @@ impl ImageAnalyzer {
     /// Moffat-LM refinement pass runs after detection and may improve
     /// centroid accuracy to ~0.05 px (at SNR≥20). The fast path (refine=false)
     /// is byte-identical to the pre-refinement implementation.
+    ///
+    /// The detector's levels are in camera counts: a plane in another unit is brought to them first (`unit`,
+    /// [`counts_per_unit`]; [`adaptive_detection::ToCounts`]), and the figures of the result are given back in the plane's.
     fn run_fast_detection(
         &self,
         data: &[f32],
         width: usize,
         height: usize,
         channels: usize,
+        unit: f32,
     ) -> Result<FastAnalysisResult> {
         use rayon::prelude::*;
 
@@ -368,6 +388,15 @@ impl ImageAnalyzer {
             Cow::Borrowed(_) => LUM_BORROW_COUNT.with(|c| c.set(c.get() + 1)),
             Cow::Owned(_) => LUM_OWNED_COUNT.with(|c| c.set(c.get() + 1)),
         }
+        let to_counts = adaptive_detection::ToCounts::of(&lum, unit);
+        let lum = if to_counts.is_identity() { lum } else { Cow::Owned(to_counts.apply(&lum)) };
+        let levels = match self.config.detection_levels {
+            DetectionLevels::Absolute { above_bg_1, above_bg_2 } => DetectionLevels::Absolute {
+                above_bg_1: above_bg_1 * to_counts.factor,
+                above_bg_2: above_bg_2 * to_counts.factor,
+            },
+            levels => levels,
+        };
         let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         tracing::debug!(
             stage = "prep",
@@ -377,7 +406,7 @@ impl ImageAnalyzer {
 
         let t_bg = std::time::Instant::now();
         let (background, noise) =
-            adaptive_detection::background_and_noise(&lum, width, height);
+            adaptive_detection::background_and_noise(&lum, width, height, to_counts.offset);
         let background_ms = t_bg.elapsed().as_secs_f64() * 1000.0;
         tracing::debug!(
             stage = "background",
@@ -394,7 +423,7 @@ impl ImageAnalyzer {
             height,
             self.config.max_stars,
             0.8,
-            self.config.detection_levels,
+            levels,
             // Same (lum, width, height) already computed just above for the
             // result's own background/noise fields — lum is not mutated in
             // between, so this is the identical pair the detector would
@@ -478,6 +507,13 @@ impl ImageAnalyzer {
         }
         // --- end PSF refinement -----------------------------------------------
 
+        for star in &mut stars {
+            star.peak /= to_counts.factor;
+            star.flux /= to_counts.factor;
+        }
+        let background = (background - to_counts.offset) / to_counts.factor;
+        let noise = noise / to_counts.factor;
+
         let total_ms = pipeline_start.elapsed().as_secs_f64() * 1000.0;
         tracing::debug!(
             stage = "total",
@@ -502,6 +538,18 @@ impl ImageAnalyzer {
         })
     }
 
+}
+
+/// The camera counts one unit of a float plane stands for: 65535 when [`mod@crate::scale::float`] reads it in the range 0 to 1,
+/// else 1. A plane of whole numbers is in counts, however dark it is.
+fn counts_per_unit(data: &[f32], width: usize, height: usize, channels: usize, pattern: BayerPattern) -> f32 {
+    use crate::scale::float::{measured_float_scale, FloatFamily};
+    let family = measured_float_scale(data, 1.0, width, height, channels, pattern).family;
+    if family == FloatFamily::Unit && data.iter().any(|v| v.is_finite() && v.fract() != 0.0) {
+        65535.0
+    } else {
+        1.0
+    }
 }
 
 impl Default for ImageAnalyzer {

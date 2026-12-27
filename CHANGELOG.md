@@ -5,6 +5,16 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `ImageAnalyzer::detect_fast*` finds the stars of a FITS file whose values run from 0 to 1 (it found none), so a plate
+  solver works on such files. An image whose sky lies above 65000 or around zero (a sum of frames, 32-bit integers, a
+  calibrated frame without a pedestal) gets its real background and noise, and one above 65000 is no longer very slow.
+  Infinite pixels no longer spoil the noise. `peak`, `flux`, `background` and `noise` are in the image's own unit, and
+  so are the levels of `DetectionLevels::Absolute`. An image in camera counts lists the same stars as before.
+
 ## [2.1.1] — 2026-12-27
 
 ### Fixed
