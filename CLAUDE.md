@@ -45,7 +45,8 @@ Pipeline flow for u16 data:
    folded in (column / row swap of the 2×2 cell: `formats::shift_bayer_pattern`),
    so it addresses the stored pixels as read — in file row order, whatever
    `flip_vertical` says. FITS folds them onto `BAYERPAT`; XISF folds them onto
-   whatever pattern its scan found (`BAYERPAT` or `<ColorFilterArray>`, both
+   whatever pattern its scan found (`BAYERPAT`, else `<ColorFilterArray>`, else,
+   for a one-channel image, the property `PCL:CFASourcePattern`; all with the
    `<FITSKeyword>` offsets). Each reader reads an offset by the catalog's own rule
    (`header`, the rule of Athenaeum's `frames.xbayroff` / `ybayroff` columns, so the
    render, the Analysis and the catalog agree): FITS `FitsHeader::get_i32` on the key
@@ -65,7 +66,9 @@ Pipeline flow for u16 data:
 3. Downscale (integer factor, operates on raw u16 before float conversion when possible)
 4. u16→f32 conversion (SIMD-accelerated)
 5. Preview binning (optional 2x2)
-6. Auto-stretch (median-based STF: `((m-1)*x) / ((2m-1)*x - m)`, max_input always 65536.0)
+6. Auto-stretch (median-based STF: `((m-1)*x) / ((2m-1)*x - m)`, on the range 0..65536, `max_input`; for data outside it
+   the black point goes below 0 and the white point is the highest sample; a frame whose median is its empty value is
+   stretched by the other samples)
 7. Color conversion to interleaved u8 RGB/RGBA
 
 ### Internal Pixel Format

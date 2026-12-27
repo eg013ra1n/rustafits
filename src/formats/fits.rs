@@ -216,6 +216,27 @@ fn check_dims(hdr: &FitsHeader) -> Result<()> {
     Ok(())
 }
 
+/// The `available` bytes of data hold the image ([`check_dims`] passed). Asked before any memory is taken for it: an
+/// allocation the system refuses aborts the process.
+fn check_available(hdr: &FitsHeader, channels: usize, available: u64) -> Result<()> {
+    let needed = hdr.naxis1 * hdr.naxis2 * channels * (hdr.bitpix.unsigned_abs() as usize / 8);
+    if needed as u64 > available {
+        bail!(
+            "FITS image {}x{}x{channels} (BITPIX {}) needs {needed} bytes of data, the file has {available}",
+            hdr.naxis1,
+            hdr.naxis2,
+            hdr.bitpix
+        );
+    }
+    Ok(())
+}
+
+/// The bytes of the file from the reader's position to its end.
+fn bytes_left(reader: &mut BufReader<File>) -> Result<u64> {
+    let len = reader.get_ref().metadata().context("Failed to read FITS file")?.len();
+    Ok(len.saturating_sub(reader.stream_position().context("Failed to read FITS file")?))
+}
+
 /// The primary header, when the file is plain FITS (not gzip) with its image
 /// in the primary HDU: the in-place reader's case. `None` for everything left
 /// to fitsio-pure ([`image_hdu`]): gzip, and an empty primary (`NAXIS = 0`)
@@ -372,12 +393,15 @@ pub fn read_fits_image(path: &Path) -> Result<(ImageMetadata, PixelData)> {
     let mut reader = BufReader::new(file);
 
     match plain_primary_header(&mut reader, path, None)? {
-        Some(hdr) => read_pixels(&hdr, &mut reader),
+        Some(hdr) => {
+            let available = bytes_left(&mut reader)?;
+            read_pixels(&hdr, &mut reader, available)
+        }
         None => {
             let bytes = read_fits_bytes(path)?;
             let (header, data) = image_hdu(&bytes)?;
             let hdr = read_fits_header(&mut header.as_slice(), path, None)?;
-            read_pixels(&hdr, &mut &*data)
+            read_pixels(&hdr, &mut &*data, data.len() as u64)
         }
     }
 }
@@ -388,24 +412,28 @@ pub(crate) fn read_fits_stored(path: &Path) -> Result<Image> {
     let mut reader = BufReader::new(file);
 
     match plain_primary_header(&mut reader, path, None)? {
-        Some(hdr) => stored_pixels(&hdr, &mut reader),
+        Some(hdr) => {
+            let available = bytes_left(&mut reader)?;
+            stored_pixels(&hdr, &mut reader, available)
+        }
         None => {
             let bytes = read_fits_bytes(path)?;
             let (header, data) = image_hdu(&bytes)?;
             let hdr = read_fits_header(&mut header.as_slice(), path, None)?;
-            stored_pixels(&hdr, &mut &*data)
+            stored_pixels(&hdr, &mut &*data, data.len() as u64)
         }
     }
 }
 
 /// The data unit `reader` is positioned at, in stored values. It is read and decoded a piece at a time, so the raw bytes
 /// of a whole frame are never held beside its samples.
-fn stored_pixels<R: Read>(hdr: &FitsHeader, reader: &mut R) -> Result<Image> {
+fn stored_pixels<R: Read>(hdr: &FitsHeader, reader: &mut R, available: u64) -> Result<Image> {
     check_dims(hdr)?;
     let (channels, _, _) = layout(hdr)?;
     let Some(kind) = SampleKind::for_bitpix(hdr.bitpix, hdr.bzero, hdr.bscale) else {
         bail!("Unsupported BITPIX value: {}", hdr.bitpix);
     };
+    check_available(hdr, channels, available)?;
     const PIECE: usize = 65536;
     let mut data = vec![0f32; hdr.naxis1 * hdr.naxis2 * channels];
     let mut raw = vec![0u8; PIECE.min(data.len()) * kind.bytes_per_sample()];
@@ -422,9 +450,11 @@ fn stored_pixels<R: Read>(hdr: &FitsHeader, reader: &mut R) -> Result<Image> {
 fn read_pixels<R: Read>(
     hdr: &FitsHeader,
     reader: &mut R,
+    available: u64,
 ) -> Result<(ImageMetadata, PixelData)> {
     check_dims(hdr)?;
     let (channels, bayer_pattern, flip_vertical) = layout(hdr)?;
+    check_available(hdr, channels, available)?;
 
     let num_pixels = hdr.naxis1 * hdr.naxis2 * channels;
     let bytes_per_pixel = (hdr.bitpix.unsigned_abs() as usize) / 8;
@@ -449,13 +479,22 @@ fn read_pixels<R: Read>(
             // value on any host; the loops below auto-vectorize.
             let bzero = hdr.bzero;
             let bscale = hdr.bscale;
-            if bzero == 0.0 {
-                // BITPIX 16 without a BZERO card (`scale::fits_bzero` lifts a stated 0): signed values as written,
-                // negatives kept.
+            if bzero == 32768.0 && bscale == 1.0 {
+                // signed→unsigned via byte-swap + XOR 0x8000
+                let convert = |d: &mut [u16]| d.iter_mut().for_each(|v| *v = u16::from_be(*v) ^ 0x8000);
+                if use_par {
+                    u16_data.par_chunks_mut(CHUNK).for_each(convert);
+                } else {
+                    convert(&mut u16_data);
+                }
+                (DataType::Uint16, PixelData::Uint16(u16_data))
+            } else {
+                // Any other zero and scale: the values they give, negatives and fractions kept. Without a BZERO card
+                // (`scale::fits_bzero` lifts a stated 0) they are the signed values as written.
                 let mut f32_data = vec![0f32; num_pixels];
                 let convert = |s: &[u16], d: &mut [f32]| {
                     for (v, out) in s.iter().zip(d) {
-                        *out = (bscale * f64::from(u16::from_be(*v) as i16)) as f32;
+                        *out = (bzero + bscale * f64::from(u16::from_be(*v) as i16)) as f32;
                     }
                 };
                 if use_par {
@@ -464,25 +503,6 @@ fn read_pixels<R: Read>(
                     convert(&u16_data, &mut f32_data);
                 }
                 (DataType::Float32, PixelData::Float32(f32_data))
-            } else {
-                let convert: &(dyn Fn(&mut [u16]) + Sync) = if bzero == 32768.0 && bscale == 1.0 {
-                    // Fast path: signed→unsigned via byte-swap + XOR 0x8000
-                    &|d: &mut [u16]| d.iter_mut().for_each(|v| *v = u16::from_be(*v) ^ 0x8000)
-                } else {
-                    &move |d: &mut [u16]| {
-                        for v in d.iter_mut() {
-                            let val = u16::from_be(*v) as i16;
-                            let scaled = bzero + bscale * val as f64;
-                            *v = scaled.clamp(0.0, 65535.0) as u16;
-                        }
-                    }
-                };
-                if use_par {
-                    u16_data.par_chunks_mut(CHUNK).for_each(convert);
-                } else {
-                    convert(&mut u16_data);
-                }
-                (DataType::Uint16, PixelData::Uint16(u16_data))
             }
         }
         -32 | 32 => {
@@ -1180,6 +1200,53 @@ mod tests {
         let (zero, twin) = (read(0), read(32768));
         assert_eq!(zero, twin);
         assert_eq!((zero.1, &zero.0[..5]), ("u16", &[0, 32767, 32768, 65535, 3855][..]));
+    }
+
+    #[test]
+    fn bitpix16_with_another_zero_or_scale_keeps_its_values() {
+        let stored: Vec<i16> = (0..1000).map(|i| [i16::MIN, -1, 0, 1, i16::MAX, -31568][i % 6]).collect();
+        for (zero, scale) in [(100.0, 1.0), (40.0, 0.001), (32768.0, 2.0), (-7.5, 1.0)] {
+            let path = scratch(&format!("b16_{zero}_{scale}"));
+            let mut cards = image_cards(16, &[100, 10]);
+            cards.extend([make_card("BZERO", zero), make_card("BSCALE", scale)]);
+            let mut bytes = build_header_block(&cards);
+            bytes.extend(stored.iter().flat_map(|v| v.to_be_bytes()));
+            std::fs::write(&path, bytes).unwrap();
+            let (meta, pixels) = read_fits_image(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            let PixelData::Float32(out) = pixels else { panic!("BZERO {zero} BSCALE {scale}: expected Float32") };
+            assert!(meta.dtype == DataType::Float32);
+            assert!(out.iter().zip(&stored).all(|(&got, &v)| got == (zero + scale * f64::from(v)) as f32), "{:?}", &out[..6]);
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rustafits_test_{name}_{}.fits", std::process::id()))
+    }
+
+    fn image_cards(bitpix: i32, axes: &[usize]) -> Vec<String> {
+        let mut cards = vec![make_card("SIMPLE", "T"), make_card("BITPIX", bitpix), make_card("NAXIS", axes.len())];
+        cards.extend(axes.iter().enumerate().map(|(i, n)| make_card(&format!("NAXIS{}", i + 1), n)));
+        cards
+    }
+
+    /// A header may state any size: what the file cannot hold is an error before any memory is taken for it (an
+    /// allocation the system refuses aborts the process).
+    #[test]
+    fn a_size_the_file_cannot_hold_is_an_error() {
+        let path = scratch("huge");
+        for bitpix in [8, 16, 32, -32, -64] {
+            let mut bytes = build_header_block(&image_cards(bitpix, &[1_500_000_000, 1_500_000_000]));
+            bytes.extend([0u8; FITS_BLOCK_SIZE]);
+            std::fs::write(&path, &bytes).unwrap();
+            for err in [read_fits_image(&path).err().unwrap(), read_fits_stored(&path).err().unwrap()] {
+                let text = format!("{err:#}");
+                assert!(text.contains("1500000000x1500000000"), "BITPIX {bitpix}: {text}");
+                // eight bytes a sample are more than an address holds
+                assert!(text.contains(if bitpix == -64 { "too large" } else { "the file has 2880" }), "BITPIX {bitpix}: {text}");
+            }
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     /// Stored samples of a synthetic image, as a plain FITS data unit holds them.

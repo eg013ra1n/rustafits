@@ -14,7 +14,8 @@
 //! - XISF: every other field from the scanner's own keyword map, keyed by the element's `name` as written, the last
 //!   element of a name winning, the value verbatim (`IMAGETYP`, `DATE-OBS` and `BAYERPAT` untrimmed, as the scanner
 //!   hands them on), with the scanner's fallbacks: `<Image geometry>` for the size, the binning `<Property>`s,
-//!   `<ColorFilterArray pattern>` for a missing or blank `BAYERPAT`;
+//!   `<ColorFilterArray pattern>` for a missing or blank `BAYERPAT`, and for a one-channel image without either the
+//!   property `PCL:CFASourcePattern`;
 //! - `imagetyp`: Athenaeum's `ImageType::from_str` (upper-cased, the names its `ImageType` serializes to), `IMAGETYP`
 //!   first, then `FRAME`;
 //! - `origin`: Athenaeum's `calibration::geometry::origin_from_keys` (`XORGSUBF` and `YORGSUBF`, both or neither, an
@@ -101,7 +102,8 @@ pub struct FrameFacts {
     pub date_obs: Option<String>,
     /// `TIME-OBS`, the text as written.
     pub time_obs: Option<String>,
-    /// `BAYERPAT` (XISF: else `<ColorFilterArray pattern>`) as the file states it: the offsets are not applied to it.
+    /// `BAYERPAT` (XISF: else `<ColorFilterArray pattern>`, else `PCL:CFASourcePattern` of a one-channel image) as the
+    /// file states it: the offsets are not applied to it.
     pub bayerpat: Option<String>,
     /// `XBAYROFF`, the CFA phase offset; absent stays `None`.
     pub xbayroff: Option<i64>,
@@ -296,6 +298,22 @@ fn sample_format_bitpix(format: &str) -> Option<i64> {
     }
 }
 
+/// The samples and the channels of an XISF `geometry` (`width:height:channels`); no samples when it is not one.
+fn image_size(geometry: &str) -> (u64, u64) {
+    let sizes: Option<Vec<u64>> = geometry.split(':').map(|n| n.parse().ok()).collect();
+    match sizes.as_deref() {
+        Some(&[w, h]) => (w.saturating_mul(h), 1),
+        Some(&[w, h, channels, ..]) => (w.saturating_mul(h).saturating_mul(channels), channels),
+        _ => (0, 0),
+    }
+}
+
+/// `<Property id="PCL:CFASourcePattern">`: PixInsight's note of the mosaic an image came from.
+fn is_cfa_source_property(e: &quick_xml::events::BytesStart) -> bool {
+    e.name().as_ref() == b"Property"
+        && e.try_get_attribute("id").ok().flatten().is_some_and(|id| id.value.as_ref() == b"PCL:CFASourcePattern")
+}
+
 /// The facts of an XISF XML header block (`parse_xisf_xml`'s loop and lines). `path` names the file in logs.
 pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFacts> {
     use quick_xml::events::Event;
@@ -321,6 +339,12 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
     let mut xisf_shape: (Option<i64>, Option<i64>) = (None, None);
     let mut xisf_properties: HashMap<String, String> = HashMap::new();
     let mut xisf_cfa_pattern: Option<String> = None;
+    // PixInsight's property of the mosaic an image came from, of the image the pixel reader takes (the largest, the first
+    // of equals), and only when that has one channel: a debayered image keeps the property.
+    let mut cfa_source_pattern: Option<String> = None;
+    let mut largest_image = 0;
+    let mut in_mosaic_image = false;
+    let mut in_cfa_source = false;
     let mut buf = Vec::new();
 
     loop {
@@ -355,7 +379,24 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
                     xisf_geometry = Some(wh);
                     xisf_shape = (channels, sample_format);
                 }
+                let size = e.try_get_attribute("geometry").ok().flatten().map_or((0, 0), |a| image_size(&String::from_utf8_lossy(&a.value)));
+                in_mosaic_image = size.0 > largest_image && size.1 == 1;
+                if size.0 > largest_image {
+                    largest_image = size.0;
+                    cfa_source_pattern = None;
+                }
             }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"Image" => in_mosaic_image = false,
+            // Its value is the text of the element or an attribute (an element without text: the arm below).
+            Ok(Event::Start(ref e)) if in_mosaic_image && is_cfa_source_property(e) => {
+                let value = e.try_get_attribute("value").ok().flatten();
+                cfa_source_pattern = value.map(|a| String::from_utf8_lossy(&a.value).into_owned());
+                in_cfa_source = cfa_source_pattern.is_none();
+            }
+            Ok(Event::Text(ref t)) if in_cfa_source => {
+                cfa_source_pattern = t.xml10_content().ok().map(|text| text.into_owned());
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"Property" => in_cfa_source = false,
             // Parse <Property> elements for native XISF metadata
             Ok(Event::Empty(ref e)) if e.name().as_ref() == b"Property" => {
                 let mut prop_id = String::new();
@@ -366,6 +407,9 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
                         b"value" => prop_value = String::from_utf8_lossy(&attr.value).to_string(),
                         _ => {}
                     }
+                }
+                if in_mosaic_image && is_cfa_source_property(e) {
+                    cfa_source_pattern = Some(prop_value.clone());
                 }
                 if !prop_id.is_empty() && !prop_value.is_empty() {
                     xisf_properties.insert(prop_id, prop_value);
@@ -417,7 +461,8 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
     // Fall back to the native XISF <ColorFilterArray> element. An explicit BAYERPAT keyword keeps precedence. The
     // element carries no phase offsets, so xbayroff/ybayroff stay None below.
     let bayerpat = bayerpat.or_else(|| {
-        let raw = xisf_cfa_pattern.as_ref()?;
+        let stated = |pattern: &&String| !pattern.trim().is_empty();
+        let raw = xisf_cfa_pattern.as_ref().filter(stated).or(cfa_source_pattern.as_ref().filter(stated))?;
         let pattern = raw.trim().to_uppercase();
         if !pattern.is_empty() && pattern.bytes().all(|b| matches!(b, b'R' | b'G' | b'B')) {
             tracing::debug!(path = %path.display(), pattern = %pattern, "adopted cfa pattern from xisf element");

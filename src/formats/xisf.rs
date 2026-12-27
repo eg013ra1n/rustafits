@@ -56,6 +56,8 @@ struct XisfImageInfo {
     block_size: u64,
     compression: XisfCompression,
     uncompressed_size: usize,
+    /// `subblocks`: the compressed and the uncompressed size of each stream of the block; empty for a block of one.
+    subblocks: Vec<(usize, usize)>,
     byte_shuffled: bool,
     shuffle_item_size: usize,
     bayer_pattern: BayerPattern,
@@ -67,15 +69,26 @@ struct XisfImageInfo {
     bounds: Option<Option<(f64, f64)>>,
 }
 
-fn parse_sample_format(s: &str) -> XisfSampleFormat {
-    match s {
+impl XisfSampleFormat {
+    fn bytes(self) -> usize {
+        match self {
+            XisfSampleFormat::Uint8 => 1,
+            XisfSampleFormat::Uint16 => 2,
+            XisfSampleFormat::Uint32 | XisfSampleFormat::Float32 => 4,
+            XisfSampleFormat::Float64 => 8,
+        }
+    }
+}
+
+fn parse_sample_format(s: &str) -> Result<XisfSampleFormat> {
+    Ok(match s {
         "UInt8" => XisfSampleFormat::Uint8,
         "UInt16" => XisfSampleFormat::Uint16,
         "UInt32" => XisfSampleFormat::Uint32,
         "Float32" => XisfSampleFormat::Float32,
         "Float64" => XisfSampleFormat::Float64,
-        _ => XisfSampleFormat::Float32,
-    }
+        _ => bail!("{s} XISF samples are not supported: expected UInt8, UInt16, UInt32, Float32 or Float64"),
+    })
 }
 
 fn parse_geometry(s: &str) -> Result<(usize, usize, usize)> {
@@ -158,6 +171,17 @@ fn parse_compression(s: &str) -> Result<(XisfCompression, usize, bool, usize)> {
     Ok((compression, uncompressed_size, byte_shuffled, shuffle_item_size))
 }
 
+/// `subblocks="compressed,uncompressed:..."` (XISF 1.0, compression subblocks).
+fn parse_subblocks(s: &str) -> Result<Vec<(usize, usize)>> {
+    s.split(':')
+        .map(|sizes| {
+            let (compressed, uncompressed) = sizes.split_once(',')?;
+            Some((compressed.trim().parse().ok()?, uncompressed.trim().parse().ok()?))
+        })
+        .collect::<Option<_>>()
+        .with_context(|| format!("Invalid compression subblocks: {s}"))
+}
+
 fn default_image_info() -> XisfImageInfo {
     XisfImageInfo {
         width: 0,
@@ -170,6 +194,7 @@ fn default_image_info() -> XisfImageInfo {
         block_size: 0,
         compression: XisfCompression::None,
         uncompressed_size: 0,
+        subblocks: Vec::new(),
         byte_shuffled: false,
         shuffle_item_size: 1,
         bayer_pattern: BayerPattern::None,
@@ -182,6 +207,7 @@ fn default_image_info() -> XisfImageInfo {
 /// Parse one `<Image>` element's attributes into a fresh `XisfImageInfo`.
 fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo> {
     let mut info = default_image_info();
+    let mut sample_format = None;
     for attr in e.attributes().flatten() {
         let key = std::str::from_utf8(attr.key.as_ref()).unwrap_or("");
         // XISF headers are XML 1.0; 1.0 and 1.1 normalization differ
@@ -198,11 +224,8 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
                 info.channels = c;
             }
             "sampleFormat" => {
-                // not an XISF 1.0 format: its bytes must not be read as floats
-                if &*val == "Int32" {
-                    bail!("32-bit signed integer (Int32) XISF samples are not supported");
-                }
-                info.sample_format = parse_sample_format(&val);
+                // another format's bytes must not be read as floats
+                sample_format = Some(parse_sample_format(&val)?);
             }
             "pixelStorage" => {
                 info.is_planar = val.eq_ignore_ascii_case("planar");
@@ -220,6 +243,9 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
                 info.byte_shuffled = shuffled;
                 info.shuffle_item_size = item_size;
             }
+            "subblocks" => {
+                info.subblocks = parse_subblocks(&val)?;
+            }
             "byteOrder" => {
                 info.byte_order = if val.eq_ignore_ascii_case("big") {
                     XisfByteOrder::Big
@@ -233,14 +259,25 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
             _ => {}
         }
     }
+    info.sample_format = sample_format.context("The XISF image states no sampleFormat")?;
+    // the block and the decoded planes (4 bytes a sample) must both have a size
+    let sample = info.sample_format.bytes().max(4);
+    let size = [info.height, info.channels, sample].iter().try_fold(info.width, |n, &m| n.checked_mul(m));
+    if size.is_none_or(|n| n > isize::MAX as usize) {
+        bail!("XISF image dimensions {}x{}x{} are too large", info.width, info.height, info.channels);
+    }
     Ok(info)
 }
 
 /// Read only the selected Image's direct children. A pattern in an object
 /// name, a comment, a thumbnail or another Image does not describe its pixels.
-fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>) -> Result<BayerPattern> {
+///
+/// PixInsight's property of the mosaic an image came from is the last resort, and only for one channel: a debayered image
+/// keeps it.
+fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>, channels: usize) -> Result<BayerPattern> {
     let mut bayerpat = None;
     let mut cfa = None;
+    let mut source = None;
     loop {
         let event = reader.read_event()?;
         match &event {
@@ -250,6 +287,13 @@ fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>) -> Result<BayerPattern> 
                         bayerpat = xisf_attr(e, b"value");
                     }
                     b"ColorFilterArray" => cfa = xisf_attr(e, b"pattern"),
+                    b"Property" if channels == 1 && xisf_attr(e, b"id").as_deref() == Some("PCL:CFASourcePattern") => {
+                        source = xisf_attr(e, b"value");
+                        if source.is_none() && matches!(event, Event::Start(_)) {
+                            source = Some(reader.read_text(e.name())?.xml10_content()?.into_owned());
+                            continue;
+                        }
+                    }
                     _ => {}
                 }
                 if matches!(event, Event::Start(_)) {
@@ -264,7 +308,12 @@ fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>) -> Result<BayerPattern> 
     // As in header::FrameFacts, the last BAYERPAT wins unless it is blank.
     let value = bayerpat.as_deref().unwrap_or_default().trim();
     let value = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(value).trim();
-    let pattern = if value.is_empty() { cfa.as_deref().unwrap_or_default().trim() } else { value };
+    let pattern = [Some(value), cfa.as_deref(), source.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|pattern| !pattern.is_empty())
+        .unwrap_or_default();
     Ok(match pattern.to_ascii_uppercase().as_str() {
         "RGGB" => BayerPattern::Rggb,
         "BGGR" => BayerPattern::Bggr,
@@ -318,7 +367,7 @@ fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
                 };
                 if keep {
                     if matches!(event, Event::Start(_)) {
-                        candidate.bayer_pattern = read_image_bayer_pattern(&mut reader)?;
+                        candidate.bayer_pattern = read_image_bayer_pattern(&mut reader, candidate.channels)?;
                     }
                     info = Some(candidate);
                 }
@@ -336,20 +385,13 @@ fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
         },
     };
 
-    if info.width == 0 || info.height == 0 {
+    if info.width == 0 || info.height == 0 || info.channels == 0 {
         bail!("Invalid XISF image dimensions");
     }
 
     // If no compression, compute expected size
     if info.compression == XisfCompression::None {
-        let bps = match info.sample_format {
-            XisfSampleFormat::Uint8 => 1,
-            XisfSampleFormat::Uint16 => 2,
-            XisfSampleFormat::Uint32 => 4,
-            XisfSampleFormat::Float32 => 4,
-            XisfSampleFormat::Float64 => 8,
-        };
-        info.uncompressed_size = info.width * info.height * info.channels * bps;
+        info.uncompressed_size = info.width * info.height * info.channels * info.sample_format.bytes();
     }
 
     // Fold the offsets in so the pattern
@@ -398,7 +440,19 @@ fn unshuffle_bytes(data: &mut [u8], item_size: usize) {
     }
 }
 
+/// One stream, which must give `uncompressed_size` bytes. No stream gives more than its codec's largest expansion, so a
+/// larger size is refused before memory is taken for it: 1032 times for deflate (258 bytes from 2 bits, RFC 1951), 255 for
+/// LZ4 (a length byte), 32768 for Zstandard (a 128 KiB block from 4 bytes, RFC 8878).
 fn decompress_block(compressed: &[u8], uncompressed_size: usize, codec: XisfCompression) -> Result<Vec<u8>> {
+    let expansion = match codec {
+        XisfCompression::None => 1,
+        XisfCompression::Zlib => 1032,
+        XisfCompression::Lz4 | XisfCompression::Lz4hc => 255,
+        XisfCompression::Zstd => 32768,
+    };
+    if uncompressed_size > compressed.len().saturating_mul(expansion) {
+        bail!("{} compressed bytes cannot hold the {uncompressed_size} bytes the header declares", compressed.len());
+    }
     match codec {
         XisfCompression::None => Ok(compressed.to_vec()),
         XisfCompression::Zlib => {
@@ -407,12 +461,17 @@ fn decompress_block(compressed: &[u8], uncompressed_size: usize, codec: XisfComp
             let status = decompressor
                 .decompress(compressed, &mut output, flate2::FlushDecompress::Finish)
                 .context("zlib decompression failed")?;
+            let mut written = decompressor.total_out();
             if status != flate2::Status::StreamEnd {
                 // Try raw deflate (no zlib header)
                 let mut decompressor = flate2::Decompress::new(false);
                 decompressor
                     .decompress(compressed, &mut output, flate2::FlushDecompress::Finish)
                     .context("zlib decompression failed (raw)")?;
+                written = decompressor.total_out();
+            }
+            if written != uncompressed_size as u64 {
+                bail!("zlib decompression size mismatch: got {written} bytes, header declares {uncompressed_size}");
             }
             Ok(output)
         }
@@ -455,6 +514,20 @@ fn decompress_block(compressed: &[u8], uncompressed_size: usize, codec: XisfComp
             Ok(output)
         }
     }
+}
+
+/// The streams of a block in subblocks, one after the other.
+fn decompress_subblocks(mut compressed: &[u8], info: &XisfImageInfo) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    for &(size, uncompressed_size) in &info.subblocks {
+        let (subblock, rest) = compressed.split_at_checked(size).context("XISF subblocks are longer than their block")?;
+        output.extend(decompress_block(subblock, uncompressed_size, info.compression)?);
+        compressed = rest;
+    }
+    if output.len() != info.uncompressed_size {
+        bail!("XISF subblocks give {} bytes, header declares {}", output.len(), info.uncompressed_size);
+    }
+    Ok(output)
 }
 
 /// Normalizes a stored float sample against `bounds="lo:hi"` (XISF 1.0
@@ -568,12 +641,7 @@ fn convert_chunk(src: &[u8], dst: &mut [f32], format: XisfSampleFormat, byte_ord
 fn convert_to_float32(raw_data: &[u8], info: &XisfImageInfo, units: Units) -> Vec<f32> {
     let num_samples = info.width * info.height * info.channels;
     let mut float_data = vec![0f32; num_samples];
-    let bytes_per_sample = match info.sample_format {
-        XisfSampleFormat::Uint8 => 1,
-        XisfSampleFormat::Uint16 => 2,
-        XisfSampleFormat::Uint32 | XisfSampleFormat::Float32 => 4,
-        XisfSampleFormat::Float64 => 8,
-    };
+    let bytes_per_sample = info.sample_format.bytes();
     let format = info.sample_format;
     let byte_order = info.byte_order;
     let bounds = info.bounds.flatten().unwrap_or((0.0, 1.0));
@@ -593,43 +661,18 @@ fn convert_to_float32(raw_data: &[u8], info: &XisfImageInfo, units: Units) -> Ve
     float_data
 }
 
-fn convert_normal_to_planar(data: &mut Vec<f32>, width: usize, height: usize, channels: usize) {
-    if channels != 3 {
-        return;
-    }
-
-    let plane_size = width * height;
-    let mut temp = vec![0f32; plane_size * 3];
-    let (r_plane, rest) = temp.split_at_mut(plane_size);
-    let (g_plane, b_plane) = rest.split_at_mut(plane_size);
-
-    const PAR_ROW_THRESHOLD: usize = 128;
-
-    if height >= PAR_ROW_THRESHOLD {
-        r_plane.par_chunks_mut(width)
-            .zip(g_plane.par_chunks_mut(width))
-            .zip(b_plane.par_chunks_mut(width))
-            .enumerate()
-            .for_each(|(row, ((r_row, g_row), b_row))| {
-                let base = row * width * 3;
-                for x in 0..r_row.len() {
-                    r_row[x] = data[base + x * 3];
-                    g_row[x] = data[base + x * 3 + 1];
-                    b_row[x] = data[base + x * 3 + 2];
-                }
-            });
-    } else {
-        for row in 0..height {
-            let base = row * width * 3;
-            for x in 0..width {
-                r_plane[row * width + x] = data[base + x * 3];
-                g_plane[row * width + x] = data[base + x * 3 + 1];
-                b_plane[row * width + x] = data[base + x * 3 + 2];
+/// Samples stored pixel by pixel (`pixelStorage="Normal"`), plane by plane.
+fn convert_normal_to_planar(data: &[f32], channels: usize) -> Vec<f32> {
+    const CHUNK: usize = 65536;
+    let mut planes = vec![0f32; data.len()];
+    planes.par_chunks_mut(data.len() / channels).enumerate().for_each(|(channel, plane)| {
+        plane.par_chunks_mut(CHUNK).zip(data.par_chunks(CHUNK * channels)).for_each(|(plane, pixels)| {
+            for (sample, pixel) in plane.iter_mut().zip(pixels.chunks_exact(channels)) {
+                *sample = pixel[channel];
             }
-        }
-    }
-
-    *data = temp;
+        });
+    });
+    planes
 }
 
 /// Validate the signature and return the XML header (reader left after it).
@@ -823,6 +866,14 @@ fn read_xisf_units(path: &Path, units: Units) -> Result<(ImageMetadata, Vec<f32>
     // Read pixel data
     let compressed_data = match info.location {
         XisfLocation::Attachment => {
+            let len = reader.get_ref().metadata().context("Failed to read XISF file")?.len();
+            if info.attachment_pos.checked_add(info.block_size).is_none_or(|end| end > len) {
+                bail!(
+                    "XISF data block of {} bytes at {} ends after the file ({len} bytes)",
+                    info.block_size,
+                    info.attachment_pos
+                );
+            }
             reader
                 .seek(SeekFrom::Start(info.attachment_pos))
                 .context("Failed to seek to attachment")?;
@@ -843,9 +894,13 @@ fn read_xisf_units(path: &Path, units: Units) -> Result<(ImageMetadata, Vec<f32>
 
     // Decompress if needed
     let raw_data = if info.compression != XisfCompression::None {
-        let mut decompressed =
-            decompress_block(&compressed_data, info.uncompressed_size, info.compression)?;
+        let mut decompressed = if info.subblocks.is_empty() {
+            decompress_block(&compressed_data, info.uncompressed_size, info.compression)?
+        } else {
+            decompress_subblocks(&compressed_data, &info)?
+        };
 
+        // over the whole block, also when it is in subblocks
         if info.byte_shuffled && info.shuffle_item_size > 1 {
             unshuffle_bytes(&mut decompressed, info.shuffle_item_size);
         }
@@ -855,12 +910,23 @@ fn read_xisf_units(path: &Path, units: Units) -> Result<(ImageMetadata, Vec<f32>
         compressed_data
     };
 
+    let needed = info.width * info.height * info.channels * info.sample_format.bytes();
+    if raw_data.len() < needed {
+        bail!(
+            "XISF data block holds {} bytes, the {}x{}x{} image needs {needed}",
+            raw_data.len(),
+            info.width,
+            info.height,
+            info.channels
+        );
+    }
+
     // Convert to float32
     let mut float_data = convert_to_float32(&raw_data, &info, units);
 
     // Convert interleaved to planar if needed
     if !info.is_planar && info.channels > 1 {
-        convert_normal_to_planar(&mut float_data, info.width, info.height, info.channels);
+        float_data = convert_normal_to_planar(&float_data, info.channels);
     }
 
     let meta = ImageMetadata {
@@ -1338,7 +1404,7 @@ mod tests {
     fn xisf_bayer_pattern_uses_the_declaration_of_the_selected_image() {
         use BayerPattern as P;
         let pattern = |children: &str| {
-            let xml = format!(r#"<xisf><Image geometry="8:8:1">{children}</Image></xisf>"#);
+            let xml = format!(r#"<xisf><Image geometry="8:8:1" sampleFormat="UInt16">{children}</Image></xisf>"#);
             parse_xisf_xml(&xml, None).unwrap().bayer_pattern
         };
         let cfa = r#"<ColorFilterArray width="2" height="2" pattern="GBRG"/>"#;
@@ -1351,9 +1417,9 @@ mod tests {
         assert_eq!(pattern(r#"<ColorFilterArray name="RGGB" pattern="RGGBGBRG"/>"#), P::None);
 
         let xml = format!(r#"<xisf>
-            <Image geometry="2:2:1">{keyword}</Image>
-            <Image geometry="8:8:1"/>
-            <Image geometry="8:8:1">{cfa}</Image>
+            <Image geometry="2:2:1" sampleFormat="UInt16">{keyword}</Image>
+            <Image geometry="8:8:1" sampleFormat="UInt16"/>
+            <Image geometry="8:8:1" sampleFormat="UInt16">{cfa}</Image>
         </xisf>"#);
         assert_eq!(parse_xisf_xml(&xml, None).unwrap().bayer_pattern, P::None);
     }
@@ -1533,5 +1599,143 @@ mod tests {
             }
         }
         std::fs::remove_file(&path).ok();
+    }
+
+    /// One `<Image>` with `attrs` over `block`, read; the error's text when it cannot be.
+    fn read_block(name: &str, attrs: &str, block: &[u8]) -> std::result::Result<Vec<f32>, String> {
+        let path = scratch_path(name);
+        let tag = format!(r#"<Image {attrs} location="attachment:4096:{}"/>"#, block.len());
+        write_xisf_header_and_attachments(&path, &[tag], &[(4096, block)]);
+        let read = read_xisf_file_adu(&path);
+        std::fs::remove_file(&path).ok();
+        match read {
+            Ok((_, PixelData::Float32(v))) => Ok(v),
+            Ok(_) => panic!("an XISF reads as floats"),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+
+    fn u16_le_bytes(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// An LZ4 block of one run of literals (15 to 269 bytes), since `lz4_flex` is built without its encoder.
+    fn lz4_of_literals(data: &[u8]) -> Vec<u8> {
+        [&[0xf0, u8::try_from(data.len() - 15).unwrap()], data].concat()
+    }
+
+    #[test]
+    fn the_source_pattern_property_counts_for_one_channel_without_another_declaration() {
+        use BayerPattern as P;
+        let pattern = |geometry: &str, children: &str| {
+            let xml = format!(r#"<?xml version="1.0"?><xisf><Image geometry="{geometry}" sampleFormat="UInt16">{children}</Image></xisf>"#);
+            parse_xisf_xml(&xml, None).unwrap().bayer_pattern
+        };
+        let text = r#"<Property id="PCL:CFASourcePattern" type="String">GBRG</Property>"#;
+        let attribute = r#"<Property id="PCL:CFASourcePattern" type="String" value="GBRG"/>"#;
+        for property in [text, attribute] {
+            assert_eq!(pattern("8:8:1", property), P::Gbrg);
+            assert_eq!(pattern("8:8", property), P::Gbrg);
+            assert_eq!(pattern("8:8:3", property), P::None, "a debayered image keeps the property");
+            assert_eq!(pattern("8:8:1", &format!(r#"{property}<FITSKeyword name="BAYERPAT" value="'RGGB'"/>"#)), P::Rggb);
+            assert_eq!(pattern("8:8:1", &format!(r#"{property}<ColorFilterArray pattern="BGGR" width="2" height="2"/>"#)), P::Bggr);
+            assert_eq!(pattern("8:8:1", &format!(r#"{property}<FITSKeyword name="XBAYROFF" value="1"/>"#)), P::Bggr);
+        }
+        assert_eq!(pattern("8:8:1", r#"<Property id="PCL:CFASourcePatternName" type="String">RGGB</Property>"#), P::None);
+        let outside = format!(r#"<xisf><Image geometry="8:8:1" sampleFormat="UInt16"/><Metadata>{text}</Metadata></xisf>"#);
+        assert_eq!(parse_xisf_xml(&outside, None).unwrap().bayer_pattern, P::None);
+    }
+
+    #[test]
+    fn an_unknown_sample_format_is_an_error_that_names_it() {
+        for format in ["UInt64", "Complex32", "Complex64", "uint16", "Float"] {
+            let err = read_block("format", &format!(r#"geometry="2:2:1" sampleFormat="{format}""#), &[0; 64]).unwrap_err();
+            assert!(err.contains(format), "{err}");
+        }
+        let err = read_block("format", r#"geometry="2:2:1""#, &[0; 64]).unwrap_err();
+        assert!(err.contains("sampleFormat"), "{err}");
+    }
+
+    #[test]
+    fn a_block_shorter_than_the_geometry_is_an_error() {
+        let short = |attrs: &str, block: &[u8]| {
+            let err = read_block("short", attrs, block).unwrap_err();
+            assert!(err.contains("bytes"), "{attrs}: {err}");
+        };
+        short(r#"geometry="4:4:1" sampleFormat="UInt16""#, &[1; 8]);
+        // over the parallel threshold a short block left the rest of the image at zero
+        short(r#"geometry="512:512:1" sampleFormat="UInt16""#, &vec![1; 512 * 512]);
+        for (codec, block) in [("zlib", zlib(&[1; 16])), ("lz4", lz4_of_literals(&[1; 16]))] {
+            // the block states less than the image needs, or gives less than it states
+            short(&format!(r#"geometry="4:4:1" sampleFormat="UInt16" compression="{codec}:16""#), &block);
+            short(&format!(r#"geometry="4:4:1" sampleFormat="UInt16" compression="{codec}:32""#), &block);
+        }
+    }
+
+    /// As the FITS reader: nothing is allocated by a number of the header that the file cannot back.
+    #[test]
+    fn a_size_the_file_cannot_hold_is_an_error() {
+        let path = scratch_path("huge");
+        let huge = 1_000_000_000_000_000u64;
+        for attrs in [
+            format!(r#"geometry="4:4:1" sampleFormat="UInt16" location="attachment:4096:{huge}""#),
+            format!(r#"geometry="4:4:1" sampleFormat="UInt16" location="attachment:{}:64""#, u64::MAX),
+            r#"geometry="65536:65536:65536" sampleFormat="Float32" location="attachment:4096:64""#.to_string(),
+            r#"geometry="4294967296:4294967296:1" sampleFormat="Float32" location="attachment:4096:64""#.to_string(),
+            r#"geometry="3:3:6148914691236517206" sampleFormat="Float32" location="attachment:4096:64""#.to_string(),
+            r#"geometry="4:4:0" sampleFormat="Float32" location="attachment:4096:64""#.to_string(),
+        ]
+        .into_iter()
+        .chain(["zlib", "lz4", "zstd"].map(|codec| {
+            format!(r#"geometry="65536:65536:16384" sampleFormat="UInt16" location="attachment:4096:64" compression="{codec}:140737488355328""#)
+        }))
+        .chain(["zlib", "lz4", "zstd"].map(|codec| {
+            format!(r#"geometry="4:4:1" sampleFormat="UInt16" location="attachment:4096:64" compression="{codec}:{huge}""#)
+        })) {
+            write_xisf_header_and_attachments(&path, &[format!("<Image {attrs}/>")], &[(4096, &[0; 64])]);
+            assert!(read_xisf_image(&path).is_err(), "{attrs}");
+            assert!(read_xisf_stored(&path).is_err(), "{attrs}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// `subblocks="compressed,uncompressed:..."`: each is a stream of its own, and byte shuffling is over the whole block.
+    #[test]
+    fn a_block_in_subblocks_reads_whole() {
+        let values: Vec<u16> = (0..64).map(|i| i * 1009).collect();
+        let want: Vec<f32> = values.iter().map(|&v| f32::from(v)).collect();
+        let plain = u16_le_bytes(&values);
+        let shuffled: Vec<u8> = (0..2).flat_map(|b| plain.iter().copied().skip(b).step_by(2)).collect();
+        for (codec, data, item) in [("zlib", &plain, ""), ("zlib+sh", &shuffled, ":2"), ("lz4+sh", &shuffled, ":2")] {
+            let pack = |d: &[u8]| if codec.starts_with("zlib") { zlib(d) } else { lz4_of_literals(d) };
+            let parts = [pack(&data[..50]), pack(&data[50..])];
+            let read = |subblocks: &str| {
+                let attrs = format!(r#"geometry="8:8:1" sampleFormat="UInt16" compression="{codec}:128{item}"{subblocks}"#);
+                read_block("subblocks", &attrs, &parts.concat())
+            };
+            let (a, b) = (parts[0].len(), parts[1].len());
+            assert_eq!(read(&format!(r#" subblocks="{a},50:{b},78""#)).unwrap(), want, "{codec}");
+            for wrong in ["", " subblocks=\"1,50\"", " subblocks=\"x\"", &format!(r#" subblocks="{a},50:{b},79""#), &format!(r#" subblocks="{a},50:{},78""#, u64::MAX)] {
+                assert!(read(wrong).is_err(), "{codec}{wrong}");
+            }
+        }
+    }
+
+    #[test]
+    fn normal_storage_is_read_plane_by_plane_for_any_channel_count() {
+        for channels in [2, 3, 4] {
+            // sample = 1000 x channel + pixel
+            let stored: Vec<u16> = (0..6 * channels).map(|i| (1000 * (i % channels) + i / channels) as u16).collect();
+            let want: Vec<f32> = (0..6 * channels).map(|i| (1000 * (i / 6) + i % 6) as f32).collect();
+            let attrs = format!(r#"geometry="3:2:{channels}" sampleFormat="UInt16" pixelStorage="Normal""#);
+            assert_eq!(read_block("normal", &attrs, &u16_le_bytes(&stored)).unwrap(), want, "{channels} channels");
+        }
     }
 }

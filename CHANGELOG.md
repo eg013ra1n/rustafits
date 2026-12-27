@@ -5,6 +5,25 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- An 8 or 16-bit integer FITS with three planes is drawn in colour. It came out grey, from its red plane.
+- An XISF with an alpha channel is drawn by its own colours, without the alpha.
+- A sky at or below zero, a sky above 65 536 and a frame that is empty over more than half its area are drawn with their
+  tones. They came out black and white, or white all over.
+- The stretch reads the whole frame. An image of 0.5 to 1 megapixel was stretched by its first 500 000 pixels, and larger
+  ones left out the last rows, so pictures can change slightly.
+- The Bayer pattern of an XISF that states it only in PixInsight's property `PCL:CFASourcePattern` is found again (2.1.1
+  lost it). It counts for a one-channel image without `BAYERPAT` and `ColorFilterArray`.
+- `BITPIX` 16 with a `BZERO` other than 0 or 32768, or a `BSCALE` other than 1, keeps its values, as `Float32`. They were
+  cut to whole numbers from 0 to 65535.
+- XISF blocks compressed in subblocks are read, and `pixelStorage="Normal"` is read for any number of channels.
+- A damaged file is an error that says what is wrong: an image larger than the file can hold (it aborted the process), an
+  XISF block shorter than its image, a compressed block that gives fewer bytes than it states, an unknown or missing
+  `sampleFormat`, no channels.
+
 ## [2.1.1] — 2026-12-27
 
 ### Fixed

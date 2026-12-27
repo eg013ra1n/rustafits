@@ -18,11 +18,13 @@ pub fn process_image_data(
     config: &ProcessConfig,
 ) -> Result<ProcessedImage> {
     match pixels {
-        PixelData::Uint16(data) => process_u16(data, meta, config),
+        PixelData::Uint16(data) if meta.channels < 2 => process_u16(data, meta, config),
+        PixelData::Uint16(data) => process_f32(color::u16_to_f32(&data), meta, config),
         PixelData::Float32(data) => process_f32(data, meta, config),
     }
 }
 
+/// One integer plane, grey or a Bayer mosaic.
 fn process_u16(
     mut data: Vec<u16>,
     meta: ImageMetadata,
@@ -105,9 +107,13 @@ fn process_f32(
     let mut width = meta.width;
     let mut height = meta.height;
 
+    // Three planes are the colours and one is the grey; a plane after them is alpha and is not drawn.
+    let channels = if meta.channels >= 3 { 3 } else { 1 };
+    data.truncate(width * height * channels);
+
     let (float_data, is_color, num_channels);
 
-    if meta.channels == 1 && config.apply_debayer && meta.bayer_pattern != BayerPattern::None {
+    if channels == 1 && config.apply_debayer && meta.bayer_pattern != BayerPattern::None {
         // Debayer first: f32 mono → f32 planar RGB. See `process_u16` for why
         // `extra` differs between the two debayers.
         let (mut rgb, mut ow, mut oh) = if config.vng_debayer {
@@ -134,7 +140,7 @@ fn process_f32(
         float_data = rgb;
         is_color = true;
         num_channels = 3;
-    } else if meta.channels == 3 {
+    } else if channels == 3 {
         // Already RGB: downscale planar data directly
         if config.downscale_factor > 1 {
             let (d, nw, nh) =
@@ -155,7 +161,7 @@ fn process_f32(
             width = nw;
             height = nh;
         }
-        if config.preview_mode && meta.channels == 1 && meta.bayer_pattern == BayerPattern::None {
+        if config.preview_mode && meta.bayer_pattern == BayerPattern::None {
             let (binned, nw, nh) = binning::bin_2x2_float(&data, width, height);
             data = binned;
             width = nw;
@@ -392,5 +398,113 @@ mod tests {
             .unwrap();
 
         assert_eq!((out.width, out.height), (w, h));
+    }
+
+    /// A sky of `level` with a scatter of about `sigma` and a star of 40 `sigma` at every 500th pixel.
+    fn sky(n: usize, level: f32, sigma: f32) -> Vec<f32> {
+        let mut state = 1u32;
+        let mut uniform = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        (0..n)
+            .map(|i| {
+                let noise = (0..12).map(|_| uniform()).sum::<f32>() - 6.0;
+                level + sigma * if i % 500 == 250 { 40.0 } else { noise }
+            })
+            .collect()
+    }
+
+    fn render(channels: usize, bayer_pattern: BayerPattern, pixels: PixelData, converter: ImageConverter) -> crate::ProcessedImage {
+        let meta = ImageMetadata { width: 100, height: 100, channels, dtype: DataType::Float32, bayer_pattern, flip_vertical: false };
+        converter.process_data(meta, pixels).unwrap()
+    }
+
+    /// The grey levels of the picture of a 100x100 frame.
+    fn grey(data: Vec<f32>) -> Vec<u8> {
+        render(1, BayerPattern::None, PixelData::Float32(data), ImageConverter::new()).data.chunks(3).map(|p| p[0]).collect()
+    }
+
+    fn assert_close(got: &[u8], want: &[u8], by: u8, what: &str) {
+        let worst = got.iter().zip(want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(got.len() == want.len() && worst <= by, "{what}: {worst} levels apart");
+    }
+
+    #[test]
+    fn three_integer_planes_are_drawn_in_colour_as_their_float_twin() {
+        let planes: Vec<f32> = [(1000.0, 20.0), (3000.0, 90.0), (500.0, 10.0)]
+            .iter()
+            .flat_map(|&(level, sigma)| sky(10_000, level, sigma))
+            .map(f32::trunc)
+            .collect();
+        let integers: Vec<u16> = planes.iter().map(|&v| v as u16).collect();
+        for converter in [ImageConverter::new, || ImageConverter::new().with_downscale(2), || ImageConverter::new().with_preview_mode()] {
+            // three planes are no mosaic, whatever BAYERPAT the header kept
+            let got = render(3, BayerPattern::Rggb, PixelData::Uint16(integers.clone()), converter());
+            let want = render(3, BayerPattern::None, PixelData::Float32(planes.clone()), converter());
+            assert!(got.is_color);
+            assert_eq!((got.width, got.height), (want.width, want.height));
+            assert!(got.data == want.data);
+        }
+    }
+
+    #[test]
+    fn an_alpha_plane_is_left_out_of_the_picture() {
+        let colour: Vec<f32> = [1000.0, 3000.0, 500.0].iter().flat_map(|&level| sky(10_000, level, 20.0)).collect();
+        for (channels, own) in [(4, 3), (5, 3), (2, 1)] {
+            let mut data = colour[..own * 10_000].to_vec();
+            data.resize(channels * 10_000, 65535.0);
+            for converter in [ImageConverter::new, || ImageConverter::new().with_preview_mode()] {
+                let got = render(channels, BayerPattern::None, PixelData::Float32(data.clone()), converter());
+                let want = render(own, BayerPattern::None, PixelData::Float32(colour[..own * 10_000].to_vec()), converter());
+                assert_eq!((got.width, got.is_color), (want.width, own == 3));
+                assert!(got.data == want.data, "{channels} channels");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sky_at_or_below_zero_is_drawn_as_the_same_sky_above_it() {
+        let want = grey(sky(10_000, 1000.0, 10.0));
+        for level in [5.0, 0.0, -5.0, -20.0, -3000.0] {
+            assert_close(&grey(sky(10_000, level, 10.0)), &want, 2, &format!("sky {level}"));
+        }
+    }
+
+    #[test]
+    fn a_sky_above_65536_is_drawn_with_its_tones() {
+        let want = grey(sky(10_000, 2000.0, 500.0));
+        for level in [70_000.0, 200_000.0, 3.0e9] {
+            let got = grey(sky(10_000, level, level / 400.0));
+            let mut sorted = got.clone();
+            sorted.sort_unstable();
+            assert!((60..=68).contains(&sorted[5000]), "sky {level}: median {}", sorted[5000]);
+            // the sky, not the stars: a white point nearer to them draws them brighter
+            let of_sky = |v: &[u8]| -> Vec<u8> { v.iter().enumerate().filter(|(i, _)| i % 500 != 250).map(|(_, v)| *v).collect() };
+            assert_close(&of_sky(&got), &of_sky(&want), 12, &format!("sky {level}"));
+        }
+        // one wild pixel, high or low, does not take the sky with it
+        for wild in [1.0e12, -1.0e12] {
+            let mut data = sky(10_000, 200_000.0, 500.0);
+            data[7] = wild;
+            let mut got = grey(data);
+            got.sort_unstable();
+            assert!((60..=68).contains(&got[5000]), "with a pixel of {wild}: median {}", got[5000]);
+        }
+    }
+
+    #[test]
+    fn a_mostly_empty_frame_is_stretched_by_its_other_pixels() {
+        let full = sky(10_000, 1000.0, 20.0);
+        let want = grey(full.clone());
+        let mut data = full;
+        data[..6000].fill(0.0);
+        let got = grey(data.clone());
+        assert!(got[..6000].iter().all(|&v| v == 0));
+        assert_close(&got[6000..], &want[6000..], 3, "median 0");
+        // the same frame with a few pixels below zero, as an interpolation leaves at an edge
+        data[6000..6010].fill(-3.0);
+        assert_close(&grey(data)[6010..], &got[6010..], 1, "median 0, some pixels below");
+        assert!(grey(vec![0.0; 10_000]).iter().all(|&v| v == 0), "an empty frame stays black");
     }
 }
