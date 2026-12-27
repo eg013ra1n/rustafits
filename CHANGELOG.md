@@ -5,10 +5,11 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.1.0] — 2026-12-27
 
-Additions only, so the next version is a minor one (2.1.0): no field, column or figure of 2.0.0 changes its meaning or
-its value, and `MEASURE_VERSION` stays 16.
+`rustafits analyze` shows the real sky level of a calibrated frame, in the unit of its noise. Everything else is as in
+2.0.0: no field, column or figure changes its meaning or its value, and frames need no new measurement
+(`MEASURE_VERSION` stays 16).
 
 ### Added
 
