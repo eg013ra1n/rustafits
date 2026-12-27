@@ -22,6 +22,21 @@ debayered frames stay the same, except `trail_r_squared` as described below.
   calibrated frame without a pedestal) gets its real background and noise, and one above 65000 is no longer very slow.
   Infinite pixels no longer spoil the noise. `peak`, `flux`, `background` and `noise` are in the image's own unit, and
   so are the levels of `DetectionLevels::Absolute`. An image in camera counts lists the same stars as before.
+- An 8 or 16-bit integer FITS with three planes is drawn in colour. It came out grey, from its red plane.
+- An XISF with an alpha channel is drawn by its own colours, without the alpha.
+- A sky at or below zero, a sky above 65 536 and a frame that is empty over more than half its area are drawn with their
+  tones. They came out black and white, or white all over.
+- The stretch reads the whole frame. An image of 0.5 to 1 megapixel was stretched by its first 500 000 pixels, and larger
+  ones left out the last rows, so pictures can change slightly.
+- The Bayer pattern of an XISF that states it only in PixInsight's property `PCL:CFASourcePattern` is found again (2.1.1
+  lost it). It counts for a one-channel image without `BAYERPAT` and `ColorFilterArray`, when it is one of the four 2x2
+  patterns.
+- `BITPIX` 16 with a `BZERO` other than 0 or 32768, or a `BSCALE` other than 1, keeps its values, as `Float32`. They were
+  cut to whole numbers from 0 to 65535. A measurement takes the largest value the two can state as the clip level.
+- XISF blocks compressed in subblocks are read, and `pixelStorage="Normal"` is read for any number of channels.
+- A damaged file is an error that says what is wrong: an image larger than the file can hold (it aborted the process), an
+  XISF block shorter than its image, a compressed block that gives fewer bytes than it states, an unknown or missing
+  `sampleFormat`, no channels.
 
 ## [2.1.1] — 2026-12-27
 

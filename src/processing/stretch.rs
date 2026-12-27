@@ -85,35 +85,41 @@ pub(crate) fn find_median(data: &mut [f32]) -> f32 {
     quickselect(data, k)
 }
 
-/// The parameters of a midtones transfer, on the 0 to 1 scale.
+/// The parameters of a midtones transfer. The shadows and the highlights are on the scale where the range's top is 1; they
+/// pass 0 and 1 only for data outside the range.
 pub struct StretchParams {
     pub shadows: f32,
     pub highlights: f32,
     pub midtones: f32,
 }
 
+/// The most samples the statistics are taken over.
+const MAX_SAMPLES: usize = 500_000;
+
+/// Every sample of `data`, or [`MAX_SAMPLES`] of them spread evenly from its start to its end.
+fn sampled<T: Copy>(data: &[T]) -> impl Iterator<Item = T> + '_ {
+    let n = data.len().min(MAX_SAMPLES);
+    (0..n).map(move |i| data[(i as u64 * data.len() as u64 / n as u64) as usize])
+}
+
 /// The stretch parameters of an image from its median and MAD, over at most 500 000 samples. `max_input` is the value that
 /// stands for 1.0. Non-finite samples are left out; when there are no others the parameters change nothing.
+///
+/// The range is 0 to `max_input`, widened where the data lies outside it: the shadows go below 0 for a sky at or below 0,
+/// and the highlights are the highest sample when one is above `max_input`. When more than half of the samples are one
+/// value with nothing darker to set it against (the empty part of a stack), the others give the parameters.
 pub fn compute_stretch_params(data: &[f32], max_input: f32) -> StretchParams {
-    const MAX_SAMPLES: usize = 500_000;
-
     // Skip non-finite samples: float FITS/XISF data commonly carries NaN
     // (registration borders, rejected pixels). Quickselect is purely
     // comparison-based and NaN compares false against everything, so NaN
     // in the sample set yields a NaN median/MADN → NaN shadows/midtones →
     // every pixel stretches to NaN → saturating cast renders the whole
     // frame black with no error.
-    let num_samples = data.len().min(MAX_SAMPLES);
-    let mut samples: Vec<f32> = if data.len() <= MAX_SAMPLES {
-        data.iter().copied().filter(|v| v.is_finite()).collect()
-    } else {
-        let step = data.len() / MAX_SAMPLES;
-        (0..num_samples)
-            .map(|i| data[i * step])
-            .filter(|v| v.is_finite())
-            .collect()
-    };
+    params_of(sampled(data).filter(|v| v.is_finite()).collect(), max_input)
+}
 
+/// [`compute_stretch_params`] of the finite `samples`.
+fn params_of(mut samples: Vec<f32>, max_input: f32) -> StretchParams {
     if samples.is_empty() {
         // Every sample was NaN/Inf (fully blank float frame): neutral
         // params instead of NaN-poisoned ones. midtones = 0.5 is the
@@ -134,29 +140,42 @@ pub fn compute_stretch_params(data: &[f32], max_input: f32) -> StretchParams {
     // Normalize
     let norm_median = median / max_input;
     let norm_madn = madn / max_input;
+    let lowest = samples.iter().copied().fold(0.0, f32::min) / max_input;
+    let highest = samples.iter().copied().fold(max_input, f32::max) / max_input;
 
-    let upper_half = norm_median > 0.5;
+    // A bright median is an inverted image only on a range with a top: values above it are counts with a high sky.
+    let beyond = highest > 1.0;
+    let upper_half = !beyond && norm_median > 0.5;
 
     // Shadows
-    let shadows = if upper_half || norm_madn == 0.0 {
+    let shadows = if upper_half {
         0.0
+    } else if norm_madn == 0.0 {
+        norm_median.min(0.0)
     } else {
-        (norm_median + (-2.8 * norm_madn)).clamp(0.0, 1.0)
+        (norm_median + (-2.8 * norm_madn)).max(lowest)
     };
 
     // Highlights
     let highlights = if !upper_half || norm_madn == 0.0 {
-        1.0
+        highest
     } else {
         (norm_median - (-2.8 * norm_madn)).clamp(0.0, 1.0)
     };
 
+    if norm_median == shadows && samples.iter().any(|&v| v != median) {
+        samples.retain(|&v| v != median);
+        return params_of(samples, max_input);
+    }
+
     // Midtones Transfer Function (PixInsight STF)
     let b = 0.25f32;
-    let (x, m) = if !upper_half {
-        (norm_median - shadows, b)
-    } else {
+    let (x, m) = if upper_half {
         (b, highlights - norm_median)
+    } else if beyond || shadows < 0.0 {
+        ((norm_median - shadows) / (highlights - shadows), b)
+    } else {
+        (norm_median - shadows, b)
     };
 
     let midtones = if x == 0.0 {
@@ -178,17 +197,7 @@ pub fn compute_stretch_params(data: &[f32], max_input: f32) -> StretchParams {
 
 /// Compute stretch params directly from u16 data (avoids u16→f32 conversion).
 pub fn compute_stretch_params_u16(data: &[u16], max_input: f32) -> StretchParams {
-    const MAX_SAMPLES: usize = 500_000;
-
-    let num_samples = data.len().min(MAX_SAMPLES);
-    let mut samples: Vec<f32> = if data.len() <= MAX_SAMPLES {
-        data.iter().map(|&v| v as f32).collect()
-    } else {
-        let step = data.len() / MAX_SAMPLES;
-        (0..num_samples).map(|i| data[i * step] as f32).collect()
-    };
-
-    compute_stretch_params(&mut samples, max_input)
+    params_of(sampled(data).map(f32::from).collect(), max_input)
 }
 
 /// Fused u16→stretch→u8: converts u16 to f32 and applies STF stretch in one pass.
@@ -613,6 +622,24 @@ pub(crate) fn stretch_planar_interleaved(
     stretch_planar_interleaved_with(apply_stretch, planes, channel_size, out, bpp, coeffs);
 }
 
+/// [`stretch_planar_interleaved`] for u16 planes: the same bytes as for their float copy, which is made a chunk at a time.
+pub(crate) fn stretch_planar_u16_interleaved(
+    planes: &[u16],
+    channel_size: usize,
+    out: &mut [u8],
+    bpp: usize,
+    coeffs: &[StretchCoeffs],
+) {
+    out.par_chunks_mut(PAR_CHUNK * bpp).enumerate().for_each_init(Vec::new, |floats: &mut Vec<f32>, (k, o)| {
+        let (start, len) = (k * PAR_CHUNK, o.len() / bpp);
+        floats.clear();
+        for plane in planes.chunks_exact(channel_size) {
+            floats.extend(plane[start..start + len].iter().map(|&v| f32::from(v)));
+        }
+        stretch_planar_interleaved_with(apply_stretch, floats, len, o, bpp, coeffs);
+    });
+}
+
 fn stretch_planar_interleaved_with(
     kernel: StretchKernel,
     planes: &[f32],
@@ -889,5 +916,80 @@ mod tests {
             }
             assert!(whole != per_row, "{name}: per-row split unexpectedly identical");
         }
+    }
+
+    #[test]
+    fn a_frame_inside_the_range_keeps_its_parameters() {
+        let mut data: Vec<f32> = (0..10_000u32).map(|i| 470.0 + (i.wrapping_mul(2_654_435_761) >> 16) as f32 % 61.0).collect();
+        let bits = |p: StretchParams| [p.shadows.to_bits(), p.highlights.to_bits(), p.midtones.to_bits()];
+        let before = bits(compute_stretch_params(&data, 65536.0));
+        // recorded with the code of 2.1.1
+        assert_eq!(before, [1004199307, 1065353216, 993686537]);
+        // a few pixels below zero do not move a black point that lies above it
+        let (low, high) = (data.iter().position(|&v| v < 480.0).unwrap(), data.iter().position(|&v| v > 520.0).unwrap());
+        data[low] = -5.0;
+        data[high] = 65535.0;
+        assert_eq!(bits(compute_stretch_params(&data, 65536.0)), before);
+    }
+
+    #[test]
+    fn the_statistics_cover_the_frame_to_its_end() {
+        // 999 000 samples: a sample of the first 500 000 sees the upper half only
+        let mut data = synth_background(999_000, 1000.0, 30.0);
+        for v in &mut data[499_500..] {
+            *v += 5000.0;
+        }
+        let integers: Vec<u16> = data.iter().map(|&v| v as u16).collect();
+        let forward = [compute_stretch_params(&data, 65536.0).shadows, compute_stretch_params_u16(&integers, 65536.0).shadows];
+        data.reverse();
+        let integers: Vec<u16> = data.iter().map(|&v| v as u16).collect();
+        let backward = [compute_stretch_params(&data, 65536.0).shadows, compute_stretch_params_u16(&integers, 65536.0).shadows];
+        for (f, b) in forward.iter().zip(backward) {
+            assert!((f - b).abs() * 65536.0 < 100.0, "shadows {} and {}", f * 65536.0, b * 65536.0);
+        }
+    }
+
+    /// A black point below 0 and a white point above 65536 are plain numbers to every kernel: each draws what the formula
+    /// gives, to the level its rounding leaves.
+    #[test]
+    fn the_kernels_agree_on_a_range_outside_0_to_65536() {
+        let (n, levels) = (4003, 0.05f32);
+        for (low, high) in [(-60.0f32, 90.0f32), (-3.0e5, -2.9e5), (1.9e5, 2.6e5), (2.9e9, 3.4e9)] {
+            // the lowest twentieth is the sky, the rest rises to the stars
+            let data: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / (n - 1) as f32;
+                    low + (high - low) * if t < 0.8 { levels * t } else { levels + (1.0 - levels) * (t - 0.8) / 0.2 }
+                })
+                .collect();
+            let c = coeffs_for(&data);
+            assert!(c.0 < 0.0 || c.1 > 65536.0, "the range is outside: {c:?}");
+            let (ns, nh, m) = (f64::from(c.0), f64::from(c.1), f64::from(c.4));
+            let exact = |v: f32| {
+                let x = (f64::from(v) - ns) / (nh - ns);
+                if x <= 0.0 { 0.0 } else if x >= 1.0 { 255.0 } else { 255.0 * (m - 1.0) * x / ((2.0 * m - 1.0) * x - m) }
+            };
+            for (name, kernel) in kernels() {
+                let mut out = vec![0u8; n];
+                kernel(&data, &mut out, 0, 1, c.0, c.1, c.2, c.3, c.4);
+                for (&v, &got) in data.iter().zip(&out) {
+                    assert!((f64::from(got) - exact(v)).abs() <= 1.5, "{name}, {low}..{high}: {v} gives {got}, not {}", exact(v));
+                }
+                assert!(out[0] < 64 && (c.1 <= 65536.0 || out[n - 1] >= 254), "{name}: {} to {}", out[0], out[n - 1]);
+            }
+        }
+    }
+
+    /// Each step leaves out more than half of the samples, so the statistics end, whatever values repeat.
+    #[test]
+    fn repeated_values_end_the_statistics() {
+        // 0 on 2^19 samples, -1 on 2^18, -2 on 2^17, ... : every rest is again mostly one value
+        let mut data = Vec::new();
+        for k in (0..19).rev() {
+            data.extend(std::iter::repeat_n(k as f32 - 18.0, 1 << k));
+        }
+        data.push(7.0);
+        let p = compute_stretch_params(&data, 65536.0);
+        assert!(p.shadows.is_finite() && p.midtones.is_finite() && p.highlights > p.shadows);
     }
 }

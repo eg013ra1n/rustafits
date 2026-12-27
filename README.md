@@ -444,7 +444,7 @@ elsewhere.
 ## When something looks wrong
 
 - **The image is all black or all white.** The stretch is computed from the median and the scatter of the frame. A blank
-  or fully saturated frame has nothing to stretch.
+  or fully saturated frame has nothing to stretch. When more than half of a frame is empty (0), the rest sets the stretch.
 - **`--downscale 2` changes nothing on a colour camera's file.** The 2x2 debayer already halves the image. Use `4` or
   more.
 - **`analyze` shows `-` for a frame.** Fewer than 10 good stars were found. Look at the image; a lower
