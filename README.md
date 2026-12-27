@@ -176,7 +176,7 @@ rustafits analyze night1/ --detection-threshold 4                # fainter stars
 | `ECC` | Eccentricity: 0 is round, towards 1 is elongated |
 | `SNR` | Signal-to-noise ratio of the middle star |
 | `WEIGHT` | A weight for stacking, from the signal and noise of the frame |
-| `BG`, `NOISE` | Sky level and noise, in the camera's units (ADU) for a raw frame. For a calibrated frame (values 0 to 1) the noise is times 65535 and the sky is not, so `BG` shows 0; `--csv` has the full number |
+| `BG`, `NOISE` | Sky level and noise, in one unit: the camera's (ADU) for a raw frame, 1/65535 of full scale for a calibrated frame (values 0 to 1). In CSV and JSON they are `sky` and `noise`; `background` is the sky in the file's own values |
 | `VERDICT` | `no stars` when there are too few stars to measure, else `-` |
 
 How the numbers are made: the program finds the stars, fits a profile to them, and takes the median over the good ones.
@@ -191,7 +191,7 @@ figure puts it last. A one-shot-colour frame is measured on its green pixels, wi
 | `--focal-length <MM>`, `--pixel-size <UM>` | none | Together they add FWHM and HFR in arcseconds. Give the binned pixel size |
 | `-s, --sort <METRIC>` | input order | `stars`, `fwhm`, `hfr`, `ecc`, `snr`, `weight` (best first) or `name` |
 | `--reverse` | off | Turn the order round |
-| `--json`, `--csv` | table | One object or row per frame, 23 fields, full precision |
+| `--json`, `--csv` | table | One object or row per frame, 25 fields, full precision |
 | `-j, --jobs <N>` | min(2, cores, files) | Frames measured at once. One frame already uses every core |
 | `--threads <N>` | all cores | Threads for pixel work, shared by all jobs |
 | `-r, --recursive` | off | Descend into subfolders |

@@ -212,6 +212,9 @@ pub struct PlaneMeasurement {
     pub noise: NoiseModel,
     /// The plane's sky statistic, in the plane's native units (a mosaic's is its green phase's).
     pub sky: SkyLevel,
+    /// One native unit in working units: [`domain::ADU_SCALE`] (65535) for a calibrated plane, 1 for a raw one. It takes
+    /// [`Self::sky`] to the unit of [`Self::noise`].
+    pub working_scale: f64,
     /// The seeds the detection returned (`stars.len()`).
     pub seeds: usize,
     /// The seeds the detection found. The list is never cut, so this is `seeds`.
@@ -1029,6 +1032,7 @@ pub(crate) fn assemble(
         noise: *inp.noise,
         position_noise: inp.position_noise.cloned(),
         sky,
+        working_scale: figures_ctx.working_scale,
         seeds: inp.seeds.len(),
         found: inp.seeds.len(),
         candidates: fitted.candidates,

@@ -444,6 +444,8 @@ fn bits_of_view(pm: &PlaneMeasurement, view: View, with_elongation: bool) -> Vec
         frame,
         noise,
         sky,
+        // the domain's constant (Athenaeum issue #131), no measured number: named and not hashed
+        working_scale: _,
         seeds,
         found,
         candidates,
