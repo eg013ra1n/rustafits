@@ -37,6 +37,7 @@ debayered frames stay the same, except `trail_r_squared` as described below.
 - A damaged file is an error that says what is wrong: an image larger than the file can hold (it aborted the process), an
   XISF block shorter than its image, a compressed block that gives fewer bytes than it states, an unknown or missing
   `sampleFormat`, no channels.
+- An image smaller than the downscale factor is an error. It panicked.
 
 ## [2.1.1] — 2026-12-27
 
