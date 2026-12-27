@@ -236,6 +236,44 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
     Ok(info)
 }
 
+/// Read only the selected Image's direct children. A pattern in an object
+/// name, a comment, a thumbnail or another Image does not describe its pixels.
+fn read_image_bayer_pattern(reader: &mut Reader<&[u8]>) -> Result<BayerPattern> {
+    let mut bayerpat = None;
+    let mut cfa = None;
+    loop {
+        let event = reader.read_event()?;
+        match &event {
+            Event::Start(e) | Event::Empty(e) => {
+                match e.name().as_ref() {
+                    b"FITSKeyword" if xisf_attr(e, b"name").as_deref() == Some("BAYERPAT") => {
+                        bayerpat = xisf_attr(e, b"value");
+                    }
+                    b"ColorFilterArray" => cfa = xisf_attr(e, b"pattern"),
+                    _ => {}
+                }
+                if matches!(event, Event::Start(_)) {
+                    reader.read_to_end(e.name())?;
+                }
+            }
+            Event::End(_) | Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    // As in header::FrameFacts, the last BAYERPAT wins unless it is blank.
+    let value = bayerpat.as_deref().unwrap_or_default().trim();
+    let value = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(value).trim();
+    let pattern = if value.is_empty() { cfa.as_deref().unwrap_or_default().trim() } else { value };
+    Ok(match pattern.to_ascii_uppercase().as_str() {
+        "RGGB" => BayerPattern::Rggb,
+        "BGGR" => BayerPattern::Bggr,
+        "GBRG" => BayerPattern::Gbrg,
+        "GRBG" => BayerPattern::Grbg,
+        _ => BayerPattern::None,
+    })
+}
+
 fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
     let mut info: Option<XisfImageInfo> = None;
 
@@ -261,9 +299,10 @@ fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
     // nothing usable turns up at all.
     let mut first_err: Option<anyhow::Error> = None;
     loop {
-        match reader.read_event() {
-            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) if e.name().as_ref() == b"Image" => {
-                let candidate = match parse_image_attrs(e) {
+        let event = reader.read_event().map_err(|e| anyhow::anyhow!("XML parse error: {e}"))?;
+        match &event {
+            Event::Empty(e) | Event::Start(e) if e.name().as_ref() == b"Image" => {
+                let mut candidate = match parse_image_attrs(e) {
                     Ok(c) => c,
                     Err(err) => {
                         first_err.get_or_insert(err);
@@ -278,11 +317,13 @@ fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
                     }
                 };
                 if keep {
+                    if matches!(event, Event::Start(_)) {
+                        candidate.bayer_pattern = read_image_bayer_pattern(&mut reader)?;
+                    }
                     info = Some(candidate);
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(e) => bail!("XML parse error: {}", e),
+            Event::Eof => break,
             _ => {}
         }
     }
@@ -311,18 +352,7 @@ fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
         info.uncompressed_size = info.width * info.height * info.channels * bps;
     }
 
-    // Look for Bayer pattern in XML
-    if xml.contains("RGGB") {
-        info.bayer_pattern = BayerPattern::Rggb;
-    } else if xml.contains("BGGR") {
-        info.bayer_pattern = BayerPattern::Bggr;
-    } else if xml.contains("GBRG") {
-        info.bayer_pattern = BayerPattern::Gbrg;
-    } else if xml.contains("GRBG") {
-        info.bayer_pattern = BayerPattern::Grbg;
-    }
-
-    // Fold the offsets in, whatever the scan above found, so the pattern
+    // Fold the offsets in so the pattern
     // addresses pixel (0, 0) of the stored frame — as `formats::fits` does. A
     // file without a pattern has nothing to shift and skips the keyword pass.
     if info.bayer_pattern != BayerPattern::None {
@@ -656,6 +686,14 @@ pub fn read_xisf_header_info(path: &Path) -> Result<ImageHeader> {
     })
 }
 
+fn xisf_attr(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == name)
+        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok())
+        .map(|v| v.into_owned())
+}
+
 /// `<FITSKeyword name value comment/>` (value unquoted) and `<Property id
 /// value/>` / `<Property id>text</Property>` → keywords, in document order.
 fn parse_xisf_keywords(xml: &str) -> Result<Vec<HeaderKeyword>> {
@@ -668,13 +706,7 @@ fn parse_xisf_keywords(xml: &str) -> Result<Vec<HeaderKeyword>> {
         let event = reader.read_event().map_err(|e| anyhow::anyhow!("XML parse error: {e}"))?;
         match &event {
             Event::Start(e) | Event::Empty(e) => {
-                let attr = |name: &[u8]| {
-                    e.attributes()
-                        .flatten()
-                        .find(|a| a.key.as_ref() == name)
-                        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok())
-                        .map(|v| v.into_owned())
-                };
+                let attr = |name: &[u8]| xisf_attr(e, name);
                 match e.name().as_ref() {
                     b"FITSKeyword" => {
                         let value = attr(b"value").unwrap_or_default();
@@ -1283,6 +1315,47 @@ mod tests {
         )];
         let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         write_xisf_header_and_attachments(path, &tags, &[(pos, &bytes)]);
+    }
+
+    #[test]
+    fn xisf_bayer_words_in_unrelated_metadata_leave_a_mono_frame_alone() {
+        let path = scratch_path("mono_object");
+        let pixels: Vec<u16> = (0..64).map(|i| i * 1000).collect();
+        let render = |children| {
+            write_cfa_xisf_children(&path, 8, 8, children, &pixels);
+            assert_eq!(read_xisf_header_info(&path).unwrap().bayer_pattern, BayerPattern::None);
+            let img = crate::ImageConverter::new().process(&path).unwrap();
+            assert_eq!((img.width, img.height, img.is_color), (8, 8, false));
+            img.data
+        };
+        let reference = render(r#"<FITSKeyword name="OBJECT" value="'mono reference'"/>"#);
+        assert_eq!(render(r#"<FITSKeyword name="OBJECT" value="'RGGB reference'"/>"#), reference);
+        assert_eq!(render(r#"<Property id="note">BGGR</Property><!-- GBRG --><FITSKeyword name="X" comment="GRBG"/>"#), reference);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn xisf_bayer_pattern_uses_the_declaration_of_the_selected_image() {
+        use BayerPattern as P;
+        let pattern = |children: &str| {
+            let xml = format!(r#"<xisf><Image geometry="8:8:1">{children}</Image></xisf>"#);
+            parse_xisf_xml(&xml, None).unwrap().bayer_pattern
+        };
+        let cfa = r#"<ColorFilterArray width="2" height="2" pattern="GBRG"/>"#;
+        assert_eq!(pattern(cfa), P::Gbrg);
+        assert_eq!(pattern(&format!(r#"<FITSKeyword name="BAYERPAT" value="'   '"/>{cfa}"#)), P::Gbrg);
+        let keyword = r#"<FITSKeyword value="'GRBG    '" name="BAYERPAT" comment="RGGB"/>"#;
+        assert_eq!(pattern(&format!("{keyword}{cfa}")), P::Grbg);
+        assert_eq!(pattern(&format!("{cfa}{keyword}")), P::Grbg);
+        assert_eq!(pattern(r#"<FITSKeyword name="BAYERPAT" value="'RGGB reference'"/>"#), P::None);
+        assert_eq!(pattern(r#"<ColorFilterArray name="RGGB" pattern="RGGBGBRG"/>"#), P::None);
+
+        let xml = format!(r#"<xisf>
+            <Image geometry="2:2:1">{keyword}</Image>
+            <Image geometry="8:8:1"/>
+            <Image geometry="8:8:1">{cfa}</Image>
+        </xisf>"#);
+        assert_eq!(parse_xisf_xml(&xml, None).unwrap().bayer_pattern, P::None);
     }
 
     #[test]
