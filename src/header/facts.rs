@@ -348,7 +348,10 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
     let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        // an `<Image/>` holds nothing: what follows it is outside
+        let empty = matches!(event, Ok(Event::Empty(_)));
+        match event {
             Ok(Event::Empty(ref e)) if e.name().as_ref() == b"FITSKeyword" => {
                 if let Some((name, value)) = xisf_keyword_element(e) {
                     keyword_pairs.push((name.clone(), value.clone()));
@@ -380,7 +383,7 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
                     xisf_shape = (channels, sample_format);
                 }
                 let size = e.try_get_attribute("geometry").ok().flatten().map_or((0, 0), |a| image_size(&String::from_utf8_lossy(&a.value)));
-                in_mosaic_image = size.0 > largest_image && size.1 == 1;
+                in_mosaic_image = !empty && size.0 > largest_image && size.1 == 1;
                 if size.0 > largest_image {
                     largest_image = size.0;
                     cfa_source_pattern = None;
@@ -461,8 +464,11 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
     // Fall back to the native XISF <ColorFilterArray> element. An explicit BAYERPAT keyword keeps precedence. The
     // element carries no phase offsets, so xbayroff/ybayroff stay None below.
     let bayerpat = bayerpat.or_else(|| {
-        let stated = |pattern: &&String| !pattern.trim().is_empty();
-        let raw = xisf_cfa_pattern.as_ref().filter(stated).or(cfa_source_pattern.as_ref().filter(stated))?;
+        let Some(raw) = xisf_cfa_pattern.as_ref().filter(|pattern| !pattern.trim().is_empty()) else {
+            // the property counts for the four 2x2 cells the pixel reader knows, not for an X-Trans pattern
+            let source = cfa_source_pattern.as_ref()?.trim().to_uppercase();
+            return matches!(source.as_str(), "RGGB" | "BGGR" | "GBRG" | "GRBG").then_some(source);
+        };
         let pattern = raw.trim().to_uppercase();
         if !pattern.is_empty() && pattern.bytes().all(|b| matches!(b, b'R' | b'G' | b'B')) {
             tracing::debug!(path = %path.display(), pattern = %pattern, "adopted cfa pattern from xisf element");

@@ -1230,6 +1230,26 @@ mod tests {
         cards
     }
 
+    /// The padding after the last sample says nothing about the image: a file cut inside it is whole.
+    #[test]
+    fn a_file_cut_inside_its_last_padding_is_read() {
+        let path = scratch("cut_padding");
+        let mut bytes = build_header_block(&image_cards(16, &[10, 10]));
+        bytes.extend((0..100i16).flat_map(i16::to_be_bytes));
+        for padding in [0, 1, FITS_BLOCK_SIZE - 201, FITS_BLOCK_SIZE - 200] {
+            let mut file = bytes.clone();
+            file.resize(bytes.len() + padding, 0);
+            std::fs::write(&path, &file).unwrap();
+            let PixelData::Float32(out) = read_fits_image(&path).unwrap().1 else { panic!("signed samples read as floats") };
+            assert!(out.iter().enumerate().all(|(i, &v)| v == i as f32), "{padding} bytes of padding");
+            assert_eq!(read_fits_stored(&path).unwrap().data, out);
+        }
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        let err = format!("{:#}", read_fits_image(&path).err().unwrap());
+        assert!(err.contains("needs 200 bytes of data, the file has 199"), "{err}");
+        std::fs::remove_file(&path).ok();
+    }
+
     /// A header may state any size: what the file cannot hold is an error before any memory is taken for it (an
     /// allocation the system refuses aborts the process).
     #[test]

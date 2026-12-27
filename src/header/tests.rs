@@ -471,5 +471,16 @@ fn the_source_pattern_property_is_a_pattern_for_one_channel_only() {
         // a second, smaller or equal image does not speak for the one that is read
         assert_eq!(pattern("4:4:3", &format!(r#"</Image><Image geometry="4:4:1" sampleFormat="UInt8">{property}"#)), None);
     }
+    // an image written as an empty element ends there
+    let outside = format!(r#"</Image><Image geometry="8:8:1" sampleFormat="UInt8"/><Metadata>{text}{attribute}</Metadata><Image>"#);
+    assert_eq!(pattern("4:4:1", &outside), None);
+    // the pixel reader knows the four 2x2 cells; an X-Trans pattern is none for the facts either
+    let xtrans = "GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG";
+    for (value, want) in [(xtrans, None), ("RGBG", None), ("", None), (" bggr ", Some("BGGR"))] {
+        assert_eq!(pattern("4:4:1", &text.replace("RGGB", value)).as_deref(), want, "{value}");
+        assert_eq!(pattern("4:4:1", &attribute.replace("RGGB", value)).as_deref(), want, "{value}");
+        let read = crate::ImageConverter::read_header(&path).unwrap().bayer_pattern;
+        assert_eq!(read != crate::BayerPattern::None, want.is_some(), "the pixel reader on {value}");
+    }
     assert_eq!(pattern("4:4:1", &format!("</Image><Metadata>{text}</Metadata><Image>")), None);
 }

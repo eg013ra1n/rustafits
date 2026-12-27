@@ -16,9 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The stretch reads the whole frame. An image of 0.5 to 1 megapixel was stretched by its first 500 000 pixels, and larger
   ones left out the last rows, so pictures can change slightly.
 - The Bayer pattern of an XISF that states it only in PixInsight's property `PCL:CFASourcePattern` is found again (2.1.1
-  lost it). It counts for a one-channel image without `BAYERPAT` and `ColorFilterArray`.
+  lost it). It counts for a one-channel image without `BAYERPAT` and `ColorFilterArray`, when it is one of the four 2x2
+  patterns.
 - `BITPIX` 16 with a `BZERO` other than 0 or 32768, or a `BSCALE` other than 1, keeps its values, as `Float32`. They were
-  cut to whole numbers from 0 to 65535.
+  cut to whole numbers from 0 to 65535. A measurement takes the largest value the two can state as the clip level.
 - XISF blocks compressed in subblocks are read, and `pixelStorage="Normal"` is read for any number of channels.
 - A damaged file is an error that says what is wrong: an image larger than the file can hold (it aborted the process), an
   XISF block shorter than its image, a compressed block that gives fewer bytes than it states, an unknown or missing

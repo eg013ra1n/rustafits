@@ -622,6 +622,24 @@ pub(crate) fn stretch_planar_interleaved(
     stretch_planar_interleaved_with(apply_stretch, planes, channel_size, out, bpp, coeffs);
 }
 
+/// [`stretch_planar_interleaved`] for u16 planes: the same bytes as for their float copy, which is made a chunk at a time.
+pub(crate) fn stretch_planar_u16_interleaved(
+    planes: &[u16],
+    channel_size: usize,
+    out: &mut [u8],
+    bpp: usize,
+    coeffs: &[StretchCoeffs],
+) {
+    out.par_chunks_mut(PAR_CHUNK * bpp).enumerate().for_each_init(Vec::new, |floats: &mut Vec<f32>, (k, o)| {
+        let (start, len) = (k * PAR_CHUNK, o.len() / bpp);
+        floats.clear();
+        for plane in planes.chunks_exact(channel_size) {
+            floats.extend(plane[start..start + len].iter().map(|&v| f32::from(v)));
+        }
+        stretch_planar_interleaved_with(apply_stretch, floats, len, o, bpp, coeffs);
+    });
+}
+
 fn stretch_planar_interleaved_with(
     kernel: StretchKernel,
     planes: &[f32],
@@ -929,5 +947,49 @@ mod tests {
         for (f, b) in forward.iter().zip(backward) {
             assert!((f - b).abs() * 65536.0 < 100.0, "shadows {} and {}", f * 65536.0, b * 65536.0);
         }
+    }
+
+    /// A black point below 0 and a white point above 65536 are plain numbers to every kernel: each draws what the formula
+    /// gives, to the level its rounding leaves.
+    #[test]
+    fn the_kernels_agree_on_a_range_outside_0_to_65536() {
+        let (n, levels) = (4003, 0.05f32);
+        for (low, high) in [(-60.0f32, 90.0f32), (-3.0e5, -2.9e5), (1.9e5, 2.6e5), (2.9e9, 3.4e9)] {
+            // the lowest twentieth is the sky, the rest rises to the stars
+            let data: Vec<f32> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / (n - 1) as f32;
+                    low + (high - low) * if t < 0.8 { levels * t } else { levels + (1.0 - levels) * (t - 0.8) / 0.2 }
+                })
+                .collect();
+            let c = coeffs_for(&data);
+            assert!(c.0 < 0.0 || c.1 > 65536.0, "the range is outside: {c:?}");
+            let (ns, nh, m) = (f64::from(c.0), f64::from(c.1), f64::from(c.4));
+            let exact = |v: f32| {
+                let x = (f64::from(v) - ns) / (nh - ns);
+                if x <= 0.0 { 0.0 } else if x >= 1.0 { 255.0 } else { 255.0 * (m - 1.0) * x / ((2.0 * m - 1.0) * x - m) }
+            };
+            for (name, kernel) in kernels() {
+                let mut out = vec![0u8; n];
+                kernel(&data, &mut out, 0, 1, c.0, c.1, c.2, c.3, c.4);
+                for (&v, &got) in data.iter().zip(&out) {
+                    assert!((f64::from(got) - exact(v)).abs() <= 1.5, "{name}, {low}..{high}: {v} gives {got}, not {}", exact(v));
+                }
+                assert!(out[0] < 64 && (c.1 <= 65536.0 || out[n - 1] >= 254), "{name}: {} to {}", out[0], out[n - 1]);
+            }
+        }
+    }
+
+    /// Each step leaves out more than half of the samples, so the statistics end, whatever values repeat.
+    #[test]
+    fn repeated_values_end_the_statistics() {
+        // 0 on 2^19 samples, -1 on 2^18, -2 on 2^17, ... : every rest is again mostly one value
+        let mut data = Vec::new();
+        for k in (0..19).rev() {
+            data.extend(std::iter::repeat_n(k as f32 - 18.0, 1 << k));
+        }
+        data.push(7.0);
+        let p = compute_stretch_params(&data, 65536.0);
+        assert!(p.shadows.is_finite() && p.midtones.is_finite() && p.highlights > p.shadows);
     }
 }

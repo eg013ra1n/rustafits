@@ -18,10 +18,46 @@ pub fn process_image_data(
     config: &ProcessConfig,
 ) -> Result<ProcessedImage> {
     match pixels {
-        PixelData::Uint16(data) if meta.channels < 2 => process_u16(data, meta, config),
-        PixelData::Uint16(data) => process_f32(color::u16_to_f32(&data), meta, config),
+        PixelData::Uint16(data) if meta.channels >= 3 => process_u16_rgb(data, meta, config),
+        PixelData::Uint16(data) => process_u16(data, meta, config),
         PixelData::Float32(data) => process_f32(data, meta, config),
     }
+}
+
+/// Three integer colour planes (a plane after them is alpha and is not drawn), as [`process_f32`] draws them but without a
+/// float copy of the frame.
+fn process_u16_rgb(mut data: Vec<u16>, meta: ImageMetadata, config: &ProcessConfig) -> Result<ProcessedImage> {
+    let (mut width, mut height) = (meta.width, meta.height);
+    let mut plane = width * height;
+    data.truncate(3 * plane);
+    if config.downscale_factor > 1 {
+        let mut small = Vec::with_capacity(data.len() / (config.downscale_factor * config.downscale_factor));
+        for channel in data.chunks_exact(plane) {
+            let (d, nw, nh) = downscale::downscale_u16(channel, meta.width, meta.height, config.downscale_factor);
+            small.extend(d);
+            (width, height) = (nw, nh);
+        }
+        data = small;
+        plane = width * height;
+    }
+
+    let bpp: usize = if config.rgba_output { 4 } else { 3 };
+    let mut out_data = vec![0u8; plane * bpp];
+    if config.auto_stretch {
+        let coeffs: Vec<_> = data.par_chunks_exact(plane).map(compute_stretch_coefficients_u16).collect();
+        stretch::stretch_planar_u16_interleaved(&data, plane, &mut out_data, bpp, &coeffs);
+    }
+    if meta.flip_vertical {
+        color::vertical_flip(&mut out_data, width, height, bpp);
+    }
+    Ok(ProcessedImage {
+        data: out_data,
+        width,
+        height,
+        is_color: true,
+        channels: bpp as u8,
+        flip_vertical: meta.flip_vertical,
+    })
 }
 
 /// One integer plane, grey or a Bayer mosaic.
@@ -506,5 +542,24 @@ mod tests {
         data[6000..6010].fill(-3.0);
         assert_close(&grey(data)[6010..], &got[6010..], 1, "median 0, some pixels below");
         assert!(grey(vec![0.0; 10_000]).iter().all(|&v| v == 0), "an empty frame stays black");
+    }
+
+    /// The integer planes of a colour frame are drawn without a float copy of the whole frame.
+    #[test]
+    fn a_colour_integer_frame_is_drawn_by_planes_at_every_size() {
+        let planes: Vec<f32> = (0..3).flat_map(|c| sky(10_000, 900.0 + 700.0 * c as f32, 25.0)).map(f32::trunc).collect();
+        let integers: Vec<u16> = planes.iter().map(|&v| v as u16).collect();
+        for factor in [1, 2, 3, 7] {
+            for rgba in [false, true] {
+                let converter = || {
+                    let c = ImageConverter::new().with_downscale(factor);
+                    if rgba { c.with_rgba_output() } else { c }
+                };
+                let got = render(3, BayerPattern::None, PixelData::Uint16(integers.clone()), converter());
+                let want = render(3, BayerPattern::None, PixelData::Float32(planes.clone()), converter());
+                assert_eq!((got.width, got.height, got.channels), (want.width, want.height, want.channels));
+                assert!(got.data == want.data, "factor {factor}, rgba {rgba}");
+            }
+        }
     }
 }
