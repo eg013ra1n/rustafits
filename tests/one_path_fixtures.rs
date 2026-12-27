@@ -564,9 +564,11 @@ fn digests_but_139() -> Vec<u64> {
 /// (Athenaeum #29 part 2; `pinned_but_elongation` holds the row before it). The Linux and Windows rows of the elongation re-pin are
 /// from Athenaeum pipeline 566 (Athenaeum #29); those of the noise-by-position re-pin (Athenaeum #42) from pipeline 569.
 ///
-/// Athenaeum issue #139 (a mosaic's half-flux radii and extended marks) moved the two osc_lab_512 entries, the second and the fifth, of this row
-/// and of the three `pinned_but_*` rows that hold them; `pinned_but_139` says that nothing else moved. The
-/// x86_64-linux entries are copied from the tests' printed rows on linrunner1.
+/// Athenaeum issue #139 (a mosaic's half-flux radii and extended marks) moved the two osc_lab_512 entries, the second and the
+/// fifth, of this table and of `pinned_but_ring`, `pinned_but_peak5` and `pinned_but_elongation`; `pinned_but_139` says that
+/// nothing else moved. The x86_64-linux entries are copied from the tests' printed rows on linrunner1. **Owed: the second and
+/// the fifth entry of the aarch64-macos and x86_64-windows rows of all four tables**, from the tests' own output on those
+/// platforms; until then the four tests are red there, and only there.
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
     // Athenaeum issue #82 (the 3 F sum gone, its slot NaN): re-recorded on aarch64-macos from the code before it with that slot NaN, the
     // same numbers after it.
@@ -578,7 +580,7 @@ fn pinned() -> HashMap<&'static str, [u64; 6]> {
     // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
     (
         "x86_64-linux",
-        [0x90cc1b5e45c64620, 0xc4b34bdbee66156f, 0x168ec1a52ccb5d00, 0xe36b34717aa7dc1e, 0xed16780387762a0c, 0xf68c6b781799765f],
+        [0x90cc1b5e45c64620, 0xe7ca4e215e37de7b, 0x168ec1a52ccb5d00, 0xe36b34717aa7dc1e, 0x1e1db54b31d4097d, 0xf68c6b781799765f],
     ),
     // x86_64-windows: printed by this test on EVO-X2 (Windows 11, MSVC), rustafits 1a583ce, Athenaeum pipeline 579 (job 2462, Athenaeum issue #16),
     // never computed by hand.
@@ -625,7 +627,7 @@ fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
     // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick 5b675a4 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 569 (job 2437, this test run with --nocapture, Athenaeum issue #42), never computed by hand; mono_raw_lab_512's two entries equal the ones before issue #42.
     (
         "x86_64-linux",
-        [0x097da66fc58fc89a, 0x81cacd1f59b24853, 0xd37ac4bd59f49fdf, 0xf07057ba46627740, 0xd6118c992248e1cd, 0x74f0cd44dfde9127],
+        [0x097da66fc58fc89a, 0x58c12b321cd286cd, 0xd37ac4bd59f49fdf, 0xf07057ba46627740, 0x06a72630582e3e19, 0x74f0cd44dfde9127],
     ),
     // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick 5b675a4 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 569 (job 2438, this test run with --nocapture, Athenaeum issue #42), never computed by hand; mono_raw_lab_512's two entries equal the ones before issue #42.
     (
@@ -648,7 +650,7 @@ fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
     // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
     (
         "x86_64-linux",
-        [0xede1387a4fe4b1d4, 0x6956cfe7dc48d236, 0x4ff89ea46227382f, 0xf0fe67c4edc7678b, 0xeae156ac8b37a396, 0xe1808834dc59d91e],
+        [0xede1387a4fe4b1d4, 0x5dcc2cf6c507d0ba, 0x4ff89ea46227382f, 0xf0fe67c4edc7678b, 0x677640185939b165, 0xe1808834dc59d91e],
     ),
     // x86_64-windows: printed by this test on EVO-X2 (Windows 11, MSVC), rustafits 1a583ce, Athenaeum pipeline 579 (job 2462, Athenaeum issue #16),
     // never computed by hand.
@@ -672,7 +674,7 @@ fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
     // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
     (
         "x86_64-linux",
-        [0xff1b1cbe6fe7b990, 0x14246b4f6fc52864, 0xe2a28b2294e42f90, 0x673264ccfc43d6df, 0xd922be946f394396, 0xe8d3ff9bc9a2b609],
+        [0xff1b1cbe6fe7b990, 0xf1cca1d8a9838ee0, 0xe2a28b2294e42f90, 0x673264ccfc43d6df, 0x53b049c0c926ed35, 0xe8d3ff9bc9a2b609],
     ),
     // x86_64-windows: printed by this test on EVO-X2 (Windows 11, MSVC), rustafits 1a583ce, Athenaeum pipeline 579 (job 2462, Athenaeum issue #16),
     // never computed by hand.
@@ -684,6 +686,8 @@ fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
 
 /// The pinned rows of [`digests_but_139`], recorded on the tree before the repair (rustafits 3b42259) and the same after
 /// it: on the mosaic fixture nothing else moved. On the mono fixtures the two figures did not move either (`pinned`).
+/// **Owed: the aarch64-macos and x86_64-windows rows.** To prove the same there, record them with this test on the tree of
+/// 3b42259; until then the test only checks that two runs agree.
 fn pinned_but_139() -> HashMap<&'static str, [u64; 6]> {
     // x86_64-linux: printed by this test on linrunner1 itself (Ubuntu 26.04, glibc 2.43), never computed by hand.
     HashMap::from([(

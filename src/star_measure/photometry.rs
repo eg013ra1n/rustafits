@@ -1857,8 +1857,49 @@ pub fn hfr(
     ring_fwhm: f64,
     mask: Option<&[bool]>,
 ) -> f64 {
+    radius_holding(data, w, h, f, ring_fwhm, mask, 0.5 * f.signal, 0.0)
+}
+
+/// The share of a Bayer mosaic's pixels that are green sites, and of a star's light that falls on them.
+const GREEN_SHARE: f64 = 0.5;
+
+/// A star's half-flux radius on a Bayer mosaic, read on its `green` sites: the radius [`hfr`] reads on the full plane.
+///
+/// `c` is the mosaic's aperture correction, which its `signal` does not carry (reported, never applied); `None` stands for
+/// 1, as on a mono plane. The sites hold the share `rho = 1/2` of the light, so the target is half of `rho * signal * c`.
+///
+/// [`hfr`] counts a pixel whole at its centre's distance. A site at the distance `d_k` stands for `1 / rho` pixels: itself,
+/// counted whole, and `1 / rho - 1` absent ones, as likely beyond `d_k` as within it, so half of them count. With `C_k` the
+/// sum of the sites out to `d_k` and `v_k` the last of them, the light within `d_k` is, on the sites' scale,
+/// `C_k - v_k (1 - rho) / 2`. Without that term the radius reads `1 / (4 pi HFR)` px under the full plane's.
+pub(crate) fn hfr_on_green_sites(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    f: &StarFit,
+    ring_fwhm: f64,
+    green: &[bool],
+    c: Option<f64>,
+) -> f64 {
+    let target = 0.5 * GREEN_SHARE * f.signal * c.unwrap_or(1.0);
+    radius_holding(data, w, h, f, ring_fwhm, Some(green), target, 0.5 * (1.0 - GREEN_SHARE))
+}
+
+/// The radius within which the present pixels hold `target`, less the star's sky. `beyond` is the part of the last pixel's
+/// light that lies outside its distance because the pixel stands for absent ones ([`hfr_on_green_sites`]); 0 where every
+/// pixel stands for itself, also when a mask leaves some out.
+#[allow(clippy::too_many_arguments)]
+fn radius_holding(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    f: &StarFit,
+    ring_fwhm: f64,
+    mask: Option<&[bool]>,
+    target: f64,
+    beyond: f64,
+) -> f64 {
     let r = GROWTH_RADIUS_PER_FWHM * ring_fwhm;
-    let target = 0.5 * f.signal;
     if !(f.sky_ring.is_finite()
         && f.x.is_finite()
         && f.y.is_finite()
@@ -1924,7 +1965,8 @@ pub fn hfr(
                 near = m;
             }
         }
-        let (mut cum, mut prev_d2) = (0.0f64, f64::NAN);
+        // `within` = the light within the pixel's distance: `cum` itself where every pixel stands for itself
+        let (mut cum, mut prev_d2, mut prev_within) = (0.0f64, 0.0f64, 0.0f64);
         let (mut start, mut chunk) = (0usize, HFR_FIRST_CHUNK);
         while start < len {
             let end = len.min(start + chunk);
@@ -1937,8 +1979,14 @@ pub fn hfr(
                 let (d2, _, v) = px[k];
                 let before = cum;
                 cum += v;
-                if cum >= target {
-                    let hfr = if k == 0 {
+                let within = cum - beyond * v;
+                if within >= target {
+                    let hfr = if beyond > 0.0 {
+                        // from the pixel before, or from the centre; `prev_within < target <= within`, so the step is
+                        // positive whatever the noise did to `v`
+                        let d_prev = prev_d2.sqrt();
+                        d_prev + (target - prev_within) / (within - prev_within) * (d2.sqrt() - d_prev)
+                    } else if k == 0 {
                         d2.sqrt()
                     } else {
                         let frac = if v != 0.0 { (target - before) / v } else { 0.0 };
@@ -1948,6 +1996,7 @@ pub fn hfr(
                     return hfr;
                 }
                 prev_d2 = d2;
+                prev_within = within;
             }
             start = end;
             chunk *= 2;
@@ -3559,44 +3608,8 @@ mod snr_hfr_tests {
         ring_fwhm: f64,
         mask: Option<&[bool]>,
     ) -> f64 {
-        let r = GROWTH_RADIUS_PER_FWHM * ring_fwhm;
+        let px = sorted_circle(data, w, h, f, ring_fwhm, mask, 0.5 * f.signal);
         let target = 0.5 * f.signal;
-        if !(f.sky_ring.is_finite()
-            && f.x.is_finite()
-            && f.y.is_finite()
-            && r.is_finite()
-            && r > 0.0
-            && target.is_finite()
-            && target > 0.0
-            && w > 0
-            && h > 0)
-        {
-            return f64::NAN;
-        }
-        let r2 = r * r;
-        let (y0, y1) = (
-            (f.y - r).ceil().max(0.0),
-            (f.y + r).floor().min((h - 1) as f64),
-        );
-        let (x0, x1) = (
-            (f.x - r).ceil().max(0.0),
-            (f.x + r).floor().min((w - 1) as f64),
-        );
-        if y1 < y0 || x1 < x0 {
-            return f64::NAN;
-        }
-        let mut px: Vec<(f64, f64)> = Vec::new();
-        for py in y0 as usize..=y1 as usize {
-            let dy2 = (py as f64 - f.y).powi(2);
-            for pxl in x0 as usize..=x1 as usize {
-                let d2 = (pxl as f64 - f.x).powi(2) + dy2;
-                let i = py * w + pxl;
-                if d2 <= r2 && data[i].is_finite() && mask.map_or(true, |m| m[i]) {
-                    px.push((d2, data[i] as f64 - f.sky_ring));
-                }
-            }
-        }
-        px.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut cum = 0.0f64;
         for (k, &(d2, v)) in px.iter().enumerate() {
             let before = cum;
@@ -3613,6 +3626,55 @@ mod snr_hfr_tests {
         f64::NAN
     }
 
+    /// The circle's pixels `(d², light)` in order of distance, by a full stable sort; none where a radius is not defined.
+    fn sorted_circle(
+        data: &[f32],
+        w: usize,
+        h: usize,
+        f: &StarFit,
+        ring_fwhm: f64,
+        mask: Option<&[bool]>,
+        target: f64,
+    ) -> Vec<(f64, f64)> {
+        let r = GROWTH_RADIUS_PER_FWHM * ring_fwhm;
+        if !(f.sky_ring.is_finite()
+            && f.x.is_finite()
+            && f.y.is_finite()
+            && r.is_finite()
+            && r > 0.0
+            && target.is_finite()
+            && target > 0.0
+            && w > 0
+            && h > 0)
+        {
+            return Vec::new();
+        }
+        let r2 = r * r;
+        let (y0, y1) = (
+            (f.y - r).ceil().max(0.0),
+            (f.y + r).floor().min((h - 1) as f64),
+        );
+        let (x0, x1) = (
+            (f.x - r).ceil().max(0.0),
+            (f.x + r).floor().min((w - 1) as f64),
+        );
+        if y1 < y0 || x1 < x0 {
+            return Vec::new();
+        }
+        let mut px: Vec<(f64, f64)> = Vec::new();
+        for py in y0 as usize..=y1 as usize {
+            let dy2 = (py as f64 - f.y).powi(2);
+            for pxl in x0 as usize..=x1 as usize {
+                let d2 = (pxl as f64 - f.x).powi(2) + dy2;
+                let i = py * w + pxl;
+                if d2 <= r2 && data[i].is_finite() && mask.map_or(true, |m| m[i]) {
+                    px.push((d2, data[i] as f64 - f.sky_ring));
+                }
+            }
+        }
+        px.sort_by(|a, b| a.0.total_cmp(&b.0));
+        px
+    }
 
     /// 512 x 512 white noise smoothed by the separable [1, 2, 1] / 4 (a correlated plane: lag-1 rho 2/3 per axis, lag-2
     /// 1/6).
@@ -3993,6 +4055,84 @@ mod snr_hfr_tests {
             }
         }
         assert!(checked > 250);
+    }
+
+    /// The green rule on numbers done by hand. The star sits on a red site: four green sites at distance 1 hold 1 each, the
+    /// eight at `sqrt 5` hold -1/8 each (noise under the sky), the four at 3 hold 2 each. A site's light counts to 3/4 at its
+    /// own distance and whole from the next one on.
+    #[test]
+    fn the_green_rule_counts_half_of_the_absent_pixel() {
+        let (w, h) = (21usize, 21usize);
+        let mut data = vec![0.0f32; w * h];
+        for (i, v) in data.iter_mut().enumerate() {
+            let (dx, dy) = ((i % w) as i64 - 10, (i / w) as i64 - 10);
+            *v = match dx * dx + dy * dy {
+                1 => 1.0,
+                5 => -0.125,
+                9 => 2.0,
+                _ => 0.0,
+            };
+        }
+        let green: Vec<bool> = (0..w * h).map(|i| (i % w + i / w) % 2 == 1).collect();
+        let (_, out) = gaussian_stars();
+        let radius = |light: f64, c: Option<f64>| {
+            // the sites' half of the star's light, and half of that
+            let f = StarFit { x: 10.0, y: 10.0, sky_ring: 0.0, signal: 4.0 * light, ..out.fits[0] };
+            hfr_on_green_sites(&data, w, h, &f, 1.0, &green, c)
+        };
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+        // inside the first site's 3/4: from the centre
+        near(radius(0.3, None), 0.4);
+        // the four sites' light at 1 is 4 - 1/4
+        near(radius(3.75, None), 1.0);
+        // past the negative ring: from 3 + 1/32 at sqrt 5 to 5 - 1/2 at 3
+        near(radius(3.95, None), 5f64.sqrt() + (3.95 - 3.03125) / 1.46875 * (3.0 - 5f64.sqrt()));
+        // the aperture correction is a factor on the light
+        near(radius(3.95 / 1.25, Some(1.25)), radius(3.95, None));
+        assert!(radius(20.0, None).is_nan(), "more than the disc holds");
+    }
+
+    /// The green rule over the lazy order is the rule over a full sort, to the bit, for either parity of the green sites,
+    /// signals that reach half in the first chunk, in later ones and never, and noise of either sign. The pixels a mask
+    /// leaves out on another plane stand for nothing: [`hfr`] with the same mask is the plain sum's radius.
+    #[test]
+    fn the_green_rule_is_bit_equal_to_the_full_sort() {
+        let (mut data, out) = gaussian_stars();
+        add_noise(&mut data, 200.0, 3);
+        let ring = out.ring_fwhm.expect("a ring width");
+        let (w, h) = (240usize, 330usize);
+        let reference = |f: &StarFit, r: f64, green: &[bool], c: f64| {
+            let target = 0.25 * f.signal * c;
+            let px = sorted_circle(&data, w, h, f, r, Some(green), target);
+            let light: Vec<f64> = px
+                .iter()
+                .scan(0.0, |sum, p| {
+                    *sum += p.1;
+                    Some(*sum - 0.25 * p.1)
+                })
+                .collect();
+            let Some(k) = light.iter().position(|&l| l >= target) else { return f64::NAN };
+            let (d0, l0) = if k == 0 { (0.0, 0.0) } else { (px[k - 1].0.sqrt(), light[k - 1]) };
+            d0 + (target - l0) / (light[k] - l0) * (px[k].0.sqrt() - d0)
+        };
+        let (mut read, mut never) = (0, 0);
+        for base in &out.fits {
+            for parity in 0..2 {
+                let green: Vec<bool> = (0..w * h).map(|i| (i % w + i / w) % 2 == parity).collect();
+                for scale in [0.002, 0.05, 0.3, 0.6, 1.0, 1.4, 2.2, 6.0] {
+                    let mut f = *base;
+                    f.signal *= scale;
+                    for r in [0.4 * ring, ring, 1.7 * ring] {
+                        let (a, b) = (hfr_on_green_sites(&data, w, h, &f, r, &green, Some(1.1)), reference(&f, r, &green, 1.1));
+                        assert_eq!(a.to_bits(), b.to_bits(), "scale {scale} r {r}: {a} vs {b}");
+                        if a.is_nan() { never += 1 } else { read += 1 }
+                        let (a, b) = (hfr(&data, w, h, &f, r, Some(&green)), hfr_reference(&data, w, h, &f, r, Some(&green)));
+                        assert_eq!(a.to_bits(), b.to_bits(), "a mask on another plane, scale {scale} r {r}: {a} vs {b}");
+                    }
+                }
+            }
+        }
+        assert!(read > 150 && never > 20, "read {read}, never {never}");
     }
 
     #[test]

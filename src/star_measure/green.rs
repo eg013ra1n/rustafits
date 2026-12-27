@@ -1082,16 +1082,30 @@ mod tests {
         }
     }
 
-    /// Athenaeum #139: a mosaic's half-flux radius is the full scene's. One noisy grey scene read as a mono plane and as a
-    /// mosaic of each layout; both medians against the profile's own radius, and against each other. The radius counts a
-    /// pixel whole at its centre's distance, and a green pixel stands for two: the mosaic reads a few percent low.
+    /// Athenaeum #139: a mosaic's half-flux radius is the full scene's. The same noisy grey scenes read as a mono plane and
+    /// as a mosaic of each layout, from an undersampled star to a wide one. The radius of one size ripples by a few percent
+    /// of either sign, since few green sites lie inside it; over the sizes the ripple averages out, and a rule that counts a
+    /// site's light wrong does not (without the absent pixels' half the mean is 6 % low).
     #[test]
     fn a_mosaics_half_flux_radius_is_the_mono_planes() {
         use crate::star_measure::measure_plane;
+        use crate::star_measure::tests::median;
         use crate::test_support::{integrated_field, IntegratedProfile};
         let (w, h) = (400usize, 400usize);
-        for (fwhm, beta) in [(2.5, None), (3.0, None), (4.0, None), (6.0, None), (3.0, Some(3.0)), (5.0, Some(3.0))] {
-            let (_, stars) = integrated_mosaic_beta(3.0, beta.unwrap_or(4.0), (1.0, 1.0), 0.0, 77);
+        let sizes = [
+            (1.6, None),
+            (2.0, None),
+            (2.5, None),
+            (3.0, None),
+            (4.0, None),
+            (6.0, None),
+            (1.6, Some(3.0)),
+            (2.0, Some(3.0)),
+            (3.0, Some(3.0)),
+            (5.0, Some(3.0)),
+        ];
+        let mut mean = [0.0f64; 4];
+        for (fwhm, beta) in sizes {
             let (profile, truth): (_, f64) = match beta {
                 None => (IntegratedProfile::Gaussian { fwhm }, 0.5 * fwhm),
                 // half of a Moffat's light: `alpha sqrt(2^(1 / (beta - 1)) - 1)`
@@ -1100,18 +1114,53 @@ mod tests {
                     0.5 * fwhm * ((2f64.powf(1.0 / (beta - 1.0)) - 1.0) / (2f64.powf(1.0 / beta) - 1.0)).sqrt(),
                 ),
             };
-            let mut scene = integrated_field(w, h, &stars, profile, 5, 1000.0);
-            add_noise(&mut scene, 4.0, 5);
-            let mono = measure_plane(&scene, w, h, &base(), None);
-            assert!(mono.aperture_correction.is_some(), "F {fwhm}: mono c");
-            let mono = mono.frame.hfr_median.expect("a mono radius");
-            for p in LAYOUTS {
-                let pm = measure_green_sites(&scene, w, h, p, &base(), None);
-                assert!(pm.reported_aperture_correction.is_some(), "{p:?} F {fwhm}: c");
-                let hfr = pm.frame.hfr_median.expect("a mosaic radius");
-                assert!((hfr / truth - 1.0).abs() < 0.08, "{p:?} F {fwhm}: {hfr} vs the true {truth}, mono {mono}");
-                assert!((hfr / mono - 1.0).abs() < 0.08, "{p:?} F {fwhm}: {hfr} vs the mono plane's {mono}");
+            let (mut mono, mut mosaic) = (Vec::new(), [(); 4].map(|()| Vec::new()));
+            for seed in 100..104 {
+                let (_, stars) = integrated_mosaic_beta(3.0, 4.0, (1.0, 1.0), 0.0, seed);
+                let mut scene = integrated_field(w, h, &stars, profile, 5, 1000.0);
+                add_noise(&mut scene, 4.0, seed);
+                let pm = measure_plane(&scene, w, h, &base(), None);
+                assert!(pm.aperture_correction.is_some(), "F {fwhm} {beta:?}: mono c");
+                mono.extend(pm.voters().map(|v| v.fit.hfr));
+                for (radii, p) in mosaic.iter_mut().zip(LAYOUTS) {
+                    let pm = measure_green_sites(&scene, w, h, p, &base(), None);
+                    assert!(pm.reported_aperture_correction.is_some(), "{p:?} F {fwhm} {beta:?}: c");
+                    radii.extend(pm.voters().map(|v| v.fit.hfr));
+                }
             }
+            let mono = median(mono.into_iter());
+            assert!((mono / truth - 1.0).abs() < 0.06, "F {fwhm} {beta:?}: mono {mono} vs the true {truth}");
+            for ((radii, p), mean) in mosaic.into_iter().zip(LAYOUTS).zip(&mut mean) {
+                let hfr = median(radii.into_iter());
+                assert!((hfr / mono - 1.0).abs() < 0.06, "{p:?} F {fwhm} {beta:?}: {hfr} vs the mono plane's {mono}");
+                *mean += hfr / mono / sizes.len() as f64;
+            }
+        }
+        for (mean, p) in mean.into_iter().zip(LAYOUTS) {
+            assert!((mean - 1.0).abs() < 0.015, "{p:?}: over the sizes a mosaic reads {mean} of the mono plane's radius");
+        }
+    }
+
+    /// Athenaeum #139: with no aperture correction (no star is isolated) a mosaic falls back as a mono plane does, to 1.
+    #[test]
+    fn a_mosaic_without_an_aperture_correction_reads_the_mono_planes_radius() {
+        use crate::star_measure::measure_plane;
+        use crate::test_support::{integrated_field, IntegratedProfile};
+        let (w, h) = (400usize, 400usize);
+        let mut rng = crate::geometry::ransac::SplitMix64(9);
+        let mut at = |k: usize| 30.0 + 20.0 * k as f64 + rng.next_f64();
+        let stars: Vec<(f64, f64, f64)> =
+            (0..17 * 17).map(|i| (at(i % 17), at(i / 17), 1500.0 + 10.0 * i as f64)).collect();
+        let mut scene = integrated_field(w, h, &stars, IntegratedProfile::Moffat { fwhm: 4.0, beta: 3.0 }, 5, 1000.0);
+        add_noise(&mut scene, 4.0, 5);
+        let mono = measure_plane(&scene, w, h, &base(), None);
+        assert_eq!(mono.aperture_correction, None, "premise: nobody is isolated");
+        let mono = mono.frame.hfr_median.expect("a mono radius");
+        for p in LAYOUTS {
+            let pm = measure_green_sites(&scene, w, h, p, &base(), None);
+            assert_eq!(pm.reported_aperture_correction, None, "{p:?}");
+            let hfr = pm.frame.hfr_median.expect("a mosaic radius");
+            assert!((hfr / mono - 1.0).abs() < 0.03, "{p:?}: {hfr} vs the mono plane's {mono}");
         }
     }
 

@@ -377,7 +377,9 @@ pub(crate) fn patch_super_sum(
 /// plane without the mono mask (its events are already out).
 ///
 /// `green` is the green sites' mask and the saturation plane read on them: a seed near the clip is no extended object,
-/// as on a mono plane. It is judged on the mosaic's own green pixels, since the clip is a pixel's and not a sum's.
+/// as on a mono plane. It is judged on the mosaic's own green pixels, since the clip is a pixel's and not a sum's: of the
+/// 3 × 3 about the nearest pixel, which always holds the green site nearest the seed. A star clipped in red or blue alone is
+/// not named; the sum keeps a star's shape there until red is about ten times green.
 pub(crate) fn detect_osc(
     working: &[f32],
     w: usize,
