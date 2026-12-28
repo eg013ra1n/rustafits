@@ -4,7 +4,7 @@
 `rustafits convert -a` run it. For positions and fluxes only, use
 `ImageAnalyzer::detect_fast` ([below](#fast-detection)).
 
-Reading a file, measuring it and reading the figures are three calls. `FrameOptions` has
+Reading a file, measuring it and reading the figures are three calls; a fourth judges the frame. `FrameOptions` has
 two settings.
 
 A **voter** is a star that counts for the figures of the frame: found by the detector,
@@ -109,7 +109,10 @@ let pm = measure_raw_frame(&frame, &opts, Some(&pool));
 | `background` | `f64` | The sky level on the scale the frame is read on: ADU for an integer file, 0 to 1 for a float file, also when its values are in ADU (they are divided by the full scale) |
 | `frame_snr` | `f64` | `background / noise`, kept for older code: 65535 times too small for a calibrated frame. Use `sky_snr` |
 | `trail_r_squared` | `Option<f64>` | Rayleigh statistic of the voters' angles. 0 = no preferred direction, 1 = all aligned. `None` with fewer than 20 stars or stars narrower than 2 px |
-| `chi`, `top_axis`, `ring_tested`, `rings`, `extended_share` | | What `star_measure::verdict::judge` reads to call a frame trailed or defocused, and the share of extended objects |
+| `second_image_light` | `Option<f64>` | The share of the light, 0 to 1, in the brightest place beside the median star. After a jump of the guiding every star has a tail or stands twice. `None` when no place stands out of the noise |
+| `streak_cover` | `f64` | The share of the field, 0 to 1, where most of what was found are streaks and not stars. One satellite covers nothing by itself |
+| `chi`, `top_axis`, `ring_tested`, `rings` | | More signals of a trailed or defocused frame, see [Judge](#4-judge-verdictjudge) |
+| `extended_share` | `f64` | The share of extended objects among what the detector found |
 | `gain_source` | `GainSource` | Where the gain came from: the header, the pixels, or nowhere |
 | `stars_refused` | `usize` | Stars whose fit was refused |
 
@@ -118,6 +121,97 @@ A frame with fewer than 10 voters is not measured: its star figures are `None`.
 The gain matters for the star SNR and the weights of the fit. It is the first of these that exists: the header's
 `SLM_GAIN`, else `EGAIN`; for a raw frame, the slope of noise against level in its background; the sky level over the
 noise squared, when the sky is positive. With none of them the figures leave the photon noise out.
+
+## 4. Judge: `verdict::judge`
+
+`star_measure::verdict::judge` tells whether a frame is usable, from its own figures alone. It reads no pixels and
+compares no frames.
+
+```rust
+use astroimage::star_measure::verdict::{judge, FrameSignals};
+
+let judgement = judge(&FrameSignals {
+    measured: s.measured,
+    ecc: s.median_eccentricity,
+    chi: s.chi,
+    top_axis: s.top_axis,
+    second_image_light: s.second_image_light,
+    streak_cover: Some(s.streak_cover),
+    ring_tested: s.ring_tested,
+    rings: s.rings,
+});
+for (verdict, reasons) in &judgement.verdicts {
+    let reasons: Vec<&str> = reasons.iter().map(|r| r.as_str()).collect();
+    println!("{}: {}", verdict.as_str(), reasons.join(", "));   // trailed: streak_cover
+}
+```
+
+An empty list means that nothing wrong was found. One reason is enough for a verdict:
+
+| Verdict | Reason | When |
+|---------|--------|------|
+| `not-measured` | `fewer_than_ten_voters` | Fewer than 10 stars count |
+| `trailed` | `eccentricity` | The median eccentricity is 0.88 or more: a trail 2.7 star widths long |
+| `trailed` | `chi` | The stars are drawn out in one direction over the whole field, by 0.32 or more: about 1.4 star widths |
+| `trailed` | `top_axis` | The 200 brightest stars are at most 0.47 as wide as long (their median): trails longer than the window of the fit |
+| `trailed` | `second_image` | More than 0.06 of the light stands beside every star: the guiding jumped |
+| `trailed` | `streak_cover` | Streaks cover more than 0.30 of the field. This one works with few stars too, and on a frame that is not measured |
+| `defocused` | `ring_stars` | At least 5 of the bright stars, and a quarter of them, are rings. A slight defocus is not caught, nor one of a telescope without a central obstruction |
+
+A signal that is missing (`None`) gives no verdict. The limits are constants of `verdict`.
+
+## Frames that another program aligned
+
+Registration fills the canvas around the moved image with zeros. `measure_raw_frame` leaves that border out by itself: it
+is no sky. A mono frame with such a border is also read as an interpolated one, because interpolation makes the
+noise of neighbouring pixels alike and lower than the camera's.
+
+A mono frame that was aligned and then cropped has no border left to tell it by, and lists false stars. Say so yourself
+and call `measure_plane`:
+
+```rust
+use astroimage::star_measure::{measure_plane, MeasureOptions, PixelNoise};
+
+let opts = MeasureOptions {
+    domain: frame.domain,
+    pixel_noise: PixelNoise::Resampled,
+    ..MeasureOptions::with_limit(1000)
+};
+let pm = measure_plane(&pixels, width, height, &opts, None);
+```
+
+`star_measure::domain::covered_pixels` gives the pixels that hold data, one flag for each, for the `mask` of
+`MeasureOptions`; it returns `None` when the image fills its canvas.
+
+## The camera's gain from the frames of a night
+
+Many cameras state no gain in their files. `star_measure::night_gain` measures it, in electrons per ADU of the file, from
+pairs of consecutive raw frames. No bias, dark or flat is needed: photon noise grows with the level of the sky, and the
+slope is the gain.
+
+```rust
+use std::path::Path;
+use astroimage::star_measure::night_gain::{cells_gain, pair_cells};
+use astroimage::star_measure::raw::read_measurement_frame;
+
+let mut cells = Vec::new();
+for (first, second) in [("l_001.fits", "l_002.fits"), ("l_040.fits", "l_041.fits")] {
+    let first = read_measurement_frame(Path::new(first))?;
+    let second = read_measurement_frame(Path::new(second))?;
+    cells.extend(pair_cells(&first, &second, None));
+}
+match cells_gain(&cells) {
+    Some(gain) => println!("{gain:.3} e-/ADU"),
+    None => println!("these frames do not tell the gain"),
+}
+```
+
+- Take the frames of one night and one camera setting, and the two of a pair with the same target, filter and exposure.
+- Four pairs spread over the night are a good number. Against the gain from flats, over 312 nights of 9 cameras, the result
+  was within 20 % on 307. Of runs of two pairs 97 in 100 were, of single pairs 90.
+- The sky has to change over the night. Under a steady dark sky, as in H-alpha at a dark site, the gain can come out twice
+  too high.
+- Raw frames only, mono or a Bayer mosaic. A calibrated, debayered or aligned frame gives no cells.
 
 ## The star list and the overlay
 

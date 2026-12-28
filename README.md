@@ -19,7 +19,8 @@ What it does:
 - **Marks the stars** on the image, coloured by their shape.
 - **As a library**, also: fast star detection and the building blocks of a plate solver.
 
-Coming from 1.x? See [Upgrading from 1.x](CHANGELOG.md#upgrading-from-1x) in the changelog.
+Coming from 2.x? The table "What breaks" of [3.0.0](CHANGELOG.md) lists what changed for a program that uses the library.
+Coming from 1.x? See [Upgrading from 1.x](CHANGELOG.md#upgrading-from-1x).
 
 ## Installation
 
@@ -309,7 +310,9 @@ if let (Some(fwhm), Some(hfr)) = (s.median_fwhm, s.median_hfr) {
 ```
 
 The figures of a frame with too few stars are `None`, not 0. `pm` also holds the star list. The
-[usage guide](docs/usage.md) explains the options, every figure, the star list, and how to measure many files at once.
+[usage guide](docs/usage.md) explains the options, every figure, the star list, and how to measure many files at once. It
+also shows how to judge a frame (trailed, defocused), how to measure frames that another program aligned, and how to get a
+camera's gain from the frames of a night.
 
 `star_measure::raw` and `star_measure::analysis_mode` are the stable entry. The rest of `star_measure` is public, but may
 change in a minor release.
