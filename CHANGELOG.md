@@ -20,14 +20,14 @@ colour frames (HFR), of aligned frames, and of frames without a stated gain. On 
 - **A frame whose guiding jumped is called Trailed.** Each star then has a tail or stands twice while its bright part is
   round. The new reason is `second_image`, the figure `FrameSummary::second_image`. A second image of up to 6 % of the light
   gets no verdict.
+- **A frame with streaks over more than 0.30 of the field is called Trailed**, also when fewer than ten stars were measured. The
+  new reason is `streak_cover`, the figure `FrameSummary::streak_cover`. One satellite covers at most 0.23.
 
 ### Fixed
 
 - **A slanted trail is one star of the list.** It was cut into up to six pieces, which passed as stars, so `streak_share` told a
   frame of 20 px trails only near 0, 45 and 90 degrees. It tells them now at every angle, bent trails of 25 px and more
   included. A frame of trails lists fewer stars; on an ordinary one the count moves by under 0.1 %.
-- **A frame of trails with fewer than ten measured stars** is called Trailed beside Not measured, when lines cover more than
-  0.30 of the field (`FrameSummary::streak_cover`).
 - **The HFR of an undebayered colour frame** was about 1.8 times too large. It is now the radius that holds half of the
   star's light, as on a mono frame.
 - **Clipped stars of an undebayered colour frame** are counted in `stars_detected`. Some were taken for extended objects.
