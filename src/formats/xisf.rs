@@ -35,15 +35,6 @@ enum XisfLocation {
     Attachment,
     /// In the image's `<Data>` element.
     Embedded,
-    /// In the image's own text.
-    Inline(XisfEncoding),
-}
-
-/// How a data block inside the XML header is written as text.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum XisfEncoding {
-    Base64,
-    Hex,
 }
 
 /// XISF 1.0 §7.2.2 allows a sample's stored byte order to be declared per
@@ -77,35 +68,8 @@ struct XisfImageInfo {
     /// formats only): `None` when the file states none, `Some(None)` when it
     /// does not parse. The pixel reader takes `0:1` for both.
     bounds: Option<Option<(f64, f64)>>,
-    /// The data block's text, for an image that holds it in the header.
-    text: Option<(XisfEncoding, String)>,
-}
-
-impl XisfEncoding {
-    fn parse(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "base64" => Ok(XisfEncoding::Base64),
-            "hex" => Ok(XisfEncoding::Hex),
-            _ => bail!("Unknown XISF data encoding: {s}"),
-        }
-    }
-
-    fn decode(self, text: &str) -> Result<Vec<u8>> {
-        let text: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        match self {
-            XisfEncoding::Base64 => {
-                base64::engine::general_purpose::STANDARD.decode(text).context("Base64 decode failed")
-            }
-            XisfEncoding::Hex => {
-                let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
-                let pairs = text.chunks(2).map(|pair| match *pair {
-                    [high, low] => Some(digit(high)? << 4 | digit(low)?),
-                    _ => None,
-                });
-                pairs.collect::<Option<_>>().context("Hexadecimal decode failed")
-            }
-        }
-    }
+    /// The data block's base64 text, for an image that holds it in the header.
+    text: Option<String>,
 }
 
 impl XisfSampleFormat {
@@ -174,8 +138,6 @@ fn parse_location(s: &str) -> Result<(XisfLocation, u64, u64)> {
         Ok((XisfLocation::Attachment, pos, size))
     } else if s == "embedded" {
         Ok((XisfLocation::Embedded, 0, 0))
-    } else if let Some(encoding) = s.strip_prefix("inline:") {
-        Ok((XisfLocation::Inline(XisfEncoding::parse(encoding)?), 0, 0))
     } else {
         bail!("Unsupported XISF location: {}", s);
     }
@@ -319,7 +281,6 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
 /// did not interpolate: a debayered image keeps it, and so does a channel split off one.
 fn read_image_content(reader: &mut Reader<&[u8]>, image: &mut XisfImageInfo) -> Result<()> {
     let channels = image.channels;
-    let mut inline = String::new();
     let mut bayerpat = None;
     let mut cfa = None;
     let mut source = None;
@@ -334,8 +295,11 @@ fn read_image_content(reader: &mut Reader<&[u8]>, image: &mut XisfImageInfo) -> 
                     }
                     b"ColorFilterArray" => cfa = xisf_attr(e, b"pattern"),
                     b"Data" if image.location == XisfLocation::Embedded && matches!(event, Event::Start(_)) => {
-                        let encoding = xisf_attr(e, b"encoding").map_or(Ok(XisfEncoding::Base64), |s| XisfEncoding::parse(&s))?;
-                        image.text = Some((encoding, reader.read_text(e.name())?.xml10_content()?.into_owned()));
+                        // hexadecimal digits are base64 too: decoded as such they would be a picture of noise
+                        if let Some(other) = xisf_attr(e, b"encoding").filter(|s| !s.trim().eq_ignore_ascii_case("base64")) {
+                            bail!("Unsupported XISF data encoding: {other}");
+                        }
+                        image.text = Some(reader.read_text(e.name())?.xml10_content()?.into_owned());
                         continue;
                     }
                     b"Property" if xisf_attr(e, b"id").as_deref() == Some("PCL:CFASourceInterpolation") => interpolated = true,
@@ -352,13 +316,9 @@ fn read_image_content(reader: &mut Reader<&[u8]>, image: &mut XisfImageInfo) -> 
                     reader.read_to_end(e.name())?;
                 }
             }
-            Event::Text(text) if matches!(image.location, XisfLocation::Inline(_)) => inline.push_str(&text.xml10_content()?),
             Event::End(_) | Event::Eof => break,
             _ => {}
         }
-    }
-    if let XisfLocation::Inline(encoding) = image.location {
-        image.text = Some((encoding, inline));
     }
 
     // As in header::FrameFacts, the last BAYERPAT wins unless it is blank.
@@ -940,9 +900,10 @@ fn read_xisf_units(path: &Path, units: Units) -> Result<(ImageMetadata, Vec<f32>
                 .context("Failed to read attachment data")?;
             data
         }
-        XisfLocation::Embedded | XisfLocation::Inline(_) => {
-            let (encoding, text) = info.text.as_ref().context("The XISF image holds no data")?;
-            encoding.decode(text)?
+        XisfLocation::Embedded => {
+            let text = info.text.as_ref().context("The XISF image holds no data")?;
+            let text: String = text.split_ascii_whitespace().collect();
+            base64::engine::general_purpose::STANDARD.decode(text).context("Base64 decode failed")?
         }
     };
 
@@ -1796,9 +1757,7 @@ mod tests {
         for (what, tag) in [
             ("base64", image("embedded", &format!(r#"<Data encoding="base64">{base64}</Data>"#))),
             ("no encoding", image("embedded", &format!("<Data>{base64}</Data>"))),
-            ("hex", image("embedded", &format!("\n<Data encoding=\"hex\">\n{} {}\n</Data>\n", &hex[..6], &hex[6..]))),
-            ("inline base64", image("inline:base64", &base64)),
-            ("inline hex", image("inline:hex", &format!("{hex}<Resolution horizontal=\"72\"/>"))),
+            ("on several lines", image("embedded", &format!("\n<Data>\n{} {}\n</Data>\n", &base64[..6], &base64[6..]))),
         ] {
             write_xisf_header_and_attachments(&path, &[tag], &[]);
             let PixelData::Float32(got) = read_xisf_image(&path).unwrap_or_else(|e| panic!("{what}: {e:#}")).1 else { panic!() };
@@ -1807,9 +1766,8 @@ mod tests {
         for tag in [
             image("embedded", ""),
             image("embedded", r#"<Data encoding="ascii85">abc</Data>"#),
-            image("embedded", r#"<Data encoding="hex">6x</Data>"#),
-            image("inline:hex", &hex[..15]),
-            image("inline:rot13", &hex),
+            image("embedded", &format!(r#"<Data encoding="hex">{hex}</Data>"#)),
+            image("inline:base64", &base64),
         ] {
             write_xisf_header_and_attachments(&path, std::slice::from_ref(&tag), &[]);
             assert!(read_xisf_image(&path).is_err(), "{tag}");
