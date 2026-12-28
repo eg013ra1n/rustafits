@@ -45,10 +45,12 @@
 //!   star mask. Only the issue's text was read, none of its code.
 
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use rayon::prelude::*;
 
+use super::domain::covered_pixels;
 use super::fit::window::median;
 use super::gain::{line_gain, CellStars, CELL_PX, DIFF_CLIP_SIGMA, MAD_TO_SIGMA, MIN_DIFFS};
 use super::raw::{RawFrame, RawPlanes};
@@ -67,7 +69,8 @@ pub struct PairCell {
 }
 
 /// The background cells of two consecutive raw frames of one camera setting. Empty when they are not two raw frames
-/// ([`Domain::RawAdu`], one plane or a mosaic, whose green sites are read) of one size and one pattern.
+/// ([`Domain::RawAdu`], one plane or a mosaic, whose green sites are read) of one size and one pattern, or one of them was
+/// aligned by another program.
 pub fn pair_cells(a: &RawFrame, b: &RawFrame, pool: Option<&Arc<rayon::ThreadPool>>) -> Vec<PairCell> {
     let (Some((pa, w, h)), Some((pb, wb, hb))) = (raw_plane(a), raw_plane(b)) else {
         return Vec::new();
@@ -106,13 +109,17 @@ fn pattern(frame: &RawFrame) -> Option<crate::BayerPattern> {
     }
 }
 
-/// The plane the cells are read on: a mono frame's, a mosaic's green sites; `None` for any other frame.
+/// The plane the cells are read on: a mono frame's, a mosaic's green sites; `None` for any other frame. A mono frame with
+/// an empty border ([`covered_pixels`]) was aligned by another program, and interpolation took part of its noise.
 fn raw_plane(frame: &RawFrame) -> Option<(Cow<'_, [f32]>, usize, usize)> {
     if !matches!(frame.domain, Domain::RawAdu { .. }) {
         return None;
     }
     match &frame.planes {
-        RawPlanes::Mono(v) => Some((Cow::Borrowed(v), frame.w, frame.h)),
+        RawPlanes::Mono(v) => {
+            let covered = covered_pixels(1, frame.w, frame.h, |_| Ok::<_, Infallible>(Cow::Borrowed(&v[..])));
+            matches!(covered, Ok(None)).then(|| (Cow::Borrowed(&v[..]), frame.w, frame.h))
+        }
         RawPlanes::Cfa { mosaic, pattern } => {
             let (phase, w, h) = green_phase(mosaic, frame.w, frame.h, *pattern);
             Some((Cow::Owned(phase), w, h))
@@ -451,5 +458,27 @@ mod tests {
         // two copies of one frame differ in nothing
         assert!(pair_cells(&a, &a, None).is_empty());
         assert_eq!(cells_gain(&[]), None);
+    }
+
+    /// Another program that aligns frames fills what it has no pixel for with zeros, and its interpolation takes part of
+    /// the noise. A raw frame keeps its cells with counts at zero and with a dark frame around its picture.
+    #[test]
+    fn a_frame_that_another_program_aligned_gives_no_cell() {
+        let (a, b) = (mono(400.0, &[], 0.0, 1), mono(400.0, &[], 0.0, 2));
+        let changed = |f: &RawFrame, change: &dyn Fn(usize, usize, f32) -> f32| {
+            let RawPlanes::Mono(v) = &f.planes else { unreachable!() };
+            let v = v.iter().enumerate().map(|(i, &v)| change(i % N, i / N, v)).collect();
+            frame(RawPlanes::Mono(v), N, N)
+        };
+        let moved = |x: usize, y: usize, v: f32| if x < 3 || y < 5 { 0.0 } else { v };
+        for (a, b) in [(changed(&a, &moved), changed(&b, &moved)), (a.clone(), changed(&b, &moved))] {
+            assert!(pair_cells(&a, &b, None).is_empty());
+        }
+        // one pixel in seven at zero, and a dark frame of the offset's level
+        let zeros = |x: usize, y: usize, v: f32| if (x + 3 * y) % 7 == 0 { 0.0 } else { v };
+        let framed = |x: usize, y: usize, v: f32| if x.min(y).min(N - 1 - x).min(N - 1 - y) < 80 { 500.0 + v % 3.0 } else { v };
+        for change in [&zeros as &dyn Fn(usize, usize, f32) -> f32, &framed] {
+            assert!(!pair_cells(&changed(&a, change), &changed(&b, change), None).is_empty());
+        }
     }
 }

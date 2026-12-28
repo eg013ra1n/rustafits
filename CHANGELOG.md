@@ -39,7 +39,8 @@ colour frames (HFR), of aligned frames, and of frames without a stated gain. On 
 - `PlaneMeasurement::detection` gives the widths of an undebayered colour frame in the frame's own pixels. They were half.
 - **The gain of a night (`night_gain`)** was too high, up to 2.6 times, on a few dithered frames of a dense star field under a
   steady sky, and too low where faint stars crowd or the sky rises at dawn. `NIGHT_GAIN_VERSION` is 2: measure your nights
-  again.
+  again. A mono frame that another program aligned (it has an empty border) gives no gain: its interpolation took part of
+  the noise.
 - `night_gain` no longer loses the clipping level to a NaN pixel.
 - The documentation of `star_measure` lists the known limits of the measurement.
 - `ImageAnalyzer::detect_fast*` finds the stars of a FITS file whose values run from 0 to 1 (it found none), so a plate
