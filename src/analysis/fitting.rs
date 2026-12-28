@@ -129,6 +129,8 @@ pub struct Moffat2DResult {
     pub theta: f64,
     pub beta: f64,
     pub converged: bool,
+    /// The solve accepted a step. Without one the values are the start's.
+    pub moved: bool,
     /// Normalized fit residual: sqrt(cost / n_pixels) / amplitude.
     pub fit_residual: f64,
 }
@@ -632,6 +634,7 @@ fn fit_moffat_2d_impl(
         theta: normalize_theta(params[6]),
         beta,
         converged,
+        moved,
         fit_residual,
     })
 }

@@ -15,10 +15,11 @@
 //!  2. **Saturation-aware level clip** `level = max(3.5σ, level − bg − 1)` so
 //!     a flat-topped saturated core still presents supra-threshold pixels
 //!     and is detected/centroided rather than vanishing.
-//!  3. **MAD-annulus local background + shrink-to-symmetry flux-weighted
-//!     centroid**, with a ≥2/4 cross-neighbour hot-pixel gate and
-//!     `snr>10`, `hfd∈(hfd_min,30]` accept tests, for clean centroids on a
-//!     contaminated/gradient background.
+//!  3. **MAD-annulus local background + flux-weighted centroid in the star's
+//!     own aperture**, which moves from the pixel the scan met onto the star's
+//!     centre ([`Aperture::of_star`]); peak, flux and HFD are measured there.
+//!     A ≥2/4 cross-neighbour hot-pixel gate and `snr>10`, `hfd∈(hfd_min,30]`
+//!     accept tests, for clean centroids on a contaminated/gradient background.
 
 use super::detection::DetectedStar;
 
@@ -348,10 +349,7 @@ fn local_bg_noise(samples: &[f32]) -> (f32, f32) {
 /// NaN-containing inputs (the same harness measured ~73% of 200k
 /// single-NaN trials) — a pre-existing, Task-4-unrelated defect in the old
 /// code, not a behaviour this function preserves.
-/// `select_nth_unstable_by(total_cmp)` never panics on any input. See the
-/// report for the measurement and why `hfd_at`'s own fixture keeps its one
-/// in-image NaN pixel out of `median()`'s input (`ann`/`devs`) rather than
-/// attempting to pin the old code's crash.
+/// `select_nth_unstable_by(total_cmp)` never panics on any input.
 fn median(v: &mut [f32]) -> f32 {
     if v.is_empty() {
         return 0.0;
@@ -361,281 +359,192 @@ fn median(v: &mut [f32]) -> f32 {
     *elem
 }
 
-/// Half-width of the window `hfd_at` ever reads: the annulus band's outer
-/// radius (`RS_INITIAL + ANNULUS_W`). `rs` may only shrink from
-/// `RS_INITIAL` after this point (the centroid loop's shrink-to-symmetry
-/// retry) and `r_ap` only grows up to the (possibly shrunk) `rs` — so this
-/// bound covers every pixel every loop in `hfd_at` ever touches, and the
-/// window can be copied out of `lum` exactly once.
-const RS_INITIAL: i32 = 14;
-const ANNULUS_W: i32 = 3;
-const HFD_HALF: i32 = RS_INITIAL + ANNULUS_W;
-const HFD_SCRATCH_DIM: usize = (2 * HFD_HALF + 1) as usize;
+/// The largest aperture of a star, and the width of the annulus around it that shows the local sky.
+const APERTURE_MAX: usize = 14;
+const ANNULUS_W: usize = 3;
+/// Half the side of the square of pixels a star is measured in, and its whole side.
+const HALF: usize = APERTURE_MAX + ANNULUS_W;
+const SIDE: usize = 2 * HALF + 1;
 
-/// `(dx*dx + dy*dy) as f32` for every offset in the `hfd_at` scratch window,
-/// precomputed once at program start (`static`, not `const` — a `const` is
-/// a value that may be re-materialized at every use site; `HFD_R2` is one
-/// 4.9 KB table at one fixed address, computed once by `build_hfd_r2_table`
-/// and shared, fix round 1 I5). Both radius tests in `hfd_at` computed
-/// `((dx * dx + dy * dy) as f32).sqrt()` — `i32` multiply/add, THEN cast to
-/// `f32`, THEN `sqrt` — and compared the sqrt against a non-squared radius
-/// (`rs`/`rs+annulus_w`, or `r_ap`/`r_ap+1`); this table caches exactly the
-/// `(i32 sum) as f32` step (itself exact: the largest value here, `578`,
-/// is far inside `f32`'s 24-bit exact-integer range) and `.sqrt()` is still
-/// called on the looked-up value at each use site, so no comparison changes
-/// from a squared-vs-squared form — the boundary rounding the brief warns
-/// about never enters the picture.
-const fn build_hfd_r2_table() -> [[f32; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM] {
-    let mut t = [[0.0f32; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM];
-    let mut iy = 0usize;
-    while iy < HFD_SCRATCH_DIM {
-        let dy = iy as i32 - HFD_HALF;
-        let mut ix = 0usize;
-        while ix < HFD_SCRATCH_DIM {
-            let dx = ix as i32 - HFD_HALF;
-            t[iy][ix] = (dx * dx + dy * dy) as f32;
-            ix += 1;
-        }
-        iy += 1;
+/// The pixels of the square by their distance `d` from its centre, as rings: ring 0 is the centre, ring `k` the pixels with
+/// `k - 1 < d <= k`. [`RING_START`]`[k]` is where ring `k` begins, and its last entry where ring `HALF` ends.
+const RING_START: [usize; HALF + 2] = ring_start();
+static RINGS: [u16; RING_START[HALF + 1]] = rings();
+
+/// The ring of the pixel `i` of the square: the smallest `k` with `d <= k`.
+const fn ring_of(i: usize) -> usize {
+    let (dx, dy) = ((i % SIDE).abs_diff(HALF), (i / SIDE).abs_diff(HALF));
+    let mut k = 0;
+    while k * k < dx * dx + dy * dy {
+        k += 1;
     }
-    t
-}
-static HFD_R2: [[f32; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM] = build_hfd_r2_table();
-
-#[inline]
-fn hfd_r2(dx: i32, dy: i32) -> f32 {
-    HFD_R2[(dy + HFD_HALF) as usize][(dx + HFD_HALF) as usize]
+    k
 }
 
-/// One `hfd_at` call's window, copied out of `lum` exactly once.
-enum HfdScratch {
-    /// The whole 35×35 window is inside the image — every offset is a
-    /// real pixel, unconditionally. Built with ONE contiguous-slice copy
-    /// per row (35 memcpys of 35 floats — `lum`'s row-major layout makes a
-    /// window row exactly `HFD_SCRATCH_DIM` contiguous floats) rather than
-    /// 1225 individually bounds-checked scalar reads. This is the path
-    /// almost every candidate takes (the border ring is `HFD_HALF` = 17 px
-    /// wide), and it is the one the first cut of this scratch got wrong:
-    /// pre-filling a `[[f32::NAN; 35]; 35]` (and an all-`false` bounds
-    /// array) before overwriting nearly all of it turned out to be pure
-    /// waste the compiler did not elide, measured as a net SLOWDOWN on
-    /// `register_probe` (see the report) — this variant does no fill at
-    /// all, only real writes.
-    Interior([[f32; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM]),
-    /// The window reaches past an edge. `val` is the raw pixel value
-    /// (`f32::NAN` sentinel for an out-of-bounds cell) and `in_bounds` is
-    /// the SAME per-offset bound check the old code ran inline in every
-    /// one of its five loops, kept as its own flag rather than inferred
-    /// from `val`'s NaN-ness: a real in-image NaN pixel is a legal
-    /// in-bounds value the old bound checks always let through, and it
-    /// must keep being let through here.
-    Border {
-        val: [[f32; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM],
-        in_bounds: [[bool; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM],
-    },
+const fn ring_start() -> [usize; HALF + 2] {
+    let mut start = [0; HALF + 2];
+    let mut i = 0;
+    while i < SIDE * SIDE {
+        let mut k = ring_of(i) + 1;
+        while k < HALF + 2 {
+            start[k] += 1;
+            k += 1;
+        }
+        i += 1;
+    }
+    start
 }
 
-impl HfdScratch {
-    fn build(lum: &[f32], width: usize, height: usize, sx: usize, sy: usize) -> Self {
-        let half = HFD_HALF as usize;
-        if sx >= half && sy >= half && sx + half < width && sy + half < height {
-            let x0 = sx - half;
-            let y0 = sy - half;
-            let mut val = [[0.0f32; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM];
-            for (iy, row) in val.iter_mut().enumerate() {
-                let src = (y0 + iy) * width + x0;
-                row.copy_from_slice(&lum[src..src + HFD_SCRATCH_DIM]);
-            }
-            return HfdScratch::Interior(val);
+const fn rings() -> [u16; RING_START[HALF + 1]] {
+    let mut out = [0; RING_START[HALF + 1]];
+    let mut next = RING_START;
+    let mut i = 0;
+    while i < SIDE * SIDE {
+        let k = ring_of(i);
+        if k <= HALF {
+            out[next[k]] = i as u16;
+            next[k] += 1;
         }
-        let mut val = [[f32::NAN; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM];
-        let mut in_bounds = [[false; HFD_SCRATCH_DIM]; HFD_SCRATCH_DIM];
-        for dy in -HFD_HALF..=HFD_HALF {
-            let y = sy as i32 + dy;
-            if y < 0 || y as usize >= height {
-                continue;
-            }
-            let iy = (dy + HFD_HALF) as usize;
-            let row_base = y as usize * width;
-            for dx in -HFD_HALF..=HFD_HALF {
-                let x = sx as i32 + dx;
-                if x < 0 || x as usize >= width {
-                    continue;
-                }
-                let ix = (dx + HFD_HALF) as usize;
-                in_bounds[iy][ix] = true;
-                val[iy][ix] = lum[row_base + x as usize];
-            }
-        }
-        HfdScratch::Border { val, in_bounds }
+        i += 1;
     }
-
-    /// `Some(raw pixel value)` when `(sx+dx, sy+dy)` was in bounds — exactly
-    /// the condition every old per-loop bound check gated on — `None`
-    /// otherwise, for the caller to `continue` on precisely as before.
-    /// `Interior` never needs the bounds lookup at all: by construction
-    /// every offset there is a real, in-bounds pixel.
-    #[inline]
-    fn get(&self, dx: i32, dy: i32) -> Option<f32> {
-        let iy = (dy + HFD_HALF) as usize;
-        let ix = (dx + HFD_HALF) as usize;
-        match self {
-            HfdScratch::Interior(val) => Some(val[iy][ix]),
-            HfdScratch::Border { val, in_bounds } => {
-                if in_bounds[iy][ix] {
-                    Some(val[iy][ix])
-                } else {
-                    None
-                }
-            }
-        }
-    }
+    out
 }
 
-/// Half-flux-diameter + flux-weighted centroid at a seed pixel. Uses a
-/// MAD-estimated local annulus background and a shrink-to-symmetry box so
-/// the centroid stays clean on a contaminated/gradient background and
-/// blended/extended detections are rejected.
-/// Returns `(cx, cy, hfd, flux, peak, snr)`.
-#[allow(clippy::too_many_arguments)]
-fn hfd_at(
-    lum: &[f32],
-    width: usize,
-    height: usize,
-    sx: usize,
-    sy: usize,
-) -> Option<(f32, f32, f32, f32, f32, f32)> {
-    let scratch = HfdScratch::build(lum, width, height, sx, sy);
-    let mut rs: i32 = RS_INITIAL;
-
-    // Local background = median of the rs..rs+annulus_w annulus; σ via MAD.
-    let mut ann: Vec<f32> = Vec::new();
-    for dy in -HFD_HALF..=HFD_HALF {
-        for dx in -HFD_HALF..=HFD_HALF {
-            let rr = hfd_r2(dx, dy).sqrt();
-            if rr > RS_INITIAL as f32 && rr <= (RS_INITIAL + ANNULUS_W) as f32 {
-                if let Some(v) = scratch.get(dx, dy) {
-                    ann.push(v);
-                }
-            }
+/// The square of pixels about `(x, y)`, row by row; NaN beyond the image's edge.
+fn square(lum: &[f32], width: usize, height: usize, x: usize, y: usize) -> [f32; SIDE * SIDE] {
+    let mut px = [f32::NAN; SIDE * SIDE];
+    // the part of a square row that lies in the image
+    let (left, right) = (HALF.saturating_sub(x), SIDE.min(width + HALF - x));
+    for (iy, row) in px.chunks_exact_mut(SIDE).enumerate() {
+        if y + iy >= HALF && y + iy - HALF < height {
+            let from = (y + iy - HALF) * width + x + left - HALF;
+            row[left..right].copy_from_slice(&lum[from..from + right - left]);
         }
     }
-    if ann.len() < 8 {
-        return None;
-    }
-    let star_bg = median(&mut ann);
-    let mut devs: Vec<f32> = ann.iter().map(|&v| (v - star_bg).abs()).collect();
-    let sd_bg = (1.4826 * median(&mut devs)).max(1.0);
+    px
+}
 
-    // Flux-weighted centroid + shrink-to-symmetry box.
-    let (cx, cy);
-    let (mut sum_val, mut sum_x, mut sum_y);
-    loop {
-        sum_val = 0.0f64;
-        sum_x = 0.0f64;
-        sum_y = 0.0f64;
-        let mut signal = 0u32;
-        for dy in -rs..=rs {
-            for dx in -rs..=rs {
-                let Some(raw) = scratch.get(dx, dy) else {
-                    continue;
-                };
-                let val = raw - star_bg;
-                if val > 3.0 * sd_bg {
-                    let x = sx as i32 + dx;
-                    let y = sy as i32 + dy;
-                    sum_val += val as f64;
-                    sum_x += val as f64 * x as f64;
-                    sum_y += val as f64 * y as f64;
+/// The aperture of a star about one pixel, and the centroid of the light in it. A pixel without a value takes no part.
+struct Aperture {
+    px: [f32; SIDE * SIDE],
+    /// The pixel it is centred on.
+    x: usize,
+    y: usize,
+    radius: usize,
+    /// The highest pixel, as read.
+    top: f32,
+    sky: f32,
+    sky_sd: f32,
+    cx: f32,
+    cy: f32,
+}
+
+impl Aperture {
+    /// The sky is the median of the annulus outside [`APERTURE_MAX`], its noise the annulus' MAD. The aperture grows until the
+    /// mean of the next ring falls to a tenth of the peak: it ends in the gap before a neighbour. The centroid is that of the
+    /// pixels more than 3 sigma above the sky (the modified moment of Stone 1989), that ring included. `None` where there is too
+    /// little light for a star.
+    fn at(lum: &[f32], width: usize, height: usize, x: usize, y: usize) -> Option<Aperture> {
+        let px = square(lum, width, height, x, y);
+        let ring = |k: usize| RINGS[RING_START[k]..RING_START[k + 1]].iter().map(|&i| px[i as usize]).filter(|v| v.is_finite());
+
+        let mut annulus = [0.0f32; RING_START[HALF + 1] - RING_START[APERTURE_MAX + 1]];
+        let mut n = 0;
+        for v in (APERTURE_MAX + 1..=HALF).flat_map(ring) {
+            annulus[n] = v;
+            n += 1;
+        }
+        let annulus = &mut annulus[..n];
+        if annulus.len() < 8 {
+            return None;
+        }
+        let sky = median(annulus);
+        annulus.iter_mut().for_each(|v| *v = (*v - sky).abs());
+        let sky_sd = (1.4826 * median(annulus)).max(1.0);
+
+        let mut radius = 1;
+        let mut top = ring(0).chain(ring(1)).fold(sky, f32::max);
+        while radius < APERTURE_MAX {
+            let (mut sum, mut count, mut next_top) = (0.0f32, 0u32, top);
+            for v in ring(radius + 1) {
+                sum += v - sky;
+                count += 1;
+                next_top = next_top.max(v);
+            }
+            if sum <= 0.1 * (next_top - sky) * count as f32 {
+                break;
+            }
+            top = next_top;
+            radius += 1;
+        }
+
+        let (mut sum, mut sum_x, mut sum_y, mut signal) = (0.0f64, 0.0f64, 0.0f64, 0u32);
+        let reach = (radius + 1).min(APERTURE_MAX);
+        for iy in HALF - reach..=HALF + reach {
+            for ix in HALF - reach..=HALF + reach {
+                let v = px[iy * SIDE + ix] - sky;
+                if v > 3.0 * sky_sd && v.is_finite() {
+                    sum += v as f64;
+                    sum_x += v as f64 * ix as f64;
+                    sum_y += v as f64 * iy as f64;
                     signal += 1;
                 }
             }
         }
-        if sum_val <= 12.0 * sd_bg as f64 || signal <= 1 {
+        if sum <= 12.0 * sky_sd as f64 || signal <= 1 {
             return None;
         }
-        let box_px = ((2 * rs + 1) * (2 * rs + 1)) as f32;
-        let boxed = signal as f32 >= (2.0 / 9.0) * box_px;
-        if boxed || rs <= 4 {
-            cx = (sum_x / sum_val) as f32;
-            cy = (sum_y / sum_val) as f32;
-            break;
-        }
-        rs -= if rs <= 4 { 1 } else { 2 };
+        let cx = (x as f64 + sum_x / sum - HALF as f64) as f32;
+        let cy = (y as f64 + sum_y / sum - HALF as f64) as f32;
+        Some(Aperture { px, x, y, radius, top, sky, sky_sd, cx, cy })
     }
 
-    // Aperture: grow until the radial signal falls to ≤10% of peak.
-    let mut peak = 0.0f32;
-    for dy in -rs..=rs {
-        for dx in -rs..=rs {
-            let Some(raw) = scratch.get(dx, dy) else {
-                continue;
-            };
-            let val = raw - star_bg;
-            if val > peak {
-                peak = val;
+    /// The aperture about the centre of the star that the pixel `(x, y)` belongs to. The scan meets a star at its upper edge, so
+    /// the aperture moves onto the centroid of its own light until it stays where it is (the mean shift of Fukunaga & Hostetler
+    /// 1975; `docs/detection.md`, References). A step is a pixel at least, so a star no wider than the largest aperture needs no
+    /// more steps than that has pixels.
+    fn of_star(lum: &[f32], width: usize, height: usize, x: usize, y: usize) -> Option<Aperture> {
+        let mut star = Aperture::at(lum, width, height, x, y)?;
+        for _ in 0..APERTURE_MAX {
+            let (x, y) = (star.cx.round() as usize, star.cy.round() as usize);
+            if (x, y) == (star.x, star.y) {
+                break;
+            }
+            match Aperture::at(lum, width, height, x, y) {
+                Some(next) => star = next,
+                None => break,
             }
         }
+        Some(star)
     }
-    if peak <= 0.0 {
-        return None;
-    }
-    let mut r_ap = 1i32;
-    while r_ap < rs {
-        // Mean signal in the (r_ap, r_ap+1] annulus.
-        let mut s = 0.0f32;
-        let mut c = 0u32;
-        for dy in -(r_ap + 1)..=(r_ap + 1) {
-            for dx in -(r_ap + 1)..=(r_ap + 1) {
-                let rr = hfd_r2(dx, dy).sqrt();
-                if rr > r_ap as f32 && rr <= (r_ap + 1) as f32 {
-                    if let Some(raw) = scratch.get(dx, dy) {
-                        s += raw - star_bg;
-                        c += 1;
-                    }
+
+    /// Flux, half-flux diameter and SNR of the light in the aperture.
+    fn photometry(&self) -> (f32, f32, f32) {
+        let r = self.radius;
+        let (cx, cy) = (self.cx - self.x as f32 + HALF as f32, self.cy - self.y as f32 + HALF as f32);
+        let (mut sum, mut sum_r) = (0.0f64, 0.0f64);
+        for iy in HALF - r..=HALF + r {
+            for ix in HALF - r..=HALF + r {
+                let v = self.px[iy * SIDE + ix] - self.sky;
+                if v > 0.0 && v.is_finite() {
+                    let d = ((ix as f32 - cx).powi(2) + (iy as f32 - cy).powi(2)).sqrt();
+                    sum += v as f64;
+                    sum_r += v as f64 * d as f64;
                 }
             }
         }
-        let m = if c > 0 { s / c as f32 } else { 0.0 };
-        if m <= 0.1 * peak {
-            break;
-        }
-        r_ap += 1;
+        let flux = sum as f32;
+        let hfd = ((2.0 * sum_r / sum) as f32).max(0.8);
+        let sky_var = std::f32::consts::PI * (r as f32).powi(2) * self.sky_sd * self.sky_sd;
+        let snr = if flux >= 1.0 { flux / (flux + sky_var).sqrt() } else { 0.0 };
+        (flux, hfd, snr)
     }
-
-    // HFD (Miyashita) over the r_ap box; flux & snr.
-    let mut sum_v = 0.0f64;
-    let mut sum_vr = 0.0f64;
-    let mut flux = 0.0f64;
-    for dy in -r_ap..=r_ap {
-        for dx in -r_ap..=r_ap {
-            let Some(raw) = scratch.get(dx, dy) else {
-                continue;
-            };
-            let x = sx as i32 + dx;
-            let y = sy as i32 + dy;
-            let val = (raw - star_bg).max(0.0);
-            let r = (((x as f32 - cx).powi(2)) + ((y as f32 - cy).powi(2))).sqrt();
-            sum_v += val as f64;
-            sum_vr += val as f64 * r as f64;
-            flux += val as f64;
-        }
-    }
-    if sum_v <= 0.0 {
-        return None;
-    }
-    let hfd = ((2.0 * sum_vr / sum_v) as f32).max(0.8);
-    let flux = flux as f32;
-    let snr = if flux >= 1.0 {
-        flux / (flux + std::f32::consts::PI * (r_ap as f32).powi(2) * sd_bg * sd_bg).sqrt()
-    } else {
-        0.0
-    };
-    Some((cx, cy, hfd, flux, peak, snr))
 }
 
-/// Stamp a filled disk of radius `r` into the occupancy mask.
-fn stamp(mask: &mut [u8], width: usize, height: usize, cx: f32, cy: f32, r: f32) {
+/// Claim the disc of radius `r` about a star. A pixel above `top`, the star's highest one and 3 sigma of the sky, is not its
+/// light: it stays free, so that a faint star found first does not hide a bright neighbour.
+#[allow(clippy::too_many_arguments)]
+fn stamp(mask: &mut [u8], lum: &[f32], width: usize, height: usize, cx: f32, cy: f32, r: f32, top: f32) {
     let r = r.max(1.0);
     let ri = r.ceil() as i32;
     let cxi = cx.round() as i32;
@@ -646,7 +555,11 @@ fn stamp(mask: &mut [u8], width: usize, height: usize, cx: f32, cy: f32, r: f32)
                 let x = cxi + dx;
                 let y = cyi + dy;
                 if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
-                    mask[y as usize * width + x as usize] = 1;
+                    let i = y as usize * width + x as usize;
+                    if lum[i] > top {
+                        continue;
+                    }
+                    mask[i] = 1;
                 }
             }
         }
@@ -681,7 +594,8 @@ fn scan_region(
                 continue;
             }
             let v = lum[i] - bg;
-            if v <= detection_level {
+            // an infinite pixel is no star's
+            if v <= detection_level || v == f32::INFINITY {
                 continue;
             }
             // ≥2 of 4 cross-neighbours above bg+4σ (hot-pixel rejection).
@@ -692,19 +606,19 @@ fn scan_region(
             if n < 2 {
                 continue;
             }
-            if let Some((cx, cy, hfd, flux, peak, snr)) =
-                hfd_at(lum, width, height, x, y)
-            {
+            if let Some(star) = Aperture::of_star(lum, width, height, x, y) {
+                let (cx, cy) = (star.cx, star.cy);
+                let (flux, hfd, snr) = star.photometry();
                 if hfd > hfd_min && hfd <= 30.0 && snr > 10.0 {
                     let mi = (cy.round() as i32).clamp(0, height as i32 - 1) as usize
                         * width
                         + (cx.round() as i32).clamp(0, width as i32 - 1) as usize;
                     if mask[mi] == 0 {
-                        stamp(mask, width, height, cx, cy, (3.0 * hfd).round());
+                        stamp(mask, lum, width, height, cx, cy, (3.0 * hfd).round(), star.top + 3.0 * star.sky_sd);
                         out.push(Star {
                             x: cx,
                             y: cy,
-                            peak,
+                            peak: star.top - star.sky,
                             flux,
                             hfd,
                             snr,
@@ -918,20 +832,8 @@ const STAMP_RADIUS_MAX: i32 = 24;
 mod tests {
     use super::*;
 
-    /// Fixture shared by the D7/D11 bit-identity pins below: a deterministic
-    /// synthetic frame with five `hfd_at` candidates —
-    /// a star near the image border/corner (offset 12,12: the `hfd_at`
-    /// window reaches `HFD_HALF = 17` px in every direction, so this seed's
-    /// window spans well past both edges), two stars of different radii
-    /// (sigma 1.6 vs 3.2, at 80,60 and 160,60), a saturated star (240,60,
-    /// clipped to 60000 ADU), and a star with a genuine in-image NaN pixel
-    /// 5,5 px from its center (80,160 → NaN at 85,165) — inside the rs=14
-    /// centroid/peak/aperture disk (dist ≈7.07) but OUTSIDE the (14,17]
-    /// background annulus `median()` reads, so the fixture does not trip
-    /// the pre-existing (Task-4-unrelated) panic in `f32::sort_by` with a
-    /// `partial_cmp().unwrap_or(Equal)` comparator over NaN-containing
-    /// input (see the report: `select_nth_unstable_by(total_cmp)` does not
-    /// have this failure mode, `sort_by` does, on this toolchain).
+    /// A synthetic frame of five stars: one whose square of pixels reaches past the corner (12, 12), two of different widths
+    /// (sigma 1.6 at 80, 60 and 3.2 at 160, 60), a clipped one (240, 60) and one with a NaN pixel in its wing (80, 160).
     fn hfd_pin_fixture() -> (Vec<f32>, usize, usize) {
         let width = 300usize;
         let height = 220usize;
@@ -960,36 +862,130 @@ mod tests {
         (data, width, height)
     }
 
-    /// D7 RED/GREEN oracle: the exact `hfd_at` outputs recorded from the
-    /// pre-Task-4 code (per-loop bound checks straight into `lum`, a full
-    /// `sort_by` median) on [`hfd_pin_fixture`]. The scratch-window +
-    /// `R2`-table + `select_nth_unstable_by` rewrite must reproduce every
-    /// bit.
+    /// Whichever of its pixels a star is found by, it is measured about its own centre: the same centre, flux, peak and size.
     #[test]
-    fn hfd_at_matches_pre_task4_recording() {
+    fn a_star_is_the_same_from_every_pixel_of_it() {
         let (data, width, height) = hfd_pin_fixture();
-        let seeds: [(usize, usize); 5] = [(12, 12), (80, 60), (160, 60), (240, 60), (80, 160)];
-        let expected: [Option<(f32, f32, f32, f32, f32, f32)>; 5] = [
-            Some((
-                12.000035, 11.999964, 3.7141128, 91521.09, 6000.586, 302.36023,
-            )),
-            Some((80.00001, 60.0012, 3.714019, 76257.55, 4998.896, 275.84518)),
-            Some((
-                159.99959, 60.000435, 7.6192484, 309840.22, 4999.7036, 555.84424,
-            )),
-            Some((
-                240.00005, 60.000004, 5.872633, 3278450.8, 59700.074, 1810.5519,
-            )),
-            Some((
-                80.000046, 159.99963, 3.7132785, 76249.07, 4996.823, 275.84732,
-            )),
-        ];
-        for (i, (sx, sy)) in seeds.into_iter().enumerate() {
-            let got = hfd_at(&data, width, height, sx, sy);
-            assert_eq!(
-                got, expected[i],
-                "hfd_at({sx}, {sy}) diverged from the pre-Task-4 recording"
-            );
+        // the light of the star in the image, and the radius of its light above 30 sigma of the sky
+        let stars = [(12, 12, 6000.0, 1.6, 4), (80, 60, 5000.0, 1.6, 4), (160, 60, 5000.0, 3.2, 9), (240, 60, 200_000.0, 2.0, 7), (80, 160, 5000.0, 1.6, 4)];
+        for (x, y, amplitude, sigma, reach) in stars {
+            let centre = Aperture::of_star(&data, width, height, x, y).expect("a star");
+            assert!((centre.cx - x as f32).hypot(centre.cy - y as f32) < 0.03, "({x}, {y}): {} {}", centre.cx, centre.cy);
+            let (flux, hfd, _) = centre.photometry();
+            if amplitude < 60_000.0 {
+                let light = 2.0 * std::f32::consts::PI * sigma * sigma * amplitude;
+                assert!((0.9..1.02).contains(&(flux / light)), "({x}, {y}): flux {flux} of {light}");
+                assert!((hfd / (2.3548 * sigma) - 1.0).abs() < 0.12, "({x}, {y}): HFD {hfd}, sigma {sigma}");
+                assert!((centre.top - centre.sky - amplitude).abs() < 10.0, "({x}, {y}): peak {}", centre.top - centre.sky);
+            }
+            for sy in y - reach..=y + reach {
+                for sx in x - reach..=x + reach {
+                    if sx.abs_diff(x).pow(2) + sy.abs_diff(y).pow(2) > reach * reach {
+                        continue;
+                    }
+                    let star = Aperture::of_star(&data, width, height, sx, sy).unwrap_or_else(|| panic!("({x}, {y}) from ({sx}, {sy})"));
+                    assert_eq!((star.cx, star.cy, star.photometry()), (centre.cx, centre.cy, centre.photometry()), "({x}, {y}) from ({sx}, {sy})");
+                }
+            }
+        }
+    }
+
+    /// The rings hold every pixel of the square no farther than its half side once, by distance.
+    #[test]
+    fn the_rings_are_the_pixels_by_distance() {
+        let mut seen = [false; SIDE * SIDE];
+        for k in 0..=HALF {
+            for &i in &RINGS[RING_START[k]..RING_START[k + 1]] {
+                let d = ((i as usize % SIDE) as f64 - HALF as f64).hypot((i as usize / SIDE) as f64 - HALF as f64);
+                assert!(d <= k as f64 && (k == 0 || d > k as f64 - 1.0), "ring {k}, distance {d}");
+                assert!(!std::mem::replace(&mut seen[i as usize], true));
+            }
+        }
+        assert_eq!(seen.iter().filter(|&&s| s).count(), (0..SIDE * SIDE).filter(|i| (i % SIDE).abs_diff(HALF).pow(2) + (i / SIDE).abs_diff(HALF).pow(2) <= HALF * HALF).count());
+    }
+
+    /// A flat sky with a little noise.
+    fn sky(width: usize, height: usize) -> Vec<f32> {
+        let mut rng = 142u64;
+        (0..width * height)
+            .map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                1000.0 + ((rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 20.0
+            })
+            .collect()
+    }
+
+    fn detect(data: &[f32], width: usize) -> Vec<DetectedStar> {
+        let stars = detect_stars_adaptive(data, width, data.len() / width, 600, 0.8, DetectionLevels::RankBudget, None);
+        stars.into_iter().map(|s| s.0).collect()
+    }
+
+    /// In a sparse frame the levels lie far under a bright star's peak, so the scan meets it far out in its wing. It still leads
+    /// the list, with its light and at its place, sharp or wide, clipped or not.
+    #[test]
+    fn a_sparse_field_is_listed_by_light() {
+        let width = 600;
+        for sigma in [1.0f32, 1.5, 2.5, 4.0] {
+            let mut data = sky(width, 480);
+            let mut truth = Vec::new();
+            for k in 0..20 {
+                let (x, y) = (60.3 + (k % 5) as f32 * 120.2, 60.7 + (k / 5) as f32 * 120.1);
+                let amplitude = 400.0 * 1.45f32.powi((k * 7) % 20);
+                add_star(&mut data, width, x, y, amplitude, sigma);
+                truth.push((x, y, amplitude));
+            }
+            data.iter_mut().for_each(|v| *v = v.min(65535.0));
+            truth.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let stars = detect(&data, width);
+            assert_eq!(stars.len(), truth.len(), "sigma {sigma}");
+            for (i, (star, &(x, y, amplitude))) in stars.iter().zip(&truth).enumerate() {
+                assert!((star.x - x).hypot(star.y - y) < 0.15, "sigma {sigma}, star {i}: {} {} for {x} {y}", star.x, star.y);
+                let share = star.flux / (2.0 * std::f32::consts::PI * sigma * sigma * amplitude);
+                assert!(amplitude > 60_000.0 || (0.8..1.03).contains(&share), "sigma {sigma}, star {i}: {share} of its light");
+            }
+        }
+    }
+
+    /// Two stars side by side are two stars, at their places, whichever the scan meets first.
+    #[test]
+    fn a_pair_is_two_stars() {
+        let width = 400;
+        for (dx, dy) in [(0.0, -10.0), (0.0, 10.0), (10.0, 0.0), (7.0, -7.0)] {
+            for ratio in [1.0, 5.0, 20.0] {
+                let mut data = sky(width, 100);
+                for (k, amplitude) in [3000.0, 10_000.0, 40_000.0].into_iter().enumerate() {
+                    add_star(&mut data, width, 60.0 + k as f32 * 130.0, 50.0, amplitude, 1.2);
+                    add_star(&mut data, width, 60.0 + k as f32 * 130.0 + dx, 50.0 + dy, amplitude / ratio, 1.2);
+                }
+                let stars = detect(&data, width);
+                for k in 0..3 {
+                    for (x, y) in [(60.0 + k as f32 * 130.0, 50.0), (60.0 + k as f32 * 130.0 + dx, 50.0 + dy)] {
+                        let near = stars.iter().filter(|s| (s.x - x).hypot(s.y - y) < 0.5).count();
+                        assert_eq!(near, 1, "a companion at {dx} {dy}, 1/{ratio}, pair {k}: the star at {x} {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A trailed star that the largest aperture holds is one detection, at its middle.
+    #[test]
+    fn a_trail_is_one_detection_at_its_middle() {
+        let width = 400;
+        for (ux, uy) in [(1.0f32, 0.0f32), (0.0, 1.0), (0.8, 0.6)] {
+            let mut data = sky(width, 100);
+            for k in 0..3 {
+                for t in -10..=10 {
+                    let amplitude = [300.0, 1500.0, 6000.0][k as usize];
+                    add_star(&mut data, width, 60.0 + k as f32 * 130.0 + t as f32 * ux, 50.0 + t as f32 * uy, amplitude, 1.3);
+                }
+            }
+            let stars = detect(&data, width);
+            assert_eq!(stars.len(), 3, "along {ux} {uy}");
+            for s in &stars {
+                let off = (0..3).map(|k| (s.x - 60.0 - k as f32 * 130.0).hypot(s.y - 50.0)).fold(f32::MAX, f32::min);
+                assert!(off < 1.5 && s.eccentricity > 0.8, "along {ux} {uy}: {off} px off the middle, eccentricity {}", s.eccentricity);
+            }
         }
     }
 

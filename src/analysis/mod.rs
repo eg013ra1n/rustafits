@@ -218,7 +218,7 @@ impl ImageAnalyzer {
     /// Fit a Moffat profile to each star for a better centre (off by default).
     ///
     /// The fitted centre then replaces the rough one in `x` and `y`, and `sx`, `sy` and `fwhm` are filled. A star whose fit is not
-    /// usable (low SNR, an impossible shape, a centre more than 2 px away) keeps its rough centre.
+    /// usable (low SNR, an impossible shape, a centre more than 2 px away, a fit that never left its start) keeps its rough centre.
     pub fn with_centroid_refine(mut self, refine: bool) -> Self {
         self.config.centroid_refine = refine;
         self
@@ -683,7 +683,7 @@ fn refine_centroid_moffat(
     let result = fitting::fit_moffat_2d_fixed_beta(
         &pixels,
         init_bg,
-        (star.peak - background) as f64,
+        star.peak as f64, // above the sky already
         init_cx as f64,
         init_cy as f64,
         init_sigma_d,
@@ -694,6 +694,11 @@ fn refine_centroid_moffat(
         1e-4, // conv_tol
         5,    // max_rejects
     )?;
+
+    // The start is no fit: its width is the guess, not the star's.
+    if !result.moved && !result.converged {
+        return None;
+    }
 
     // Reject non-physical fits.
     let max_alpha = init_sigma_d * 5.0;
@@ -1171,5 +1176,32 @@ mod tests {
         for (a, b) in clean.iter().zip(&holed) {
             assert!((a.fwhm - b.fwhm).abs() < 0.05 && (a.x - b.x).abs() < 0.05, "{a:?} {b:?}");
         }
+    }
+
+    /// The fit starts at the star's own height, also where that is far under the sky's: every star is fitted, with its width.
+    #[test]
+    fn a_star_fainter_than_the_sky_is_refined() {
+        for (sigma, sky, peak) in [(0.5, 30_000.0, 600.0), (1.8, 2000.0, 2000.0), (1.8, 30_000.0, 600.0)] {
+            let stars: Vec<_> = (0..25).map(|k| (40.0 + (k % 5) as f32 * 45.13, 40.0 + (k / 5) as f32 * 45.27, peak)).collect();
+            let data = make_synthetic_field(270, 270, &stars, sigma, sky);
+            let refined = ImageAnalyzer::new().with_centroid_refine(true).detect_fast_data(&data, 270, 270, 1).unwrap().stars;
+            assert_eq!(refined.len(), 25);
+            for s in &refined {
+                assert!(s.fwhm > 0.0 && (s.fwhm - 2.3548 * sigma).abs() < 0.7, "sigma {sigma}, sky {sky}, peak {peak}: {s:?}");
+            }
+        }
+    }
+
+    /// A fit that never left its start says nothing of the star: it is refused, not returned with the start's width.
+    #[test]
+    fn a_fit_that_never_moved_is_no_fit() {
+        let data = make_synthetic_field(100, 100, &[(50.3, 49.8, 5000.0)], 1.8, 2000.0);
+        let star = |peak| FastStar {
+            x: 50.3, y: 49.8, raw_x: 50.3, raw_y: 49.8, peak, flux: 1e5, snr: 300.0, eccentricity: 0.0, sx: 0.0, sy: 0.0, fwhm: 0.0,
+        };
+        let refine = |peak| refine_centroid_moffat(&data, 100, 100, &star(peak), 2000.0, 3.0);
+        assert!((refine(5000.0).expect("a fit").4 - 2.3548 * 1.8).abs() < 0.5);
+        // from a height of nothing no step makes the fit better
+        assert_eq!(refine(1e-6), None);
     }
 }
