@@ -91,7 +91,7 @@ const WIDTH_LO: f64 = 0.5;
 /// The upper bound of a width, as a share of the window's half-size.
 const FIT_BOUND: f64 = 0.5;
 /// A minor / major axis ratio under this is a line.
-const LINE_RATIO: f64 = 0.3;
+pub(crate) const LINE_RATIO: f64 = 0.3;
 /// The seed's floor on the half-maximum ellipse's axes, px: `2 × centre_floor`.
 const CENTRE_FLOOR: f64 = 1.0;
 /// A window grown for a fit reaches `GROW` × its major FWHM (at least `GROW_BOUND` × the window, at most the half cap).

@@ -24,6 +24,8 @@ use event_mask::{build_d, event_overlay, EventOverlay};
 mod osc_plane;
 pub(crate) use osc_plane::detect_osc;
 mod rescue;
+mod lines;
+pub(crate) use lines::Line;
 #[cfg(test)]
 pub(crate) use osc_plane::super_sum;
 
@@ -726,11 +728,16 @@ impl Detection<'_> {
     }
 }
 
+/// A seed of a pass: the seed, its filtered SNR (the maximum's `f` over the σ_f the pass thresholded it at) and the cell
+/// of the pass's grid that holds the maximum.
+type Hit = (Seed, f64, usize);
+
 /// What one pass found: its seeds (unsorted, unmerged) and the numbers the debug line and the
 /// [`DetectionReport`] carry.
 struct PassOutcome {
-    /// Each with its filtered SNR: the maximum's `f` over the σ_f the pass thresholded it at.
-    seeds: Vec<(Seed, f64)>,
+    seeds: Vec<Hit>,
+    /// The filtered plane the maxima are of: what the lines among the maxima are read on ([`lines`]).
+    out: Filtered,
     /// 1.4826·MAD of the filtered plane over the stratified sample: the threshold's σ through Task 10, reported.
     sigma_f_measured: f64,
     /// The σ_f the pass thresholded at: the median of the propagated map over the stratified sample, or
@@ -959,10 +966,11 @@ fn run_pass(
         let den = out.den.at(i, gw) as f64;
         let flux = ratio * out.f[i] as f64 / den.sqrt();
         let snr = out.f[i] as f64 / sigma_at(cx, cy).unwrap_or(sigma_f_measured);
-        seeds.push((Seed { x, y, peak, flux }, snr));
+        seeds.push((Seed { x, y, peak, flux }, snr, i));
     }
     Some(PassOutcome {
         seeds,
+        out,
         sigma_f_measured,
         sigma_f,
         gain,
@@ -972,7 +980,7 @@ fn run_pass(
 
 /// Sorted by `flux` descending (stable), a seed whose centroid lies within [`SAME_STAR_PX`] of a brighter kept one is
 /// the same star and dropped. Each seed carries its filtered SNR (the pass's `f / σ_f` at its maximum) along.
-fn sort_and_merge(mut seeds: Vec<(Seed, f64)>) -> Vec<(Seed, f64)> {
+fn sort_and_merge(mut seeds: Vec<Hit>) -> Vec<Hit> {
     seeds.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
     let mut grid: HashMap<(i64, i64), Vec<(f64, f64)>> = HashMap::new();
     let mut kept = Vec::with_capacity(seeds.len());
@@ -1336,7 +1344,7 @@ fn detect_on(
         return none(FieldWidth::unmeasured());
     };
     let first_seeds = sort_and_merge(first.seeds);
-    let at: Vec<(f64, f64)> = first_seeds.iter().map(|(s, _)| (s.x, s.y)).collect();
+    let at: Vec<(f64, f64)> = first_seeds.iter().map(|(s, ..)| (s.x, s.y)).collect();
     let reads = match &overlay {
         Some(o) => readable_widths_ov(plane, o, w, h, &at, mask),
         None => readable_widths(plane, w, h, &at, mask),
@@ -1425,6 +1433,7 @@ fn detect_on(
                 sigma_f: first.sigma_f,
                 gain: first.gain,
                 spikes: first.spikes,
+                out: first.out,
             },
             first_seeds,
         )
@@ -1447,7 +1456,7 @@ fn detect_on(
     let bounds = knot_bounds(field.fwhm_px, envelope.fwhm_px);
     let mut verdicts: Vec<KnotVerdict> = seeds
         .par_iter()
-        .map(|(s, _)| {
+        .map(|(s, ..)| {
             let sigma = knot_sigma.at(s, w, h, second.sigma_f_measured);
             let m = knot_metrics(&d, present.as_deref(), w, h, s.x, s.y, field.fwhm_px, sigma);
             knot_verdict(
@@ -1481,24 +1490,45 @@ fn detect_on(
         };
         rescue::rescue(&ctx, &mut seeds, &mut verdicts)
     };
-    let mut survivors: Vec<(Seed, f64, bool)> = Vec::with_capacity(seeds.len());
+    let mut survivors: Vec<(Hit, bool)> = Vec::with_capacity(seeds.len());
     let mut structure_dropped = 0usize;
-    for ((s, snr), v) in seeds.into_iter().zip(verdicts) {
+    for (s, v) in seeds.into_iter().zip(verdicts) {
         match v {
             KnotVerdict::Structure => structure_dropped += 1,
-            v => survivors.push((s, snr, v == KnotVerdict::Extended)),
+            v => survivors.push((s, v == KnotVerdict::Extended)),
         }
     }
     // A rescued seed took its own scale's flux, which can stand above seeds that sorted before it: the list is put back
     // in flux order (stable; the order a list without a rescue already has), the one order rule D's block, the star
     // limit and every reader of the list rely on.
     if rescued.rescued > 0 {
-        survivors.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
+        survivors.sort_by(|a, b| b.0 .0.flux.total_cmp(&a.0 .0.flux));
     }
     let mut kept = Vec::with_capacity(survivors.len());
     let mut extended = Vec::with_capacity(survivors.len());
     let mut filter_snr = Vec::with_capacity(survivors.len());
-    for (s, snr, e) in survivors {
+    let lines = {
+        let step = if super_pixel { 2 } else { 1 };
+        let gw = w.div_ceil(step);
+        let on = lines::Plane {
+            f: &second.out.f,
+            w: gw,
+            h: h.div_ceil(step),
+            fwhm: field.fwhm_px / step as f64,
+            widest: (field.from_stars > 0).then(|| envelope.fwhm_px / step as f64),
+        };
+        let noise = pass_noise(field.fwhm_px, step);
+        let level = |i: usize| match noise {
+            PassNoise::Propagated { map, gain, .. } => {
+                let (x, y) = (((i % gw) * step).min(w - 1), ((i / gw) * step).min(h - 1));
+                threshold * f64::from(map[y * w + x]) * gain
+            }
+            PassNoise::Measured => threshold * second.sigma_f_measured,
+        };
+        let cells: Vec<usize> = survivors.iter().take(max_stars).map(|((_, _, cell), _)| *cell).collect();
+        lines::lines(&on, &cells, level)
+    };
+    for ((s, snr, _), e) in survivors {
         kept.push(s);
         extended.push(e);
         filter_snr.push(snr);
@@ -1519,6 +1549,7 @@ fn detect_on(
             GainSource::Read(c) => Some(c),
             GainSource::Unmixed | GainSource::None => None,
         },
+        lines,
     };
     debug!(
         width = w,
@@ -1626,6 +1657,9 @@ pub struct DetectionReport {
     /// SNR's `kappa(A)` reuses. `None` where nothing was read: a plane stated white (gain 1 by derivation, `kappa`
     /// 1), or a mixed / unknown one whose correlation could not be measured.
     pub(crate) noise_correlation: Option<NoiseCorrelation>,
+    /// The groups of seeds that may be one trail ([`lines`]). Read, and emptied, when the plane is assembled.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) lines: Vec<Line>,
 }
 
 impl DetectionReport {
@@ -1643,6 +1677,7 @@ impl DetectionReport {
                 fwhm_px: f64::NAN,
             },
             noise_correlation: None,
+            lines: Vec::new(),
         }
     }
 }

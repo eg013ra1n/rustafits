@@ -17,9 +17,20 @@ colour frames (HFR), of aligned frames, and of frames without a stated gain. On 
 - `PixelNoise::Resampled`, for a mono light that was aligned: neighbouring pixels share noise, and hot pixels are still
   single pixels.
 - `star_measure::domain::covered_pixels` tells which pixels of an aligned image hold data.
+- **A frame whose guiding jumped is called Trailed.** Each star then has a tail or stands twice while its bright part is
+  round. The new reason is `second_image`, the figure `FrameSummary::second_image_light`: the share of the light in the
+  brightest place beside the median star, 3 star widths to 100 px away. Up to 6 % gets no verdict.
+- **A frame with streaks over more than 0.30 of the field is called Trailed**, also when fewer than ten stars were measured. The
+  new reason is `streak_cover`, the figure `FrameSummary::streak_cover`. A satellite covers nothing by itself.
+- **`streak_cover` tells a trailed frame with few stars.** A cell of the field needed five measured stars, which a trailed
+  narrowband frame often does not have. Two trails that are not on one line are enough now.
+  `star_measure::streak::COVER_MIN_SEEDS` is gone.
 
 ### Fixed
 
+- **A slanted trail is one star of the list.** It was cut into up to six pieces, which passed as stars, so `streak_share` told a
+  frame of 20 px trails only near 0, 45 and 90 degrees. It tells them now at every angle, bent trails of 25 px and more
+  included. A frame of trails lists fewer stars; on an ordinary one the count moves by under 0.1 %.
 - **The HFR of an undebayered colour frame** was about 1.8 times too large. It is now the radius that holds half of the
   star's light, as on a mono frame.
 - **Clipped stars of an undebayered colour frame** are counted in `stars_detected`. Some were taken for extended objects.

@@ -123,6 +123,9 @@ pub struct FrameAggregates {
     pub chi_n: usize,
     pub top_axis: Option<f64>,
     pub top_n: usize,
+    /// The share of the light, 0 to 1, in the brightest place beside the frame's median star: the guiding jumped and left a
+    /// second image or a tail beside every star. `None` where no place stands out of the noise.
+    pub second_image_light: Option<f64>,
 }
 
 impl FrameAggregates {

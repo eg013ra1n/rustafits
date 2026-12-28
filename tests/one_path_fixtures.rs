@@ -395,11 +395,16 @@ fn outcome_bits_of(o: &SeedOutcome, view: View) -> Vec<String> {
         // the per-star saturation's clip and floor (Athenaeum #35) are inputs of the fits, not measured numbers
         sat_clip: _,
         sat_floor: _,
+        maxima,
     } = o;
     let Seed { x, y, peak, flux } = *seed;
     let mut out: Vec<String> = [x, y, peak, flux, *s_half, *theta_solved, *chi2, *chi2_pearson, *dchi2].into_iter().map(bits).collect();
     out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals}"));
     out.extend(fit_bits(&view(fit)));
+    // only on a trail with pieces: the digest of a list without one is the one recorded before the field existed (Athenaeum #150)
+    if *maxima != 1 {
+        out.push(maxima.to_string());
+    }
     out
 }
 
@@ -425,6 +430,8 @@ fn frame_bits(f: &FrameAggregates, with_elongation: bool) -> Vec<String> {
         top_axis,
         top_n,
         elongation_px,
+        // in the whole digest alone ([`bits_of`])
+        second_image_light: _,
     } = f;
     let mut out: Vec<String> =
         [fwhm_px, fwhm_prepixel_px, beta, eccentricity, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
@@ -447,7 +454,12 @@ fn frame_bits(f: &FrameAggregates, with_elongation: bool) -> Vec<String> {
 /// its `Debug` text, which prints every field of it and a float as its shortest round-trip digits (its own bits, a NaN's
 /// payload apart).
 fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
-    bits_of_with(pm, whole)
+    let mut out = bits_of_with(pm, whole);
+    // here alone: the digests that leave a field out were recorded before this one existed (Athenaeum #150)
+    if pm.frame.second_image_light.is_some() {
+        out.push(opt_bits(pm.frame.second_image_light));
+    }
+    out
 }
 
 /// [`bits_of`], with every list fit read through `view`.
@@ -517,7 +529,8 @@ fn bits_of_view(pm: &PlaneMeasurement, view: View, with_elongation: bool) -> Vec
     // the pins were recorded when the counts still printed two keys that always read 0 (Athenaeum issue #75 removed them):
     // the text keeps them, so a pin moves only when a count does
     out.push(format!("RefusalCounts {{ by_reason: {:?}, not_selected: 0, trimmed: 0 }}", refused.by_reason));
-    out.push(format!("{detection:?}"));
+    // the lines the measurement took out of the report (Athenaeum #150): empty by then, so no number
+    out.push(format!("{detection:?}").replace(", lines: []", ""));
     out.extend([aperture_correction, aperture_se, reported_aperture_correction, reported_aperture_se].map(|v| opt_bits(*v)));
     out.push(format!("{aperture_stars:?} {reported_aperture_stars}"));
     out.push(format!("{} {clip_evidence}", opt_bits(*clip_floor)));
@@ -578,7 +591,7 @@ fn digests_but_139() -> Vec<u64> {
 
 /// The pinned rows, keyed `<arch>-<os>`: every field of the measurement, at `MEASURE_VERSION` 18. Athenaeum issue #143 moved
 /// all six: two stars of each calibrated fixture whose solve ran into a limit of the angle, and the raw fixture's gain
-/// ([`RECORD_GAIN`]). The rows are copied from the test's own printed row on that platform, never computed by hand.
+/// ([`RECORD_GAIN`]). Issue #150 moved the first two: they hold the figure `second_image_light` as well. The rows are copied from the test's own printed row on that platform, never computed by hand.
 ///
 /// **Owed, in this table and in the four after it: the aarch64-macos and x86_64-windows rows.** Without one the test checks
 /// that two runs agree, and prints the row to record.
@@ -586,7 +599,7 @@ fn pinned() -> HashMap<&'static str, [u64; 6]> {
     // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
         "x86_64-linux",
-        [0xfb7f17bbf7dcc2ec, 0xcb232dfd796e8b81, 0x6045fdedc327add0, 0x805040815bfeeccb, 0x4edc6a757b10d3fd, 0x4571e2deb0489f2a],
+        [0x1a49f7184e1d2679, 0xa148a99d280c757f, 0x6045fdedc327add0, 0x805040815bfeeccb, 0x4edc6a757b10d3fd, 0x4571e2deb0489f2a],
     )])
 }
 

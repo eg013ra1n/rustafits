@@ -4,14 +4,16 @@
 //! seed is a **streak** when it was refused for one of [`STREAK_REASONS`]: `Line` (the minor axis is under 0.3 of the
 //! major), `Runaway` (the largest window cannot hold it), `CentreAtRim` or `CentreMoved` (the fit left its region).
 //!
-//! - **Streak share**: the share of streaks among the judged seeds, weighted so that a star limit does not change it.
-//!   `None` when no seed was judged.
-//! - **Streak cover**: the plane is split into [`COVER_CELLS`] × [`COVER_CELLS`] equal cells; a cell with at least
-//!   [`COVER_MIN_SEEDS`] judged seeds, more than half of them streaks by weight, is **streaked**. The cover is the share of
-//!   streaked cells among all 64.
+//! - **Streak share**: the share of streaks among the judged seeds, weighted so that a star limit does not change it. A
+//!   trail that the detection cut into pieces is one judged seed and weighs as many as it had pieces
+//!   ([`SeedOutcome::maxima`]). `None` when no seed was judged.
+//! - **Streak cover**: the plane is split into [`COVER_CELLS`] × [`COVER_CELLS`] equal cells; a cell is **streaked** when
+//!   more than half of its judged seeds are streaks, by the same weight, and those streaks are not all on one straight
+//!   line. The cover is the share of streaked cells among all 64.
 //!
-//! A trailed frame has streaks all over the field, so its cover is high. One satellite crosses at most 15 of the 64 cells
-//! (0.234), so a limit from 0.25 up does not fire on it. Two parallel trails can reach about 30 / 64.
+//! A trailed frame has streaks all over the field, so its cover is high, and a cell needs only two trailed stars. The pieces
+//! of one satellite, however many, are one line and streak no cell by themselves; with a trailed star or a galaxy beside it
+//! in every cell it crosses, it could reach 15 of the 64 (0.234), so a limit from 0.25 up does not fire on it.
 //!
 //! No figure of the measurement reads these numbers.
 //!
@@ -22,6 +24,7 @@
 
 use super::diagnostics::RefusalReason;
 use super::plane::SeedOutcome;
+use super::signals::Line;
 
 /// The refusals that make a judged seed a streak.
 pub const STREAK_REASONS: [RefusalReason; 4] =
@@ -29,9 +32,6 @@ pub const STREAK_REASONS: [RefusalReason; 4] =
 
 /// The cover's cells per side.
 pub const COVER_CELLS: usize = 8;
-
-/// The fewest judged seeds a cell of the cover needs to be streaked (a cell with fewer is never streaked).
-pub const COVER_MIN_SEEDS: usize = 5;
 
 /// A plane's streak facts ([`super::PlaneMeasurement::judged`], `streak_share`, `streak_cover`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,15 +46,11 @@ pub fn is_streak(reason: Option<RefusalReason>) -> bool {
     reason.is_some_and(|r| STREAK_REASONS.contains(&r))
 }
 
-/// A judged seed's design weight: the limit's weight, 1 where none is set (a given position, a clipped star fitted
-/// apart carries 1 already).
-fn design_weight(s: &SeedOutcome) -> f64 {
+/// A judged seed's weight: the limit's design weight, 1 where none is set (a given position, a clipped star fitted
+/// apart carries 1 already), for each maximum of the object.
+fn weight(s: &SeedOutcome) -> f64 {
     let w = s.fit.weight;
-    if w.is_finite() && w > 0.0 {
-        w
-    } else {
-        1.0
-    }
+    f64::from(s.maxima) * if w.is_finite() && w > 0.0 { w } else { 1.0 }
 }
 
 /// The cover cell of a position on a `w` × `h` plane: `floor(x · COVER_CELLS / w)`, clamped to the grid.
@@ -67,28 +63,46 @@ fn cell(x: f64, w: usize) -> usize {
     }
 }
 
+/// The streaks are pieces of one straight line, as a satellite's are: the line through the two farthest apart holds them all
+/// ([`Line::holds`]). A streak whose fit gave no width has no direction, and is on the line when the line crosses its
+/// window. One streak is one line.
+fn one_line(streaks: &[&SeedOutcome]) -> bool {
+    let apart = |a: &SeedOutcome, b: &SeedOutcome| (a.seed.x - b.seed.x).hypot(a.seed.y - b.seed.y);
+    let farthest = |a: &SeedOutcome| streaks.iter().copied().max_by(|b, c| apart(a, b).total_cmp(&apart(a, c)));
+    let Some(end) = streaks.first().and_then(|s| farthest(s)) else { return true };
+    let Some(other) = farthest(end).filter(|o| apart(end, o) > 0.0) else { return true };
+    let line = Line::through(end, other);
+    streaks.iter().all(|s| {
+        if s.fit.fwhm_x.is_finite() && s.fit.fwhm_y.is_finite() {
+            line.holds(s)
+        } else {
+            line.distance(s) <= s.half as f64
+        }
+    })
+}
+
 /// The streak facts of a plane's list `stars` on a `w` × `h` plane (native pixels: a mosaic's seeds are native).
 pub(crate) fn facts(stars: &[SeedOutcome], w: usize, h: usize) -> StreakFacts {
     const N: usize = COVER_CELLS * COVER_CELLS;
     let mut judged = 0usize;
     let (mut all, mut streaked) = (0.0f64, 0.0f64);
-    let mut count = [0usize; N];
-    let mut weight = [0.0f64; N];
+    let mut streaks: [Vec<&SeedOutcome>; N] = std::array::from_fn(|_| Vec::new());
+    let mut all_weight = [0.0f64; N];
     let mut streak_weight = [0.0f64; N];
     for s in stars.iter().filter(|s| s.reason != Some(RefusalReason::Unfitted)) {
-        let wt = design_weight(s);
+        let wt = weight(s);
         let streak = is_streak(s.reason);
         judged += 1;
         all += wt;
         let k = cell(s.seed.y, h) * COVER_CELLS + cell(s.seed.x, w);
-        count[k] += 1;
-        weight[k] += wt;
+        all_weight[k] += wt;
         if streak {
             streaked += wt;
             streak_weight[k] += wt;
+            streaks[k].push(s);
         }
     }
-    let streak_cells = (0..N).filter(|&k| count[k] >= COVER_MIN_SEEDS && 2.0 * streak_weight[k] > weight[k]).count();
+    let streak_cells = (0..N).filter(|&k| 2.0 * streak_weight[k] > all_weight[k] && !one_line(&streaks[k])).count();
     StreakFacts {
         judged,
         share: (judged > 0 && all > 0.0).then(|| streaked / all),
@@ -108,7 +122,20 @@ mod tests {
         let mut o = SeedOutcome::unvisited(Seed { x, y, peak: 1.0, flux: 1.0 }, true);
         o.reason = reason;
         o.fit.weight = w;
+        o.half = 1;
         o
+    }
+
+    /// A star drawn out over `len` px along `angle`, refused as a line, that the detection cut into `maxima` pieces.
+    fn trail(x: f64, y: f64, len: f64, angle: f64, maxima: u32) -> SeedOutcome {
+        let mut o = at(x, y, Some(RefusalReason::Line), 1.0);
+        (o.fit.fwhm_x, o.fit.fwhm_y, o.theta_solved, o.maxima) = (len, 0.2 * len, angle, maxima);
+        o
+    }
+
+    /// The cells of an 80 x 80 plane, 10 px wide each, by their corners.
+    fn cells() -> impl Iterator<Item = (f64, f64)> {
+        (0..COVER_CELLS * COVER_CELLS).map(|k| (10.0 * (k % COVER_CELLS) as f64, 10.0 * (k / COVER_CELLS) as f64))
     }
 
     #[test]
@@ -116,6 +143,19 @@ mod tests {
         let f = facts(&[at(5.0, 5.0, Some(RefusalReason::Unfitted), 0.0)], 80, 80);
         assert_eq!(f, StreakFacts { judged: 0, share: None, cover: 0.0 });
         assert_eq!(facts(&[], 80, 80), StreakFacts { judged: 0, share: None, cover: 0.0 });
+    }
+
+    #[test]
+    fn a_trail_is_one_judged_seed_and_weighs_as_many_as_its_pieces() {
+        let round = at(2.0, 1.0, None, 1.0);
+        let list = |n: u32| {
+            [trail(1.0, 1.0, 3.0, 0.5, n), trail(1.0, 8.0, 3.0, 0.5, n), round.clone(), round.clone(), round.clone()]
+        };
+        let whole = facts(&list(1), 80, 80);
+        assert_eq!((whole.judged, whole.share, whole.cover), (5, Some(2.0 / 5.0), 0.0));
+        // two trails of four pieces against three stars: over half of the cell
+        let cut = facts(&list(4), 80, 80);
+        assert_eq!((cut.judged, cut.share, cut.cover), (5, Some(8.0 / 11.0), 1.0 / 64.0));
     }
 
     #[test]
@@ -144,29 +184,55 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_is_streaked_at_five_judged_seeds_and_over_one_half() {
-        // cell (0, 0) of an 80 x 80 plane is 10 x 10 px: 4 seeds there are held, never streaked
-        let four: Vec<SeedOutcome> = (0..4).map(|k| at(1.0 + k as f64, 1.0, Some(RefusalReason::Line), 1.0)).collect();
-        assert_eq!(facts(&four, 80, 80).cover, 0.0);
-        // 5 streaks: streaked, one cell of 64
-        let mut five = four.clone();
-        five.push(at(6.0, 6.0, Some(RefusalReason::Line), 1.0));
-        assert_eq!(facts(&five, 80, 80).cover, 1.0 / 64.0);
-        // a second cell (1, 0) with 3 streaks of 6: exactly one half is not over it
-        let mut two = five.clone();
-        for k in 0..6 {
-            two.push(at(12.0 + k as f64, 2.0, if k < 3 { Some(RefusalReason::Line) } else { None }, 1.0));
-        }
+    fn a_cell_is_streaked_by_two_trails_and_over_one_half() {
+        // one trail streaks no cell, however many pieces it had; two beside each other do
+        let one = trail(2.0, 2.0, 4.0, 0.5, 9);
+        assert_eq!(facts(&[one.clone()], 80, 80).cover, 0.0);
+        let two = vec![one, trail(3.0, 8.0, 4.0, 0.5, 1)];
         assert_eq!(facts(&two, 80, 80).cover, 1.0 / 64.0);
+        // a second cell (1, 0) with 3 streaks of 6: exactly one half is not over it
+        let half = |w: f64| (0..6).map(move |k| {
+            let (x, y) = (12.0 + k as f64, [2.0, 7.0][k % 2]);
+            if k < 3 { trail(x, y, 1.0, 1.5, 1) } else { at(x, y, None, w) }
+        });
+        assert_eq!(facts(&two.iter().cloned().chain(half(1.0)).collect::<Vec<_>>(), 80, 80).cover, 1.0 / 64.0);
         // the weights decide the cell's share: the 3 accepted seeds weigh 0.5 each, the streaks 1
-        let weighted: Vec<SeedOutcome> = (0..6)
-            .map(|k| at(12.0 + k as f64, 2.0, if k < 3 { Some(RefusalReason::Line) } else { None }, if k < 3 { 1.0 } else { 0.5 }))
-            .collect();
-        assert_eq!(facts(&weighted, 80, 80).cover, 1.0 / 64.0);
+        assert_eq!(facts(&half(0.5).collect::<Vec<_>>(), 80, 80).cover, 1.0 / 64.0);
     }
 
-    /// The cover guard: streaks on one line (a satellite, a tail) can be most of the judged seeds and still streak only
-    /// the cells the line crosses. Six accepted seeds in each of the 64 cells, sixty streaks in each diagonal cell.
+    /// Athenaeum #150, Codex: a sparse trailed field, four trails of five pieces in every cell, read a share of 1 and a cover
+    /// of 0 when a cell needed five seeds.
+    #[test]
+    fn a_sparse_trailed_field_is_covered() {
+        for per_cell in [2, 4] {
+            let stars: Vec<SeedOutcome> = cells()
+                .flat_map(|(x, y)| (0..per_cell).map(move |k| trail(x + 2.0 + k as f64, y + [2.0, 8.0][k % 2], 2.0, 0.4, 5)))
+                .collect();
+            let f = facts(&stars, 80, 80);
+            assert_eq!((f.judged, f.share, f.cover), (64 * per_cell, Some(1.0), 1.0));
+        }
+    }
+
+    /// A satellite over a sparse round field, one star in each cell: its pieces are most of the weight in every cell it
+    /// crosses, and streak none. A trailed star or a galaxy beside it in each of them does.
+    #[test]
+    fn a_satellites_pieces_streak_no_cell() {
+        let angle = std::f64::consts::FRAC_PI_4;
+        let mut stars: Vec<SeedOutcome> = cells().map(|(x, y)| at(x + 5.0, y + 1.0, None, 1.0)).collect();
+        stars.extend((0..32).map(|k| 1.25 + 2.5 * k as f64).map(|t| trail(t, t, 2.5, angle, 6)));
+        let f = facts(&stars, 80, 80);
+        assert!(f.share.unwrap() > 0.40 && f.cover == 0.0, "{f:?}");
+        // a piece the largest window could not hold has a place and no direction
+        for o in stars.iter_mut().filter(|o| o.maxima == 6).step_by(2) {
+            *o = SeedOutcome { maxima: 6, ..at(o.seed.x, o.seed.y, Some(RefusalReason::Runaway), 1.0) };
+        }
+        assert_eq!(facts(&stars, 80, 80).cover, 0.0);
+        stars.extend((0..COVER_CELLS).map(|c| trail(10.0 * c as f64 + 8.0, 10.0 * c as f64 + 2.0, 2.0, 0.0, 1)));
+        assert_eq!(facts(&stars, 80, 80).cover, 8.0 / 64.0);
+    }
+
+    /// The cover guard: streaks on one line (a satellite, a tail) can be most of the judged seeds and still streak no
+    /// cell. Six accepted seeds in each of the 64 cells, sixty streaks in each diagonal cell.
     #[test]
     fn streaks_on_one_line_read_a_high_share_and_a_low_cover() {
         let mut stars = Vec::new();
@@ -184,7 +250,7 @@ mod tests {
         let f = facts(&stars, 80, 80);
         assert_eq!(f.judged, 384 + 480);
         assert!(f.share.unwrap() > 0.40, "{:?}", f.share);
-        assert_eq!(f.cover, 8.0 / 64.0);
+        assert_eq!(f.cover, 0.0);
     }
 
     /// Athenaeum #29, Codex r1 and r2: the cover is a share of all 64 cells, so a sparse field (one round star in each
@@ -206,16 +272,17 @@ mod tests {
         let f = facts(&stars, 80, 80);
         assert_eq!(f.judged, 64 + 80);
         assert!(f.share.unwrap() > 0.40, "{:?}", f.share);
-        assert_eq!(f.cover, 8.0 / 64.0);
-        // a field of only the diagonal's cells holds 8 streaked cells of 64, not 8 of 8
-        let only: Vec<SeedOutcome> = stars.iter().filter(|s| s.reason.is_some()).cloned().collect();
+        assert_eq!(f.cover, 0.0);
+        // a field of only the diagonal's cells, each with a trail beside the line, holds 8 streaked cells of 64, not 8 of 8
+        let mut only: Vec<SeedOutcome> = stars.iter().filter(|s| s.reason.is_some()).cloned().collect();
+        only.extend((0..COVER_CELLS).map(|c| trail(10.0 * c as f64 + 8.0, 10.0 * c as f64 + 2.0, 2.0, 0.0, 1)));
         assert_eq!(facts(&only, 80, 80).cover, 8.0 / 64.0);
         // one streak seed alone is not a streaked cell
         assert_eq!(facts(&[at(5.0, 5.0, Some(RefusalReason::Line), 1.0)], 80, 80).cover, 0.0);
     }
 
     /// Athenaeum #29, Codex r2: two round stars in each of 16 off-diagonal cells, ten streak seeds in each of the 8
-    /// diagonal cells (streak share 0.714): 8 cells of 64 are streaked, 0.125, under the 0.30 bar.
+    /// diagonal cells (streak share 0.714): one line, no cell is streaked.
     #[test]
     fn a_field_of_few_stars_and_one_line_is_not_trailed() {
         let mut stars = Vec::new();
@@ -234,29 +301,22 @@ mod tests {
         let f = facts(&stars, 80, 80);
         assert_eq!(f.judged, 32 + 80);
         assert!((f.share.unwrap() - 80.0 / 112.0).abs() < 1e-12, "{:?}", f.share);
-        assert_eq!(f.cover, 8.0 / 64.0);
-        assert!(f.cover < 0.30);
+        assert_eq!(f.cover, 0.0);
     }
 
-    /// The steepest a line can cross the grid: 2k - 1 = 15 cells, the diagonal's 8 and the 7 cells it steps into. Five
-    /// streak seeds in each read 15 / 64 = 0.234, under the 0.25 floor of the bar's range, whatever the density.
+    /// The most cells a line can cross is 2k - 1 = 15, the diagonal's 8 and the 7 cells it steps into. With a trail beside
+    /// it in each they read 15 / 64 = 0.234, under the 0.25 floor of the bar's range, whatever the density.
     #[test]
-    fn a_line_crossing_fifteen_cells_reads_fifteen_sixty_fourths() {
-        let mut stars = Vec::new();
-        for c in 0..COVER_CELLS {
-            // the cells (c, c) and (c + 1, c): the staircase of 15 cells the steepest line crosses
-            for cx in [c, c + 1] {
-                if cx < COVER_CELLS {
-                    for k in 0..40 {
-                        stars.push(at(10.0 * cx as f64 + 0.2 * k as f64 + 0.1, 10.0 * c as f64 + 0.2 * k as f64 + 0.1, Some(RefusalReason::Runaway), 1.0));
-                    }
-                }
-            }
-        }
+    fn a_line_with_a_trail_beside_it_streaks_fifteen_cells_at_most() {
+        let mut stars = line_of_streaks(0.3);
+        let crossed: std::collections::BTreeSet<usize> =
+            stars.iter().map(|s| cell(s.seed.y, 80) * COVER_CELLS + cell(s.seed.x, 80)).collect();
+        assert_eq!(crossed.len(), 15);
+        assert_eq!(facts(&stars, 80, 80).cover, 0.0);
+        stars.extend(cells().map(|(x, y)| trail(x + 8.0, y + 4.5, 2.0, 0.0, 1)));
+        stars.extend(cells().flat_map(|(x, y)| [at(x + 3.0, y + 3.0, None, 1.0), at(x + 3.5, y + 3.0, None, 1.0)]));
         let f = facts(&stars, 80, 80);
-        assert_eq!(f.share, Some(1.0));
-        assert_eq!(f.cover, 15.0 / 64.0);
-        assert!(f.cover < 0.25);
+        assert!(f.share.unwrap() > 0.40 && f.cover == 15.0 / 64.0, "{f:?}");
     }
 
     /// Seeds along the line `y = x + d` over an 80 x 80 plane, every 0.05 px, all refused as `Runaway` streaks.
@@ -272,21 +332,14 @@ mod tests {
         stars
     }
 
-    /// The bound of 15 / 64 is per straight line: two parallel trails streak the cells of both. The diagonals
-    /// `y = x + 15` and `y = x - 15` of an 80 x 80 plane cross 13 cells each, no cell in common, and read 26 / 64
-    /// (0.406): past the bar's 0.30 default cover, though one line of them reads 13 / 64. The crude bound for two lines
-    /// is 30 / 64 (0.47). So a sparse field crossed by two satellites can read as grossly trailed: a residual the bar
-    /// accepts (no research frame came near; satellites read 0.17 at most), pinned here so a change to the cover shows.
+    /// Two satellites, `y = x + 15` and `y = x - 15`, cross 13 cells each and none in common: each cell holds one line. Two
+    /// that run side by side through the same cells are two lines there, 15 cells at most.
     #[test]
-    fn two_parallel_lines_read_twice_one_line() {
-        let one = facts(&line_of_streaks(15.0), 80, 80);
-        assert_eq!(one.cover, 13.0 / 64.0);
-        let mut stars = line_of_streaks(15.0);
-        stars.extend(line_of_streaks(-15.0));
-        let two = facts(&stars, 80, 80);
-        assert_eq!(two.share, Some(1.0));
-        assert_eq!(two.cover, 26.0 / 64.0);
-        assert!(two.cover <= 30.0 / 64.0);
+    fn two_satellites_streak_only_the_cells_they_share() {
+        let both = |a: f64, b: f64| facts(&[line_of_streaks(a), line_of_streaks(b)].concat(), 80, 80);
+        assert_eq!((both(15.0, -15.0).share, both(15.0, -15.0).cover), (Some(1.0), 0.0));
+        let near = both(3.0, -3.0).cover;
+        assert!(near >= 8.0 / 64.0 && near <= 15.0 / 64.0, "{near}");
     }
 
     #[test]
@@ -351,7 +404,7 @@ mod tests {
     }
 
     /// A single bright satellite line across round stars: its seeds are refused as streaks, along one line, and no cell
-    /// it crosses is streaked by them; the cover stays under the bar (the cover guard, as above).
+    /// it crosses is streaked by them alone; the cover stays under the bar (the cover guard, as above).
     #[test]
     fn a_satellite_line_across_round_stars_streaks_few_cells() {
         let mut d = grid_field(3.0, 3.0, 43);
