@@ -49,7 +49,7 @@ pub(super) const DIFF_CLIP_SIGMA: f64 = 4.0;
 /// A Gaussian's σ per MAD.
 pub(super) const MAD_TO_SIGMA: f64 = 1.4826;
 /// A pixel of the smoothed cell this many σ over the cell's median is a star's. Chosen, not derived, as the growth below is:
-/// what stands behind both is the night gain as a whole, which came to 0.96 of the gain from flats over 139 nights.
+/// what stands behind both is the night gain as a whole, which came to 0.99 of the gain from flats over 312 nights.
 const MASK_SIGMA: f64 = 3.0;
 /// The star mask is grown by this many pixels on every side, for the wings under the bar.
 const MASK_GROW: usize = 6;

@@ -8,21 +8,36 @@
 //! A pair of consecutive frames ([`pair_cells`]) is read in 64 px cells:
 //!
 //! 1. Stars are masked, with a margin around them.
-//! 2. The level is the median of the other pixels in the mean of the two frames.
-//! 3. The variance is that of the frames' difference, taken between horizontal neighbours: the fixed pattern of the pixels
-//!    cancels in the first difference, a gradient or a change of the sky in the second.
+//! 2. The level is the mean of the other pixels over the two frames. A pixel's variance is linear in its level, so
+//!    the average variance of a cell belongs to its average level. The median lies below that where faint stars crowd, and
+//!    makes the gain too low.
+//! 3. The variance is that of the change from frame to frame, in which the fixed pattern of the pixels cancels. It cancels only
+//!    between frames of one level, so the second is scaled to the first: at dawn the sky can triple in between. The light of
+//!    the stars too faint for the mask does not cancel in it when the frames are dithered. It is spread over a star's width,
+//!    while the noise is each pixel's own, so the change is taken by its second difference across and down, over 3 × 3
+//!    pixels (Immerkær 1996). That also removes a gradient or a change of the sky.
 //! 4. A cell with a clipped pixel outside the mask is left out, so an overexposed twilight frame drops out whole.
 //!
-//! [`cells_gain`] puts one line through the cells of all pairs.
+//! [`cells_gain`] puts one line through the cells of all pairs. The offset, the read noise and the dark signal are the
+//! camera's, the same in every pair, so the pairs share the constant too: what they differ in is the level, and that is what
+//! the line is drawn from.
 //!
-//! Compared with photon transfer on flats over 139 nights of 9 cameras, it gave 0.96 of that gain in the median, and was
-//! within 20 % on 136 nights with four pairs. One pair alone is within 20 % on about five nights in six.
+//! Compared with photon transfer on flats over 312 nights of 9 cameras, it gave 0.99 of that gain in the median, and was
+//! within 20 % on 307 nights. Of runs of two pairs 97 in 100 were, of single pairs 90.
+//!
+//! **Limits.** The line needs a range of levels. A few pairs under one steady sky give a rougher gain: eight frames of an
+//! ATR2600M in a row read a third too high, a night of the same camera 1 %. Where the levels span a couple of electrons (Hα
+//! at a dark site) the pattern of the camera's offset passes for light, and the gain came out twice too high. With a colour
+//! camera at a short focal length a star is about one green site wide, and its light passes for noise. Two frames hours
+//! apart, one of night and one of dawn, are no pair: so close to the offset the scale is not that of the light.
 //!
 //! Use the frames of one night and one camera setting: a camera's gain can change with nothing in the header to say so.
 //!
 //! # References
 //!
 //! - Janesick, J. R. (2007). *Photon Transfer: DN → λ*. SPIE Press.
+//! - Immerkær, J. (1996). Fast noise variance estimation. *Computer Vision and Image Understanding*, 64(2), 300–302.
+//!   doi:10.1006/cviu.1996.0060. (The second difference across and down.)
 //! - Foi, A., Trimeche, M., Katkovnik, V., & Egiazarian, K. (2008). Practical Poissonian-Gaussian noise modeling and
 //!   fitting for single-image raw-data. *IEEE Transactions on Image Processing*, 17(10), 1737–1754. (The gain from the
 //!   image itself, with an unknown pedestal in the constant term.)
@@ -40,10 +55,11 @@ use super::raw::{RawFrame, RawPlanes};
 use super::Domain;
 use crate::processing::cfa::green_phase;
 
-/// The version of the figure: a change that moves it raises this, and a host measures its nights again.
-pub const NIGHT_GAIN_VERSION: u32 = 1;
+/// The version of the figure: a change that moves it raises this, and a host measures its nights again. 2: a cell's noise
+/// without the starlight that a dither leaves, and its mean level (Athenaeum issue #152).
+pub const NIGHT_GAIN_VERSION: u32 = 2;
 
-/// One background cell of a pair: its level and its pixel variance, in the file's ADU.
+/// One background cell of a pair: its mean level and its pixel variance, in the file's ADU.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PairCell {
     pub level: f64,
@@ -134,6 +150,8 @@ fn join(a: (f32, usize), b: (f32, usize)) -> (f32, usize) {
 struct Buffers {
     stars: CellStars,
     values: Vec<f64>,
+    change: Vec<f64>,
+    across: Vec<f64>,
     diffs: Vec<f64>,
 }
 
@@ -151,34 +169,46 @@ fn cell(
 ) -> Option<PairCell> {
     buf.stars.find(w, h, x0, y0, |i| 0.5 * (f64::from(a[i]) + f64::from(b[i])));
 
-    // the level, and the frames' difference between horizontal neighbours
-    buf.values.clear();
-    buf.diffs.clear();
+    // the level of either frame off the stars
+    let (mut sum_a, mut sum_b, mut n) = (0.0, 0.0, 0usize);
     for y in 0..CELL_PX {
         let r = (y0 + y) * w + x0;
-        let mut left: Option<f64> = None;
-        for x in 0..CELL_PX {
-            if buf.stars.star[y * CELL_PX + x] {
-                left = None;
-                continue;
-            }
+        for x in (0..CELL_PX).filter(|x| !buf.stars.star[y * CELL_PX + x]) {
             let (va, vb) = (a[r + x], b[r + x]);
             if va >= clip_a || vb >= clip_b {
                 return None;
             }
-            let (va, vb) = (f64::from(va), f64::from(vb));
-            buf.values.push(0.5 * (va + vb));
-            let d = va - vb;
-            if let Some(l) = left {
-                buf.diffs.push(d - l);
-            }
-            left = Some(d);
+            sum_a += f64::from(va);
+            sum_b += f64::from(vb);
+            n += 1;
         }
     }
+    let (level_a, level_b) = (sum_a / n as f64, sum_b / n as f64);
+    let scale = if level_a > 0.0 && level_b > 0.0 { level_a / level_b } else { 1.0 };
+    // the change from frame to frame, the second at the level of the first, NaN at a star
+    buf.change.clear();
+    for y in 0..CELL_PX {
+        let r = (y0 + y) * w + x0;
+        buf.change.extend((0..CELL_PX).map(|x| {
+            if buf.stars.star[y * CELL_PX + x] {
+                f64::NAN
+            } else {
+                f64::from(a[r + x]) - scale * f64::from(b[r + x])
+            }
+        }));
+    }
+    // the change's second difference, across and then down
+    buf.across.clear();
+    for row in buf.change.chunks_exact(CELL_PX) {
+        buf.across.extend(row.windows(3).map(|v| v[0] - 2.0 * v[1] + v[2]));
+    }
+    buf.diffs.clear();
+    let (first, second) = (&buf.across[..], &buf.across[CELL_PX - 2..]);
+    let down = first.iter().zip(second).zip(&second[CELL_PX - 2..]).map(|((a, b), c)| a - 2.0 * b + c);
+    buf.diffs.extend(down.filter(|d| d.is_finite()));
     if buf.diffs.len() < MIN_DIFFS {
         return None;
     }
-    let level = median(&mut buf.values);
     buf.values.clone_from(&buf.diffs);
     let mid = median(&mut buf.values);
     buf.values.iter_mut().for_each(|v| *v = (*v - mid).abs());
@@ -188,8 +218,11 @@ fn cell(
         sum += d * d;
         n += 1;
     }
-    // two frames in the difference, two pixels in the neighbour difference
-    let variance = sum / n as f64 / 4.0;
+    // the change holds the first frame's variance and `scale²` of the second's, so it stands at their levels' mean of those
+    // weights; the squares of the second difference's nine weights sum to 36
+    let weight = 1.0 + scale * scale;
+    let level = (level_a + scale * scale * level_b) / weight;
+    let variance = sum / n as f64 / (36.0 * weight);
     (variance > 0.0 && level.is_finite()).then_some(PairCell { level, variance })
 }
 
@@ -225,13 +258,16 @@ mod tests {
             .collect()
     }
 
-    /// A raw frame of the sky level `sky` ADU over the offset, a gradient of a fifth of it, a fixed pattern of 1 %
-    /// (the same in every frame), read noise of 3 e⁻ and `stars` moved by `dither` px; the electrons are the normal
-    /// approximation of Poisson's, the values rounded to ADU and clipped at 65535.
+    /// A raw frame of the sky level `sky` ADU over the offset with a gradient of a fifth of it ([`exposure`]).
     fn light(sky: f64, stars: &[(f64, f64, f64)], dither: f64, seed: u64) -> Vec<f32> {
-        let mut level: Vec<f64> = (0..N * N)
-            .map(|i| sky * (0.9 + 0.2 * (i % N) as f64 / N as f64))
-            .collect();
+        exposure(|x| sky * (0.9 + 0.2 * x), stars, dither, seed)
+    }
+
+    /// A raw frame of the sky level `sky(x)` ADU over the offset, `x` from 0 to 1 across, a fixed pattern of 1 % (the
+    /// same in every frame), read noise of 3 e⁻ and `stars` moved by `dither` px; the electrons are the normal
+    /// approximation of Poisson's, the values rounded to ADU and clipped at 65535.
+    fn exposure(sky: impl Fn(f64) -> f64, stars: &[(f64, f64, f64)], dither: f64, seed: u64) -> Vec<f32> {
+        let mut level: Vec<f64> = (0..N * N).map(|i| sky((i % N) as f64 / N as f64)).collect();
         for &(x, y, peak) in stars {
             let (x, y) = (x + dither, y);
             for yy in (y as isize - 9).max(0)..(y as isize + 10).min(N as isize) {
@@ -308,6 +344,61 @@ mod tests {
         let cells: Vec<PairCell> = night.iter().flat_map(|(a, b)| pair_cells(a, b, None)).collect();
         println!("dense field: {} cells, gain {:?}", cells.len(), cells_gain(&cells));
         close(cells_gain(&cells), 0.1);
+    }
+
+    /// Stars too faint for the mask, fewer where the background is brighter, as over a nebula whose dust hides them. What a
+    /// dither leaves of them in the change is largest at the low levels and turns the line, unless it is no noise.
+    #[test]
+    fn faint_stars_under_a_dither_do_not_turn_the_line() {
+        let mut rng = SplitMix64(5);
+        let field: Vec<(f64, f64, f64)> = (0..40_000)
+            .map(|_| (rng.next_f64(), rng.next_f64() * N as f64, 40.0 + 160.0 * rng.next_f64()))
+            .map(|(u, y, peak)| ((1.0 - u.sqrt()) * N as f64, y, peak))
+            .collect();
+        let shot = |dither: f64, seed: u64| {
+            frame(RawPlanes::Mono(exposure(|x| 600.0 + 600.0 * x, &field, dither, seed)), N, N)
+        };
+        let night: Vec<Vec<PairCell>> = [0.0, 1.7, 3.0, 9.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &dither)| {
+                let seed = 100 * (i as u64 + 1);
+                pair_cells(&shot(0.0, seed), &shot(dither, seed + 1), None)
+            })
+            .collect();
+        // the noise of a pixel is the camera's, 9 / g² + level / g, however far the pair moved
+        for cells in &night {
+            let mut over: Vec<f64> = cells.iter().map(|c| c.variance / (144.0 + (c.level - OFFSET) / GAIN)).collect();
+            let ratio = median(&mut over);
+            println!("{} cells, variance {ratio:.3} of the camera's, gain {:?}", cells.len(), cells_gain(cells));
+            assert!((ratio - 1.0).abs() < 0.03, "{ratio}");
+        }
+        println!("the night {:?}", cells_gain(&night.concat()));
+        close(cells_gain(&night.concat()), 0.06);
+    }
+
+    /// One sky, and faint stars that crowd towards one side: their light raises the level of a few pixels much and of most
+    /// little. The noise of a cell is that of its mean level; read against the median, the gain comes out too low.
+    #[test]
+    fn a_cell_stands_at_its_mean_level() {
+        let mut rng = SplitMix64(9);
+        let field: Vec<(f64, f64, f64)> = (0..50_000)
+            .map(|_| (rng.next_f64().sqrt() * N as f64, rng.next_f64() * N as f64, 100.0 + 500.0 * rng.next_f64()))
+            .collect();
+        let shot = |seed: u64| frame(RawPlanes::Mono(exposure(|_| 300.0, &field, 0.0, seed)), N, N);
+        let cells: Vec<PairCell> = [100, 200].iter().flat_map(|&s| pair_cells(&shot(s), &shot(s + 1), None)).collect();
+        println!("crowded faint stars: {} cells, gain {:?}", cells.len(), cells_gain(&cells));
+        close(cells_gain(&cells), 0.05);
+    }
+
+    /// At dawn the sky triples between the two frames of a pair: their fixed pattern of 1 % is not the same in ADU, and does
+    /// not cancel unless they are brought to one level.
+    #[test]
+    fn a_sky_that_rises_within_a_pair_leaves_no_fixed_pattern() {
+        let mut cells = pair_cells(&mono(400.0, &[], 0.0, 1), &mono(400.0, &[], 0.0, 2), None);
+        cells.extend(pair_cells(&mono(4000.0, &[], 0.0, 3), &mono(12_000.0, &[], 0.0, 4), None));
+        println!("a dawn pair: {} cells, gain {:?}", cells.len(), cells_gain(&cells));
+        close(cells_gain(&cells), 0.02);
     }
 
     #[test]
