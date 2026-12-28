@@ -13,7 +13,8 @@
 //!
 //! A trailed frame has streaks all over the field, so its cover is high, and a cell needs only two trailed stars. The pieces
 //! of one satellite, however many, are one line and streak no cell by themselves; with a trailed star or a galaxy beside it
-//! in every cell it crosses, it could reach 15 of the 64 (0.234), so a limit from 0.25 up does not fire on it.
+//! in every cell it crosses, it could reach 15 of the 64 (0.234), so a limit from 0.25 up does not fire on it. Two satellites
+//! through different cells could pass it only with such a seed beside them in about twenty cells.
 //!
 //! No figure of the measurement reads these numbers.
 //!

@@ -18,7 +18,9 @@
 //! [`super::verdict::judge`] calls the frame Trailed when that share is over 6 %.
 //!
 //! What it does not see: a tail so thin that no spot of it holds 6 % of the light; an image nearer than three star widths,
-//! which is the star's own shape and is judged by its ellipticity; an image farther than [`REACH_PX`].
+//! which is the star's own shape and is judged by its ellipticity; an image farther than [`REACH_PX`]; a faint one under a sky
+//! that slopes the same way at every star (a slope of 5 % of a star's peak over 100 px hides an image of a tenth of the
+//! light). What it can take for one: noise, on a small frame of ten to twelve faint stars, about one in a hundred.
 //!
 //! # References
 //!
