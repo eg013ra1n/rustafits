@@ -18,8 +18,8 @@ colour frames (HFR), of aligned frames, and of frames without a stated gain. On 
   single pixels.
 - `star_measure::domain::covered_pixels` tells which pixels of an aligned image hold data.
 - **A frame whose guiding jumped is called Trailed.** Each star then has a tail or stands twice while its bright part is
-  round. The new reason is `second_image`, the figure `FrameSummary::second_image`. A second image of up to 6 % of the light
-  gets no verdict. The image is found up to 100 px from the star.
+  round. The new reason is `second_image`, the figure `FrameSummary::second_image_light`: the share of the light in the
+  brightest place beside the median star, 3 star widths to 100 px away. Up to 6 % gets no verdict.
 - **A frame with streaks over more than 0.30 of the field is called Trailed**, also when fewer than ten stars were measured. The
   new reason is `streak_cover`, the figure `FrameSummary::streak_cover`. A satellite covers nothing by itself.
 - **`streak_cover` tells a trailed frame with few stars.** A cell of the field needed five measured stars, which a trailed

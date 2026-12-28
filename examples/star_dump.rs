@@ -372,7 +372,7 @@ fn judge_mode(input: &Path) -> Result<()> {
             rings: count_of(&c, c_ring),
             // the table has no columns for them
             streak_cover: None,
-            second_image: None,
+            second_image_light: None,
         };
         let j = verdict::judge(&f);
         let (first, first_reasons) = match j.verdicts.first() {

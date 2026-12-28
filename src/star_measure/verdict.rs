@@ -11,9 +11,8 @@
 //!      aberrations turn with the field and average out. The limit is a trail of about 1.4 star widths.
 //!    - The median axis ratio of the 200 brightest seeds is at most [`TRAIL_TOP_AXIS`] ([`Reason::TopAxis`]): a trail longer
 //!      than the fit's window. One satellite does not cause it; two equally bright ones can.
-//!    - More than half of the brightest stars have another one at one and the same offset, and the median star's light is
-//!      elongated by at least [`TRAIL_CHI`] ([`Reason::SecondImage`]): the guiding jumped, and each star has a tail or
-//!      stands twice. A second image of a few per cent of the light does not cause it.
+//!    - A second spot or a tail beside the median star holds more than [`TRAIL_SECOND_IMAGE`] of the light
+//!      ([`Reason::SecondImage`]): the guiding jumped, and each star has a tail or stands twice.
 //!    - Streaks cover more than [`TRAIL_COVER`] of the field ([`Reason::StreakCover`]). One satellite covers less.
 //! 3. **Defocused**: at least [`DEFOCUS_MIN_RINGS`] of the bright stars tested are rings, and at least
 //!    [`DEFOCUS_RING_SHARE`] of them ([`Reason::RingStars`]). A star far out of focus is an image of the telescope's pupil: a
@@ -43,6 +42,9 @@ pub const TRAIL_ECC: f64 = 0.88;
 pub const TRAIL_CHI: f64 = 0.32;
 /// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds at most this, one satellite's line set aside.
 pub const TRAIL_TOP_AXIS: f64 = 0.47;
+/// Trailed: more than this share of the light stands in one place beside every star
+/// ([`super::FrameAggregates::second_image_light`]). A fainter second image makes no frame bad (Athenaeum's decision, #134).
+pub const TRAIL_SECOND_IMAGE: f64 = 0.06;
 /// Trailed: streaks cover more than this share of the field ([`super::streak`]). One satellite reads at most 15 / 64 = 0.23. It
 /// is the default of starloom's bar for a grossly trailed frame, so a frame the stack drops for its trails carries the verdict.
 pub const TRAIL_COVER: f64 = 0.30;
@@ -63,9 +65,9 @@ pub struct FrameSignals {
     pub top_axis: Option<f64>,
     /// The share of the field that streaks cover ([`super::PlaneMeasurement::streak_cover`]).
     pub streak_cover: Option<f64>,
-    /// The elongation of the median star's light where most bright stars have another at one and the same offset
-    /// ([`super::FrameAggregates::second_image`]); `None` where they have not.
-    pub second_image: Option<f64>,
+    /// The share of the light in a second spot or a tail beside every star
+    /// ([`super::FrameAggregates::second_image_light`]); `None` where there is none.
+    pub second_image_light: Option<f64>,
     /// The bright stars tested for a ring shape (at most 30) and the rings among them
     /// ([`crate::star_measure::PlaneMeasurement::ring_tested`]). `None`: not counted; Defocused needs both.
     pub ring_tested: Option<u32>,
@@ -113,8 +115,7 @@ pub enum Reason {
     Chi,
     /// Trailed: the brightest seeds' axis ratio at most [`TRAIL_TOP_AXIS`].
     TopAxis,
-    /// Trailed: most bright stars have another at one and the same offset, and the median star's light is elongated by at least
-    /// [`TRAIL_CHI`].
+    /// Trailed: a second spot or a tail beside every star holds more than [`TRAIL_SECOND_IMAGE`] of the light.
     SecondImage,
     /// Trailed: streaks cover more than [`TRAIL_COVER`] of the field.
     StreakCover,
@@ -177,7 +178,7 @@ pub fn judge(f: &FrameSignals) -> Judgement {
         (measured(f.ecc).is_some_and(|e| e >= TRAIL_ECC), Reason::Eccentricity),
         (measured(f.chi).is_some_and(|c| c.abs() >= TRAIL_CHI), Reason::Chi),
         (measured(f.top_axis).is_some_and(|a| a <= TRAIL_TOP_AXIS), Reason::TopAxis),
-        (measured(f.second_image).is_some_and(|e| e >= TRAIL_CHI), Reason::SecondImage),
+        (measured(f.second_image_light).is_some_and(|s| s > TRAIL_SECOND_IMAGE), Reason::SecondImage),
         (finite(f.streak_cover).is_some_and(|c| c > TRAIL_COVER), Reason::StreakCover),
     ]
     .into_iter()
@@ -248,7 +249,7 @@ mod tests {
             chi: Some(0.5),
             ecc: Some(0.95),
             top_axis: Some(0.2),
-            second_image: Some(0.5),
+            second_image_light: Some(0.5),
             streak_cover: Some(0.5),
             ..round()
         };
@@ -277,7 +278,7 @@ mod tests {
             chi: Some(0.9),
             ecc: Some(0.95),
             top_axis: Some(0.2),
-            second_image: Some(0.9),
+            second_image_light: Some(0.9),
             ..Default::default()
         };
         // no stars at all, only hot pixels or one satellite; and a frame whose cover was not stored
@@ -300,12 +301,13 @@ mod tests {
     }
 
     #[test]
-    fn the_second_image_bar_is_the_mean_ellipticitys() {
-        let at = FrameSignals { second_image: Some(TRAIL_CHI), ..round() };
-        assert_eq!(judge(&at).verdicts, vec![(Verdict::Trailed, vec![Reason::SecondImage])]);
+    fn a_second_image_over_six_per_cent_of_the_light_is_a_trail() {
+        let over = FrameSignals { second_image_light: Some(TRAIL_SECOND_IMAGE + 1e-9), ..round() };
+        assert_eq!(judge(&over).verdicts, vec![(Verdict::Trailed, vec![Reason::SecondImage])]);
         // a faint second image
-        let under = FrameSignals { second_image: Some(TRAIL_CHI - 1e-9), ..round() };
-        assert!(judge(&under).verdicts.is_empty());
+        let at = FrameSignals { second_image_light: Some(TRAIL_SECOND_IMAGE), ..round() };
+        assert!(judge(&at).verdicts.is_empty());
+        assert_eq!(TRAIL_SECOND_IMAGE, 0.06);
     }
 
     #[test]

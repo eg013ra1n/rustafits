@@ -1068,7 +1068,7 @@ pub(crate) fn assemble(
     let figures::Filled { aperture, accepted } = figures::fill(&mut frame, inp, figures_ctx, &stars, sky.median, pool);
     // and the ring pass's own fields onto every accepted fit of the list (Task 8y: the list's fits carry `signal`)
     figures::keep_ring_fields(&mut stars, accepted);
-    frame.second_image = frame.fwhm_px.and_then(|fwhm| second_image::second_image(inp, &stars, fwhm));
+    frame.second_image_light = frame.fwhm_px.and_then(|fwhm| second_image::second_image(inp, &stars, fwhm, pool));
     let extended_seeds = frame.extended_seeds;
     let clip = inp.sat.and_then(|s| s.own_floor).unwrap_or_else(|| clip_floor_of(inp, figures_ctx, pool));
     // the census reads each star at its own floor, flagged or not: its own clip test (a core pixel at the floor makes a
@@ -1975,9 +1975,9 @@ mod tests {
             chi_n,
             top_axis,
             top_n,
-            second_image,
+            second_image_light,
         } = f;
-        let mut out: Vec<String> = [fwhm_px, fwhm_prepixel_px, beta, eccentricity, elongation_px, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis, second_image]
+        let mut out: Vec<String> = [fwhm_px, fwhm_prepixel_px, beta, eccentricity, elongation_px, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis, second_image_light]
             .into_iter()
             .map(|v| opt_bits(*v))
             .collect();

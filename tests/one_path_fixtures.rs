@@ -430,7 +430,8 @@ fn frame_bits(f: &FrameAggregates, with_elongation: bool) -> Vec<String> {
         top_axis,
         top_n,
         elongation_px,
-        second_image,
+        // in the whole digest alone ([`bits_of`])
+        second_image_light: _,
     } = f;
     let mut out: Vec<String> =
         [fwhm_px, fwhm_prepixel_px, beta, eccentricity, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
@@ -443,10 +444,6 @@ fn frame_bits(f: &FrameAggregates, with_elongation: bool) -> Vec<String> {
     if with_elongation {
         out.push(opt_bits(*elongation_px));
     }
-    // likewise (Athenaeum #134)
-    if second_image.is_some() {
-        out.push(opt_bits(*second_image));
-    }
     out
 }
 
@@ -457,7 +454,12 @@ fn frame_bits(f: &FrameAggregates, with_elongation: bool) -> Vec<String> {
 /// its `Debug` text, which prints every field of it and a float as its shortest round-trip digits (its own bits, a NaN's
 /// payload apart).
 fn bits_of(pm: &PlaneMeasurement) -> Vec<String> {
-    bits_of_with(pm, whole)
+    let mut out = bits_of_with(pm, whole);
+    // here alone: the digests that leave a field out were recorded before this one existed (Athenaeum #150)
+    if pm.frame.second_image_light.is_some() {
+        out.push(opt_bits(pm.frame.second_image_light));
+    }
+    out
 }
 
 /// [`bits_of`], with every list fit read through `view`.
@@ -589,7 +591,7 @@ fn digests_but_139() -> Vec<u64> {
 
 /// The pinned rows, keyed `<arch>-<os>`: every field of the measurement, at `MEASURE_VERSION` 18. Athenaeum issue #143 moved
 /// all six: two stars of each calibrated fixture whose solve ran into a limit of the angle, and the raw fixture's gain
-/// ([`RECORD_GAIN`]). The rows are copied from the test's own printed row on that platform, never computed by hand.
+/// ([`RECORD_GAIN`]). Issue #150 moved the first two: they hold the figure `second_image_light` as well. The rows are copied from the test's own printed row on that platform, never computed by hand.
 ///
 /// **Owed, in this table and in the four after it: the aarch64-macos and x86_64-windows rows.** Without one the test checks
 /// that two runs agree, and prints the row to record.
@@ -597,7 +599,7 @@ fn pinned() -> HashMap<&'static str, [u64; 6]> {
     // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
         "x86_64-linux",
-        [0xfb7f17bbf7dcc2ec, 0xcb232dfd796e8b81, 0x6045fdedc327add0, 0x805040815bfeeccb, 0x4edc6a757b10d3fd, 0x4571e2deb0489f2a],
+        [0x1a49f7184e1d2679, 0xa148a99d280c757f, 0x6045fdedc327add0, 0x805040815bfeeccb, 0x4edc6a757b10d3fd, 0x4571e2deb0489f2a],
     )])
 }
 

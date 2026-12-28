@@ -490,9 +490,9 @@ pub struct FrameSummary {
     pub top_axis: Option<f64>,
     pub top_n: usize,
     pub extended_share: f64,
-    /// Another signal for the judge: the elongation of the median star's light where most bright stars have another one at one
-    /// and the same offset ([`super::FrameAggregates::second_image`]); `None` elsewhere.
-    pub second_image: Option<f64>,
+    /// Another signal for the judge: the share of the light in a second spot or a tail beside every star
+    /// ([`super::FrameAggregates::second_image_light`]); `None` where there is none.
+    pub second_image_light: Option<f64>,
     /// And another: the share of the field that streaks cover ([`PlaneMeasurement::streak_cover`]).
     pub streak_cover: f64,
     /// The ring census, the Defocused verdict's evidence ([`PlaneMeasurement::ring_tested`] and [`PlaneMeasurement::rings`]): the testable
@@ -562,7 +562,7 @@ impl FrameSummary {
             top_axis: f.top_axis,
             top_n: f.top_n,
             extended_share: f.extended_share,
-            second_image: f.second_image,
+            second_image_light: f.second_image_light,
             streak_cover: pm.streak_cover,
             ring_tested: pm.ring_tested,
             rings: pm.rings,
@@ -2471,7 +2471,7 @@ mod tests {
             chi: s.chi,
             ecc: s.median_eccentricity,
             top_axis: s.top_axis,
-            second_image: s.second_image,
+            second_image_light: s.second_image_light,
             streak_cover: Some(s.streak_cover),
             ring_tested: s.ring_tested,
             rings: s.rings,
@@ -2508,7 +2508,7 @@ mod tests {
                 chi: s.chi,
                 ecc: s.median_eccentricity,
                 top_axis: s.top_axis,
-                second_image: s.second_image,
+                second_image_light: s.second_image_light,
                 streak_cover: Some(s.streak_cover),
                 ring_tested: s.ring_tested,
                 rings: s.rings,
@@ -2560,7 +2560,7 @@ mod tests {
             chi: s.chi,
             ecc: s.median_eccentricity,
             top_axis: s.top_axis,
-            second_image: s.second_image,
+            second_image_light: s.second_image_light,
             streak_cover: Some(s.streak_cover),
             ring_tested: s.ring_tested,
             rings: s.rings,

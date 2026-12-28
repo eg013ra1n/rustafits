@@ -123,10 +123,9 @@ pub struct FrameAggregates {
     pub chi_n: usize,
     pub top_axis: Option<f64>,
     pub top_n: usize,
-    /// The elongation of the median star's light, 0 (round) to 1 (a line), on a frame where more than half of the brightest
-    /// voters have another seed at one and the same offset, with more than 6 % of the light beside the star: the guiding
-    /// jumped and left a second image or a tail beside every star. `None` on every other frame.
-    pub second_image: Option<f64>,
+    /// The share of the light, 0 to 1, in the brightest place beside the frame's median star: the guiding jumped and left a
+    /// second image or a tail beside every star. `None` where no place stands out of the noise.
+    pub second_image_light: Option<f64>,
 }
 
 impl FrameAggregates {
