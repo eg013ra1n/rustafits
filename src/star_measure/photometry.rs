@@ -1892,8 +1892,9 @@ const GREEN_SHARE: f64 = 0.5;
 
 /// A star's half-flux radius on a Bayer mosaic, read on its `green` sites: the radius [`hfr`] reads on the full plane.
 ///
-/// `c` is the mosaic's aperture correction, which its `signal` does not carry (reported, never applied); `None` stands for
-/// 1, as on a mono plane. The sites hold the share `rho = 1/2` of the light, so the target is half of `rho * signal * c`.
+/// `c` is the mosaic's aperture correction, which its `signal` does not carry (reported, never applied), or without a
+/// measured one the profiles' own ([`model_correction`]); `None`, where neither exists, stands for 1. The sites hold the
+/// share `rho = 1/2` of the light, so the target is half of `rho * signal * c`.
 ///
 /// [`hfr`] counts a pixel whole at its centre's distance. A site at the distance `d_k` stands for `1 / rho` pixels: itself,
 /// counted whole, and `1 / rho - 1` absent ones, as likely beyond `d_k` as within it, so half of them count. With `C_k` the

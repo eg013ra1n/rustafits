@@ -258,7 +258,8 @@ pub struct StarFit {
     pub ap: [f64; super::photometry::DISC_STEPS],
     /// The star's half-flux radius, px ([`super::photometry::hfr`]). NaN without a ring, or when the disc of `5F` holds less
     /// than half of `signal`. On a Bayer mosaic it is the same radius, read on the green sites: they hold half of the light,
-    /// and the aperture correction the mosaic reports is counted in (1 when it has none).
+    /// and the aperture correction the mosaic reports is counted in (without a measured one, the one the fitted profiles
+    /// state).
     #[cfg_attr(feature = "serde", serde(skip, default = "not_measured"))]
     pub hfr: f64,
     /// What is special about the star.

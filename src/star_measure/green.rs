@@ -1142,7 +1142,8 @@ mod tests {
         }
     }
 
-    /// Athenaeum #139: with no aperture correction (no star is isolated) a mosaic falls back as a mono plane does, to 1.
+    /// Athenaeum #139: with no aperture correction (no star is isolated) a mosaic falls back as a mono plane does, to what
+    /// its profiles state.
     #[test]
     fn a_mosaic_without_an_aperture_correction_reads_the_mono_planes_radius() {
         use crate::star_measure::measure_plane;

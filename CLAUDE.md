@@ -120,12 +120,11 @@ Pipeline flow for u16 data:
 ### Downstream Users
 
 **Athenaeum** (`athenaeum-core`, through its `rustafits` submodule): `default-features = false, features = ["serde"]`, plus `lm-counters` when its own optional `lm-counters` feature is on (for its probe), and `test-support` as a dev-dependency. It uses:
-- the readers (`ImageConverter::read_raw` throughout);
+- the readers (`ImageConverter::read_raw` throughout), `stored` (the file's own samples), `scale`, `header` and `stats`;
 - `star_measure` (`pub use astroimage::star_measure`): its stacking and LN measure through the module, and, since port plan phase 4, its Analysis tab, Blink and plate-solve gate measure through `analysis_mode` (`raw::read_raw_frame`, `measure_raw_frame`, `FrameSummary`), keeping only the row mapping, the ids and `config_hash`;
 - the render pipeline and `encode_jpeg`;
-- `processing::vng` (calibrated-lights export) and `processing::cfa` (the Analysis tab's green-site path);
-- the `platesolving` types (`WcsSolution`, `SipCoefficients`, `SolveHints`, `ProperMotionCorrector`);
-- `ImageAnalyzer::detect_fast_data`, for its registration detector and its `Peak` seed source.
+- `processing::vng` (calibrated-lights export and the stacker's debayer);
+- the `platesolving` types (`WcsSolution`, `SipCoefficients`, `SolveHints`).
 
 Athenaeum re-exports this crate's `star_measure` (port plan phase 3; its own copy is gone), which since phase 4 also carries `raw`, `green`, `trail` and `analysis_mode`. The module measures stars for its stacking, LN, the Analysis tab, Blink and the plate-solve gate. It is built on `analysis::fitting` (`fit_moffat_2d_bounded`, `PixelSample`), a de facto public API even though `analysis` is private: a change that moves one bit of its output moves Athenaeum's stacking weights and Analysis numbers (its `MEASURE_VERSION` cache key), which the bit pins in `analysis::fitting`'s tests guard. Since 4a1d12f the background mesh and the MRS noise that those weights depend on live in `star_measure/domain/{mesh,mrs}.rs` (pinned in `domain/mod.rs`).
 
