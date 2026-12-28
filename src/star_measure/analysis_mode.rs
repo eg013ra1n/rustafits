@@ -31,8 +31,10 @@
 // Athenaeum's test helper `site` as copied (port plan G-3): the clippy style lint it trips is allowed, not "fixed".
 #![allow(clippy::manual_is_multiple_of)]
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::star_measure::domain::covered_pixels;
 use crate::star_measure::gain::GainSource;
 use crate::star_measure::green::measure_green_sites;
 use crate::star_measure::list::{measure_list, ListPlane, Prebuilt};
@@ -74,11 +76,38 @@ pub fn measure_raw_frame(
     opts: &FrameOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) -> PlaneMeasurement {
+    measure_covered(frame, opts, pool).0
+}
+
+/// The measurement, and the pixels it was read on where the image does not fill its canvas ([`covered_pixels`]).
+///
+/// A mono image that does not fill its canvas was moved onto it by a registration program: its pixels are
+/// [`PixelNoise::Resampled`].
+fn measure_covered(
+    frame: &RawFrame,
+    opts: &FrameOptions,
+    pool: Option<&Arc<rayon::ThreadPool>>,
+) -> (PlaneMeasurement, Option<Vec<bool>>) {
+    let (w, h) = (frame.w, frame.h);
     let base = measure_options(frame, opts);
+    let covered = |planes: &[Vec<f32>]| {
+        // a frame that gave up its unmeasured planes has them empty
+        let planes: Vec<&[f32]> = planes.iter().filter(|p| !p.is_empty()).map(Vec::as_slice).collect();
+        covered_pixels(planes.len(), w, h, |p| Ok::<_, std::convert::Infallible>(Cow::Borrowed(planes[p])))
+            .unwrap_or_else(|never| match never {})
+    };
     match &frame.planes {
-        RawPlanes::Mono(plane) => measure_plane(plane, frame.w, frame.h, &base, pool),
-        RawPlanes::Cfa { mosaic, pattern } => measure_green_sites(mosaic, frame.w, frame.h, *pattern, &base, pool),
-        RawPlanes::Rgb(planes) => measure_plane(&planes[1], frame.w, frame.h, &rgb_options(base), pool),
+        RawPlanes::Mono(plane) => {
+            let mask = covered(std::slice::from_ref(plane));
+            let pixel_noise = if mask.is_some() { PixelNoise::Resampled } else { PixelNoise::White };
+            let opts = MeasureOptions { pixel_noise, mask, ..base };
+            (measure_plane(plane, w, h, &opts, pool), opts.mask)
+        }
+        RawPlanes::Cfa { mosaic, pattern } => (measure_green_sites(mosaic, w, h, *pattern, &base, pool), None),
+        RawPlanes::Rgb(planes) => {
+            let opts = MeasureOptions { mask: covered(planes), ..rgb_options(base) };
+            (measure_plane(&planes[1], w, h, &opts, pool), opts.mask)
+        }
     }
 }
 
@@ -345,14 +374,13 @@ where
     P: FnOnce(&[ListFit]) -> Option<ListPlacement>,
 {
     // The measurement, as `measure_raw_frame` makes it, plus what the list needs of it: the plane it ran on and its mask.
-    let (pm, plane, mask): (PlaneMeasurement, &[f32], Option<Vec<bool>>) = match &frame.planes {
-        RawPlanes::Mono(plane) => (measure_raw_frame(frame, opts, pool), plane.as_slice(), None),
-        RawPlanes::Cfa { mosaic, pattern } => (
-            measure_raw_frame(frame, opts, pool),
-            mosaic.as_slice(),
-            Some(crate::processing::cfa::green_mask(frame.w, frame.h, *pattern)),
-        ),
-        RawPlanes::Rgb(planes) => (measure_raw_frame(frame, opts, pool), planes[1].as_slice(), None),
+    let (pm, covered) = measure_covered(frame, opts, pool);
+    let (plane, mask) = match &frame.planes {
+        RawPlanes::Mono(plane) => (plane.as_slice(), covered),
+        RawPlanes::Cfa { mosaic, pattern } => {
+            (mosaic.as_slice(), Some(crate::processing::cfa::green_mask(frame.w, frame.h, *pattern)))
+        }
+        RawPlanes::Rgb(planes) => (planes[1].as_slice(), covered),
     };
     if matches!(frame.planes, RawPlanes::Rgb(_)) {
         tracing::debug!("list: a three-plane file; no list measured");
@@ -1883,7 +1911,7 @@ mod tests {
         let rgb = raw(RawPlanes::Rgb([p.clone(), p.clone(), p.clone()]), w, h, 3);
         let green = measure_raw_frame(&rgb, &FrameOptions::default(), None);
         assert_eq!(green.shot_spread, 2.0, "share 0.5");
-        assert!(green.rho.is_some_and(|r| r[2][2] == 1.0), "the matched filter's read: {:?}", green.rho);
+        assert!(green.rho.is_some_and(|r| r[3][3] == 1.0), "the matched filter's read: {:?}", green.rho);
         let RawPlanes::Mono(plane) = &frame.planes else {
             unreachable!()
         };
@@ -1898,10 +1926,10 @@ mod tests {
         let mut spread = pm.clone();
         spread.shot_spread = 2.0;
         let mut correlated = pm.clone();
-        let mut rho = [[0.0f64; 5]; 5];
+        let mut rho = [[0.0f64; 7]; 7];
         for (i, row) in rho.iter_mut().enumerate() {
             for (j, v) in row.iter_mut().enumerate() {
-                *v = 0.4f64.powi((i as i32 - 2).abs() + (j as i32 - 2).abs());
+                *v = 0.4f64.powi((i as i32 - 3).abs() + (j as i32 - 3).abs());
             }
         }
         correlated.rho = Some(rho);

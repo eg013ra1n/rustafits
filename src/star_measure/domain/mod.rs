@@ -124,6 +124,69 @@ pub struct BackgroundMesh {
     pub noise: Option<Vec<f32>>,
 }
 
+/// A run of zeros on an edge of the canvas is a side of the empty border from this many pixels on. A bound, not a measured
+/// value: where a clipped sky leaves a share `p` of the pixels at 0, a run of `n` starts by chance at `p^n` of them. With half of
+/// the sky at 0 any value from about 20 on keeps that under one in a million; 64 does up to four fifths of it.
+const BORDER_RUN_PX: usize = 64;
+
+/// Which pixels of an image hold data, when it does not fill its canvas: `true` = data, one flag per pixel, for
+/// [`super::MeasureOptions::mask`]. `None` when it fills the canvas, or when nothing on it is data.
+///
+/// Registration writes exactly 0 where the image it moved has no pixel. The empty border is those zeros, in all of the
+/// `planes` (1 for a mono image, 3 for a colour one), that a straight line of zeros along a row or a column joins to an edge
+/// of the canvas, where the edge has 64 or more of them in a row (or is 0 from end to end). A moved, turned or scaled image
+/// is a convex quadrangle, so every pixel outside it has such a line. A 0 inside the image is a measured value, a clipped
+/// sky, and stays data.
+///
+/// `plane(p)` hands plane `p`. The planes are asked for in order, and none after the first that fills the canvas.
+pub fn covered_pixels<'a, E>(
+    planes: usize,
+    w: usize,
+    h: usize,
+    mut plane: impl FnMut(usize) -> Result<Cow<'a, [f32]>, E>,
+) -> Result<Option<Vec<bool>>, E> {
+    let mut covered: Option<Vec<bool>> = None;
+    for p in 0..planes {
+        let Some(own) = without_border(&plane(p)?, w, h) else {
+            return Ok(None);
+        };
+        covered = Some(match covered {
+            None => own,
+            Some(mut all) => {
+                all.iter_mut().zip(own).for_each(|(a, o)| *a |= o);
+                all
+            }
+        });
+    }
+    Ok(covered.filter(|c| c.contains(&true)))
+}
+
+/// One plane's part of [`covered_pixels`]; `None` when it has no empty border.
+fn without_border(plane: &[f32], w: usize, h: usize) -> Option<Vec<bool>> {
+    if plane.is_empty() || plane.len() != w * h {
+        return None;
+    }
+    // each edge: its first pixel, the step along it, the step inwards, its length and the canvas' depth behind it
+    let (row, last) = (w as isize, w * h - 1);
+    let edges = [(0, 1, row, w, h), (last, -1, -row, w, h), (0, row, 1, h, w), (last, -row, -1, h, w)];
+    let mut covered: Option<Vec<bool>> = None;
+    for (first, along, inwards, length, depth) in edges {
+        let at = |k: usize, d: usize| (first as isize + k as isize * along + d as isize * inwards) as usize;
+        let mut k = 0;
+        while k < length {
+            let run = (k..length).take_while(|&k| plane[at(k, 0)] == 0.0).count();
+            if run >= BORDER_RUN_PX.min(length) {
+                let covered = covered.get_or_insert_with(|| vec![true; plane.len()]);
+                for k in k..k + run {
+                    (0..depth).map(|d| at(k, d)).take_while(|&i| plane[i] == 0.0).for_each(|i| covered[i] = false);
+                }
+            }
+            k += run + 1;
+        }
+    }
+    covered
+}
+
 /// The mesh model (cell [`BACKGROUND_MODEL_CELL_PX`]) of `data` over its present pixels (a pixel with
 /// `mask[i] == false` enters as absent, like a non-finite one), with the per-pixel noise map when `want_noise` (a
 /// second bicubic interpolation pass; it changes no other field of the estimate, so the background map is the same

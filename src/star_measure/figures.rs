@@ -42,7 +42,7 @@ use super::domain::{Domain, ADU_SCALE};
 use super::fit::{self, Correction, FitOutcome};
 use super::frame::FrameAggregates;
 use super::limit::weighted_median;
-use super::photometry::model_flux_in_fwtm;
+use super::photometry::{model_correction, model_flux_in_fwtm};
 use super::plane::{Inputs, SeedOutcome};
 use super::{fwtm_from_alpha, PixelNoise, SaturationPlane, StarFit, StarFlags};
 
@@ -68,7 +68,8 @@ pub(crate) struct VoterFigures {
 /// for a mosaic's green sites, the reported one.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Aperture {
-    /// `c`, applied to every voter's flux; `None` at floor (fewer than 5 qualifying stars: `c = 1` was used), on a mosaic
+    /// `c`, applied to every voter's flux; `None` at floor (fewer than 5 qualifying stars: the voters carry the profiles'
+    /// own, [`model_correction`]), on a mosaic
     /// (its `c` is reported, never applied) and when the frame is not measured (no pass ran).
     pub correction: Option<f64>,
     /// The qualifying stars `c` is the median over (5 to 64); `Some` exactly when `correction` is.
@@ -249,8 +250,18 @@ pub(crate) fn corrected_voters(
         reported_stars: outcome.reported_aperture.stars,
         reported_se: outcome.reported_aperture.se,
     };
+    // the voters' flux is the whole star's on every plane whose fits carry a correction, measured or not: where too few
+    // stars qualified it is the profiles' own. The list keeps `signal` without one ([`StarFit::signal`])
+    let stated = match (ctx.report_aperture, c) {
+        (false, None) => model_correction(&outcome.fits, outcome.ring_fwhm),
+        _ => None,
+    };
     let accepted: Vec<(usize, StarFit)> = idx.into_iter().zip(outcome.fits).collect();
-    let voters = accepted.iter().filter(|(si, _)| stars[*si].voter()).map(|(_, f)| *f).collect();
+    let voters = accepted
+        .iter()
+        .filter(|(si, _)| stars[*si].voter())
+        .map(|(_, f)| StarFit { signal: f.signal * stated.unwrap_or(1.0), ..*f })
+        .collect();
     Some(Corrected { voters, aperture, accepted })
 }
 

@@ -424,7 +424,10 @@ pub(crate) fn lm_with(
         loop {
             let mut a = jtj;
             for q in 0..np {
-                a[q][q] += lambda * jtj[q][q].max(1e-12);
+                // Marquardt's own damping, in any unit of the plane. A parameter the model does not feel (the angle of a
+                // round star) has a diagonal of 0 and would leave the matrix singular: any positive number holds it
+                let own = jtj[q][q];
+                a[q][q] += lambda * if own > 0.0 { own } else { 1.0 };
             }
             let mut g = jtr;
             for q in 0..np {

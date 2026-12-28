@@ -238,7 +238,8 @@ pub struct PlaneMeasurement {
     pub lm_iters: usize,
     pub lm_evals: usize,
     /// The aperture correction `c` of the plane: the median ratio of measured to modelled light over its isolated, unsaturated
-    /// stars. `None` when fewer than 5 stars qualified (1 was used), on a mosaic (see
+    /// stars. `None` when fewer than 5 stars qualified (the frame's flux and half-flux radius then take the one the fitted
+    /// profiles state; a star's own [`StarFit::signal`] takes none), on a mosaic (see
     /// [`Self::reported_aperture_correction`]), and under [`MIN_VOTERS`] voters.
     pub aperture_correction: Option<f64>,
     /// The standard error of [`Self::aperture_correction`], `1.2533 · 1.4826 · MAD / sqrt(n)` of its ratios; `Some`
@@ -267,7 +268,7 @@ pub struct PlaneMeasurement {
     pub sat_evidence: usize,
     /// The correlation of the plane's pixel noise, as the star SNR reads it ([`photometry::ApertureNoise::rho`]). `None` on a
     /// plane of independent pixels and where it could not be read.
-    pub rho: Option<[[f64; 5]; 5]>,
+    pub rho: Option<[[f64; 7]; 7]>,
     /// The plane's noise by position ([`domain::noise_by_position`], Athenaeum issue #42), what every fit, window and
     /// screen of the measurement read, and what the list entry's refits at given positions read; `None` on a plane the gate
     /// leaves out (a raw plane) and where the plane has no shape. A mosaic's is its green phase's.
@@ -748,9 +749,9 @@ pub(crate) fn fit_at(
     pool: Option<&Arc<rayon::ThreadPool>>,
     next: &mut dyn FnMut(&[StarFit]) -> Vec<usize>,
 ) -> super::FitOutcome {
-    let mask_bad = super::mask_mismatch(opts.mask.as_deref(), w, h);
-    let mask = if mask_bad { None } else { opts.mask.as_deref() };
-    let seeds: &[Seed] = if mask_bad { &[] } else { seeds };
+    let bad = super::plane_mismatch(plane, w, h) || super::mask_mismatch(opts.mask.as_deref(), w, h);
+    let mask = opts.mask.as_deref();
+    let seeds: &[Seed] = if bad { &[] } else { seeds };
     if seeds.is_empty() {
         return figures::blank_outcome(Vec::new(), Vec::new(), 0, f64::NAN);
     }
@@ -829,7 +830,7 @@ pub(crate) fn correct_at(
     opts: &super::FitStarsOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
-    if super::mask_mismatch(opts.mask.as_deref(), w, h) {
+    if super::plane_mismatch(plane, w, h) || super::mask_mismatch(opts.mask.as_deref(), w, h) {
         return;
     }
     let mask = opts.mask.as_deref();
@@ -1121,7 +1122,7 @@ fn clip_floor_on(
 }
 
 /// The noise correlation the aperture SNR sums: none on a plane stated white, else the matched filter's own read.
-fn aperture_rho(noise: PixelNoise, detection: Option<&DetectionReport>) -> Option<[[f64; 5]; 5]> {
+fn aperture_rho(noise: PixelNoise, detection: Option<&DetectionReport>) -> Option<[[f64; 7]; 7]> {
     if noise == PixelNoise::White {
         return None;
     }
@@ -1173,7 +1174,7 @@ pub(crate) fn measure_plane_by(
     let mut mesh = (!mask_bad).then(|| {
         install_in_span(pool, || domain::background_mesh(&working, w, h, mask, true))
     });
-    let noise = domain::noise_model_with(&working, w, h, mesh.as_ref(), mask, pool).0;
+    let mut noise = domain::noise_model_with(&working, w, h, mesh.as_ref(), mask, pool).0;
     let sky = install_in_span(pool, || domain::sky_level(plane, w, h, mask, &opts.domain, opts.scale_estimator));
     let saturation = install_in_span(pool, || saturation_plane(&working, mask, &noise, &sky, &opts.domain, opts.colour));
     let (found, field_fwhm, extended, detection) = if mask_bad {
@@ -1192,13 +1193,19 @@ pub(crate) fn measure_plane_by(
             pixel_noise,
             mesh.take(),
             Some(&|s: &Seed| seeds::near_clip(&working, mask, w, h, s, &saturation)),
-            pixel_noise == PixelNoise::White,
+            pixel_noise.has_pixel_events(),
         );
         let extended = report.extended.clone();
         (found, width.fwhm_px, extended, Some(report))
     };
     if noise.source == NoiseSource::None && !found.is_empty() {
         tracing::warn!(count = found.len(), "measure: no noise estimate; the saturation test's threshold is the sky median");
+    }
+    // interpolation moves noise out of the finest layer, which the estimate reads
+    if pixel_noise == PixelNoise::Resampled && noise.source == NoiseSource::Mrs {
+        if let Some(c) = detection.as_ref().and_then(|d| d.noise_correlation.as_ref()) {
+            noise.sigma /= c.finest_layer_share();
+        }
     }
     // the per-star clipped-star test (Athenaeum #35), after the detection and before the fits
     let star_sat = level_of(

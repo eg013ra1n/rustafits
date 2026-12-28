@@ -7,8 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+`MEASURE_VERSION` goes from 16 to 18: measure your frames again. The figures that change much are those of undebayered
+colour frames (HFR), of aligned frames, and of frames without a stated gain. On a mono light straight from the camera with
+`EGAIN` in its header the medians move by under 1 %. A debayered light lists about 1 % fewer stars, and a stacked image more
+(6 and 17 % on two masters, faint real ones); their noise, widths and weights stay within 1 %.
+
+### Added
+
+- `PixelNoise::Resampled`, for a mono light that was aligned: neighbouring pixels share noise, and hot pixels are still
+  single pixels.
+- `star_measure::domain::covered_pixels` tells which pixels of an aligned image hold data.
+
 ### Fixed
 
+- **The HFR of an undebayered colour frame** was about 1.8 times too large. It is now the radius that holds half of the
+  star's light, as on a mono frame.
+- **Clipped stars of an undebayered colour frame** are counted in `stars_detected`. Some were taken for extended objects.
+- **`FrameSummary::trail_r_squared` is `None` when it was not computed** (fewer than 20 stars measured, or stars narrower
+  than 2 px). It was 0, which reads as "no common direction". `star_measure::trail::trail_r_squared` returns NaN there.
+- **An aligned (registered) frame** is measured on the pixels it covers. The black border was taken for sky, and the smoother
+  noise of interpolated pixels let false stars through: an aligned mono frame could list twice its stars, or give up.
+- **A calibrated frame with its sky near zero** keeps its stars. The gain was taken from that sky, and none passed.
+- **The gain of a raw frame without `EGAIN`** is read from its background without the stars in it. They made it too low, up to
+  5 times on a dense field and 13 times on a small flat one, and the star SNR with it. A flat sky still gives a rough gain:
+  `EGAIN` in the header, or `night_gain`, removes that.
+- **HFR, flux and `snr_weight`** no longer drop by a fifth and more when fewer than 5 stars of a frame stand alone.
+- About 1 % of the stars had their angle held at a limit and read too round. The angle has no limit now.
+- A strip (a side of 128 px or less) gets a background that follows its sky. It was one constant.
+- A frame of 1 or 2 pixels, a position far outside the image, and a plane or mask of the wrong length no longer panic or
+  give wrong stars: nothing is measured there.
+- `PlaneMeasurement::detection` gives the widths of an undebayered colour frame in the frame's own pixels. They were half.
+- **The gain of a night (`night_gain`)** was too high, up to 2.6 times, on a few dithered frames of a dense star field under a
+  steady sky, and too low where faint stars crowd or the sky rises at dawn. `NIGHT_GAIN_VERSION` is 2: measure your nights
+  again.
+- `night_gain` no longer loses the clipping level to a NaN pixel.
+- The documentation of `star_measure` lists the known limits of the measurement.
+- `ImageAnalyzer::detect_fast*` finds the stars of a FITS file whose values run from 0 to 1 (it found none), so a plate
+  solver works on such files. An image whose sky lies above 65000 or around zero (a sum of frames, 32-bit integers, a
+  calibrated frame without a pedestal) gets its real background and noise, and one above 65000 is no longer very slow.
+  Infinite pixels no longer spoil the noise. `peak`, `flux`, `background` and `noise` are in the image's own unit, and
+  so are the levels of `DetectionLevels::Absolute`.
+- An 8 or 16-bit integer FITS with three planes is drawn in colour. It came out grey, from its red plane.
+- An XISF with an alpha channel is drawn by its own colours, without the alpha.
+- A sky at or below zero, a sky above 65 536 and a frame that is empty over more than half its area are drawn with their
+  tones. They came out black and white, or white all over.
+- The stretch reads the whole frame. An image of 0.5 to 1 megapixel was stretched by its first 500 000 pixels, and larger
+  ones left out the last rows, so pictures can change slightly.
+- The Bayer pattern of an XISF that states it only in PixInsight's property `PCL:CFASourcePattern` is found again (2.1.1
+  lost it). It counts for a one-channel image without `BAYERPAT` and `ColorFilterArray`, when it is one of the four 2x2
+  patterns.
+- `BITPIX` 16 with a `BZERO` other than 0 or 32768, or a `BSCALE` other than 1, keeps its values, as `Float32`. They were
+  cut to whole numbers from 0 to 65535. A measurement takes the largest value the two can state as the clip level.
+- XISF blocks compressed in subblocks are read, and `pixelStorage="Normal"` is read for any number of channels.
+- A damaged file is an error that says what is wrong: an image larger than the file can hold (it aborted the process), an
+  XISF block shorter than its image, a compressed block that gives fewer bytes than it states, an unknown or missing
+  `sampleFormat`, no channels.
+- An image smaller than the downscale factor is an error. It panicked.
 - **Names outside ASCII are read right.** A FITS card is UTF-8 when its bytes are, else Latin-1 (`Hα` came out as one
   character for each byte), and the `header` module decodes the XML entities of XISF values (`M81 &amp; M82`).
 - `FrameFacts` states the type of a DWARF light, whose header has none (`Light`, told by the name the telescope gives the
@@ -79,40 +133,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `build_quads_multi` uses all the stars of a field smaller than `group_size` and passes over a star at NaN.
   `RansacFilter::filter` gives nothing for fewer than 3 matches, it never returned. `ProperMotionCorrector` moves a star over
   the pole; elsewhere positions change by hundredths of an arcsecond, more within a degree of a pole.
-
-## [Unreleased]
-
-`MEASURE_VERSION` goes from 16 to 17: measure frames of a one-shot-colour camera again. The figures of mono and
-debayered frames stay the same, except `trail_r_squared` as described below.
-
-### Fixed
-
-- **The HFR of an undebayered colour frame** was about 1.8 times too large. It is now the radius that holds half of the
-  star's light, as on a mono frame.
-- **Clipped stars of an undebayered colour frame** are counted in `stars_detected`. Some were taken for extended objects.
-- **`FrameSummary::trail_r_squared` is `None` when it was not computed** (fewer than 20 stars measured, or stars narrower
-  than 2 px). It was 0, which reads as "no common direction". `star_measure::trail::trail_r_squared` returns NaN there.
-- `ImageAnalyzer::detect_fast*` finds the stars of a FITS file whose values run from 0 to 1 (it found none), so a plate
-  solver works on such files. An image whose sky lies above 65000 or around zero (a sum of frames, 32-bit integers, a
-  calibrated frame without a pedestal) gets its real background and noise, and one above 65000 is no longer very slow.
-  Infinite pixels no longer spoil the noise. `peak`, `flux`, `background` and `noise` are in the image's own unit, and
-  so are the levels of `DetectionLevels::Absolute`.
-- An 8 or 16-bit integer FITS with three planes is drawn in colour. It came out grey, from its red plane.
-- An XISF with an alpha channel is drawn by its own colours, without the alpha.
-- A sky at or below zero, a sky above 65 536 and a frame that is empty over more than half its area are drawn with their
-  tones. They came out black and white, or white all over.
-- The stretch reads the whole frame. An image of 0.5 to 1 megapixel was stretched by its first 500 000 pixels, and larger
-  ones left out the last rows, so pictures can change slightly.
-- The Bayer pattern of an XISF that states it only in PixInsight's property `PCL:CFASourcePattern` is found again (2.1.1
-  lost it). It counts for a one-channel image without `BAYERPAT` and `ColorFilterArray`, when it is one of the four 2x2
-  patterns.
-- `BITPIX` 16 with a `BZERO` other than 0 or 32768, or a `BSCALE` other than 1, keeps its values, as `Float32`. They were
-  cut to whole numbers from 0 to 65535. A measurement takes the largest value the two can state as the clip level.
-- XISF blocks compressed in subblocks are read, and `pixelStorage="Normal"` is read for any number of channels.
-- A damaged file is an error that says what is wrong: an image larger than the file can hold (it aborted the process), an
-  XISF block shorter than its image, a compressed block that gives fewer bytes than it states, an unknown or missing
-  `sampleFormat`, no channels.
-- An image smaller than the downscale factor is an error. It panicked.
 
 ## [2.1.1] — 2026-12-27
 

@@ -93,12 +93,13 @@ pub(crate) fn measure_green_sites_by(
     let saturation =
         super::saturation_plane(&working, Some(&gmask), &noise, &sky, &opts.domain, false);
     // the list is never cut: the detection is asked for every seed it finds
-    let (native, width, report) =
+    let (native, width, mut report) =
         seeds::detect_osc(&working, w, h, opts.detection_threshold, usize::MAX, Some((&gmask, &saturation)), pool);
     let extended = report.extended.clone();
-    // the detection's width is in super-pixel units: doubled to native pixels, as the released path hands it (record
-    // 3aaab3a `seeds/e5f.rs` 295 `2.0 * width.fwhm_px`)
+    // the detection's widths are in super-pixel units: doubled to native pixels
     let field_fwhm = 2.0 * width.fwhm_px;
+    report.envelope.fwhm_px *= 2.0;
+    report.envelope.spread_px *= 2.0;
     // the per-star clipped-star test (Athenaeum #35) on the green sites (the mask): one channel's clip, never mixed with
     // the red and blue sites' levels
     let star_sat = sat::star_saturation(&working, Some(&gmask), w, h, &native, &saturation, field_fwhm, &opts.domain, pool, prefilter);
@@ -1202,7 +1203,10 @@ mod tests {
             s.fit.ap = crate::star_measure::fit::no_disc_sums();
             s.fit.hfr = o.fit.hfr;
         });
+        // with the report off the plane is one whose fits carry a correction: the profiles' own, as none was measured (#143)
         new.frame.hfr_median = old.frame.hfr_median;
+        new.frame.flux_median = old.frame.flux_median;
+        new.frame.snr_weight = old.frame.snr_weight;
         assert_same_but_the_report(&new, &old, "mosaic");
         assert!(new.reported_aperture_correction.is_some());
         assert_eq!(

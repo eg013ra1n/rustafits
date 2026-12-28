@@ -12,8 +12,9 @@
 //! - `the_one_path_reproduces_the_record_on_the_fixtures`: `star_dump`'s own measurement and formatting of both fixtures
 //!   at both N equals the probe's files, the dumps by the port's contract (ruling 7a-IDENTITY: on every row `seed_x`,
 //!   `seed_y`, `reason` and `cand`; on an accepted row the fit's columns, the exact columns, the voter, block, Gaussian and
-//!   saturated status; on an accepted voter row `sig_cov`) and every summary column the port writes, as text. The probe's
-//!   libm gave these digits: aarch64-macos only, skipped elsewhere with a printed line (spec 8.2, platforms).
+//!   saturated status; on an accepted voter row `sig_cov`) and every summary column the port writes, to 1e-9: the digits
+//!   past that are the platform's libm. Since Athenaeum issue #143 the test states the gain the record read off the frame's
+//!   cells ([`RECORD_GAIN`]), and leaves out the fits of [`ANGLE_STARS`] and the frame figures they take part in.
 //! - `the_fixture_bits_are_pinned_per_platform`: an FNV-1a 64 digest of every `to_bits` of every `StarFit` field, every
 //!   outcome field, every aggregate (weights and flags included) and every field of the `PlaneMeasurement` (sky, noise,
 //!   detection report, refusal counts, clip floor, `rho`, shot spread), per fixture and N, in rows keyed `<arch>-<os>`
@@ -30,7 +31,7 @@ mod star_dump;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use astroimage::star_measure::{FrameAggregates, NoiseModel, PlaneMeasurement, RefusalReason, Seed, SeedOutcome, SkyLevel, StarFit, StarFlags};
+use astroimage::star_measure::{FrameAggregates, GainSource, NoiseModel, PlaneMeasurement, RefusalReason, Seed, SeedOutcome, SkyLevel, StarFit, StarFlags};
 
 const LIMITS: [usize; 2] = [1_000_000, 20];
 const SETS: [&str; 3] = ["mono_lab_512", "osc_lab_512", "mono_raw_lab_512"];
@@ -42,8 +43,13 @@ fn dir() -> PathBuf {
 }
 
 fn measure(set: &str, n: usize) -> star_dump::FrameRun {
+    measure_at(set, n, None)
+}
+
+/// [`measure`] at a stated gain, for the raw fixture.
+fn measure_at(set: &str, n: usize, gain: Option<f64>) -> star_dump::FrameRun {
     let fits = dir().join(format!("{set}.fits"));
-    match star_dump::measure_file(set, fits.to_str().unwrap(), None, "cli", n, false, None).expect("the table has a column for every refusal") {
+    match star_dump::measure_file(set, fits.to_str().unwrap(), None, gain, "cli", n, false, None).expect("the table has a column for every refusal") {
         star_dump::Measured::Run(r) => *r,
         _ => panic!("{set}: the fixture was skipped"),
     }
@@ -152,6 +158,24 @@ fn ref_blocks(head: &[String], rows: &[Vec<String>], n: usize) -> Vec<bool> {
         .collect()
 }
 
+/// The gain the record read off the raw fixture's cells with the stars in them. The scene was made with [`SCENE_GAIN`]; what is
+/// read since Athenaeum issue #143 is held by `the_raw_fixture_reads_its_own_gain`.
+const RECORD_GAIN: f64 = 0.0582697923035995;
+/// The gain the raw fixture's scene was made with, e⁻/ADU.
+const SCENE_GAIN: f64 = 0.763;
+/// The seeds of the raw fixture whose solve ran into the limits the angle had until Athenaeum issue #143 (±10 rad). They are
+/// nearly round, and their widths differ from the record's by up to 0.5 %.
+const ANGLE_STARS: [(&str, &str); 4] = [("154.12", "43.21"), ("95.11", "338.77"), ("117.51", "176.41"), ("370.05", "280.32")];
+/// The frame's columns those four take part in, and the word for where the gain came from.
+const ANGLE_COLS: [&str; 11] =
+    ["lm_iters", "lm_evals", "gain_src", "oy_frame", "v1_fwhm", "oy_hfr", "oy_snr_weight", "oy_psf_signal", "oy_trail_r2", "oy_s6_c", "v1_chi"];
+
+/// Whether two cells say the same: as text, or as numbers to 1e-9.
+fn same_cell(a: &str, b: &str) -> bool {
+    a == b
+        || matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if (x - y).abs() <= 1e-9 * x.abs().max(y.abs()))
+}
+
 /// The per-star contract of ruling 7a-IDENTITY between the probe's dump and the port's: the differing cells, named.
 fn contract_diffs(reference: &str, ours: &str, n: usize) -> Vec<String> {
     let ((ha, ra), (hb, rb)) = (parse_tsv(reference), parse_tsv(ours));
@@ -187,12 +211,14 @@ fn contract_diffs(reference: &str, ours: &str, n: usize) -> Vec<String> {
         let mut diff: Vec<String> = Vec::new();
         let same = |diff: &mut Vec<String>, c: &str| {
             let (a, b) = (&x[col(&ha, c)], &y[col(&hb, c)]);
-            if a != b {
+            if !same_cell(a, b) {
                 diff.push(format!("{c}: {a} -> {b}"));
             }
         };
         ROW_COLS.iter().for_each(|c| same(&mut diff, c));
-        if x[rsa] == "ok" {
+        if x[rsa] == "ok" && ANGLE_STARS.contains(&(&x[col(&ha, "seed_x")], &x[col(&ha, "seed_y")])) {
+            // its solve is another one now
+        } else if x[rsa] == "ok" {
             ACCEPTED_COLS.iter().chain(&EXACT_COLS).for_each(|c| same(&mut diff, c));
             let (flags_a, flags_b) = (x[fa].parse::<u32>().unwrap(), y[fb].parse::<u32>().unwrap());
             let status_a = (flags_a & F_VOTE != 0, blocks[i], flags_a & F_GLIM != 0, flags_a & F_SAT != 0);
@@ -213,14 +239,6 @@ fn contract_diffs(reference: &str, ours: &str, n: usize) -> Vec<String> {
 
 #[test]
 fn the_one_path_reproduces_the_record_on_the_fixtures() {
-    if !(std::env::consts::ARCH == "aarch64" && std::env::consts::OS == "macos") {
-        println!(
-            "skipped: the record's digits are aarch64-macos's libm; this is {}-{} (the Linux and Windows rows are pinned in the bits test)",
-            std::env::consts::ARCH,
-            std::env::consts::OS
-        );
-        return;
-    }
     let mut failures = Vec::new();
     for n in LIMITS {
         let expected = std::fs::read_to_string(dir().join(format!("expected-N{n}.tsv"))).unwrap();
@@ -240,13 +258,13 @@ fn the_one_path_reproduces_the_record_on_the_fixtures() {
             if CALIBRATED_SETS.contains(&set) {
                 continue;
             }
-            let run = measure(set, n);
+            let run = measure_at(set, n, Some(RECORD_GAIN));
             let cells: Vec<&str> = run.row.split('\t').collect();
             assert_eq!(cells.len(), ours_head.len(), "{set} N {n}: one cell per column");
             let want = erows.iter().find(|r| r[col(&ehead, "label")] == set).unwrap_or_else(|| panic!("{set}: no row in expected-N{n}.tsv"));
             let deltas = apart_deltas(&run.pm);
             for (ci, c) in ours_head.iter().enumerate() {
-                if new_since_record(c) {
+                if new_since_record(c) || ANGLE_COLS.contains(&c.as_str()) {
                     continue;
                 }
                 let w = &want[col(&ehead, c)];
@@ -255,7 +273,7 @@ fn the_one_path_reproduces_the_record_on_the_fixtures() {
                     Some(&d) => (cells[ci].parse::<i64>().expect("a count") - d).to_string(),
                     None => cells[ci].to_string(),
                 };
-                if ours != *w {
+                if !same_cell(&ours, w) {
                     failures.push(format!("{set} N {n} column {c}: {w} -> {}", cells[ci]));
                 }
             }
@@ -558,145 +576,54 @@ fn digests_but_139() -> Vec<u64> {
     LIMITS.iter().flat_map(|&n| SETS.iter().map(move |&s| digest(s, n))).collect()
 }
 
-/// The pinned rows, keyed `<arch>-<os>`. Linux and Windows rows are pasted from CI logs (Task 9). The aarch64-macos row was
-/// re-pinned in Task 8y (the list's fits carry the ring pass's seven fields; `pinned_but_ring` holds the row before it) and
-/// again in Task 8z (the one fit fills `peak5`; `pinned_but_peak5` holds the row before it) and for `elongation_px`
-/// (Athenaeum #29 part 2; `pinned_but_elongation` holds the row before it). The Linux and Windows rows of the elongation re-pin are
-/// from Athenaeum pipeline 566 (Athenaeum #29); those of the noise-by-position re-pin (Athenaeum #42) from pipeline 569.
+/// The pinned rows, keyed `<arch>-<os>`: every field of the measurement, at `MEASURE_VERSION` 18. Athenaeum issue #143 moved
+/// all six: two stars of each calibrated fixture whose solve ran into a limit of the angle, and the raw fixture's gain
+/// ([`RECORD_GAIN`]). The rows are copied from the test's own printed row on that platform, never computed by hand.
 ///
-/// Athenaeum issue #139 (a mosaic's half-flux radii and extended marks) moved the two osc_lab_512 entries, the second and the
-/// fifth, of this table and of `pinned_but_ring`, `pinned_but_peak5` and `pinned_but_elongation`; `pinned_but_139` says that
-/// nothing else moved. The x86_64-linux entries are copied from the tests' printed rows on linrunner1, the
-/// aarch64-macos ones from their printed rows on the dev Mac (2026-12-27, with `detect_fast` of issue #141 merged). **Owed: the
-/// second and the fifth entry of the x86_64-windows rows of all four tables**, from the tests' own output on that platform.
+/// **Owed, in this table and in the four after it: the aarch64-macos and x86_64-windows rows.** Without one the test checks
+/// that two runs agree, and prints the row to record.
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
-    // Athenaeum issue #82 (the 3 F sum gone, its slot NaN): re-recorded on aarch64-macos from the code before it with that slot NaN, the
-    // same numbers after it.
+    // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
-        "aarch64-macos",
-        [0x1f533d8737d5e14a, 0x7abd8bccb2242316, 0xa464d37a14c47dd1, 0x7e94797e4e891429, 0x223cc7df0b340700, 0x7b96b6eb029dbf51],
-    ),
-    // x86_64-linux: printed by this test on linrunner1 itself (Ubuntu 26.04, glibc 2.43), rustafits 5d48282 (Athenaeum issue #16), never
-    // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
-    (
         "x86_64-linux",
-        [0x90cc1b5e45c64620, 0xe7ca4e215e37de7b, 0x168ec1a52ccb5d00, 0xe36b34717aa7dc1e, 0x1e1db54b31d4097d, 0xf68c6b781799765f],
-    ),
-    // x86_64-windows: printed by this test on EVO-X2 (Windows 11, MSVC), rustafits 1a583ce, Athenaeum pipeline 579 (job 2462, Athenaeum issue #16),
-    // never computed by hand.
-    (
-        "x86_64-windows",
-        [0xc15f4146fc08c406, 0x311b5e6109db22f8, 0x4337b062c4edc58f, 0x31776708bdfdeb4c, 0x35ae7acb33e6a28c, 0xbc0004d43db2f98b],
+        [0xfb7f17bbf7dcc2ec, 0xcb232dfd796e8b81, 0x6045fdedc327add0, 0x805040815bfeeccb, 0x4edc6a757b10d3fd, 0x4571e2deb0489f2a],
     )])
 }
 
-/// The `pinned` rows before Athenaeum issue #42 (the noise by position), every platform: the proof that the raw fixture did not move.
-fn pinned_before_42() -> HashMap<&'static str, [u64; 6]> {
-    // Athenaeum issue #82: entries [2] and [5] follow `pinned` (the sum's slot NaN); the Linux and Windows rows are owed (#16).
-    // aarch64-macos re-pinned for the frame's `elongation_px` (Athenaeum #29 part 2), copied from the test's printed row; `pinned_but_elongation` holds the row before it.
-    HashMap::from([(
-        "aarch64-macos",
-        [0xd646622490d92993, 0x4840eac4092f00f8, 0xa464d37a14c47dd1, 0xa46607b7fd04ae4a, 0x05b6883da928b866, 0x7b96b6eb029dbf51],
-    )])
-}
-
-/// The raw fixture (`mono_raw_lab_512`, at both N) reads the plane's one noise: its two digests are the ones recorded before
-/// Athenaeum issue #42 on every platform that has a row (a raw plane's figures do not move; the calibrated fixtures' do).
-#[test]
-fn the_raw_fixture_did_not_move_for_noise_by_position() {
-    let key = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
-    let got = digests();
-    let before = pinned_before_42();
-    let Some(want) = before.get(key.as_str()) else { return };
-    assert_eq!((got[2], got[5]), (want[2], want[5]), "mono_raw_lab_512 moved on {key}");
-    // the calibrated ones are the ones that moved, on the platform whose rows are re-pinned
-    if key == "aarch64-macos" {
-        assert_ne!((got[0], got[1], got[3], got[4]), (want[0], want[1], want[3], want[4]));
-    }
-}
-
-/// The pinned rows of the digests over every field but the ring pass's seven (Task 8y). They were recorded on the tree BEFORE
-/// the list's fits carried those fields (rustafits 506661a) and are the same after it: nothing else of a fit, a frame or a
-/// plane moved.
+/// The rows of [`digests_but_ring`]: every field but the ring pass's seven. A change of those alone leaves these.
 fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
-    // aarch64-macos re-pinned for Athenaeum issue #42 (the noise by position moves the calibrated fixtures, mono_lab_512 and osc_lab_512; mono_raw_lab_512's two entries are the ones before it, held by `the_raw_fixture_did_not_move_for_noise_by_position`), copied from the test's printed row.
+    // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
-        "aarch64-macos",
-        [0x493a100cfb65fc3e, 0xb434ca67b642adaa, 0x0779e461fa63d473, 0x6d95a39bbdd37e8e, 0xdf6f6c76050edcf3, 0xbb5ef046347e9eb5],
-    ),
-    // x86_64-linux, GitLab runner linrunner1 (Ubuntu 24.04 container, glibc 2.39), rustafits feat/one-yardstick 5b675a4 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 569 (job 2437, this test run with --nocapture, Athenaeum issue #42), never computed by hand; mono_raw_lab_512's two entries equal the ones before issue #42.
-    (
         "x86_64-linux",
-        [0x097da66fc58fc89a, 0x58c12b321cd286cd, 0xd37ac4bd59f49fdf, 0xf07057ba46627740, 0x06a72630582e3e19, 0x74f0cd44dfde9127],
-    ),
-    // x86_64-windows, GitLab runner EVO-X2 (Windows 11, MSVC), rustafits feat/one-yardstick 5b675a4 through Athenaeum's [patch]: copied from the output of Athenaeum pipeline 569 (job 2438, this test run with --nocapture, Athenaeum issue #42), never computed by hand; mono_raw_lab_512's two entries equal the ones before issue #42.
-    (
-        "x86_64-windows",
-        [0xaeb6e01e11b85208, 0xfcf51554da2f8bea, 0xbc5b40cbb679840e, 0xe011805e8239f577, 0x2aaea3125f2d77fb, 0xf2eb4317167e36b5],
+        [0xcbddccfd0919002f, 0x94868b283a114539, 0xd0b3516ae7d9d012, 0x75ca287a6e0896f6, 0xfbfb10c9d9dee2fa, 0xa3ba0d51d83f3c11],
     )])
 }
 
-/// The pinned rows of the digests over every field but `peak5` (Task 8z). They are the `pinned` row recorded in Task 8y,
-/// on the tree BEFORE the one fit filled `peak5` (rustafits e930056, where `peak5` was NaN in every fit, so the digest over
-/// every field and the one with `peak5` set to NaN are the same number), and are the same after it.
+/// The rows of [`digests_but_peak5`]: every field but `peak5`. A change of it alone leaves these.
 fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
-    // Athenaeum issue #82 (the 3 F sum gone, its slot NaN): re-recorded on aarch64-macos from the code before it with that slot NaN, the
-    // same numbers after it.
+    // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
-        "aarch64-macos",
-        [0x97b2ec620966cda0, 0xa6f9b7fe2ab09d86, 0x4af558d7939d148e, 0x6e43db3822a36a33, 0x424c7ef6112c0133, 0x15e2884432987164],
-    ),
-    // x86_64-linux: printed by this test on linrunner1 itself (Ubuntu 26.04, glibc 2.43), rustafits 5d48282 (Athenaeum issue #16), never
-    // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
-    (
         "x86_64-linux",
-        [0xede1387a4fe4b1d4, 0x5dcc2cf6c507d0ba, 0x4ff89ea46227382f, 0xf0fe67c4edc7678b, 0x677640185939b165, 0xe1808834dc59d91e],
-    ),
-    // x86_64-windows: printed by this test on EVO-X2 (Windows 11, MSVC), rustafits 1a583ce, Athenaeum pipeline 579 (job 2462, Athenaeum issue #16),
-    // never computed by hand.
-    (
-        "x86_64-windows",
-        [0x30c3591277e4928a, 0xc08a849f73f98ee9, 0x267852084ad9f22a, 0xd80f2a9e611c5e1f, 0xe674d031dec85390, 0x8ec10cc66c154dc2],
+        [0x0016a9dd42d6bd5e, 0x363751207ff38ca6, 0x17764dc925806ef3, 0xc9a2b6992195a062, 0xeffad6e957e71389, 0x0c8ac6a0c5ee654d],
     )])
 }
 
-/// The pinned rows of the digests over every field but the frame's `elongation_px` (Athenaeum #29 part 2): the `pinned` rows
-/// recorded before the field existed (rustafits 7c6cd06), the same after it on every platform (Linux and Windows: Athenaeum
-/// pipeline 566, where their `pinned` rows were recorded).
+/// The rows of [`digests_but_elongation`]: every field but the frame's `elongation_px`. A change of it alone leaves these.
 fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
-    // Athenaeum issue #82 (the 3 F sum gone, its slot NaN): re-recorded on aarch64-macos from the code before it with that slot NaN, the
-    // same numbers after it.
+    // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
-        "aarch64-macos",
-        [0x4c34d8db151fccfc, 0x87a6baf36c84d6a4, 0xd3237977599ca701, 0x57e6cccbde0df5c3, 0x737e42b20458f1cb, 0x1f03f345b951679f],
-    ),
-    // x86_64-linux: printed by this test on linrunner1 itself (Ubuntu 26.04, glibc 2.43), rustafits 5d48282 (Athenaeum issue #16), never
-    // computed by hand; the row `pinned_but_ring` holds from the CI container (glibc 2.39) is the same there.
-    (
         "x86_64-linux",
-        [0xff1b1cbe6fe7b990, 0xf1cca1d8a9838ee0, 0xe2a28b2294e42f90, 0x673264ccfc43d6df, 0x53b049c0c926ed35, 0xe8d3ff9bc9a2b609],
-    ),
-    // x86_64-windows: printed by this test on EVO-X2 (Windows 11, MSVC), rustafits 1a583ce, Athenaeum pipeline 579 (job 2462, Athenaeum issue #16),
-    // never computed by hand.
-    (
-        "x86_64-windows",
-        [0x2911b3dfebc7ba9e, 0x3c5d78609c20fc43, 0x3ae3587eec4de761, 0xa79cc601a63b0a5f, 0x893c902a28d387d4, 0x933d8fed5feca9d5],
+        [0x44720390cc4f5384, 0xc9a113ebc177d23a, 0x3d76256c5c82bb00, 0xe07cc688af2ca5fa, 0x817e3a5926203335, 0x19930a51b57ae1c8],
     )])
 }
 
-/// The pinned rows of [`digests_but_139`], recorded on the tree before the repair (rustafits 3b42259) and the same after
-/// it: on the mosaic fixture nothing else moved. On the mono fixtures the two figures did not move either (`pinned`).
-/// **Owed: the x86_64-windows row**; until then the test only checks there that two runs agree.
+/// The rows of [`digests_but_139`]: every field but the half-flux radii and the extended marks. A change of those alone leaves
+/// these.
 fn pinned_but_139() -> HashMap<&'static str, [u64; 6]> {
-    // x86_64-linux: printed by this test on linrunner1 itself (Ubuntu 26.04, glibc 2.43), never computed by hand.
+    // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
         "x86_64-linux",
-        [0x81d8919ee904b6f4, 0xfee5099e722d5c4b, 0x9772627b3096612e, 0xf169c052bcb5f954, 0x18080c80f3c12a32, 0x3b9e9279a976a536],
-    ),
-    // aarch64-macos: printed by this test on the dev Mac, the same with the sources of 3b42259 and after the repair.
-    (
-        "aarch64-macos",
-        [0xb6d8f2c5b3addd6a, 0x6422fde7e1659541, 0x2ff3bad569701084, 0xacb7210e21f05fa7, 0x3c5b016b4e73b254, 0x1698928eb5ffbace],
+        [0xa92a4f05bc9b0981, 0xbc0c975505fd1fb6, 0x58cc810db7a099a7, 0x38218eadafb9407c, 0x6c3205e18055f0cd, 0xb7bb357d9cec8f01],
     )])
 }
 
@@ -782,6 +709,23 @@ fn the_fixture_bits_are_pinned_per_platform() {
     }
 }
 
+/// The raw fixture states no gain, and its 64 cells of a flat sky, the fewest a gain is read from, give a rough one: 0.28 of the
+/// scene's. The SNR of its stars is 0.86 of the SNR at the scene's own gain. The record's gain, read with the stars in the
+/// cells, was 0.08 of it.
+#[test]
+fn the_raw_fixture_reads_its_own_gain() {
+    let own = measure("mono_raw_lab_512", 1_000_000).pm;
+    let truth = measure_at("mono_raw_lab_512", 1_000_000, Some(SCENE_GAIN)).pm;
+    assert_eq!(own.gain_source, GainSource::Cells);
+    let gain = own.gain.expect("a gain");
+    assert!((gain / 0.211187 - 1.0).abs() < 1e-5, "{gain}");
+    assert_eq!(own.stars.len(), truth.stars.len());
+    let mut r: Vec<f64> = own.stars.iter().zip(&truth.stars).map(|(a, b)| a.fit.snr / b.fit.snr).collect();
+    r.sort_by(f64::total_cmp);
+    let median = r[r.len() / 2];
+    assert!((median - 0.863).abs() < 0.005, "the stars' SNR over the scene's: {median}");
+}
+
 /// The example measures with the ring census on (the Analysis entry's setting), and the pinned digests above were recorded without it:
 /// a digest that did not move is the proof that the census moves no measured number. Here the counts are there on every fixture, round
 /// stars among them.
@@ -805,7 +749,7 @@ fn the_timed_table_puts_oy_ms_after_oy_ecc() {
     let mut without = head.clone();
     without.remove(ms);
     assert_eq!(without, plain, "the timed header is the plain one with `oy_ms` added");
-    let run = match star_dump::measure_file("mono_lab_512", dir().join("mono_lab_512.fits").to_str().unwrap(), None, "cli", 20, false, Some(1))
+    let run = match star_dump::measure_file("mono_lab_512", dir().join("mono_lab_512.fits").to_str().unwrap(), None, None, "cli", 20, false, Some(1))
         .expect("the table has a column for every refusal")
     {
         star_dump::Measured::Run(r) => *r,
@@ -830,7 +774,7 @@ fn the_timed_table_puts_oy_ms_after_oy_ecc() {
 #[test]
 fn a_real_clipped_star_is_flagged_and_never_votes() {
     let fits = dir().join("osc_clipped_s174_352.fits");
-    let run = match star_dump::measure_file("osc_clipped", fits.to_str().unwrap(), None, "cli", 1_000_000, false, None)
+    let run = match star_dump::measure_file("osc_clipped", fits.to_str().unwrap(), None, None, "cli", 1_000_000, false, None)
         .expect("the table has a column for every refusal")
     {
         star_dump::Measured::Run(r) => *r,

@@ -1659,19 +1659,46 @@ pub(crate) fn aperture_correction(
     (Some(c), n, Some(se), screens)
 }
 
+/// The aperture correction the fitted profiles themselves state, for a plane on which too few stars qualify to measure it:
+/// the light of a star's Moffat inside the disc of `5 F` the growth is read in ([`GROWTH_RADIUS_PER_FWHM`], `F` =
+/// `ring_fwhm`), over its light inside the ellipse at a tenth of the maximum ([`model_flux_in_fwtm`]). The median over
+/// the [`CORRECTION_STARS`] brightest fits [`aperture_correction`] would take if they stood alone and inside the plane.
+/// `None` without one.
+///
+/// The light inside a radius `r` is `1 - (1 + r² / α²)^(1 - β)` of the whole, with `α² = αx αy`; inside the ellipse it is
+/// `1 - 10^((1 - β) / β)` (Moffat, A. F. J. (1969). A theoretical investigation of focal stellar images in the
+/// photographic emulsion and application to photographic photometry. *Astronomy and Astrophysics*, 3, 455).
+pub(crate) fn model_correction(fits: &[StarFit], ring_fwhm: Option<f64>) -> Option<f64> {
+    let r2 = ring_fwhm.filter(|f| f.is_finite() && *f > 0.0).map(|f| (GROWTH_RADIUS_PER_FWHM * f).powi(2))?;
+    let mut stars: Vec<(f64, f64)> = fits
+        .iter()
+        .filter(|f| !f.flags.saturated() && !f.flags.extended() && f.snr >= CORRECTION_MIN_SNR && f.beta > 1.0)
+        .map(|f| {
+            let alpha2 = f.fwhm_x * f.fwhm_y / (4.0 * (2f64.powf(1.0 / f.beta) - 1.0));
+            let in_disc = 1.0 - (1.0 + r2 / alpha2).powf(1.0 - f.beta);
+            (model_flux_in_fwtm(f), in_disc / (1.0 - 10f64.powf((1.0 - f.beta) / f.beta)))
+        })
+        .filter(|(flux, c)| flux.is_finite() && c.is_finite() && *c > 0.0)
+        .collect();
+    stars.sort_by(|a, b| b.0.total_cmp(&a.0));
+    stars.truncate(CORRECTION_STARS);
+    let mut c: Vec<f64> = stars.into_iter().map(|s| s.1).collect();
+    (!c.is_empty()).then(|| super::robust::median_f64(&mut c))
+}
+
 /// Radius of the SNR's aperture per FWHM of the star: `max(1.5 * fwhm, 3)` px about the fitted centre.
 pub const SNR_APERTURE_PER_FWHM: f64 = 1.5;
 /// The smallest radius of the SNR's aperture, px.
 pub const SNR_APERTURE_MIN_PX: f64 = 3.0;
 
 const _: () = assert!(
-    super::seeds::NOISE_CORR_SIDE == 5,
-    "ApertureNoise::rho is the noise read's 5 x 5"
+    super::seeds::NOISE_CORR_SIDE == 7,
+    "ApertureNoise::rho is the noise read's 7 x 7"
 );
 
 /// What the star SNR needs to know about the pixel noise of the plane.
 ///
-/// `rho` is the correlation of the noise between neighbouring pixels, `rho(L) = C(L) / C(0)` at `rho[dy + 2][dx + 2]`: once
+/// `rho` is the correlation of the noise between neighbouring pixels, `rho(L) = C(L) / C(0)` at `rho[dy + 3][dx + 3]`: once
 /// neighbours share noise, the variance of a sum of pixels is `sigma^2 * sum_{i,j} rho(i - j)` and not `N * sigma^2`
 /// (Casertano, S., et al. 2000, The Astronomical Journal, 120, 2747). `None`: independent pixels, or a correlation that
 /// could not be read ([`super::SnrNoise`] tells which).
@@ -1680,7 +1707,7 @@ const _: () = assert!(
 /// red and blue planes of a Bayer sensor, 2 for the green one, 1 for a plane that was not interpolated.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ApertureNoise {
-    pub rho: Option<[[f64; 5]; 5]>,
+    pub rho: Option<[[f64; 7]; 7]>,
     pub shot_spread: f64,
 }
 
@@ -1715,9 +1742,9 @@ pub struct SnrTerms {
 
 /// `kappa(A) = sum_{i,j in A} rho(i - j) / N_ap` over the aperture's present pixels `pix` (integer pixel coordinates):
 /// the variance of the aperture sum of correlated noise in units of its white value `N_ap * sigma^2`. 1 for white
-/// pixels (`rho` = 1 at lag 0 and 0 elsewhere); only pairs within the read's reach (2 px) contribute, and a pixel
+/// pixels (`rho` = 1 at lag 0 and 0 elsewhere); only pairs within the read's reach (3 px) contribute, and a pixel
 /// absent from the aperture (masked, non-finite, off the plane) contributes none.
-pub(crate) fn aperture_kappa(pix: &[(i64, i64)], rho: &[[f64; 5]; 5]) -> f64 {
+pub(crate) fn aperture_kappa(pix: &[(i64, i64)], rho: &[[f64; 7]; 7]) -> f64 {
     if pix.is_empty() {
         return 1.0;
     }
@@ -1734,15 +1761,15 @@ pub(crate) fn aperture_kappa(pix: &[(i64, i64)], rho: &[[f64; 5]; 5]) -> f64 {
     }
     let mut sum = 0.0f64;
     for &(px, py) in pix {
-        for dy in -2i64..=2 {
+        for dy in -3i64..=3 {
             let qy = py + dy;
             if qy < y0 || qy > y1 {
                 continue;
             }
-            for dx in -2i64..=2 {
+            for dx in -3i64..=3 {
                 let qx = px + dx;
                 if qx >= x0 && qx <= x1 && grid[(qy - y0) as usize * gw + (qx - x0) as usize] {
-                    sum += rho[(dy + 2) as usize][(dx + 2) as usize];
+                    sum += rho[(dy + 3) as usize][(dx + 3) as usize];
                 }
             }
         }
