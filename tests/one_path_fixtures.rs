@@ -395,11 +395,16 @@ fn outcome_bits_of(o: &SeedOutcome, view: View) -> Vec<String> {
         // the per-star saturation's clip and floor (Athenaeum #35) are inputs of the fits, not measured numbers
         sat_clip: _,
         sat_floor: _,
+        maxima,
     } = o;
     let Seed { x, y, peak, flux } = *seed;
     let mut out: Vec<String> = [x, y, peak, flux, *s_half, *theta_solved, *chi2, *chi2_pearson, *dchi2].into_iter().map(bits).collect();
     out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals}"));
     out.extend(fit_bits(&view(fit)));
+    // only on a trail with pieces: the digest of a list without one is the one recorded before the field existed (Athenaeum #150)
+    if *maxima != 1 {
+        out.push(maxima.to_string());
+    }
     out
 }
 
@@ -425,6 +430,7 @@ fn frame_bits(f: &FrameAggregates, with_elongation: bool) -> Vec<String> {
         top_axis,
         top_n,
         elongation_px,
+        second_image,
     } = f;
     let mut out: Vec<String> =
         [fwhm_px, fwhm_prepixel_px, beta, eccentricity, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
@@ -436,6 +442,10 @@ fn frame_bits(f: &FrameAggregates, with_elongation: bool) -> Vec<String> {
     // last, and only when asked: the digest without it is the one recorded before the field existed (Athenaeum #29 part 2)
     if with_elongation {
         out.push(opt_bits(*elongation_px));
+    }
+    // likewise (Athenaeum #134)
+    if second_image.is_some() {
+        out.push(opt_bits(*second_image));
     }
     out
 }
@@ -517,7 +527,8 @@ fn bits_of_view(pm: &PlaneMeasurement, view: View, with_elongation: bool) -> Vec
     // the pins were recorded when the counts still printed two keys that always read 0 (Athenaeum issue #75 removed them):
     // the text keeps them, so a pin moves only when a count does
     out.push(format!("RefusalCounts {{ by_reason: {:?}, not_selected: 0, trimmed: 0 }}", refused.by_reason));
-    out.push(format!("{detection:?}"));
+    // the lines the measurement took out of the report (Athenaeum #150): empty by then, so no number
+    out.push(format!("{detection:?}").replace(", lines: []", ""));
     out.extend([aperture_correction, aperture_se, reported_aperture_correction, reported_aperture_se].map(|v| opt_bits(*v)));
     out.push(format!("{aperture_stars:?} {reported_aperture_stars}"));
     out.push(format!("{} {clip_evidence}", opt_bits(*clip_floor)));
