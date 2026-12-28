@@ -26,6 +26,8 @@
 //!   Application to Photographic Photometry. *Astronomy and Astrophysics*, 3, 455. (No DOI; the profile whose wing's
 //!   fall [`EDGE_SLOPE`] and [`EDGE_POST`] are drawn from.)
 
+use std::sync::Arc;
+
 use crate::star_measure::nearest_px;
 use super::Seed;
 
@@ -86,7 +88,9 @@ pub(crate) enum WindowStatus {
 pub(crate) struct SeedGrid {
     cols: usize,
     rows: usize,
-    cells: Vec<Vec<u32>>,
+    cells: Arc<Vec<Vec<u32>>>,
+    /// Seeds left out of every answer, sorted.
+    left_out: Vec<u32>,
 }
 
 impl SeedGrid {
@@ -100,7 +104,12 @@ impl SeedGrid {
             let cy = ((s.y / SEED_CELL_PX).max(0.0) as usize).min(rows - 1);
             cells[cy * cols + cx].push(i as u32);
         }
-        SeedGrid { cols, rows, cells }
+        SeedGrid { cols, rows, cells: Arc::new(cells), left_out: Vec::new() }
+    }
+
+    /// The same grid without the seeds `out` (their places in the list, sorted).
+    pub(crate) fn without(&self, out: &[u32]) -> SeedGrid {
+        SeedGrid { cols: self.cols, rows: self.rows, cells: self.cells.clone(), left_out: out.to_vec() }
     }
 
     /// Calls `f` with the index of every seed in a cell within `reach` px of `(x, y)` (the cells' square, not the disc).
@@ -112,7 +121,9 @@ impl SeedGrid {
         for r in r0..=r1 {
             for c in c0..=c1 {
                 for &i in &self.cells[r * self.cols + c] {
-                    f(i as usize);
+                    if self.left_out.binary_search(&i).is_err() {
+                        f(i as usize);
+                    }
                 }
             }
         }

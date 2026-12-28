@@ -19,7 +19,8 @@
 //!
 //! # How a frame is measured
 //!
-//! 1. A matched filter lists the stars ([`seeds`]). A *seed* is one entry of that list, brightest first.
+//! 1. A matched filter lists the stars ([`seeds`]). A *seed* is one entry of that list, brightest first. A trail is one entry:
+//!    where several lie on one line of light, the brightest stays.
 //! 2. The star limit decides how many are fitted. It counts *voters*: stars good enough for the figures of the frame. The
 //!    brighter half of the limit comes from the brightest stars, the rest is a sample spread over the others.
 //! 3. Each star that is visited gets one fit: an elliptical Moffat profile, or a Gaussian where the data ask for it
@@ -110,6 +111,7 @@ pub mod green;
 mod limit;
 mod list;
 pub mod night_gain;
+mod pieces;
 pub mod plane;
 pub mod photometry;
 pub mod raw;
@@ -125,6 +127,7 @@ pub mod robust;
 mod shape;
 mod signals;
 pub mod streak;
+mod second_image;
 pub mod seeds;
 pub mod substeps;
 pub mod trail;

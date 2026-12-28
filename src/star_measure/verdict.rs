@@ -4,19 +4,23 @@
 //! pixels and compares no frames.
 //!
 //! 1. **Not measured**: the frame has fewer than ten voters ([`Reason::FewerThanTenVoters`]).
-//! 2. **Trailed**, when any of three signals passes its fixed limit. A missing signal never does.
+//! 2. **Trailed**, when any of four signals passes its fixed limit. A missing signal never does.
 //!    - The eccentricity is at least [`TRAIL_ECC`] ([`Reason::Eccentricity`]): a trail 2.7 star widths long.
 //!    - The modulus of the mean ellipticity of the stars is at least [`TRAIL_CHI`] ([`Reason::Chi`]; Bernstein & Jarvis
 //!      2002). A trail has one direction over the whole field and survives the mean, while the elongations of optical
 //!      aberrations turn with the field and average out. The limit is a trail of about 1.4 star widths.
 //!    - The median axis ratio of the 200 brightest seeds is at most [`TRAIL_TOP_AXIS`] ([`Reason::TopAxis`]): a trail longer
 //!      than the fit's window. One satellite does not cause it; two equally bright ones can.
+//!    - More than half of the brightest stars have another one at one and the same offset, and the median star's light is
+//!      elongated by at least [`TRAIL_CHI`] ([`Reason::SecondImage`]): the guiding jumped, and each star has a tail or
+//!      stands twice. A second image of a few per cent of the light does not cause it.
 //! 3. **Defocused**: at least [`DEFOCUS_MIN_RINGS`] of the bright stars tested are rings, and at least
 //!    [`DEFOCUS_RING_SHARE`] of them ([`Reason::RingStars`]). A star far out of focus is an image of the telescope's pupil: a
 //!    disc with the shadow of the central obstruction in it (Tokovinin & Heathcote 2006). A slight defocus, or one of a
 //!    telescope without an obstruction, gives soft discs and is not caught.
 //!
-//! A frame that is not measured is never called Trailed; it can be Defocused.
+//! A frame that is not measured can be Trailed by the axis ratio alone, which is read off the seeds, not the voters: when every
+//! star is a line there are no voters. It can be Defocused as well.
 //!
 //! The limits on the ring stars were set by inspecting real frames; they are not from a publication.
 //!
@@ -53,6 +57,9 @@ pub struct FrameSignals {
     pub ecc: Option<f64>,
     /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits, one satellite's line set aside.
     pub top_axis: Option<f64>,
+    /// The elongation of the median star's light where most bright stars have another at one and the same offset
+    /// ([`super::FrameAggregates::second_image`]); `None` where they have not.
+    pub second_image: Option<f64>,
     /// The bright stars tested for a ring shape (at most 30) and the rings among them
     /// ([`crate::star_measure::PlaneMeasurement::ring_tested`]). `None`: not counted; Defocused needs both.
     pub ring_tested: Option<u32>,
@@ -100,6 +107,9 @@ pub enum Reason {
     Chi,
     /// Trailed: the brightest seeds' axis ratio at most [`TRAIL_TOP_AXIS`].
     TopAxis,
+    /// Trailed: most bright stars have another at one and the same offset, and the median star's light is elongated by at least
+    /// [`TRAIL_CHI`].
+    SecondImage,
     /// Defocused: at least [`DEFOCUS_MIN_RINGS`] ring stars, and at least [`DEFOCUS_RING_SHARE`] of the testable stars.
     RingStars,
 }
@@ -112,6 +122,7 @@ impl Reason {
             Reason::Eccentricity => "eccentricity",
             Reason::Chi => "chi",
             Reason::TopAxis => "top_axis",
+            Reason::SecondImage => "second_image",
             Reason::RingStars => "ring_stars",
         }
     }
@@ -149,22 +160,22 @@ pub fn judge(f: &FrameSignals) -> Judgement {
     let evidence = Evidence { signals: *f };
     let mut verdicts = Vec::new();
     if !f.measured {
-        // a frame with no figures: no Trailed (its signals are the voters'); the ring census does not depend on them
         verdicts.push((Verdict::NotMeasured, vec![Reason::FewerThanTenVoters]));
-    } else {
-        let mut trailed = Vec::new();
-        if finite(f.ecc).is_some_and(|e| e >= TRAIL_ECC) {
-            trailed.push(Reason::Eccentricity);
-        }
-        if finite(f.chi).is_some_and(|c| c.abs() >= TRAIL_CHI) {
-            trailed.push(Reason::Chi);
-        }
-        if finite(f.top_axis).is_some_and(|a| a <= TRAIL_TOP_AXIS) {
-            trailed.push(Reason::TopAxis);
-        }
-        if !trailed.is_empty() {
-            verdicts.push((Verdict::Trailed, trailed));
-        }
+    }
+    // a frame with no figures is judged by what is not read off the voters: the axis ratio of its brightest seeds, and the
+    // ring census below
+    let voters = |x: Option<f64>| finite(x).filter(|_| f.measured);
+    let trailed: Vec<Reason> = [
+        (voters(f.ecc).is_some_and(|e| e >= TRAIL_ECC), Reason::Eccentricity),
+        (voters(f.chi).is_some_and(|c| c.abs() >= TRAIL_CHI), Reason::Chi),
+        (finite(f.top_axis).is_some_and(|a| a <= TRAIL_TOP_AXIS), Reason::TopAxis),
+        (voters(f.second_image).is_some_and(|e| e >= TRAIL_CHI), Reason::SecondImage),
+    ]
+    .into_iter()
+    .filter_map(|(fires, reason)| fires.then_some(reason))
+    .collect();
+    if !trailed.is_empty() {
+        verdicts.push((Verdict::Trailed, trailed));
     }
     if rings_fire(f) {
         verdicts.push((Verdict::Defocused, vec![Reason::RingStars]));
@@ -224,8 +235,9 @@ mod tests {
 
     #[test]
     fn every_bar_that_fires_is_a_reason_in_order() {
-        let all = FrameSignals { chi: Some(0.5), ecc: Some(0.95), top_axis: Some(0.2), ..round() };
-        assert_eq!(judge(&all).verdicts, vec![(Verdict::Trailed, vec![Reason::Eccentricity, Reason::Chi, Reason::TopAxis])]);
+        let all = FrameSignals { chi: Some(0.5), ecc: Some(0.95), top_axis: Some(0.2), second_image: Some(0.5), ..round() };
+        let reasons = vec![Reason::Eccentricity, Reason::Chi, Reason::TopAxis, Reason::SecondImage];
+        assert_eq!(judge(&all).verdicts, vec![(Verdict::Trailed, reasons)]);
         let two = FrameSignals { chi: Some(0.5), top_axis: Some(0.2), ..round() };
         assert_eq!(trailed_reasons(&two), vec![Reason::Chi, Reason::TopAxis]);
     }
@@ -242,10 +254,24 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_not_measured_reads_not_measured_only() {
-        let f = FrameSignals { measured: false, chi: Some(0.9), ecc: Some(0.95), top_axis: Some(0.2), ..Default::default() };
-        assert_eq!(judge(&f).verdicts, vec![(Verdict::NotMeasured, vec![Reason::FewerThanTenVoters])]);
-        assert_eq!(judge(&FrameSignals::default()).verdicts, vec![(Verdict::NotMeasured, vec![Reason::FewerThanTenVoters])]);
+    fn a_frame_not_measured_is_trailed_by_its_brightest_seeds_alone() {
+        let not_measured = (Verdict::NotMeasured, vec![Reason::FewerThanTenVoters]);
+        // the voters' signals are not read
+        let f = FrameSignals { measured: false, chi: Some(0.9), ecc: Some(0.95), second_image: Some(0.9), ..Default::default() };
+        assert_eq!(judge(&f).verdicts, vec![not_measured.clone()]);
+        assert_eq!(judge(&FrameSignals::default()).verdicts, vec![not_measured.clone()]);
+        // every star is a line, so none votes: the seeds say what is wrong
+        let lines = FrameSignals { top_axis: Some(0.2), ..f };
+        assert_eq!(judge(&lines).verdicts, vec![not_measured, (Verdict::Trailed, vec![Reason::TopAxis])]);
+    }
+
+    #[test]
+    fn the_second_image_bar_is_the_mean_ellipticitys() {
+        let at = FrameSignals { second_image: Some(TRAIL_CHI), ..round() };
+        assert_eq!(judge(&at).verdicts, vec![(Verdict::Trailed, vec![Reason::SecondImage])]);
+        // a faint second image
+        let under = FrameSignals { second_image: Some(TRAIL_CHI - 1e-9), ..round() };
+        assert!(judge(&under).verdicts.is_empty());
     }
 
     #[test]
@@ -341,7 +367,7 @@ mod tests {
     fn the_verdict_and_reason_names_are_stable() {
         let v = [Verdict::NotMeasured, Verdict::Trailed, Verdict::Defocused].map(Verdict::as_str);
         assert_eq!(v, ["not-measured", "trailed", "defocused"]);
-        let r = [Reason::FewerThanTenVoters, Reason::Eccentricity, Reason::Chi, Reason::TopAxis, Reason::RingStars].map(Reason::as_str);
-        assert_eq!(r, ["fewer_than_ten_voters", "eccentricity", "chi", "top_axis", "ring_stars"]);
+        let r = [Reason::FewerThanTenVoters, Reason::Eccentricity, Reason::Chi, Reason::TopAxis, Reason::SecondImage, Reason::RingStars].map(Reason::as_str);
+        assert_eq!(r, ["fewer_than_ten_voters", "eccentricity", "chi", "top_axis", "second_image", "ring_stars"]);
     }
 }

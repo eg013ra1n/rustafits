@@ -490,6 +490,9 @@ pub struct FrameSummary {
     pub top_axis: Option<f64>,
     pub top_n: usize,
     pub extended_share: f64,
+    /// Another signal for the judge: the elongation of the median star's light where most bright stars have another one at one
+    /// and the same offset ([`super::FrameAggregates::second_image`]); `None` elsewhere.
+    pub second_image: Option<f64>,
     /// The ring census, the Defocused verdict's evidence ([`PlaneMeasurement::ring_tested`] and [`PlaneMeasurement::rings`]): the testable
     /// stars among the brightest (at most 30) and the ring stars among them. `None` when the plane was not counted; read whether or not
     /// the frame is measured.
@@ -557,6 +560,7 @@ impl FrameSummary {
             top_axis: f.top_axis,
             top_n: f.top_n,
             extended_share: f.extended_share,
+            second_image: f.second_image,
             ring_tested: pm.ring_tested,
             rings: pm.rings,
             gain_source: pm.gain_source,
@@ -2464,6 +2468,7 @@ mod tests {
             chi: s.chi,
             ecc: s.median_eccentricity,
             top_axis: s.top_axis,
+            second_image: s.second_image,
             ring_tested: s.ring_tested,
             rings: s.rings,
         };
@@ -2499,6 +2504,7 @@ mod tests {
                 chi: s.chi,
                 ecc: s.median_eccentricity,
                 top_axis: s.top_axis,
+                second_image: s.second_image,
                 ring_tested: s.ring_tested,
                 rings: s.rings,
             };
@@ -2549,6 +2555,7 @@ mod tests {
             chi: s.chi,
             ecc: s.median_eccentricity,
             top_axis: s.top_axis,
+            second_image: s.second_image,
             ring_tested: s.ring_tested,
             rings: s.rings,
         };

@@ -45,7 +45,7 @@ use super::ring;
 use super::shape;
 use super::streak;
 use super::photometry::{self, PLATEAU_RANGE};
-use super::{figures, signals};
+use super::{figures, pieces, second_image, signals};
 use super::FitParams;
 use super::limit::BlockFloor;
 use super::{install_in_span, limit, saturation_plane, seeds, PixelNoise, DEFAULT_THRESHOLD};
@@ -466,7 +466,7 @@ fn prescreen(
 
 /// Seed `i`'s outcome, a candidate the limit visits: its window, then the screen, then the fit. Its weight and BLOCK bit
 /// are the limit's to set.
-fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
+pub(crate) fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
     let seed = inp.seeds[i];
     let mut out = SeedOutcome::unvisited(seed, true);
     let noise = inp.noise_at(i);
@@ -566,7 +566,7 @@ pub(crate) fn outcome_given(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut Ri
 /// for the list without its pixels at or above its own level ([`fit_one_flagged`]: β held at 4, no vote), flagged
 /// SATURATED, at weight 1. A verdict that refused the core (`MostlySaturated`) is that refusal, flagged; a window that
 /// could not be made ends it, flagged. It is never a candidate, never visited and never a voter.
-fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
+pub(crate) fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
     let mut out = SeedOutcome::unvisited(inp.seeds[i], false);
     out.fit.flags |= StarFlags::SATURATED;
     out.fit.weight = 1.0;
@@ -991,6 +991,31 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
     f
 }
 
+/// The seed list without the pieces of trails, and what goes with each seed.
+struct WithoutPieces {
+    seeds: Vec<Seed>,
+    extended: Vec<bool>,
+    sat: Option<StarSat>,
+}
+
+impl WithoutPieces {
+    /// `inp`'s list without the seeds that are a `piece` ([`pieces::of_trails`]); the detection's own entries go with them.
+    fn of(inp: &Inputs, detection: Option<&mut DetectionReport>, piece: &[bool]) -> WithoutPieces {
+        fn left<T: Clone>(v: &[T], piece: &[bool]) -> Vec<T> {
+            v.iter().zip(piece).filter(|(_, &p)| !p).map(|(v, _)| v.clone()).collect()
+        }
+        if let Some(d) = detection {
+            d.extended = left(&d.extended, piece);
+            d.filter_snr = left(&d.filter_snr, piece);
+        }
+        WithoutPieces {
+            seeds: left(inp.seeds, piece),
+            extended: left(inp.extended, piece),
+            sat: inp.sat.map(|s| StarSat { seeds: left(&s.seeds, piece), ..s.clone() }),
+        }
+    }
+}
+
 /// The plane's gain, the fits and the result's plane-level fields: the part of a plane's measurement the mono and the
 /// mosaic paths share. `gain` is read by the caller (the mosaic's is read on its green phase plane). `inp.sat` is the
 /// plane's per-star saturation ([`sat::star_saturation`]), whose lowest floor the caller put in `inp.sat_level`; its
@@ -1010,6 +1035,14 @@ pub(crate) fn assemble(
     let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
     let snr_noise = ApertureNoise { rho, shot_spread: shot_spread(figures_ctx.cfa_site_share) };
     let inp = &Inputs { snr_noise, ..*inp };
+    // the seeds along one trail are one seed
+    let mut detection = detection;
+    let lines = detection.as_mut().map(|d| std::mem::take(&mut d.lines)).unwrap_or_default();
+    let whole = pieces::of_trails(inp, &lines, pool).map(|piece| WithoutPieces::of(inp, detection.as_mut(), &piece));
+    let inp = &match &whole {
+        Some(l) => Inputs { seeds: &l.seeds, extended: &l.extended, sat: l.sat.as_ref(), ..*inp },
+        None => Inputs { ..*inp },
+    };
     let fitted = fit_seeds(inp, pool);
     let seed_extended: Vec<bool> = (0..inp.seeds.len()).map(|i| inp.extended.get(i).copied().unwrap_or(false)).collect();
     let mut frame = fitted.frame;
@@ -1018,6 +1051,7 @@ pub(crate) fn assemble(
     let figures::Filled { aperture, accepted } = figures::fill(&mut frame, inp, figures_ctx, &stars, sky.median, pool);
     // and the ring pass's own fields onto every accepted fit of the list (Task 8y: the list's fits carry `signal`)
     figures::keep_ring_fields(&mut stars, accepted);
+    frame.second_image = frame.fwhm_px.and_then(|fwhm| second_image::second_image(inp, &stars, fwhm));
     let extended_seeds = frame.extended_seeds;
     let clip = inp.sat.and_then(|s| s.own_floor).unwrap_or_else(|| clip_floor_of(inp, figures_ctx, pool));
     // the census reads each star at its own floor, flagged or not: its own clip test (a core pixel at the floor makes a
@@ -1923,8 +1957,9 @@ mod tests {
             chi_n,
             top_axis,
             top_n,
+            second_image,
         } = f;
-        let mut out: Vec<String> = [fwhm_px, fwhm_prepixel_px, beta, eccentricity, elongation_px, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
+        let mut out: Vec<String> = [fwhm_px, fwhm_prepixel_px, beta, eccentricity, elongation_px, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis, second_image]
             .into_iter()
             .map(|v| opt_bits(*v))
             .collect();
