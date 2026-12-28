@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ImageAnalyzer::detect_fast*` measures a star about its own centre.** It measured about the pixel it met the star at, so a
+  bright star could get a hundredth of its light and stand far down the brightest-first list, and a wide or clipped star was
+  pixels off its place. Positions are closer to the fitted ones on nearly every frame we compared, most of all for wide stars and on
+  nebulae, stars side by side are told apart more often, and it is faster. The list of every image changes: solve again where
+  you compare solutions.
+- `ImageAnalyzer::with_centroid_refine` fits faint stars on a bright sky (it started from a wrong height and gave some up), and
+  a fit that never left its start is no longer returned as one, with a `fwhm` of 7.06.
 - **An output that is one of the inputs is refused**, by any spelling of its path, link or letter case. A FITS file named
   `.jpg` was replaced by its own picture, and the frame was lost. `ImageConverter::convert` refuses it too.
 - `rustafits DIR -r` reports a subfolder it cannot read and goes on (the exit code is 1), and does not walk a link back to
@@ -84,7 +91,7 @@ debayered frames stay the same, except `trail_r_squared` as described below.
   solver works on such files. An image whose sky lies above 65000 or around zero (a sum of frames, 32-bit integers, a
   calibrated frame without a pedestal) gets its real background and noise, and one above 65000 is no longer very slow.
   Infinite pixels no longer spoil the noise. `peak`, `flux`, `background` and `noise` are in the image's own unit, and
-  so are the levels of `DetectionLevels::Absolute`. An image in camera counts lists the same stars as before.
+  so are the levels of `DetectionLevels::Absolute`.
 - An 8 or 16-bit integer FITS with three planes is drawn in colour. It came out grey, from its red plane.
 - An XISF with an alpha channel is drawn by its own colours, without the alpha.
 - A sky at or below zero, a sky above 65 536 and a frame that is empty over more than half its area are drawn with their
