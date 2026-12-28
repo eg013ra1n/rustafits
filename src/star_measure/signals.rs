@@ -93,7 +93,7 @@ pub(crate) fn top_axis<'a>(stars: impl IntoIterator<Item = &'a SeedOutcome>) -> 
 }
 
 /// A straight line through a seed, its direction a unit vector.
-struct Line {
+pub(crate) struct Line {
     x: f64,
     y: f64,
     ux: f64,
@@ -101,12 +101,23 @@ struct Line {
 }
 
 impl Line {
+    /// The line through two seeds; its direction is NaN when they are at one place.
+    pub(crate) fn through(a: &SeedOutcome, b: &SeedOutcome) -> Line {
+        let (dx, dy) = (b.seed.x - a.seed.x, b.seed.y - a.seed.y);
+        let d = dx.hypot(dy);
+        Line { x: a.seed.x, y: a.seed.y, ux: dx / d, uy: dy / d }
+    }
+
+    /// How far the seed's centre is from the line, px.
+    pub(crate) fn distance(&self, s: &SeedOutcome) -> f64 {
+        ((s.seed.y - self.y) * self.ux - (s.seed.x - self.x) * self.uy).abs()
+    }
+
     /// The seed is a piece of the line: the line passes within the seed's own length (f_maj) of its centre, and the seed
     /// points along it to within its own thinness (|sin| of the angle between them at most f_min / f_maj). That leaves room
     /// for the bend a lens gives a straight line. A seed with no fitted widths is never on it.
-    fn holds(&self, s: &SeedOutcome) -> bool {
-        let (dx, dy) = (s.seed.x - self.x, s.seed.y - self.y);
-        (dy * self.ux - dx * self.uy).abs() <= s.fit.fwhm_x && {
+    pub(crate) fn holds(&self, s: &SeedOutcome) -> bool {
+        self.distance(s) <= s.fit.fwhm_x && {
             let (sin, cos) = s.theta_solved.sin_cos();
             (sin * self.ux - cos * self.uy).abs() <= axis(s)
         }
@@ -118,9 +129,7 @@ impl Line {
         let mut best: (usize, Option<Line>) = (0, None);
         for (i, a) in top.iter().enumerate() {
             for b in &top[i + 1..] {
-                let (dx, dy) = (b.seed.x - a.seed.x, b.seed.y - a.seed.y);
-                let d = dx.hypot(dy);
-                let line = Line { x: a.seed.x, y: a.seed.y, ux: dx / d, uy: dy / d };
+                let line = Line::through(a, b);
                 if !(line.holds(a) && line.holds(b)) {
                     continue;
                 }

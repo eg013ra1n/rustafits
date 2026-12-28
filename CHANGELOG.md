@@ -21,7 +21,10 @@ colour frames (HFR), of aligned frames, and of frames without a stated gain. On 
   round. The new reason is `second_image`, the figure `FrameSummary::second_image`. A second image of up to 6 % of the light
   gets no verdict.
 - **A frame with streaks over more than 0.30 of the field is called Trailed**, also when fewer than ten stars were measured. The
-  new reason is `streak_cover`, the figure `FrameSummary::streak_cover`. One satellite covers at most 0.23.
+  new reason is `streak_cover`, the figure `FrameSummary::streak_cover`. A satellite covers nothing by itself.
+- **`streak_cover` tells a trailed frame with few stars.** A cell of the field needed five measured stars, which a trailed
+  narrowband frame often does not have. Two trails that are not on one line are enough now.
+  `star_measure::streak::COVER_MIN_SEEDS` is gone.
 
 ### Fixed
 

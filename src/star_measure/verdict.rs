@@ -14,7 +14,7 @@
 //!    - More than half of the brightest stars have another one at one and the same offset, and the median star's light is
 //!      elongated by at least [`TRAIL_CHI`] ([`Reason::SecondImage`]): the guiding jumped, and each star has a tail or
 //!      stands twice. A second image of a few per cent of the light does not cause it.
-//!    - Streaks cover more than [`TRAIL_COVER`] of the field ([`Reason::StreakCover`]). One straight line covers less.
+//!    - Streaks cover more than [`TRAIL_COVER`] of the field ([`Reason::StreakCover`]). One satellite covers less.
 //! 3. **Defocused**: at least [`DEFOCUS_MIN_RINGS`] of the bright stars tested are rings, and at least
 //!    [`DEFOCUS_RING_SHARE`] of them ([`Reason::RingStars`]). A star far out of focus is an image of the telescope's pupil: a
 //!    disc with the shadow of the central obstruction in it (Tokovinin & Heathcote 2006). A slight defocus, or one of a
@@ -43,7 +43,7 @@ pub const TRAIL_ECC: f64 = 0.88;
 pub const TRAIL_CHI: f64 = 0.32;
 /// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds at most this, one satellite's line set aside.
 pub const TRAIL_TOP_AXIS: f64 = 0.47;
-/// Trailed: streaks cover more than this share of the field ([`super::streak`]). One straight line reads at most 15 / 64 = 0.23. It
+/// Trailed: streaks cover more than this share of the field ([`super::streak`]). One satellite reads at most 15 / 64 = 0.23. It
 /// is the default of starloom's bar for a grossly trailed frame, so a frame the stack drops for its trails carries the verdict.
 pub const TRAIL_COVER: f64 = 0.30;
 /// Defocused: at least this many of the tested stars are rings.
