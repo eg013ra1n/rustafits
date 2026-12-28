@@ -124,9 +124,9 @@ pub struct BackgroundMesh {
     pub noise: Option<Vec<f32>>,
 }
 
-/// A run of zeros on an edge of the canvas is a side of the empty border from this many pixels on. In a sky clipped at 0,
-/// where `p` of the pixels are 0, a run this long is there by chance `p^64` times per pixel of the edge: never while the sky
-/// can be measured at all.
+/// A run of zeros on an edge of the canvas is a side of the empty border from this many pixels on. A bound, not a measured
+/// value: where a clipped sky leaves a share `p` of the pixels at 0, a run of `n` starts by chance at `p^n` of them. With half of
+/// the sky at 0 any value from about 20 on keeps that under one in a million; 64 does up to four fifths of it.
 const BORDER_RUN_PX: usize = 64;
 
 /// Which pixels of an image hold data, when it does not fill its canvas: `true` = data, one flag per pixel, for

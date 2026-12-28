@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 `MEASURE_VERSION` goes from 16 to 18: measure your frames again. The figures that change much are those of undebayered
 colour frames (HFR), of aligned frames, and of frames without a stated gain. On a mono light straight from the camera with
-`EGAIN` in its header the medians move by under 1 %.
+`EGAIN` in its header the medians move by under 1 %. A debayered light lists about 1 % fewer stars, and a stacked image more
+(6 and 17 % on two masters, faint real ones); their noise, widths and weights stay within 1 %.
 
 ### Added
 
@@ -27,8 +28,9 @@ colour frames (HFR), of aligned frames, and of frames without a stated gain. On 
 - **An aligned (registered) frame** is measured on the pixels it covers. The black border was taken for sky, and the smoother
   noise of interpolated pixels let false stars through: an aligned mono frame could list twice its stars, or give up.
 - **A calibrated frame with its sky near zero** keeps its stars. The gain was taken from that sky, and none passed.
-- **The gain of a frame without `EGAIN`** is read from its background only when the background proves one. The stars and a
-  flat sky could pass for a gain up to 15 times off, and the star SNR with it.
+- **The gain of a raw frame without `EGAIN`** is read from its background without the stars in it. They made it too low, up to
+  5 times on a dense field and 13 times on a small flat one, and the star SNR with it. A flat sky still gives a rough gain:
+  `EGAIN` in the header, or `night_gain`, removes that.
 - **HFR, flux and `snr_weight`** no longer drop by a fifth and more when fewer than 5 stars of a frame stand alone.
 - About 1 % of the stars had their angle held at a limit and read too round. The angle has no limit now.
 - A strip (a side of 128 px or less) gets a background that follows its sky. It was one constant.

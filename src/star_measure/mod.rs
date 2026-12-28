@@ -65,6 +65,14 @@
 //! - Bad pixels stored as single NaNs all over the frame raise its noise by 1 to 6 %.
 //! - The background of an integer frame whose noise is only a few ADU can be off by up to 1.25 ADU, as its median is a whole
 //!   number.
+//! - A raw frame that states no gain has it read from its own background, and a flat sky holds little to read. On 17 frames of
+//!   one night with a gain of 1.2 it came out between 0.56 and 3.6, and the SNR of a star moved by 21 % from one frame to
+//!   the next (46 % at most). `EGAIN` in the header removes that, or the gain of the night ([`night_gain`]).
+//! - A calibrated frame that states no gain takes the sky over its variance, as if all of the noise were the sky's. Close to
+//!   a sky of zero most of it is read noise, and the gain is too low: 0.4 of the camera's at the lowest sky that is still read
+//!   (1.5 e⁻ of read noise). Below that sky the SNR has no photon noise at all, so it steps up there.
+//! - The noise of an aligned frame depends on where between the pixels it was moved to: 1/σ² differed by up to 1.29 times over
+//!   16 frames of one field. The weight of such a frame moves with it.
 //! - The correlation of mixed noise is read over 3 px. Noise that reaches farther (a denoised or strongly smoothed image, one
 //!   enlarged 3 times or more) passes the detection threshold too easily and lists false stars. On a colour image debayered
 //!   by bilinear interpolation the threshold is about 5 times the noise instead of 6.
@@ -275,7 +283,7 @@ impl SnrNoise {
 /// mosaic moves.
 ///
 /// Version 18 is about frames that are not a camera's own. An aligned frame is measured on the pixels it covers, with the
-/// noise its interpolated pixels have. A gain is read off the background of a frame only where the background proves one, and
+/// noise its interpolated pixels have. The gain of a frame that states none is read off its background without the stars, and
 /// a sky near zero gives none; before, a frame with a subtracted background lost its stars. A plane on which fewer than 5
 /// stars stand alone gives the light and the half-flux radius of whole stars. On a camera's own frame with a stated gain only
 /// the few stars move whose angle was held at a limit of the solver (about 1 %), and the medians by under 1 %.

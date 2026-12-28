@@ -6,16 +6,17 @@
 //! 1. **Stated.** The gain the caller states or the file's header does ([`Domain::gain_e_per_working_adu`]).
 //! 2. **Cells.** On a raw frame, the slope of the pixel variance against the level over the background: 64 px cells are
 //!    grouped into 32 bins of level, and `var = c + level / g` is fitted by weighted least squares, once more without the
-//!    bins more than 4 standard errors off the line (Janesick 2007). Only the slope is read, so the bias offset and the read
-//!    noise do not matter.
+//!    bins more than 4 standard errors off the line (Janesick 2007). The stars are left out of the cells. Only the slope is
+//!    read, so the bias offset and the read noise do not matter.
 //! 3. **Sky ratio.** On a calibrated frame, or when the cells give no answer: `g = sky / σ²`, which holds where the noise is
 //!    the sky's (Howell 1989; Merline & Howell 1995). Read noise makes it too low, a bias pedestal too high.
 //! 4. **None.** The sky or the noise is not positive. The figures then carry no photon noise.
 //!
 //! One frame's cells are a weak estimate. With several raw frames of one night use [`super::night_gain`].
 //!
-//! **Limits.** Without a stated gain, a sky near zero gives a gain far too low. A header can be wrong and nothing in the
-//! pixels shows it: a camera that bins 2 × 2 by averaging and keeps its unbinned `EGAIN` states 4 times too little.
+//! **Limits.** Without a stated gain, a flat sky gives a rough one, and a sky near zero one far too low (the known limits of
+//! [`star_measure`](super)). A header can be wrong and nothing in the pixels shows it: a camera that bins 2 × 2 by averaging
+//! and keeps its unbinned `EGAIN` states 4 times too little.
 //!
 //! # References
 //!
@@ -47,16 +48,17 @@ const DROP_SE: f64 = 4.0;
 pub(super) const DIFF_CLIP_SIGMA: f64 = 4.0;
 /// A Gaussian's σ per MAD.
 pub(super) const MAD_TO_SIGMA: f64 = 1.4826;
-/// A pixel of the smoothed cell this many σ over the cell's median is a star's.
+/// A pixel of the smoothed cell this many σ over the cell's median is a star's. Chosen, not derived, as the growth below is:
+/// what stands behind both is the night gain as a whole, which came to 0.96 of the gain from flats over 139 nights.
 const MASK_SIGMA: f64 = 3.0;
-/// The star mask is grown by this many pixels on every side.
+/// The star mask is grown by this many pixels on every side, for the wings under the bar.
 const MASK_GROW: usize = 6;
 /// The margin read around a cell: the mask's growth and the smoothing's one pixel.
 const MARGIN: usize = MASK_GROW + 1;
-/// The fewest neighbour differences a cell's variance is read from: a tenth of its pixels.
+/// The fewest neighbour differences a cell's variance is read from, a tenth of its pixels: the variance is then good to 9 %
+/// (`√(3 / n)`, neighbouring differences sharing a pixel). A quarter, the bar while the stars were left in, refuses the
+/// star-rich cells of a dense field: on one of 140 000 stars and a gain of 0.45 the line then read 0.27.
 pub(super) const MIN_DIFFS: usize = CELL_PX * CELL_PX / 10;
-/// A slope under this many of its own standard errors is not told from zero.
-const SLOPE_SE: f64 = 3.0;
 /// The mean count at which half of a Poisson sky's pixels hold no electron: under it the median is 0.
 const MEDIAN_ELECTRON: f64 = std::f64::consts::LN_2;
 
@@ -208,12 +210,11 @@ impl CellStars {
 }
 
 /// The gain from the photon-transfer curve read across the frame's background cells (Janesick 2007; its spatial form,
-/// one exposure's cells at different sky and nebula levels). Per [`CELL_PX`] cell, over the present pixels below `sat` that
-/// are no star's ([`CellStars`]): the pixel variance from horizontal neighbour differences (smooth structure cancels in a
-/// difference), a 4σ-clipped mean square about their median, halved, and the level, the mean of the pixels it kept. The line through them
-/// is [`line_gain`]'s; `None` when it has none, or when its slope is within [`SLOPE_SE`] of its standard errors of zero:
-/// the cells of a flat sky stand at one level and draw no line. The stars are left out because they raise a cell's level
-/// and its variance together, which passes for a slope.
+/// one exposure's cells at different sky and nebula levels). Per [`CELL_PX`] cell, over the pairs of horizontal neighbours
+/// that are present, below `sat` and no star's ([`CellStars`]): the level, the median of the pairs' means, and the pixel
+/// variance from their differences (smooth structure cancels in a difference), a 4σ-clipped mean square about the
+/// median, halved. The line through them is [`line_gain`]'s; `None` when it has none. The stars are left out because they
+/// raise a cell's level and its variance together, which passes for a slope.
 pub(crate) fn cell_gain(
     data: &[f32],
     mask: Option<&[bool]>,
@@ -255,20 +256,22 @@ pub(crate) fn cell_gain(
                     if lv.len() < MIN_DIFFS {
                         return (f64::NAN, f64::NAN);
                     }
-                    // the differences' variance: a clipped mean square about their median (σ from the MAD), and the level
-                    // the mean of the same pixels: an integer frame's quantized medians would step the curve
+                    let level = median(lv);
+                    // the differences' variance: a clipped mean square about their median (σ from the MAD), so an
+                    // integer frame's quantized MAD does not step the curve
                     let md = median(&mut dv.clone());
-                    let s = MAD_TO_SIGMA * median(&mut dv.iter().map(|v| (v - md).abs()).collect::<Vec<_>>());
-                    let (mut ss, mut sum, mut nn) = (0.0, 0.0, 0usize);
-                    for (v, l) in dv.iter().zip(lv.iter()) {
+                    lv.clear();
+                    lv.extend(dv.iter().map(|v| (v - md).abs()));
+                    let s = MAD_TO_SIGMA * median(lv);
+                    let (mut ss, mut nn) = (0.0, 0usize);
+                    for v in dv.iter() {
                         let d = v - md;
                         if d.abs() <= DIFF_CLIP_SIGMA * s.max(1e-12) {
                             ss += d * d;
-                            sum += l;
                             nn += 1;
                         }
                     }
-                    (sum / nn as f64, ss / nn as f64 / 2.0)
+                    (level, ss / nn.max(1) as f64 / 2.0)
                 },
             )
             .filter(|v| v.0.is_finite() && v.1.is_finite() && v.1 > 0.0)
@@ -278,25 +281,14 @@ pub(crate) fn cell_gain(
         Some(p) => p.install(run),
         None => run(),
     })
-    .filter(|line| line.slope_se > SLOPE_SE)
-    .map(|line| line.gain)
-}
-
-/// What [`line_gain`] reads off its line.
-pub(super) struct Line {
-    pub gain: f64,
-    /// Every bin the line rests on stands at one level.
-    pub one_level: bool,
-    /// The slope over its standard error, the error from the scatter of the bins about the line.
-    pub slope_se: f64,
 }
 
 /// The gain of the photon-transfer line `var = c + level / g` through `cells` (each a level and a pixel variance): the
 /// cells grouped into [`LEVEL_BINS`] equal-count level bins (median level and variance per bin), weighted least squares
 /// (weights `n / V²`), one round dropping the bins off the line by more than [`DROP_SE`] standard errors. `None` when
-/// there are fewer than [`MIN_CELLS`] cells or the slope is not positive. Bins at one level draw no line, but the rounding
-/// of their determinant can pass for a slope: [`Line::one_level`] says so.
-pub(super) fn line_gain(mut cells: Vec<(f64, f64)>) -> Option<Line> {
+/// there are fewer than [`MIN_CELLS`] cells, the slope is not positive or every bin left stands at one level (the rounding of
+/// the determinant can pass for a slope there).
+pub(super) fn line_gain(mut cells: Vec<(f64, f64)>) -> Option<f64> {
     if cells.len() < MIN_CELLS {
         return None;
     }
@@ -342,22 +334,10 @@ pub(super) fn line_gain(mut cells: Vec<(f64, f64)>) -> Option<Line> {
             *k = false;
         }
     }
-    let (a, b) = fit(&keep)?;
-    // the slope's standard error in the weighted fit: s² S0 / det, with s² the weighted scatter about the line
-    let (mut n, mut s0, mut s1, mut s2, mut chi) = (0usize, 0.0, 0.0, 0.0, 0.0);
-    for (r, _) in rows.iter().zip(&keep).filter(|(_, &k)| k) {
-        let wt = r.2 / (r.1 * r.1).max(1e-300);
-        n += 1;
-        s0 += wt;
-        s1 += wt * r.0;
-        s2 += wt * r.0 * r.0;
-        chi += wt * (r.1 - a - b * r.0).powi(2);
-    }
-    let slope_se = if n > 2 { b / (chi / (n - 2) as f64 * s0 / (s0 * s2 - s1 * s1)).sqrt() } else { 0.0 };
+    let (_, b) = fit(&keep)?;
     let mut levels = rows.iter().zip(&keep).filter(|(_, &k)| k).map(|(r, _)| r.0);
     let first = levels.next()?;
-    let one_level = levels.all(|l| l == first);
-    (b > 0.0).then(|| Line { gain: 1.0 / b, one_level, slope_se })
+    (b > 0.0 && levels.any(|l| l != first)).then(|| 1.0 / b)
 }
 
 #[cfg(test)]

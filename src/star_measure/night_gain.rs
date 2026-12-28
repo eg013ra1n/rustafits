@@ -80,7 +80,7 @@ pub fn pair_cells(a: &RawFrame, b: &RawFrame, pool: Option<&Arc<rayon::ThreadPoo
 /// The gain in e⁻ per ADU of the files from the cells of the night's pairs; `None` when there are too few cells or the
 /// variance does not grow with the level, or when they all stand at one level.
 pub fn cells_gain(cells: &[PairCell]) -> Option<f64> {
-    line_gain(cells.iter().map(|c| (c.level, c.variance)).collect()).filter(|line| !line.one_level).map(|line| line.gain)
+    line_gain(cells.iter().map(|c| (c.level, c.variance)).collect())
 }
 
 fn pattern(frame: &RawFrame) -> Option<crate::BayerPattern> {

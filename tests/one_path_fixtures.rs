@@ -31,7 +31,7 @@ mod star_dump;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use astroimage::star_measure::{FrameAggregates, NoiseModel, PlaneMeasurement, RefusalReason, Seed, SeedOutcome, SkyLevel, StarFit, StarFlags};
+use astroimage::star_measure::{FrameAggregates, GainSource, NoiseModel, PlaneMeasurement, RefusalReason, Seed, SeedOutcome, SkyLevel, StarFit, StarFlags};
 
 const LIMITS: [usize; 2] = [1_000_000, 20];
 const SETS: [&str; 3] = ["mono_lab_512", "osc_lab_512", "mono_raw_lab_512"];
@@ -158,9 +158,11 @@ fn ref_blocks(head: &[String], rows: &[Vec<String>], n: usize) -> Vec<bool> {
         .collect()
 }
 
-/// The gain the record read off the raw fixture's cells. The scene was made with 0.763: a frame of 64 cells of a flat sky
-/// proves no gain, and since Athenaeum issue #143 none is read from it.
+/// The gain the record read off the raw fixture's cells with the stars in them. The scene was made with [`SCENE_GAIN`]; what is
+/// read since Athenaeum issue #143 is held by `the_raw_fixture_reads_its_own_gain`.
 const RECORD_GAIN: f64 = 0.0582697923035995;
+/// The gain the raw fixture's scene was made with, e⁻/ADU.
+const SCENE_GAIN: f64 = 0.763;
 /// The seeds of the raw fixture whose solve ran into the limits the angle had until Athenaeum issue #143 (±10 rad). They are
 /// nearly round, and their widths differ from the record's by up to 0.5 %.
 const ANGLE_STARS: [(&str, &str); 4] = [("154.12", "43.21"), ("95.11", "338.77"), ("117.51", "176.41"), ("370.05", "280.32")];
@@ -584,7 +586,7 @@ fn pinned() -> HashMap<&'static str, [u64; 6]> {
     // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
         "x86_64-linux",
-        [0xfb7f17bbf7dcc2ec, 0xcb232dfd796e8b81, 0x7db5fb1299b29fe2, 0x805040815bfeeccb, 0x4edc6a757b10d3fd, 0x36585c1d5186ddf2],
+        [0xfb7f17bbf7dcc2ec, 0xcb232dfd796e8b81, 0x6045fdedc327add0, 0x805040815bfeeccb, 0x4edc6a757b10d3fd, 0x4571e2deb0489f2a],
     )])
 }
 
@@ -593,7 +595,7 @@ fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
     // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
         "x86_64-linux",
-        [0xcbddccfd0919002f, 0x94868b283a114539, 0xabbb968662b73d42, 0x75ca287a6e0896f6, 0xfbfb10c9d9dee2fa, 0xba52053fcf4295fc],
+        [0xcbddccfd0919002f, 0x94868b283a114539, 0xd0b3516ae7d9d012, 0x75ca287a6e0896f6, 0xfbfb10c9d9dee2fa, 0xa3ba0d51d83f3c11],
     )])
 }
 
@@ -602,7 +604,7 @@ fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
     // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
         "x86_64-linux",
-        [0x0016a9dd42d6bd5e, 0x363751207ff38ca6, 0xcbb8a4c1fad18b77, 0xc9a2b6992195a062, 0xeffad6e957e71389, 0xf0f4459c723145d8],
+        [0x0016a9dd42d6bd5e, 0x363751207ff38ca6, 0x17764dc925806ef3, 0xc9a2b6992195a062, 0xeffad6e957e71389, 0x0c8ac6a0c5ee654d],
     )])
 }
 
@@ -611,7 +613,7 @@ fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
     // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
         "x86_64-linux",
-        [0x44720390cc4f5384, 0xc9a113ebc177d23a, 0x947278dd0abe5b80, 0xe07cc688af2ca5fa, 0x817e3a5926203335, 0x37135c6af3ccb8a8],
+        [0x44720390cc4f5384, 0xc9a113ebc177d23a, 0x3d76256c5c82bb00, 0xe07cc688af2ca5fa, 0x817e3a5926203335, 0x19930a51b57ae1c8],
     )])
 }
 
@@ -621,7 +623,7 @@ fn pinned_but_139() -> HashMap<&'static str, [u64; 6]> {
     // linrunner1 (Ubuntu 26.04, glibc 2.43)
     HashMap::from([(
         "x86_64-linux",
-        [0xa92a4f05bc9b0981, 0xbc0c975505fd1fb6, 0x47abcd4d2b40bf2a, 0x38218eadafb9407c, 0x6c3205e18055f0cd, 0x4c930814227f3f0b],
+        [0xa92a4f05bc9b0981, 0xbc0c975505fd1fb6, 0x58cc810db7a099a7, 0x38218eadafb9407c, 0x6c3205e18055f0cd, 0xb7bb357d9cec8f01],
     )])
 }
 
@@ -705,6 +707,23 @@ fn the_fixture_bits_are_pinned_per_platform() {
             println!("no pinned row for {key}: determinism checked only; record the row above");
         }
     }
+}
+
+/// The raw fixture states no gain, and its 64 cells of a flat sky, the fewest a gain is read from, give a rough one: 0.28 of the
+/// scene's. The SNR of its stars is 0.86 of the SNR at the scene's own gain. The record's gain, read with the stars in the
+/// cells, was 0.08 of it.
+#[test]
+fn the_raw_fixture_reads_its_own_gain() {
+    let own = measure("mono_raw_lab_512", 1_000_000).pm;
+    let truth = measure_at("mono_raw_lab_512", 1_000_000, Some(SCENE_GAIN)).pm;
+    assert_eq!(own.gain_source, GainSource::Cells);
+    let gain = own.gain.expect("a gain");
+    assert!((gain / 0.211187 - 1.0).abs() < 1e-5, "{gain}");
+    assert_eq!(own.stars.len(), truth.stars.len());
+    let mut r: Vec<f64> = own.stars.iter().zip(&truth.stars).map(|(a, b)| a.fit.snr / b.fit.snr).collect();
+    r.sort_by(f64::total_cmp);
+    let median = r[r.len() / 2];
+    assert!((median - 0.863).abs() < 0.005, "the stars' SNR over the scene's: {median}");
 }
 
 /// The example measures with the ring census on (the Analysis entry's setting), and the pinned digests above were recorded without it:
