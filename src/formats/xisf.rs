@@ -315,14 +315,15 @@ fn parse_image_attrs(e: &quick_xml::events::BytesStart) -> Result<XisfImageInfo>
 /// pattern, and the data block a header can hold. A pattern in an object
 /// name, a comment, a thumbnail or another Image does not describe its pixels.
 ///
-/// PixInsight's property of the mosaic an image came from is the last resort, and only for one channel: a debayered image
-/// keeps it.
+/// PixInsight's property of the mosaic an image came from is the last resort, and only for one channel that PixInsight
+/// did not interpolate: a debayered image keeps it, and so does a channel split off one.
 fn read_image_content(reader: &mut Reader<&[u8]>, image: &mut XisfImageInfo) -> Result<()> {
     let channels = image.channels;
     let mut inline = String::new();
     let mut bayerpat = None;
     let mut cfa = None;
     let mut source = None;
+    let mut interpolated = false;
     loop {
         let event = reader.read_event()?;
         match &event {
@@ -337,6 +338,7 @@ fn read_image_content(reader: &mut Reader<&[u8]>, image: &mut XisfImageInfo) -> 
                         image.text = Some((encoding, reader.read_text(e.name())?.xml10_content()?.into_owned()));
                         continue;
                     }
+                    b"Property" if xisf_attr(e, b"id").as_deref() == Some("PCL:CFASourceInterpolation") => interpolated = true,
                     b"Property" if channels == 1 && xisf_attr(e, b"id").as_deref() == Some("PCL:CFASourcePattern") => {
                         source = xisf_attr(e, b"value");
                         if source.is_none() && matches!(event, Event::Start(_)) {
@@ -362,7 +364,7 @@ fn read_image_content(reader: &mut Reader<&[u8]>, image: &mut XisfImageInfo) -> 
     // As in header::FrameFacts, the last BAYERPAT wins unless it is blank.
     let value = bayerpat.as_deref().unwrap_or_default().trim();
     let value = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(value).trim();
-    let pattern = [Some(value), cfa.as_deref(), source.as_deref()]
+    let pattern = [Some(value), cfa.as_deref(), source.as_deref().filter(|_| !interpolated)]
         .into_iter()
         .flatten()
         .map(str::trim)
@@ -1680,6 +1682,9 @@ mod tests {
             assert_eq!(pattern("8:8:1", property), P::Gbrg);
             assert_eq!(pattern("8:8", property), P::Gbrg);
             assert_eq!(pattern("8:8:3", property), P::None, "a debayered image keeps the property");
+            let split = r#"<Property id="PCL:CFASourceInterpolation" type="String">VNG</Property>"#;
+            assert_eq!(pattern("8:8:1", &format!("{split}{property}")), P::None, "a channel split off by Debayer");
+            assert_eq!(pattern("8:8:1", &format!("{property}{split}")), P::None, "in either order");
             assert_eq!(pattern("8:8:1", &format!(r#"{property}<FITSKeyword name="BAYERPAT" value="'RGGB'"/>"#)), P::Rggb);
             assert_eq!(pattern("8:8:1", &format!(r#"{property}<ColorFilterArray pattern="BGGR" width="2" height="2"/>"#)), P::Bggr);
             assert_eq!(pattern("8:8:1", &format!(r#"{property}<FITSKeyword name="XBAYROFF" value="1"/>"#)), P::Bggr);

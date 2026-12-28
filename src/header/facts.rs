@@ -15,7 +15,7 @@
 //!   element of a name winning, the value verbatim (`IMAGETYP`, `DATE-OBS` and `BAYERPAT` untrimmed, as the scanner
 //!   hands them on), with the scanner's fallbacks: `<Image geometry>` for the size, the binning `<Property>`s,
 //!   `<ColorFilterArray pattern>` for a missing or blank `BAYERPAT`, and for a one-channel image without either the
-//!   property `PCL:CFASourcePattern`;
+//!   property `PCL:CFASourcePattern`, unless PixInsight interpolated the image (`PCL:CFASourceInterpolation`);
 //! - `imagetyp`: Athenaeum's `ImageType::from_str` (upper-cased, the names its `ImageType` serializes to), `IMAGETYP`
 //!   first, then `FRAME`;
 //! - `origin`: Athenaeum's `calibration::geometry::origin_from_keys` (`XORGSUBF` and `YORGSUBF`, both or neither, an
@@ -105,7 +105,7 @@ pub struct FrameFacts {
     pub date_obs: Option<String>,
     /// `TIME-OBS`, the text as written.
     pub time_obs: Option<String>,
-    /// `BAYERPAT` (XISF: else `<ColorFilterArray pattern>`, else `PCL:CFASourcePattern` of a one-channel image) as the
+    /// `BAYERPAT` (XISF: else `<ColorFilterArray pattern>`, else `PCL:CFASourcePattern` of a one-channel image PixInsight did not interpolate) as the
     /// file states it: the offsets are not applied to it.
     pub bayerpat: Option<String>,
     /// `XBAYROFF`, the CFA phase offset; absent stays `None`.
@@ -344,8 +344,10 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
     let mut xisf_properties: HashMap<String, String> = HashMap::new();
     let mut xisf_cfa_pattern: Option<String> = None;
     // PixInsight's property of the mosaic an image came from, of the image the pixel reader takes (the largest, the first
-    // of equals), and only when that has one channel: a debayered image keeps the property.
+    // of equals), and only when that has one channel: a debayered image keeps the property. So does a channel split off
+    // one, which has one channel: PixInsight's Debayer notes its interpolation on every output.
     let mut cfa_source_pattern: Option<String> = None;
+    let mut cfa_interpolated = false;
     let mut largest_image = 0;
     let mut in_image = false;
     let mut in_mosaic_image = false;
@@ -394,6 +396,7 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
                 if largest {
                     largest_image = size.0;
                     cfa_source_pattern = None;
+                    cfa_interpolated = false;
                     xisf_cfa_pattern = None;
                 }
             }
@@ -425,6 +428,7 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
                 if in_mosaic_image && is_cfa_source_property(e) {
                     cfa_source_pattern = Some(prop_value.clone());
                 }
+                cfa_interpolated |= in_mosaic_image && prop_id == "PCL:CFASourceInterpolation";
                 if !prop_id.is_empty() && !prop_value.is_empty() {
                     xisf_properties.insert(prop_id, prop_value);
                 }
@@ -478,7 +482,7 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
     let bayerpat = bayerpat.or_else(|| {
         let Some(raw) = xisf_cfa_pattern.as_ref().filter(|pattern| !pattern.trim().is_empty()) else {
             // the property counts for the four 2x2 cells the pixel reader knows, not for an X-Trans pattern
-            let source = cfa_source_pattern.as_ref()?.trim().to_uppercase();
+            let source = cfa_source_pattern.as_ref().filter(|_| !cfa_interpolated)?.trim().to_uppercase();
             return matches!(source.as_str(), "RGGB" | "BGGR" | "GBRG" | "GRBG").then_some(source);
         };
         let pattern = raw.trim().to_uppercase();

@@ -495,6 +495,10 @@ fn the_source_pattern_property_is_a_pattern_for_one_channel_only() {
     for property in [text, attribute] {
         assert_eq!(pattern("4:4:1", property).as_deref(), Some("RGGB"));
         assert_eq!(pattern("4:4:3", property), None);
+        // a channel split off by Debayer
+        let split = r#"<Property id="PCL:CFASourceInterpolation" type="String">VNG</Property>"#;
+        assert_eq!(pattern("4:4:1", &format!("{split}{property}")), None);
+        assert_eq!(pattern("4:4:1", &format!("{property}{split}")), None);
         assert_eq!(pattern("4:4:1", &format!("{property}{}", kw("BAYERPAT", "'GRBG'"))).as_deref(), Some("GRBG"));
         assert_eq!(pattern("4:4:1", &format!(r#"{property}<ColorFilterArray pattern="BGGR"/>"#)).as_deref(), Some("BGGR"));
         // a second, smaller or equal image does not speak for the one that is read
