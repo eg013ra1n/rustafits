@@ -593,13 +593,14 @@ fn digests_but_139() -> Vec<u64> {
 /// all six: two stars of each calibrated fixture whose solve ran into a limit of the angle, and the raw fixture's gain
 /// ([`RECORD_GAIN`]). Issue #150 moved the first two: they hold the figure `second_image_light` as well. The rows are copied from the test's own printed row on that platform, never computed by hand.
 ///
-/// **Owed, in this table and in the four after it: the x86_64-windows row.** Without one the test checks that two runs agree,
-/// and prints the row to record.
+/// The x86_64-windows rows, here and in the four tables after it, are copied from the output of Athenaeum pipeline 619 (job
+/// 2538, our Windows CI runner). On a platform without a row the test checks that two runs agree, and prints the row to record.
 fn pinned() -> HashMap<&'static str, [u64; 6]> {
     // linrunner1 (Ubuntu 26.04, glibc 2.43); the dev Mac (macOS 27)
     HashMap::from([
         ("x86_64-linux", [0x1a49f7184e1d2679, 0xa148a99d280c757f, 0x6045fdedc327add0, 0x805040815bfeeccb, 0x4edc6a757b10d3fd, 0x4571e2deb0489f2a]),
         ("aarch64-macos", [0xebfab3dfbc2a535c, 0xd688d4f48ba933a1, 0x2e50114a55d2c445, 0xef29b7200b9bb896, 0x6a0d0fe37f4d4c90, 0xacbba7731c8c38a4]),
+        ("x86_64-windows", [0x695bda021a031dca, 0xf3a3caa3b4fa325b, 0xc90046c904c36ce5, 0x4d3e38e9b0abd016, 0xd8e357b78dec5a3c, 0x42e3ffef9bb40c76]),
     ])
 }
 
@@ -609,6 +610,7 @@ fn pinned_but_ring() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([
         ("x86_64-linux", [0xcbddccfd0919002f, 0x94868b283a114539, 0xd0b3516ae7d9d012, 0x75ca287a6e0896f6, 0xfbfb10c9d9dee2fa, 0xa3ba0d51d83f3c11]),
         ("aarch64-macos", [0x42132d468bd16ef0, 0x9c48fef7f87a307a, 0xfd23fcd94fa6fe39, 0xf7ec8fc3583da4d5, 0x22974bc4db4ff0e0, 0xf208a75749e68f29]),
+        ("x86_64-windows", [0xa4359dc961a2202e, 0x10aeb4a761180579, 0x9ff6dec52d1f20ee, 0x98cbe94b557564eb, 0x45c0fedd7170e88f, 0xd9ed733d2d578dab]),
     ])
 }
 
@@ -618,6 +620,7 @@ fn pinned_but_peak5() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([
         ("x86_64-linux", [0x0016a9dd42d6bd5e, 0x363751207ff38ca6, 0x17764dc925806ef3, 0xc9a2b6992195a062, 0xeffad6e957e71389, 0x0c8ac6a0c5ee654d]),
         ("aarch64-macos", [0x4e84d87f341b14bf, 0x5ae2da8f976b9b80, 0xecdd1d53700cf3ac, 0x0b40dc737aa65d54, 0x6d86c810a40060d3, 0x81fc3886b1a7cfcb]),
+        ("x86_64-windows", [0x50a497d67d5d4408, 0xc4d6d3e216452be7, 0x0a39079ee2da10d2, 0x2eb3bd61fa29553b, 0x7ca669c767743402, 0x6d87407eebcdca39]),
     ])
 }
 
@@ -627,6 +630,7 @@ fn pinned_but_elongation() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([
         ("x86_64-linux", [0x44720390cc4f5384, 0xc9a113ebc177d23a, 0x3d76256c5c82bb00, 0xe07cc688af2ca5fa, 0x817e3a5926203335, 0x19930a51b57ae1c8]),
         ("aarch64-macos", [0x14a231a751019f11, 0xf3fb3a04f05027a4, 0xf7d23f6d4b305ffb, 0x51a53f8ee7cdaa1c, 0x433248de26a4a2b7, 0x8b2adc69646726ba]),
+        ("x86_64-windows", [0x0000e0c0fc9fc0ee, 0x9ee168c2f13b2e73, 0xdb60ecfe07dd0a55, 0xba1d0d0f437d6eb7, 0x95588cccdaa795ae, 0xf2326043309db7bc]),
     ])
 }
 
@@ -637,6 +641,7 @@ fn pinned_but_139() -> HashMap<&'static str, [u64; 6]> {
     HashMap::from([
         ("x86_64-linux", [0xa92a4f05bc9b0981, 0xbc0c975505fd1fb6, 0x58cc810db7a099a7, 0x38218eadafb9407c, 0x6c3205e18055f0cd, 0xb7bb357d9cec8f01]),
         ("aarch64-macos", [0xfa03655288d5842c, 0xd9920c34d229ebb9, 0xf1777b206312ef37, 0x1512d0e82f582dc5, 0x0d9b4568bc6bfdbc, 0x4f6dda5e79d76beb]),
+        ("x86_64-windows", [0x00aca3ecef462d67, 0xdd335cbd08bcd2ac, 0x2800fe5979c8c216, 0x06ca13545db818a7, 0xfb0178e18f4b4d52, 0xf9b6a00a21936f49]),
     ])
 }
 
