@@ -161,9 +161,9 @@ One line per frame, for picking out the bad ones:
 ```console
 $ rustafits analyze tests/mono.fits tests/osc.fits tests/test.xisf --sort fwhm
 FILE             STARS  FWHM   HFR    ECC   SNR  WEIGHT    BG  NOISE  VERDICT
-tests/mono.fits   4746  1.99  1.17  0.470  45.8   205.2   850   33.5  -
-tests/osc.fits     651  2.41  2.53  0.301  42.0   151.3  1272   61.8  -
-tests/test.xisf  37672  2.76  2.67  0.560  43.4    2369   291   11.7  -
+tests/mono.fits   4626  1.99  1.17  0.470  45.9   205.6   850   33.5  -
+tests/osc.fits     652  2.41  1.57  0.304  42.0   151.3  1272   61.8  -
+tests/test.xisf  37016  2.74  1.56  0.560  44.3    1753   291   11.7  -
 ```
 
 ```bash
@@ -221,9 +221,9 @@ The package is `rustafits`; in code it is called `astroimage`.
 
 ```toml
 [dependencies]
-rustafits = "2"
+rustafits = "3"
 # without the command-line program and its dependencies:
-# rustafits = { version = "2", default-features = false }
+# rustafits = { version = "3", default-features = false }
 ```
 
 The full reference is on [docs.rs](https://docs.rs/rustafits). The examples below use `?`, so they belong in a function

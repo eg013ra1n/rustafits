@@ -5,12 +5,32 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.0.0] — 2026-12-28
+
+**What you gain**
+
+- The HFR and the star count of an undebayered colour frame are right. The HFR was about 1.8 times too large.
+- A picture never replaces the frame it was made from, whatever the names are.
+- A 16-bit colour FITS is drawn in colour, and a damaged file gives an error with its reason where the program stopped.
+- A trailed frame is told at every angle, with few stars too, and so is a frame whose guiding jumped.
+- A frame that another program aligned is measured on the pixels it covers.
 
 `MEASURE_VERSION` goes from 16 to 18: measure your frames again. The figures that change much are those of undebayered
 colour frames (HFR), of aligned frames, and of frames without a stated gain. On a mono light straight from the camera with
 `EGAIN` in its header the medians move by under 1 %. A debayered light lists about 1 % fewer stars, and a stacked image more
 (6 and 17 % on two masters, faint real ones); their noise, widths and weights stay within 1 %.
+
+**What breaks**, for a program that calls the library. The command line keeps its options and columns.
+
+| 2.1 | 3.0 |
+| ---- | ---- |
+| `verdict::Reason`, matched variant by variant | Two more: `SecondImage` and `StreakCover` |
+| `PixelNoise`, matched variant by variant | One more: `Resampled` |
+| `rho` of `PlaneMeasurement` and `photometry::ApertureNoise`: `[[f64; 5]; 5]` | `[[f64; 7]; 7]`, the correlation up to 3 px |
+| `verdict::FrameSignals` and `FrameAggregates` built by hand | New fields: `second_image_light` in both, `streak_cover` in `FrameSignals` |
+| `SeedOutcome` built by hand | New field `maxima`: how many peaks the detection found on the star or trail |
+| `streak::COVER_MIN_SEEDS` | Gone |
+| 1 added to `CRPIX` of `WcsSolution::to_fits_headers` | Add nothing: the cards count from 1 |
 
 ### Added
 
