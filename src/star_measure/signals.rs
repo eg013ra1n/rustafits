@@ -9,7 +9,8 @@
 //!   bit, extended seeds included (R6 is reverted), never by the released `in_statistic()`.
 //! - **`top_axis`** = the median f_min / f_maj over the fits of the [`TOP_SEEDS`] (200) seeds of highest pre-fit SNR
 //!   among the seeds the screen read, whatever their outcome: a trailed frame's brightest sources are lines even where
-//!   the fit refuses them. A seed with no fitted widths drops out; a tie in the pre-fit SNR keeps the seed order.
+//!   the fit refuses them. A seed with no fitted widths drops out; a tie in the pre-fit SNR keeps the seed order. A trail
+//!   that the detection cut into pieces is one seed and counts as often as it had pieces ([`super::SeedOutcome::maxima`]).
 //!
 //!   A satellite is one object, so it counts once (Athenaeum #33): it is brighter than the stars and the detection cuts it
 //!   into 65 to 170 seeds, which fill the 200 places. Only when the median is at most [`TRAIL_TOP_AXIS`] is the one straight
@@ -81,8 +82,9 @@ pub(crate) fn top_axis<'a>(stars: impl IntoIterator<Item = &'a SeedOutcome>) -> 
     }
     let Some(line) = Line::holding_most(&top) else { return read };
     let long_seeds: Vec<&SeedOutcome> = top.into_iter().filter(|s| long(axis(s))).collect();
-    let on_line = long_seeds.iter().filter(|s| line.holds(s)).count();
-    if 2 * on_line <= long_seeds.len() {
+    let maxima = |s: &&SeedOutcome| s.maxima as usize;
+    let on_line: usize = long_seeds.iter().filter(|s| line.holds(s)).map(maxima).sum();
+    if 2 * on_line <= long_seeds.iter().map(maxima).sum() {
         return read;
     }
     let off: Vec<&SeedOutcome> = stars.into_iter().filter(|s| !line.holds(s)).collect();
@@ -122,7 +124,7 @@ impl Line {
                 if !(line.holds(a) && line.holds(b)) {
                     continue;
                 }
-                let n = top.iter().filter(|s| line.holds(s)).count();
+                let n = top.iter().filter(|s| line.holds(s)).map(|s| s.maxima as usize).sum();
                 if n > best.0 {
                     best = (n, Some(line));
                 }
@@ -151,7 +153,7 @@ fn axis(s: &SeedOutcome) -> f64 {
 }
 
 fn median_axis(top: &[&SeedOutcome]) -> (Option<f64>, usize) {
-    let mut ratios: Vec<(f64, f64)> = top.iter().map(|s| (axis(s), 1.0)).collect();
+    let mut ratios: Vec<(f64, f64)> = top.iter().map(|s| (axis(s), f64::from(s.maxima))).collect();
     (weighted_median(&mut ratios), top.len())
 }
 
@@ -216,6 +218,22 @@ mod tests {
         s.fit = StarFit { pre_snr: pre, ..voter(len, len * ratio, angle) };
         s.theta_solved = angle;
         s
+    }
+
+    #[test]
+    fn a_trail_counts_in_top_axis_as_often_as_it_had_pieces() {
+        // 30 round heads, and beside each a tail that the detection cut into `n` pieces
+        let field = |n: u32| -> Vec<SeedOutcome> {
+            let tail = |x: f64, y: f64| SeedOutcome { maxima: n, ..piece(x, y + 9.0, Some(20.0), 12.0, 0.2, 1.5) };
+            (0..30)
+                .map(|i| (100.0 * f64::from(i % 6), 100.0 * f64::from(i / 6)))
+                .flat_map(|(x, y)| [piece(x, y, Some(50.0), 3.0, 0.9, 0.0), tail(x, y)])
+                .collect()
+        };
+        for (pieces, want) in [(1, 0.55), (3, 0.2)] {
+            let (axis, n) = top_axis(&field(pieces));
+            assert!(axis.is_some_and(|a| (a - want).abs() < 1e-12) && n == 60, "{pieces} pieces: {axis:?} of {n}");
+        }
     }
 
     /// A seed with pre-fit SNR `pre` and axis ratio `ratio`, all at one place.

@@ -19,8 +19,10 @@
 //!    disc with the shadow of the central obstruction in it (Tokovinin & Heathcote 2006). A slight defocus, or one of a
 //!    telescope without an obstruction, gives soft discs and is not caught.
 //!
-//! A frame that is not measured can be Trailed by the axis ratio alone, which is read off the seeds, not the voters: when every
-//! star is a line there are no voters. It can be Defocused as well.
+//! A frame that is not measured has no voters, and the signals read off them say nothing. When every star is a line there are no
+//! voters either: such a frame is Trailed by the axis ratio of its brightest seeds, when lines cover more than [`TRAIL_COVER`]
+//! of the field. The cover tells it from a frame without stars, whose brightest seeds are hot pixels or one satellite. A frame
+//! that is not measured can be Defocused as well.
 //!
 //! The limits on the ring stars were set by inspecting real frames; they are not from a publication.
 //!
@@ -42,6 +44,9 @@ pub const TRAIL_ECC: f64 = 0.88;
 pub const TRAIL_CHI: f64 = 0.32;
 /// Trailed: the median minor-to-major axis ratio of the 200 brightest seeds at most this, one satellite's line set aside.
 pub const TRAIL_TOP_AXIS: f64 = 0.47;
+/// Trailed, on a frame that is not measured: lines cover more than this share of the field ([`super::streak`]). One straight line
+/// reads at most 15 / 64 = 0.23. It is the default of starloom's bar for a grossly trailed frame.
+pub const TRAIL_COVER: f64 = 0.30;
 /// Defocused: at least this many of the tested stars are rings.
 pub const DEFOCUS_MIN_RINGS: u32 = 5;
 /// Defocused: the ring stars are at least this share of the frame's testable stars (a quarter; exactly a quarter fires).
@@ -57,6 +62,8 @@ pub struct FrameSignals {
     pub ecc: Option<f64>,
     /// The median axis ratio (fmin / fmaj) of the 200 brightest seeds' fits, one satellite's line set aside.
     pub top_axis: Option<f64>,
+    /// The share of the field that streaks cover ([`super::PlaneMeasurement::streak_cover`]). Read on a frame that is not measured.
+    pub streak_cover: Option<f64>,
     /// The elongation of the median star's light where most bright stars have another at one and the same offset
     /// ([`super::FrameAggregates::second_image`]); `None` where they have not.
     pub second_image: Option<f64>,
@@ -162,13 +169,14 @@ pub fn judge(f: &FrameSignals) -> Judgement {
     if !f.measured {
         verdicts.push((Verdict::NotMeasured, vec![Reason::FewerThanTenVoters]));
     }
-    // a frame with no figures is judged by what is not read off the voters: the axis ratio of its brightest seeds, and the
-    // ring census below
+    // a frame with no figures is judged by what is not read off the voters: the axis ratio of its brightest seeds where lines
+    // cover the field, and the ring census below
     let voters = |x: Option<f64>| finite(x).filter(|_| f.measured);
+    let seeds = |x: Option<f64>| finite(x).filter(|_| f.measured || finite(f.streak_cover).is_some_and(|c| c > TRAIL_COVER));
     let trailed: Vec<Reason> = [
         (voters(f.ecc).is_some_and(|e| e >= TRAIL_ECC), Reason::Eccentricity),
         (voters(f.chi).is_some_and(|c| c.abs() >= TRAIL_CHI), Reason::Chi),
-        (finite(f.top_axis).is_some_and(|a| a <= TRAIL_TOP_AXIS), Reason::TopAxis),
+        (seeds(f.top_axis).is_some_and(|a| a <= TRAIL_TOP_AXIS), Reason::TopAxis),
         (voters(f.second_image).is_some_and(|e| e >= TRAIL_CHI), Reason::SecondImage),
     ]
     .into_iter()
@@ -254,15 +262,22 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_not_measured_is_trailed_by_its_brightest_seeds_alone() {
+    fn a_frame_not_measured_is_trailed_where_lines_cover_the_field() {
         let not_measured = (Verdict::NotMeasured, vec![Reason::FewerThanTenVoters]);
         // the voters' signals are not read
         let f = FrameSignals { measured: false, chi: Some(0.9), ecc: Some(0.95), second_image: Some(0.9), ..Default::default() };
         assert_eq!(judge(&f).verdicts, vec![not_measured.clone()]);
         assert_eq!(judge(&FrameSignals::default()).verdicts, vec![not_measured.clone()]);
         // every star is a line, so none votes: the seeds say what is wrong
-        let lines = FrameSignals { top_axis: Some(0.2), ..f };
-        assert_eq!(judge(&lines).verdicts, vec![not_measured, (Verdict::Trailed, vec![Reason::TopAxis])]);
+        let lines = FrameSignals { top_axis: Some(0.2), streak_cover: Some(0.9), ..f };
+        assert_eq!(judge(&lines).verdicts, vec![not_measured.clone(), (Verdict::Trailed, vec![Reason::TopAxis])]);
+        // no stars at all: hot pixels, or one satellite; and a frame whose cover was not stored
+        for streak_cover in [None, Some(f64::NAN), Some(0.0), Some(15.0 / 64.0), Some(TRAIL_COVER)] {
+            assert_eq!(judge(&FrameSignals { streak_cover, ..lines }).verdicts, vec![not_measured.clone()]);
+        }
+        // a measured frame does not ask for it
+        let measured = FrameSignals { top_axis: Some(0.2), streak_cover: None, ..round() };
+        assert_eq!(judge(&measured).verdicts, vec![(Verdict::Trailed, vec![Reason::TopAxis])]);
     }
 
     #[test]

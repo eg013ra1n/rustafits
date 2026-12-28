@@ -1515,7 +1515,7 @@ fn detect_on(
             w: gw,
             h: h.div_ceil(step),
             fwhm: field.fwhm_px / step as f64,
-            widest: envelope.fwhm_px / step as f64,
+            widest: (field.from_stars > 0).then(|| envelope.fwhm_px / step as f64),
         };
         let noise = pass_noise(field.fwhm_px, step);
         let level = |i: usize| match noise {

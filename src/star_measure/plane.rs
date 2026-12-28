@@ -159,6 +159,8 @@ pub struct SeedOutcome {
     /// The level from which a pixel of the seed's windows is saturated (its floor): the local clip on a tie, else the
     /// local clip less the clip's own pixel scatter; infinite when there is no clip.
     pub sat_floor: f64,
+    /// The maxima the detection found on the object: 1, and on a trail its pieces too, which are not in the list.
+    pub maxima: u32,
 }
 
 impl SeedOutcome {
@@ -197,6 +199,7 @@ impl SeedOutcome {
             dchi2: f64::NAN,
             sat_clip: f64::INFINITY,
             sat_floor: f64::INFINITY,
+            maxima: 1,
         }
     }
 }
@@ -986,32 +989,40 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
     let chi_shape: Vec<(&StarFit, f64)> =
         shape::shape_voters(&chi_fits).into_iter().map(|i| (chi_fits[i], chi_voters[i].theta_solved)).collect();
     (f.chi, f.chi_n) = signals::mean_chi(&chi_shape);
-    // a flagged star's fit is not a seed the screen read (the tie rule left it `Unfitted`, #35)
-    (f.top_axis, f.top_n) = signals::top_axis(stars.iter().filter(|s| !s.clip_flagged()));
+    (f.top_axis, f.top_n) = top_axis_of(stars);
     f
+}
+
+/// [`signals::top_axis`] of a list. A flagged star's fit is not a seed the screen read (the tie rule left it `Unfitted`, #35).
+fn top_axis_of(stars: &[SeedOutcome]) -> (Option<f64>, usize) {
+    signals::top_axis(stars.iter().filter(|s| !s.clip_flagged()))
 }
 
 /// The seed list without the pieces of trails, and what goes with each seed.
 struct WithoutPieces {
+    /// Each seed's [`SeedOutcome::maxima`].
+    maxima: Vec<u32>,
     seeds: Vec<Seed>,
     extended: Vec<bool>,
     sat: Option<StarSat>,
 }
 
 impl WithoutPieces {
-    /// `inp`'s list without the seeds that are a `piece` ([`pieces::of_trails`]); the detection's own entries go with them.
-    fn of(inp: &Inputs, detection: Option<&mut DetectionReport>, piece: &[bool]) -> WithoutPieces {
-        fn left<T: Clone>(v: &[T], piece: &[bool]) -> Vec<T> {
-            v.iter().zip(piece).filter(|(_, &p)| !p).map(|(v, _)| v.clone()).collect()
+    /// `inp`'s list without the seeds that have no `maxima` of their own ([`pieces::of_trails`]); the detection's own
+    /// entries go with them.
+    fn of(inp: &Inputs, detection: Option<&mut DetectionReport>, maxima: &[u32]) -> WithoutPieces {
+        fn left<T: Clone>(v: &[T], maxima: &[u32]) -> Vec<T> {
+            v.iter().zip(maxima).filter(|(_, &n)| n > 0).map(|(v, _)| v.clone()).collect()
         }
         if let Some(d) = detection {
-            d.extended = left(&d.extended, piece);
-            d.filter_snr = left(&d.filter_snr, piece);
+            d.extended = left(&d.extended, maxima);
+            d.filter_snr = left(&d.filter_snr, maxima);
         }
         WithoutPieces {
-            seeds: left(inp.seeds, piece),
-            extended: left(inp.extended, piece),
-            sat: inp.sat.map(|s| StarSat { seeds: left(&s.seeds, piece), ..s.clone() }),
+            maxima: left(maxima, maxima),
+            seeds: left(inp.seeds, maxima),
+            extended: left(inp.extended, maxima),
+            sat: inp.sat.map(|s| StarSat { seeds: left(&s.seeds, maxima), ..s.clone() }),
         }
     }
 }
@@ -1038,7 +1049,7 @@ pub(crate) fn assemble(
     // the seeds along one trail are one seed
     let mut detection = detection;
     let lines = detection.as_mut().map(|d| std::mem::take(&mut d.lines)).unwrap_or_default();
-    let whole = pieces::of_trails(inp, &lines, pool).map(|piece| WithoutPieces::of(inp, detection.as_mut(), &piece));
+    let whole = pieces::of_trails(inp, &lines, pool).map(|maxima| WithoutPieces::of(inp, detection.as_mut(), &maxima));
     let inp = &match &whole {
         Some(l) => Inputs { seeds: &l.seeds, extended: &l.extended, sat: l.sat.as_ref(), ..*inp },
         None => Inputs { ..*inp },
@@ -1047,6 +1058,12 @@ pub(crate) fn assemble(
     let seed_extended: Vec<bool> = (0..inp.seeds.len()).map(|i| inp.extended.get(i).copied().unwrap_or(false)).collect();
     let mut frame = fitted.frame;
     let mut stars = fitted.stars;
+    if let Some(l) = &whole {
+        for (s, &n) in stars.iter_mut().zip(&l.maxima) {
+            s.maxima = n;
+        }
+        (frame.top_axis, frame.top_n) = top_axis_of(&stars);
+    }
     // the voters' HFR, SNR, flux and peak, and the frame's snr_weight and psf_signal (Task 7v)
     let figures::Filled { aperture, accepted } = figures::fill(&mut frame, inp, figures_ctx, &stars, sky.median, pool);
     // and the ring pass's own fields onto every accepted fit of the list (Task 8y: the list's fits carry `signal`)
@@ -1926,10 +1943,11 @@ mod tests {
             dchi2,
             sat_clip: _,
             sat_floor: _,
+            maxima,
         } = o;
         let Seed { x, y, peak, flux } = *seed;
         let mut out: Vec<String> = [x, y, peak, flux, *s_half, *theta_solved, *chi2, *chi2_pearson, *dchi2].into_iter().map(bits).collect();
-        out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals}"));
+        out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals} {maxima}"));
         out.extend(fit_bits(fit));
         out
     }

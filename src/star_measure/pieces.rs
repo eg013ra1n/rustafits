@@ -7,7 +7,9 @@
 //! ([`RefusalReason::Line`]):
 //!
 //! - It is a line: the seeds on it, those nearer to its axis than its width, leave the list. The brightest one stays, and
-//!   is refused as one line.
+//!   is refused as one line. It counts for all of them where a figure asks how much of the frame is lines
+//!   ([`SeedOutcome::maxima`]: the streak share and cover, `top_axis`), so a frame whose stars have a round head and a long
+//!   tail reads as trailed as its trails are long.
 //! - It is not: every seed stays, and is fitted as if nothing had been asked. So a pair, a cluster and a nebula keep their
 //!   stars.
 //!
@@ -24,8 +26,9 @@ use super::sat::Verdict;
 use super::seeds::Line;
 use super::{install_in_span, limit};
 
-/// One entry per seed: it is a piece of a brighter seed's trail. `None` when no seed is.
-pub(crate) fn of_trails(inp: &Inputs, lines: &[Line], pool: Option<&Arc<rayon::ThreadPool>>) -> Option<Vec<bool>> {
+/// One entry per seed: how many maxima of the detection its object holds. 1 for a star, 0 for a piece of a brighter seed's
+/// trail, and for that seed 1 and its pieces. `None` when no seed is a piece.
+pub(crate) fn of_trails(inp: &Inputs, lines: &[Line], pool: Option<&Arc<rayon::ThreadPool>>) -> Option<Vec<u32>> {
     if lines.is_empty() {
         return None;
     }
@@ -33,16 +36,16 @@ pub(crate) fn of_trails(inp: &Inputs, lines: &[Line], pool: Option<&Arc<rayon::T
     let on_line: Vec<Vec<u32>> = install_in_span(pool, || {
         lines.par_iter().map_init(RingScratch::default, |sc, l| pieces_of(inp, &grid, l, sc)).collect()
     });
-    let mut piece = vec![false; inp.seeds.len()];
+    let mut maxima = vec![1u32; inp.seeds.len()];
     // the brightest first: a seed that is a piece itself takes none
     for (l, on_line) in lines.iter().zip(on_line) {
-        if !piece[l.head as usize] {
+        if maxima[l.head as usize] > 0 {
             for i in on_line {
-                piece[i as usize] = true;
+                maxima[l.head as usize] += std::mem::take(&mut maxima[i as usize]);
             }
         }
     }
-    piece.contains(&true).then_some(piece)
+    maxima.contains(&0).then_some(maxima)
 }
 
 /// The seeds of `l` that lie on the line its head is fitted as; none when the head's fit is not a line.
@@ -205,7 +208,26 @@ mod tests {
         for &(x, y, _) in off {
             assert_eq!(seeds_near(&m, x, y, 2.0), 1, "the star at ({x:.0}, {y:.0})");
         }
-        assert!(m.streak_share.is_none_or(|s| s < 0.4), "{:?}", m.streak_share);
+        // one line crosses at most 15 of the 64 cells, whatever it weighs in them
+        assert!(m.streak_cover <= 15.0 / 64.0, "{}", m.streak_cover);
+        let on_the_line: u32 = m.stars.iter().filter(|s| s.reason == Some(RefusalReason::Line)).map(|s| s.maxima).sum();
+        let lines = m.stars.iter().filter(|s| s.reason == Some(RefusalReason::Line)).count();
+        assert!(on_the_line as usize > 2 * lines, "{lines} lines hold {on_the_line} maxima");
+    }
+
+    #[test]
+    fn a_round_head_with_a_long_tail_is_told_by_its_tail() {
+        // a jump of the guiding: three quarters of the light in the star, a quarter along a slew of 60 px
+        let stars = stars(15);
+        for deg in [15.0, 65.0] {
+            let mut path = moved(&[(60.0, deg)]);
+            path.iter_mut().for_each(|p| p.2 *= 0.25);
+            path.push((0.0, 0.0, 0.75));
+            let m = measure(&field(&stars, &path, 16));
+            let heads = m.stars.iter().filter(|s| s.accepted()).count();
+            let share = m.streak_share.expect("a judged seed");
+            assert!(heads >= 70 && share > 0.4, "at {deg}: {heads} heads, a share of {share}");
+        }
     }
 
     #[test]

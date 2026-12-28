@@ -11,7 +11,8 @@
 //!    are less than two widths apart, and the second moments of such a pair are at least 0.39 as wide as long: no line.
 //! 2. **As narrow as a star.** A trail is a star's image moved, so it is as wide as a star. The width is read across the
 //!    ridge, along the direction of the strongest curvature, at the ridge's own top between the pixels (Steger 1998), and
-//!    the median over the region's maxima is taken. A nebula and the core of a cluster are wider.
+//!    the median over the region's maxima is taken. A nebula and the core of a cluster are wider. (Trails that are few and
+//!    faint give no star width; then every width passes.)
 //! 3. **As long as a line.** The length is the region's area over its width, so a bend does not shorten it. The kernel's
 //!    width is taken out of both in quadrature, and the object is a line where the fit would call it one: narrower than
 //!    [`LINE_RATIO`] of its length.
@@ -50,9 +51,9 @@ pub(super) struct Plane<'a> {
     pub(super) f: &'a [f32],
     pub(super) w: usize,
     pub(super) h: usize,
-    /// The kernel's width and the widest star's ([`super::WidthEnvelope`]), cells.
+    /// The kernel's width and the widest star's ([`super::WidthEnvelope`]), cells; `None` when no star's width was read.
     pub(super) fwhm: f64,
-    pub(super) widest: f64,
+    pub(super) widest: Option<f64>,
 }
 
 /// The ridge at a cell: its height and place at its own top, across it.
@@ -140,7 +141,8 @@ struct Scratch {
 /// `level(i)` is the detection level at cell `i`: a region that reaches below it is not followed.
 pub(super) fn lines(p: &Plane, cells: &[usize], level: impl Fn(usize) -> f64 + Sync) -> Vec<Line> {
     let seed_at: HashMap<usize, u32> = cells.iter().enumerate().map(|(i, &c)| (c, i as u32)).collect();
-    let widest = p.widest.hypot(p.fwhm);
+    // with no star width to hold a line to, the fit alone says what is one
+    let widest = p.widest.map_or(REACH as f64, |w| w.hypot(p.fwhm));
     let ridges: Vec<Option<(f64, f64)>> = cells
         .par_iter()
         .map(|&c| p.ridge(c).and_then(|r| p.width(&r, widest).map(|w| (r.height, w))))

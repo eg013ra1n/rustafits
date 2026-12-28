@@ -4,8 +4,9 @@
 //! seed is a **streak** when it was refused for one of [`STREAK_REASONS`]: `Line` (the minor axis is under 0.3 of the
 //! major), `Runaway` (the largest window cannot hold it), `CentreAtRim` or `CentreMoved` (the fit left its region).
 //!
-//! - **Streak share**: the share of streaks among the judged seeds, weighted so that a star limit does not change it.
-//!   `None` when no seed was judged.
+//! - **Streak share**: the share of streaks among the judged seeds, weighted so that a star limit does not change it. A
+//!   trail that the detection cut into pieces is one judged seed and weighs as many as it had pieces
+//!   ([`SeedOutcome::maxima`]). `None` when no seed was judged.
 //! - **Streak cover**: the plane is split into [`COVER_CELLS`] × [`COVER_CELLS`] equal cells; a cell with at least
 //!   [`COVER_MIN_SEEDS`] judged seeds, more than half of them streaks by weight, is **streaked**. The cover is the share of
 //!   streaked cells among all 64.
@@ -46,15 +47,11 @@ pub fn is_streak(reason: Option<RefusalReason>) -> bool {
     reason.is_some_and(|r| STREAK_REASONS.contains(&r))
 }
 
-/// A judged seed's design weight: the limit's weight, 1 where none is set (a given position, a clipped star fitted
-/// apart carries 1 already).
-fn design_weight(s: &SeedOutcome) -> f64 {
+/// A judged seed's weight: the limit's design weight, 1 where none is set (a given position, a clipped star fitted
+/// apart carries 1 already), for each maximum of the object.
+fn weight(s: &SeedOutcome) -> f64 {
     let w = s.fit.weight;
-    if w.is_finite() && w > 0.0 {
-        w
-    } else {
-        1.0
-    }
+    f64::from(s.maxima) * if w.is_finite() && w > 0.0 { w } else { 1.0 }
 }
 
 /// The cover cell of a position on a `w` × `h` plane: `floor(x · COVER_CELLS / w)`, clamped to the grid.
@@ -73,22 +70,22 @@ pub(crate) fn facts(stars: &[SeedOutcome], w: usize, h: usize) -> StreakFacts {
     let mut judged = 0usize;
     let (mut all, mut streaked) = (0.0f64, 0.0f64);
     let mut count = [0usize; N];
-    let mut weight = [0.0f64; N];
+    let mut all_weight = [0.0f64; N];
     let mut streak_weight = [0.0f64; N];
     for s in stars.iter().filter(|s| s.reason != Some(RefusalReason::Unfitted)) {
-        let wt = design_weight(s);
+        let wt = weight(s);
         let streak = is_streak(s.reason);
         judged += 1;
         all += wt;
         let k = cell(s.seed.y, h) * COVER_CELLS + cell(s.seed.x, w);
         count[k] += 1;
-        weight[k] += wt;
+        all_weight[k] += wt;
         if streak {
             streaked += wt;
             streak_weight[k] += wt;
         }
     }
-    let streak_cells = (0..N).filter(|&k| count[k] >= COVER_MIN_SEEDS && 2.0 * streak_weight[k] > weight[k]).count();
+    let streak_cells = (0..N).filter(|&k| count[k] >= COVER_MIN_SEEDS && 2.0 * streak_weight[k] > all_weight[k]).count();
     StreakFacts {
         judged,
         share: (judged > 0 && all > 0.0).then(|| streaked / all),
@@ -116,6 +113,18 @@ mod tests {
         let f = facts(&[at(5.0, 5.0, Some(RefusalReason::Unfitted), 0.0)], 80, 80);
         assert_eq!(f, StreakFacts { judged: 0, share: None, cover: 0.0 });
         assert_eq!(facts(&[], 80, 80), StreakFacts { judged: 0, share: None, cover: 0.0 });
+    }
+
+    #[test]
+    fn a_trail_is_one_judged_seed_and_weighs_as_many_as_its_pieces() {
+        let trail = |n: u32| SeedOutcome { maxima: n, ..at(1.0, 1.0, Some(RefusalReason::Line), 2.0) };
+        let round = at(2.0, 1.0, None, 1.0);
+        let list = |n: u32| [trail(n), round.clone(), round.clone(), round.clone(), round.clone(), round.clone()];
+        let whole = facts(&list(1), 80, 80);
+        assert_eq!((whole.judged, whole.share, whole.cover), (6, Some(2.0 / 7.0), 0.0));
+        // four pieces of weight 2 against five stars: over half of the cell
+        let cut = facts(&list(4), 80, 80);
+        assert_eq!((cut.judged, cut.share, cut.cover), (6, Some(8.0 / 13.0), 1.0 / 64.0));
     }
 
     #[test]
