@@ -8,6 +8,7 @@
 
 use super::fits_header_reader::parse_fits_f64;
 use super::keys::{normalize_keyword, HeaderKeyMap};
+use super::smart_scopes::seestar_camera;
 
 /// Number or text: how a keyword's raw value is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,9 +165,13 @@ fn resolve_field<S: AsRef<str>>(field: HeaderField, order: &[S], keys: &HeaderKe
 }
 
 /// A field's value under the default rules: the first keyword of [`HeaderField::default_chain`] that gives a usable
-/// value. An unparsable or non-finite number, or a blank text, falls through to the next keyword.
+/// value. An unparsable or non-finite number, or a blank text, falls through to the next keyword. The camera
+/// of a Seestar without `INSTRUME` is the model in `CREATOR`.
 pub fn resolve_default(field: HeaderField, map: &HeaderKeyMap) -> Option<HeaderValue> {
-    resolve_field(field, field.default_chain(), map)
+    resolve_field(field, field.default_chain(), map).or_else(|| {
+        let camera = (field == HeaderField::Instrume).then(|| seestar_camera(map)).flatten();
+        camera.map(|model| HeaderValue::Text(model.to_string()))
+    })
 }
 
 /// Athenaeum's `resolve.rs` tests that use the default chains only, bodies unchanged. Not copied: the tests of a user

@@ -76,18 +76,22 @@ pub fn super_pixel_debayer_u16(
     height: usize,
     pattern: BayerPattern,
 ) -> (Vec<f32>, usize, usize) {
+    super::check_len(input.len(), width, height, 1);
     let out_w = width / 2;
     let out_h = height / 2;
     let plane_size = out_w * out_h;
     let mut output = vec![0f32; plane_size * 3];
+    if pattern == BayerPattern::None {
+        return (output, out_w, out_h);
+    }
 
     let (r_plane, rest) = output.split_at_mut(plane_size);
     let (g_plane, b_plane) = rest.split_at_mut(plane_size);
 
     r_plane
-        .par_chunks_mut(out_w)
-        .zip(g_plane.par_chunks_mut(out_w))
-        .zip(b_plane.par_chunks_mut(out_w))
+        .par_chunks_mut(out_w.max(1))
+        .zip(g_plane.par_chunks_mut(out_w.max(1)))
+        .zip(b_plane.par_chunks_mut(out_w.max(1)))
         .enumerate()
         .for_each(|(y, ((r_row, g_row), b_row))| {
             debayer_u16_row(input, width, y, out_w, r_row, g_row, b_row, pattern);
@@ -333,6 +337,7 @@ pub fn super_pixel_debayer_f32(
     height: usize,
     pattern: BayerPattern,
 ) -> (Vec<f32>, usize, usize) {
+    super::check_len(input.len(), width, height, 1);
     if pattern == BayerPattern::None {
         let out_w = width / 2;
         let out_h = height / 2;
@@ -348,9 +353,9 @@ pub fn super_pixel_debayer_f32(
     let (g_plane, b_plane) = rest.split_at_mut(plane_size);
 
     r_plane
-        .par_chunks_mut(out_w)
-        .zip(g_plane.par_chunks_mut(out_w))
-        .zip(b_plane.par_chunks_mut(out_w))
+        .par_chunks_mut(out_w.max(1))
+        .zip(g_plane.par_chunks_mut(out_w.max(1)))
+        .zip(b_plane.par_chunks_mut(out_w.max(1)))
         .enumerate()
         .for_each(|(y, ((r_row, g_row), b_row))| {
             debayer_f32_row(input, width, y, out_w, r_row, g_row, b_row, pattern);
@@ -592,5 +597,43 @@ fn debayer_f32_sse2_row(
         r_row[rx] = r;
         g_row[rx] = g;
         b_row[rx] = b;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows are read through raw pointers: a slice shorter than the image must stop here, not be read past its end.
+    #[test]
+    #[should_panic(expected = "samples")]
+    fn a_short_slice_is_refused_u16() {
+        // the slice lies in a larger buffer, so that the test itself reads nothing foreign
+        let buffer = [7u16; 256];
+        super_pixel_debayer_u16(&buffer[..32], 16, 4, BayerPattern::Rggb);
+    }
+
+    /// The rows are read through raw pointers: a slice shorter than the image must stop here, not be read past its end.
+    #[test]
+    #[should_panic(expected = "samples")]
+    fn a_short_slice_is_refused_f32() {
+        // the slice lies in a larger buffer, so that the test itself reads nothing foreign
+        let buffer = [7.0f32; 256];
+        super_pixel_debayer_f32(&buffer[..32], 16, 4, BayerPattern::Rggb);
+    }
+
+    #[test]
+    fn no_pattern_is_no_colour_for_either_sample_type() {
+        let data: Vec<u16> = (100..124).collect();
+        let floats: Vec<f32> = data.iter().map(|&v| f32::from(v)).collect();
+        let zeros = (vec![0.0; 18], 3, 2);
+        assert_eq!(super_pixel_debayer_u16(&data, 6, 4, BayerPattern::None), zeros);
+        assert_eq!(super_pixel_debayer_f32(&floats, 6, 4, BayerPattern::None), zeros);
+    }
+
+    #[test]
+    fn a_one_pixel_wide_mosaic_gives_nothing() {
+        assert_eq!(super_pixel_debayer_u16(&[1; 6], 1, 6, BayerPattern::Rggb), (vec![], 0, 3));
+        assert_eq!(super_pixel_debayer_f32(&[1.0; 6], 1, 6, BayerPattern::Rggb), (vec![], 0, 3));
     }
 }

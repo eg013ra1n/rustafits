@@ -48,6 +48,35 @@ fn kw(name: &str, value: &str) -> String {
     format!(r#"<FITSKeyword name="{name}" value="{value}" comment=""/>"#)
 }
 
+/// The names of issue #21 (R24) and the smart telescopes: the facts and the key map agree, the text keeps the entities.
+#[test]
+fn entities_are_decoded_and_smart_telescopes_named() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("names.xisf");
+    let names = [("OBJECT", "'M81 &amp; M82'"), ("FILTER", "&apos;H&#945; &lt;7 nm&gt;&apos;"), ("TELESCOP", "'A & B &amp; C'")];
+    write_xisf(&path, "2:2:1", &names.map(|(k, v)| kw(k, v)).concat(), 4);
+    let facts = read_frame_facts(&path).unwrap();
+    let keys = read_header_key_map(&path).unwrap();
+    let (format, text) = header_text(&path).unwrap();
+    assert!(text.contains("OBJECT = M81 &amp; M82\n"), "{text}");
+    for keys in [keys, header_key_map(format, &text)] {
+        assert_eq!(keys.get("OBJECT"), Some("M81 & M82"));
+        assert_eq!(keys.get("FILTER"), Some("Hα <7 nm>"));
+        assert_eq!(keys.get("TELESCOP"), Some("A & B &amp; C"), "a bare & leaves the value as written");
+    }
+    assert_eq!((facts.object.as_deref(), facts.filter.as_deref()), (Some("M81 & M82"), Some("Hα <7 nm>")));
+
+    let mut cards = ["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 2", "NAXIS2  = 2"].map(String::from).to_vec();
+    cards.extend(["ORIGIN  = 'DWARFLAB'", "CREATOR = 'ZWO Seestar S50 Pro'"].map(String::from));
+    for (name, imagetyp) in [("M17_60s60_Astro_20250523-031603960_15C.fits", Some("Light")), ("raw_15s_60_0000.fits", None)] {
+        let path = dir.path().join(name);
+        write_fits(&path, &cards, &[0; 4]);
+        let facts = read_frame_facts(&path).unwrap();
+        assert_eq!(facts.imagetyp.as_deref(), imagetyp, "{name}");
+        assert_eq!(facts.instrume.as_deref(), Some("Seestar S50 Pro"));
+    }
+}
+
 /// Every keyword name of a header text, read by the card rule.
 fn fits_keys(text: &str) -> Vec<String> {
     fits_header_reader::FitsHeader::from_header_text(text)
@@ -202,7 +231,7 @@ fn the_key_map_of_a_file_equals_the_key_map_of_its_stored_text() {
     }
     let f = read_header_key_map(&fits).unwrap();
     assert_eq!(f.number("EGAIN"), Some(1.5), "FITS: the first card wins");
-    assert_eq!(f.get("FILTER"), Some("Long filter  two"));
+    assert_eq!(f.get("FILTER"), Some("Long filter   two"));
     let x = read_header_key_map(&xisf).unwrap();
     assert_eq!(x.number("EGAIN"), Some(2.5), "XISF: the last element wins");
     assert_eq!(x.get("FILTER"), Some("Ha / 7nm"));
@@ -294,13 +323,13 @@ fn xisf_rule_pins_the_catalogs_results() {
     // sk-x08, xu-09, xv-13.
     assert_eq!(xisf_x(&kw(" XBAYROFF", "1")), None);
     assert_eq!(xisf_x(&kw("xbayroff", "1")), None);
-    // The raw attribute is read, a character reference stays text.
-    assert_eq!(xisf_x(&kw("XBAYROFF", "&#49;")), None);
+    // A character reference is the character. Changed: was None (the raw attribute was read).
+    assert_eq!(xisf_x(&kw("XBAYROFF", "&#49;")), Some(1));
     // The last element of a name wins. Changed: was 0 (the first non-empty value won): sk-x10, xv-15; xv-14 (1 then 0).
     assert_eq!(xisf_x(&format!("{}{}", kw("XBAYROFF", "0"), kw("XBAYROFF", "1"))), Some(1));
     assert_eq!(xisf_x(&format!("{}{}", kw("XBAYROFF", "1"), kw("XBAYROFF", "0"))), Some(0));
-    // Empty elements only: a start / end pair is not read.
-    assert_eq!(xisf_x(r#"<FITSKeyword name="XBAYROFF" value="1"></FITSKeyword>"#), None);
+    // A start / end pair is the same element.
+    assert_eq!(xisf_x(r#"<FITSKeyword name="XBAYROFF" value="1"></FITSKeyword>"#), Some(1));
     // A `<Property>` is not a keyword.
     assert_eq!(xisf_x(r#"<Property id="XBAYROFF" type="Int32" value="1"/>"#), None);
     // A lone quote is no pair of quotes; `'1'0'` has its outer pair stripped and `1'0` is no number.
@@ -333,7 +362,7 @@ fn xisf_number_and_offset_read_as_the_catalog_reads_them() {
     assert!(map.number("D").is_some_and(f64::is_nan), "NaN as written");
     // A fraction is cut, not rounded. Changed: 0.6 was 1: sk-x16, xv-06, xv-12.
     assert_eq!(xisf_bayer_offsets(&xml, None), (Some(0), Some(-1)));
-    for (value, want) in [("1D0", None), ("nan", Some(0)), ("1.5", Some(1)), ("-0.6", Some(0)), ("x", None), ("", None)] {
+    for (value, want) in [("1D0", None), ("nan", None), ("inf", None), ("1e300", None), ("1.5", Some(1)), ("-0.6", Some(0)), ("x", None), ("", None)] {
         assert_eq!(xisf_x(&kw("XBAYROFF", value)), want, "XBAYROFF {value:?}");
     }
 }
@@ -411,7 +440,7 @@ fn fits_rule_pins_the_catalogs_results() {
     assert_eq!(egain(&["EGAIN", "EGAIN   = 1.5"]), Some(1.5));
     assert_eq!(egain(&["HIERARCH EGAIN = 1.5"]), Some(1.5));
     assert_eq!(egain(&[" EGAIN  = 1.5"]), Some(1.5));
-    assert_eq!(egain(&["EGAIN   = '1.5&'"]), Some(1.5));
+    assert_eq!(egain(&["EGAIN   = '1.5&'"]), None);
     assert_eq!(egain(&["EGAIN   = '1.&'", "CONTINUE  '5'"]), Some(1.5));
     assert_eq!(egain(&["EGAIN   = 1.5D0 / e-/ADU"]), Some(1.5));
     assert_eq!(egain(&["EGAIN   = 1.5", "EGAIN   = 2.5"]), Some(1.5));
@@ -436,7 +465,7 @@ fn fits_bayer_offsets_are_the_catalogs_columns() {
 /// lower-case HIERARCH card is not `EGAIN`), as Athenaeum's stacker reads it; an XISF one is the key map's number.
 #[test]
 fn the_egain_fact_of_a_fits_header_is_read_on_the_key_as_written() {
-    let egain = |cards: &[&str]| facts::facts_from_fits_header(&fits_header_of(cards)).egain;
+    let egain = |cards: &[&str]| facts::facts_from_fits_header(&fits_header_of(cards), Path::new("x.fits")).egain;
     assert_eq!(egain(&["EGAIN   = 1.5", "EGAIN   = 2.5"]), Some(1.5));
     assert_eq!(egain(&["HIERARCH EGAIN = 1.5"]), Some(1.5));
     assert_eq!(egain(&["HIERARCH egain = 1.5"]), None);
@@ -451,4 +480,40 @@ fn a_frame_facts_document_missing_a_field_decodes() {
     assert_eq!((f.format, f.width, f.height, f.egain, f.origin), (HeaderFormat::Xisf, Some(4), Some(2), None, None));
     let all: FrameFacts = serde_json::from_str(&serde_json::to_string(&FrameFacts::default()).unwrap()).unwrap();
     assert_eq!(all, FrameFacts::default());
+}
+
+#[test]
+fn the_source_pattern_property_is_a_pattern_for_one_channel_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p.xisf");
+    let pattern = |geometry: &str, children: &str| {
+        write_xisf(&path, geometry, children, 48);
+        read_frame_facts(&path).unwrap().bayerpat
+    };
+    let text = r#"<Property id="PCL:CFASourcePattern" type="String">RGGB</Property>"#;
+    let attribute = r#"<Property id="PCL:CFASourcePattern" type="String" value="RGGB"/>"#;
+    for property in [text, attribute] {
+        assert_eq!(pattern("4:4:1", property).as_deref(), Some("RGGB"));
+        assert_eq!(pattern("4:4:3", property), None);
+        // a channel split off by Debayer
+        let split = r#"<Property id="PCL:CFASourceInterpolation" type="String">VNG</Property>"#;
+        assert_eq!(pattern("4:4:1", &format!("{split}{property}")), None);
+        assert_eq!(pattern("4:4:1", &format!("{property}{split}")), None);
+        assert_eq!(pattern("4:4:1", &format!("{property}{}", kw("BAYERPAT", "'GRBG'"))).as_deref(), Some("GRBG"));
+        assert_eq!(pattern("4:4:1", &format!(r#"{property}<ColorFilterArray pattern="BGGR"/>"#)).as_deref(), Some("BGGR"));
+        // a second, smaller or equal image does not speak for the one that is read
+        assert_eq!(pattern("4:4:3", &format!(r#"</Image><Image geometry="4:4:1" sampleFormat="UInt8">{property}"#)), None);
+    }
+    // an image written as an empty element ends there
+    let outside = format!(r#"</Image><Image geometry="8:8:1" sampleFormat="UInt8"/><Metadata>{text}{attribute}</Metadata><Image>"#);
+    assert_eq!(pattern("4:4:1", &outside), None);
+    // the pixel reader knows the four 2x2 cells; an X-Trans pattern is none for the facts either
+    let xtrans = "GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG";
+    for (value, want) in [(xtrans, None), ("RGBG", None), ("", None), (" bggr ", Some("BGGR"))] {
+        assert_eq!(pattern("4:4:1", &text.replace("RGGB", value)).as_deref(), want, "{value}");
+        assert_eq!(pattern("4:4:1", &attribute.replace("RGGB", value)).as_deref(), want, "{value}");
+        let read = crate::ImageConverter::read_header(&path).unwrap().bayer_pattern;
+        assert_eq!(read != crate::BayerPattern::None, want.is_some(), "the pixel reader on {value}");
+    }
+    assert_eq!(pattern("4:4:1", &format!("</Image><Metadata>{text}</Metadata><Image>")), None);
 }

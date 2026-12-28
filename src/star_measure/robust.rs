@@ -589,6 +589,9 @@ pub struct RcrResult {
 /// Three phases of decreasing robustness (median and a line fit to the deviations, median and sample deviation, mean and
 /// standard deviation) are each repeated: while `n·Q(|extreme − μ|/σ) < limit`, the most extreme value is rejected (the high
 /// one of a tie). `limit = 0.5` is Chauvenet's criterion. Below 3 values nothing is rejected.
+///
+/// The values must be finite: with a NaN among them, or both infinities, the location and the scale are NaN and nothing is
+/// rejected.
 pub fn rcr(values: &[f64], limit: f64) -> RcrResult {
     let table = half_normal_table();
     let n = values.len();

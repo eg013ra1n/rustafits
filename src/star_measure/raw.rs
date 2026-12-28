@@ -7,7 +7,7 @@
 //!   the data.
 //! - A float file's full scale is told from its own values ([`mod@crate::scale::float`]).
 //! - A FITS file of `BITPIX` 16 without `BZERO` holds signed values; they are read as written, and such a frame clips at
-//!   32767.
+//!   32767. Under another `BZERO` or `BSCALE` the full scale is the largest value they can state, `BZERO + BSCALE x 32767`.
 //! - `XBAYROFF` and `YBAYROFF` are already applied to the Bayer pattern the frame carries.
 
 use std::path::Path;
@@ -81,6 +81,7 @@ impl RawFrame {
 #[derive(Debug, Default)]
 struct HeaderFacts {
     bitpix: Option<i32>,
+    bzero: f64,
     bscale: f64,
     datamax: Option<f64>,
     egain: Option<f64>,
@@ -113,6 +114,7 @@ fn header_facts(path: &Path, xisf: bool) -> Result<HeaderFacts> {
         };
         Ok(HeaderFacts {
             bitpix: None,
+            bzero: 0.0,
             bscale: 1.0,
             datamax: map.as_ref().and_then(|m| m.number("DATAMAX")),
             egain: map.as_ref().and_then(|m| m.number("EGAIN")),
@@ -122,6 +124,7 @@ fn header_facts(path: &Path, xisf: bool) -> Result<HeaderFacts> {
         let h = fits_header(path).with_context(|| format!("header: {}", path.display()))?;
         Ok(HeaderFacts {
             bitpix: h.get_i32("BITPIX"),
+            bzero: h.get_f64("BZERO").unwrap_or(0.0),
             bscale: h.get_f64("BSCALE").unwrap_or(1.0),
             datamax: h.get_f64("DATAMAX"),
             egain: h.get_f64("EGAIN"),
@@ -204,7 +207,8 @@ fn raw_frame_from(
                     255.0,
                     None,
                 ),
-                // BITPIX 16 with a BZERO other than 0 is unsigned here: a sample under 0 arrives as 0.
+                // BITPIX 16 under BZERO 32768 (or a stated 0, read as one): unsigned samples. Any other zero or scale
+                // arrives as floats, below.
                 _ => (v.iter().map(|&x| f32::from(x)).collect(), 65535.0, None),
             }
         }
@@ -217,8 +221,11 @@ fn raw_frame_from(
                 );
             }
             if sample_type == "i16" {
-                // BITPIX 16 with no BZERO: signed values as written.
-                (v, if facts.bscale == 1.0 { f64::from(i16::MAX) } else { 65535.0 }, None)
+                // BITPIX 16 that is not plain unsigned: the largest value the header's zero and scale can state, which
+                // is 32767 for signed values as written (no BZERO).
+                let end = |stored: i16| facts.bzero + facts.bscale * f64::from(stored);
+                let largest = end(i16::MAX).max(end(i16::MIN));
+                (v, if largest > 0.0 { largest } else { 65535.0 }, None)
             } else if xisf && sample_type == "u8" {
                 // An XISF integer sample is in the file's ADU ([`read_measurement_pixels`]): UInt8 is a 255 full scale,
                 // as a BITPIX 8 FITS file is, and DATAMAX is in the same unit.
@@ -361,7 +368,8 @@ fn raw_frame_from(
 /// [`super::measure_plane`].
 ///
 /// # Errors
-/// The file cannot be read or decoded, it has other than one or three channels, or it states a Bayer pattern on three.
+/// The file cannot be read or decoded, or it has other than one or three channels. A Bayer pattern stated on three channels
+/// is no error: the colours are already there, and the file is read as [`RawPlanes::Rgb`].
 pub fn read_measurement_frame(path: &Path) -> Result<RawFrame> {
     read_measurement_inner(path).map_err(|e| {
         tracing::error!(path = %path.display(), error = %format!("{e:#}"), "measurement frame read failed");
@@ -1369,8 +1377,8 @@ mod tests {
         assert_eq!(facts(&["HIERARCH DATAMAX = 30000"]).0, 30000.0);
         // Blanks in front of the key are trimmed (no gain).
         assert_eq!(facts(&[" EGAIN  = 1.5"]).2, Some(1.5));
-        // A string ending in `&` continues; the marker is dropped (no gain), and CONTINUE cards join on (gain 1.).
-        assert_eq!(facts(&["EGAIN   = '1.5&'"]).2, Some(1.5));
+        // A string ending in `&` goes on in CONTINUE cards (gain 1.); without one the `&` is part of the value.
+        assert_eq!(facts(&["EGAIN   = '1.5&'"]).2, None);
         assert_eq!(facts(&["EGAIN   = '1.&'", "CONTINUE  '5'"]).2, Some(1.5));
         // The first card of a keyword wins.
         assert_eq!(facts(&["EGAIN   = 1.5", "EGAIN   = 2.5"]).2, Some(1.5));
@@ -1426,12 +1434,12 @@ mod tests {
         assert_eq!(gain(keyword("EGAIN", "'1.5' / e-/ADU")), None);
         // An unclosed quote drops the line (gain 1.5).
         assert_eq!(gain(keyword("EGAIN", "'1.5")), None);
-        // The name is trimmed and upper-cased; a character reference stays text (gain 1.5).
+        // The name is trimmed and upper-cased; a character reference is the character (gain 1.5).
         assert_eq!(gain(keyword(" egain", "1.5")), Some(1.5));
-        assert_eq!(gain(keyword("EGAIN", "1&#46;5")), None);
-        // A `<Property>` is not a keyword (gain 1.5), and neither is a start / end pair (gain 1.5).
+        assert_eq!(gain(keyword("EGAIN", "1&#46;5")), Some(1.5));
+        // A `<Property>` is not a keyword (gain 1.5); a start / end pair is one.
         assert_eq!(gain(r#"<Property id="EGAIN" type="Float32" value="1.5"/>"#.to_string()), None);
-        assert_eq!(gain(r#"<FITSKeyword name="EGAIN" value="1.5"></FITSKeyword>"#.to_string()), None);
+        assert_eq!(gain(r#"<FITSKeyword name="EGAIN" value="1.5"></FITSKeyword>"#.to_string()), Some(1.5));
         // DATAMAX goes the same way (the clip is 0.9 x 65535 when read, else the full scale).
         let read_clip = 0.9 * 65535.0;
         assert!((clip(format!("{}{}", keyword("DATAMAX", ""), keyword("DATAMAX", "0.9"))) - read_clip).abs() < 1e-6);
@@ -1835,5 +1843,28 @@ mod tests {
         let dir = std::env::var("STAR_TEST_DIR").expect("STAR_TEST_DIR");
         let f = read_measurement_frame(&Path::new(&dir).join("singles/test.xisf")).unwrap();
         assert_eq!(domain_of(&f), (true, None));
+    }
+
+    /// The full scale of a 16-bit file is the largest value its zero and scale can state.
+    #[test]
+    fn bitpix16_full_scale_is_the_largest_value_the_header_can_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.fits");
+        for (zero, scale, want) in [
+            (Some("20000"), None, 52767.0),
+            (Some("100"), None, 32867.0),
+            (Some("32768"), Some("0.5"), 49151.5),
+            (Some("40"), Some("0.001"), 40.0 + 0.001 * 32767.0),
+            (None, Some("2"), 65534.0),
+            // a negative scale: the lowest stored number is the largest value
+            (Some("32767"), Some("-1"), 65535.0),
+            (None, None, 32767.0),
+            (Some("32768"), None, 65535.0),
+        ] {
+            let cards: Vec<(&str, String)> =
+                [("BZERO", zero), ("BSCALE", scale)].iter().filter_map(|(k, v)| v.map(|v| (*k, v.to_string()))).collect();
+            write_fits(&p, 16, &[2, 2], &cards, &be16(&[10, 20, 30, 40]));
+            assert_eq!(raw(&read_raw_frame(&p).unwrap()), (want, want, None), "BZERO {zero:?} BSCALE {scale:?}");
+        }
     }
 }

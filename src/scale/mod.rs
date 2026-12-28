@@ -278,7 +278,7 @@ impl Accumulator {
                         self.levels[v as usize] += 1;
                     } else if v < 0.0 && v.fract() == 0.0 {
                         self.negative_bits |= v as i32 as u16;
-                    } else if v > 0.0 {
+                    } else if !v.is_nan() {
                         self.fractional = true;
                     }
                 }

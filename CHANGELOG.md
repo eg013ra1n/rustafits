@@ -5,6 +5,150 @@ All notable changes to rustafits will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+`MEASURE_VERSION` goes from 16 to 18: measure your frames again. The figures that change much are those of undebayered
+colour frames (HFR), of aligned frames, and of frames without a stated gain. On a mono light straight from the camera with
+`EGAIN` in its header the medians move by under 1 %. A debayered light lists about 1 % fewer stars, and a stacked image more
+(6 and 17 % on two masters, faint real ones); their noise, widths and weights stay within 1 %.
+
+### Added
+
+- `PixelNoise::Resampled`, for a mono light that was aligned: neighbouring pixels share noise, and hot pixels are still
+  single pixels.
+- `star_measure::domain::covered_pixels` tells which pixels of an aligned image hold data.
+- **A frame whose guiding jumped is called Trailed.** Each star then has a tail or stands twice while its bright part is
+  round. The new reason is `second_image`, the figure `FrameSummary::second_image_light`: the share of the light in the
+  brightest place beside the median star, 3 star widths to 100 px away. Up to 6 % gets no verdict.
+- **A frame with streaks over more than 0.30 of the field is called Trailed**, also when fewer than ten stars were measured. The
+  new reason is `streak_cover`, the figure `FrameSummary::streak_cover`. A satellite covers nothing by itself.
+- **`streak_cover` tells a trailed frame with few stars.** A cell of the field needed five measured stars, which a trailed
+  narrowband frame often does not have. Two trails that are not on one line are enough now.
+  `star_measure::streak::COVER_MIN_SEEDS` is gone.
+
+### Fixed
+
+- **A slanted trail is one star of the list.** It was cut into up to six pieces, which passed as stars, so `streak_share` told a
+  frame of 20 px trails only near 0, 45 and 90 degrees. It tells them now at every angle, bent trails of 25 px and more
+  included. A frame of trails lists fewer stars; on an ordinary one the count moves by under 0.1 %.
+- **The HFR of an undebayered colour frame** was about 1.8 times too large. It is now the radius that holds half of the
+  star's light, as on a mono frame.
+- **Clipped stars of an undebayered colour frame** are counted in `stars_detected`. Some were taken for extended objects.
+- **`FrameSummary::trail_r_squared` is `None` when it was not computed** (fewer than 20 stars measured, or stars narrower
+  than 2 px). It was 0, which reads as "no common direction". `star_measure::trail::trail_r_squared` returns NaN there.
+- **An aligned (registered) frame** is measured on the pixels it covers. The black border was taken for sky, and the smoother
+  noise of interpolated pixels let false stars through: an aligned mono frame could list twice its stars, or give up.
+- **A calibrated frame with its sky near zero** keeps its stars. The gain was taken from that sky, and none passed.
+- **The gain of a raw frame without `EGAIN`** is read from its background without the stars in it. They made it too low, up to
+  5 times on a dense field and 13 times on a small flat one, and the star SNR with it. A flat sky still gives a rough gain:
+  `EGAIN` in the header, or `night_gain`, removes that.
+- **HFR, flux and `snr_weight`** no longer drop by a fifth and more when fewer than 5 stars of a frame stand alone.
+- About 1 % of the stars had their angle held at a limit and read too round. The angle has no limit now.
+- A strip (a side of 128 px or less) gets a background that follows its sky. It was one constant.
+- A frame of 1 or 2 pixels, a position far outside the image, and a plane or mask of the wrong length no longer panic or
+  give wrong stars: nothing is measured there.
+- `PlaneMeasurement::detection` gives the widths of an undebayered colour frame in the frame's own pixels. They were half.
+- **The gain of a night (`night_gain`)** was too high, up to 2.6 times, on a few dithered frames of a dense star field under a
+  steady sky, and too low where faint stars crowd or the sky rises at dawn. `NIGHT_GAIN_VERSION` is 2: measure your nights
+  again. A mono frame that another program aligned (it has an empty border) gives no gain: its interpolation took part of
+  the noise.
+- `night_gain` no longer loses the clipping level to a NaN pixel.
+- The documentation of `star_measure` lists the known limits of the measurement.
+- `ImageAnalyzer::detect_fast*` finds the stars of a FITS file whose values run from 0 to 1 (it found none), so a plate
+  solver works on such files. An image whose sky lies above 65000 or around zero (a sum of frames, 32-bit integers, a
+  calibrated frame without a pedestal) gets its real background and noise, and one above 65000 is no longer very slow.
+  Infinite pixels no longer spoil the noise. `peak`, `flux`, `background` and `noise` are in the image's own unit, and
+  so are the levels of `DetectionLevels::Absolute`.
+- An 8 or 16-bit integer FITS with three planes is drawn in colour. It came out grey, from its red plane.
+- An XISF with an alpha channel is drawn by its own colours, without the alpha.
+- A sky at or below zero, a sky above 65 536 and a frame that is empty over more than half its area are drawn with their
+  tones. They came out black and white, or white all over.
+- The stretch reads the whole frame. An image of 0.5 to 1 megapixel was stretched by its first 500 000 pixels, and larger
+  ones left out the last rows, so pictures can change slightly.
+- The Bayer pattern of an XISF that states it only in PixInsight's property `PCL:CFASourcePattern` is found again (2.1.1
+  lost it). It counts for a one-channel image without `BAYERPAT` and `ColorFilterArray`, when it is one of the four 2x2
+  patterns. A channel that PixInsight's Debayer split off has the property too and stays mono: its
+  `PCL:CFASourceInterpolation` says so.
+- `BITPIX` 16 with a `BZERO` other than 0 or 32768, or a `BSCALE` other than 1, keeps its values, as `Float32`. They were
+  cut to whole numbers from 0 to 65535. A measurement takes the largest value the two can state as the clip level.
+- XISF blocks compressed in subblocks are read, and `pixelStorage="Normal"` is read for any number of channels.
+- A damaged file is an error that says what is wrong: an image larger than the file can hold (it aborted the process), an
+  XISF block shorter than its image, a compressed block that gives fewer bytes than it states, an unknown or missing
+  `sampleFormat`, no channels.
+- An image smaller than the downscale factor is an error. It panicked.
+- **Names outside ASCII are read right.** A FITS card is UTF-8 when its bytes are, else Latin-1 (`Hα` came out as one
+  character for each byte), and the `header` module decodes the XML entities of XISF values (`M81 &amp; M82`).
+- `FrameFacts` states the type of a DWARF light, whose header has none (`Light`, told by the name the telescope gives the
+  file; its darks, flats, biases and stacks stay without a type), and the camera of a Seestar S50 Pro, which only
+  `CREATOR` names.
+- **`ImageAnalyzer::detect_fast*` measures a star about its own centre.** It measured about the pixel it met the star at, so a
+  bright star could get a hundredth of its light and stand far down the brightest-first list, and a wide or clipped star was
+  pixels off its place. Positions are closer to the fitted ones on nearly every frame we compared, most of all for wide stars and on
+  nebulae, stars side by side are told apart more often, and it is faster. The list of every image changes: solve again where
+  you compare solutions.
+- `ImageAnalyzer::with_centroid_refine` fits faint stars on a bright sky (it started from a wrong height and gave some up), and
+  a fit that never left its start is no longer returned as one, with a `fwhm` of 7.06.
+- **An output that is one of the inputs is refused**, by any spelling of its path, link or letter case. A FITS file named
+  `.jpg` was replaced by its own picture, and the frame was lost. `ImageConverter::convert` refuses it too.
+- `rustafits DIR -r` reports a subfolder it cannot read and goes on (the exit code is 1), and does not walk a link back to
+  a parent folder again.
+- The `._name.fits` files macOS leaves beside frames are not taken from a folder.
+- Two inputs whose outputs differ only in letter case are refused on Windows and macOS. One replaced the other.
+- `rustafits info` passes over a blank keyword to the next one that has the value.
+- An odd `--downscale` or `with_downscale` factor holds for a debayered image: 3 gave half the size, not a third.
+- The example `analyze_batch` without files prints how to call it.
+- **A damaged FITS file is an error with its reason.** A wrong size in a gzipped, compressed or extension file panicked, a
+  tile-compressed file could keep the reader busy forever, take gigabytes of memory or give an empty image, and a file
+  without an `END` card was read into memory whole.
+- A FITS file with a character outside ASCII in a comment (a Latin-1 degree sign) reads in every form. The card was lost,
+  and the gzipped or compressed file was refused.
+- A FITS image is read when a later extension of the file is cut short. An image with a real fourth axis is refused; its
+  first plane was read as the whole.
+- `BLANK` pixels of an integer FITS image are NaN in `read_stored` and in a `Float32` result of `read_raw`. An 8-bit image
+  with values below 0 or above 255 (`BZERO` -128) keeps them, as `Float32`.
+- The first of a repeated FITS card counts for the pixels too, as in the `header` module. `BAYERPAT` is read in any letter
+  case.
+- A FITS string that ends in `&` keeps it when no `CONTINUE` card follows (a filter named `L&`), and a `<FITSKeyword>` of an XISF
+  that has an end tag is read.
+- `ImageHeader::keywords` lists a FITS string of several cards (`CONTINUE`) as one keyword, and the `header` module keeps
+  the blank between the pieces. A repeated keyword no longer adds to the first, and a `HIERARCH` string continues too.
+- An XISF image whose data stands in the header is read from its own `<Data>`. The first data
+  of the whole header was taken.
+- `FrameFacts` of an XISF file with several images states the size, the sample format and the `ColorFilterArray` of the
+  image that is read. A `<Property>` with an end tag is read.
+- An integer keyword that is `NaN`, infinite or over 64 bits is absent. It read as 0 or as the largest integer.
+- **Pixels fewer than the stated width and height are refused.** `process_data` and `detect_fast_data` / `detect_fast_raw`
+  return an error, and the functions of `processing` panic, where some read memory past the end of the slice.
+- `ImageAnalyzer::with_max_stars` takes any number: under 8 it gives that many stars (it gave 8), and `usize::MAX` is no
+  limit (it panicked). A pixel without a value (NaN) near a star no longer spoils its fit in `with_centroid_refine`.
+- A picture that cannot be written to the end is an error and leaves no file. A full disk went unnoticed for a small JPEG,
+  and a PNG left its first bytes behind.
+- **Saving replaces a file, it no longer writes into it.** An output that was a hard link to the frame, which Windows does not
+  tell from another file, was the frame overwritten. The picture goes into a new file that then takes the name, in the library
+  as in the command, so the folder must be writable and a link at that name is replaced. The new file is never one that is
+  there already.
+- A tile-compressed FITS file with a tile that has no data, or fewer samples than its size, is an error. The missing part came
+  back as zeros.
+- A `BSCALE` or `BZERO` card that states no finite number is an error that names it, it was read as 1 or 0. The rest of the
+  header still reads.
+- Annotation: a star at a NaN, infinite or very far position is not drawn (it left a dot in the corner, or panicked), and a
+  `min_radius` above `max_radius` does not panic.
+- arm64: white is 255 in pictures of float and colour images, it was 254. Other tones may differ by one step from 2.1.
+- `processing`: an image narrower than the downscale factor gives an empty result, not a panic, and
+  `super_pixel_debayer_u16` without a pattern gives zeros as its `f32` twin does.
+- `scale`: a negative value with a fraction marks an integer frame as fractional, so it states no shift and no ceiling.
+- **`platesolving::TransformFitter::fit_wcs` gives the right place.** It put the median star at the image centre, tens to
+  hundreds of pixels off for real star lists. `CRVAL` is now fitted. A SIP fit takes up the whole distortion of its order; it
+  left most of it. Stars on one line, a NaN and a star on the other half of the sky are errors.
+- **`WcsSolution::to_fits_headers` writes `CRPIX` + 1**: positions in this crate count from 0, FITS counts from 1. Do not add 1
+  yourself any more. The header and `sky_to_pixel` both take every term of `AP` / `BP`, linear ones too.
+- `WcsSolution::sky_to_pixel` gives NaN for a position 90 degrees or more away, it panicked. `field_rotation_deg` is
+  documented as what it is, FITS `CROTA2`.
+- The last digits of `fit_pixel` and `fit_wcs` can differ from 2.1: the least squares are solved another way.
+- `build_quads_multi` uses all the stars of a field smaller than `group_size` and passes over a star at NaN.
+  `RansacFilter::filter` gives nothing for fewer than 3 matches, it never returned. `ProperMotionCorrector` moves a star over
+  the pole; elsewhere positions change by hundredths of an arcsecond, more within a degree of a pole.
+
 ## [2.1.1] — 2026-12-27
 
 ### Fixed

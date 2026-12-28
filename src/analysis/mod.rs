@@ -66,11 +66,11 @@ pub struct FastStar {
     /// Pass-1 (intensity-weighted) centroid Y — always the unrefined value.
     /// See [`FastStar::raw_x`] for the full contract.
     pub raw_y: f32,
-    /// Background-subtracted peak value (ADU).
+    /// Background-subtracted peak value, in the unit of the pixels read (as `flux`, `background` and `noise` are).
     pub peak: f32,
-    /// Background-subtracted total flux (ADU).
+    /// Background-subtracted total flux.
     pub flux: f32,
-    /// Aperture-photometry SNR (`flux / sqrt(flux + π r² σ²)`). Discriminates
+    /// Aperture-photometry SNR (`flux / sqrt(flux + π r² σ²)`, in camera counts). Discriminates
     /// compact point sources from extended structure that has high flux but
     /// is spread over a large aperture (galaxy/nebula knots).
     pub snr: f32,
@@ -119,9 +119,10 @@ pub struct FastAnalysisResult {
     pub height: usize,
     /// Stars sorted by flux descending, capped at `max_stars`.
     pub stars: Vec<FastStar>,
-    /// Global background level (ADU).
+    /// Global background level, in the unit of the pixels read: a FITS file's own, camera counts (0 to 65535) for an XISF
+    /// file in the range 0 to 1.
     pub background: f32,
-    /// Background noise sigma (ADU).
+    /// Background noise sigma, in the same unit.
     pub noise: f32,
     /// Per-stage timing breakdown.
     pub timing: FastDetectTiming,
@@ -217,7 +218,7 @@ impl ImageAnalyzer {
     /// Fit a Moffat profile to each star for a better centre (off by default).
     ///
     /// The fitted centre then replaces the rough one in `x` and `y`, and `sx`, `sy` and `fwhm` are filled. A star whose fit is not
-    /// usable (low SNR, an impossible shape, a centre more than 2 px away) keeps its rough centre.
+    /// usable (low SNR, an impossible shape, a centre more than 2 px away, a fit that never left its start) keeps its rough centre.
     pub fn with_centroid_refine(mut self, refine: bool) -> Self {
         self.config.centroid_refine = refine;
         self
@@ -233,6 +234,9 @@ impl ImageAnalyzer {
     ///
     /// The centroids are good to about 0.3 to 0.5 px. No profile is fitted unless [`Self::with_centroid_refine`] asks. For
     /// widths, shapes and frame figures use [`crate::star_measure::analysis_mode`].
+    ///
+    /// The unit of the file does not matter: a float image is read as 0 to 1 or as counts by its own values (it is in counts
+    /// when more than 1 in 1000 of them stand above 2 or below -2, or when all are whole numbers).
     pub fn detect_fast<P: AsRef<Path>>(&self, path: P) -> Result<FastAnalysisResult> {
         let path = path.as_ref();
         match &self.thread_pool {
@@ -250,11 +254,14 @@ impl ImageAnalyzer {
         height: usize,
         channels: usize,
     ) -> Result<FastAnalysisResult> {
+        check_len(data.len(), width, height, channels)?;
+        let run = || {
+            let unit = counts_per_unit(data, width, height, channels, BayerPattern::None);
+            self.run_fast_detection(data, width, height, channels, unit)
+        };
         match &self.thread_pool {
-            Some(pool) => pool.install(|| {
-                self.run_fast_detection(data, width, height, channels)
-            }),
-            None => self.run_fast_detection(data, width, height, channels),
+            Some(pool) => pool.install(run),
+            None => run(),
         }
     }
 
@@ -282,9 +289,16 @@ impl ImageAnalyzer {
             "fast detection stage timing"
         );
 
-        let f32_data = match pixel_data {
-            PixelData::Float32(d) => d,
-            PixelData::Uint16(d) => u16_to_f32(&d),
+        let (f32_data, unit) = match pixel_data {
+            PixelData::Float32(d) => {
+                let mut unit = counts_per_unit(&d, meta.width, meta.height, meta.channels, meta.bayer_pattern);
+                // the XISF reader gives counts already, however dark the image
+                if unit != 1.0 && formats::read_header(path)?.format == crate::FileFormat::Xisf {
+                    unit = 1.0;
+                }
+                (d, unit)
+            }
+            PixelData::Uint16(d) => (u16_to_f32(&d), 1.0),
         };
 
         let mut data = f32_data;
@@ -299,7 +313,7 @@ impl ImageAnalyzer {
             data = debayer::interpolate_green_f32(&data, width, height, meta.bayer_pattern);
         }
 
-        let mut result = self.run_fast_detection(&data, width, height, channels)?;
+        let mut result = self.run_fast_detection(&data, width, height, channels, unit)?;
         result.timing.read_ms = read_ms;
         result.timing.total_ms += read_ms;
         Ok(result)
@@ -310,9 +324,13 @@ impl ImageAnalyzer {
         meta: &ImageMetadata,
         pixels: &PixelData,
     ) -> Result<FastAnalysisResult> {
-        let f32_data = match pixels {
-            PixelData::Float32(d) => std::borrow::Cow::Borrowed(d.as_slice()),
-            PixelData::Uint16(d) => std::borrow::Cow::Owned(u16_to_f32(d)),
+        check_len(pixels.len(), meta.width, meta.height, meta.channels)?;
+        let (f32_data, unit) = match pixels {
+            PixelData::Float32(d) => (
+                std::borrow::Cow::Borrowed(d.as_slice()),
+                counts_per_unit(d, meta.width, meta.height, meta.channels, meta.bayer_pattern),
+            ),
+            PixelData::Uint16(d) => (std::borrow::Cow::Owned(u16_to_f32(d)), 1.0),
         };
 
         let mut data = f32_data.into_owned();
@@ -327,7 +345,7 @@ impl ImageAnalyzer {
             data = debayer::interpolate_green_f32(&data, width, height, meta.bayer_pattern);
         }
 
-        self.run_fast_detection(&data, width, height, channels)
+        self.run_fast_detection(&data, width, height, channels, unit)
     }
 
     /// Fast detection pipeline used by plate solving — luminance extraction
@@ -342,12 +360,16 @@ impl ImageAnalyzer {
     /// Moffat-LM refinement pass runs after detection and may improve
     /// centroid accuracy to ~0.05 px (at SNR≥20). The fast path (refine=false)
     /// is byte-identical to the pre-refinement implementation.
+    ///
+    /// The detector's levels are in camera counts: a plane in another unit is brought to them first (`unit`,
+    /// [`counts_per_unit`]; [`adaptive_detection::ToCounts`]), and the figures of the result are given back in the plane's.
     fn run_fast_detection(
         &self,
         data: &[f32],
         width: usize,
         height: usize,
         channels: usize,
+        unit: f32,
     ) -> Result<FastAnalysisResult> {
         use rayon::prelude::*;
 
@@ -368,6 +390,15 @@ impl ImageAnalyzer {
             Cow::Borrowed(_) => LUM_BORROW_COUNT.with(|c| c.set(c.get() + 1)),
             Cow::Owned(_) => LUM_OWNED_COUNT.with(|c| c.set(c.get() + 1)),
         }
+        let to_counts = adaptive_detection::ToCounts::of(&lum, unit);
+        let lum = if to_counts.is_identity() { lum } else { Cow::Owned(to_counts.apply(&lum)) };
+        let levels = match self.config.detection_levels {
+            DetectionLevels::Absolute { above_bg_1, above_bg_2 } => DetectionLevels::Absolute {
+                above_bg_1: above_bg_1 * to_counts.factor,
+                above_bg_2: above_bg_2 * to_counts.factor,
+            },
+            levels => levels,
+        };
         let prep_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         tracing::debug!(
             stage = "prep",
@@ -377,7 +408,7 @@ impl ImageAnalyzer {
 
         let t_bg = std::time::Instant::now();
         let (background, noise) =
-            adaptive_detection::background_and_noise(&lum, width, height);
+            adaptive_detection::background_and_noise(&lum, width, height, to_counts.blank);
         let background_ms = t_bg.elapsed().as_secs_f64() * 1000.0;
         tracing::debug!(
             stage = "background",
@@ -394,7 +425,7 @@ impl ImageAnalyzer {
             height,
             self.config.max_stars,
             0.8,
-            self.config.detection_levels,
+            levels,
             // Same (lum, width, height) already computed just above for the
             // result's own background/noise fields — lum is not mutated in
             // between, so this is the identical pair the detector would
@@ -478,6 +509,13 @@ impl ImageAnalyzer {
         }
         // --- end PSF refinement -----------------------------------------------
 
+        for star in &mut stars {
+            star.peak /= to_counts.factor;
+            star.flux /= to_counts.factor;
+        }
+        let background = (background - to_counts.offset) / to_counts.factor;
+        let noise = noise / to_counts.factor;
+
         let total_ms = pipeline_start.elapsed().as_secs_f64() * 1000.0;
         tracing::debug!(
             stage = "total",
@@ -502,6 +540,28 @@ impl ImageAnalyzer {
         })
     }
 
+}
+
+/// An error when `len` samples do not hold the image.
+fn check_len(len: usize, width: usize, height: usize, channels: usize) -> Result<()> {
+    let need = width.checked_mul(height).and_then(|n| n.checked_mul(channels.max(1)));
+    anyhow::ensure!(need.is_some_and(|need| len >= need), "{len} samples are too few for an image of {width}x{height}x{channels}");
+    Ok(())
+}
+
+/// The camera counts one unit of a float plane stands for: 65535 when [`mod@crate::scale::float`] reads it in the range 0 to 1,
+/// from above and from below, else 1. A plane whose sky lies far below zero is in counts, though its few stars are the only
+/// values above 2; and so is a plane of whole numbers, however dark it is.
+fn counts_per_unit(data: &[f32], width: usize, height: usize, channels: usize, pattern: BayerPattern) -> f32 {
+    use crate::scale::float::{measured_float_scale, FloatFamily};
+    // a divisor of -1 reads the values below zero by the same rule
+    let in_unit_range =
+        |sign: f32| measured_float_scale(data, sign, width, height, channels, pattern).family == FloatFamily::Unit;
+    if in_unit_range(1.0) && in_unit_range(-1.0) && data.iter().any(|v| v.is_finite() && v.fract() != 0.0) {
+        65535.0
+    } else {
+        1.0
+    }
 }
 
 impl Default for ImageAnalyzer {
@@ -587,6 +647,8 @@ fn refine_centroid_moffat(
             y: sy as f64,
             value: stamp[sy * stamp_w + sx] as f64,
         })
+        // one sample without a value would make every step of the fit worse than its start
+        .filter(|p| p.value.is_finite())
         .collect();
 
     if pixels.len() < 12 {
@@ -602,8 +664,9 @@ fn refine_centroid_moffat(
             let dx = sx as f64 - cx64;
             let dy = sy as f64 - cy64;
             let r_sq = dx * dx + dy * dy;
-            if r_sq > fitting_radius_sq && r_sq <= bg_outer_sq {
-                annulus_vals.push(stamp[sy * stamp_w + sx] as f64);
+            let value = stamp[sy * stamp_w + sx] as f64;
+            if r_sq > fitting_radius_sq && r_sq <= bg_outer_sq && value.is_finite() {
+                annulus_vals.push(value);
             }
         }
     }
@@ -620,7 +683,7 @@ fn refine_centroid_moffat(
     let result = fitting::fit_moffat_2d_fixed_beta(
         &pixels,
         init_bg,
-        (star.peak - background) as f64,
+        star.peak as f64, // above the sky already
         init_cx as f64,
         init_cy as f64,
         init_sigma_d,
@@ -631,6 +694,11 @@ fn refine_centroid_moffat(
         1e-4, // conv_tol
         5,    // max_rejects
     )?;
+
+    // The start is no fit: its width is the guess, not the star's.
+    if !result.moved && !result.converged {
+        return None;
+    }
 
     // Reject non-physical fits.
     let max_alpha = init_sigma_d * 5.0;
@@ -668,9 +736,6 @@ fn refine_centroid_moffat(
     Some((rx, ry, rsx, rsy, rfwhm))
 }
 
-/// Build a boolean mask marking green CFA pixel positions.
-///
-/// Returns a `Vec<bool>` of length `width * height` where `true` marks pixels
 /// Extract luminance from planar RGB data: L = 0.2126R + 0.7152G + 0.0722B
 pub fn extract_luminance(data: &[f32], width: usize, height: usize) -> Vec<f32> {
     use rayon::prelude::*;
@@ -1053,5 +1118,90 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Four stars on a flat sky.
+    fn four_stars() -> Vec<f32> {
+        let stars = [(40.3, 41.7, 9000.0), (120.6, 50.2, 7000.0), (50.4, 130.8, 8000.0), (140.1, 140.6, 6000.0)];
+        make_synthetic_field(192, 192, &stars, 2.0, 100.0)
+    }
+
+    #[test]
+    fn a_buffer_shorter_than_the_image_is_an_error() {
+        let data = vec![1.0f32; 10];
+        let finder = ImageAnalyzer::new();
+        assert!(finder.detect_fast_data(&data, 64, 64, 1).is_err());
+        assert!(finder.detect_fast_data(&vec![1.0; 64 * 64], 64, 64, 3).is_err());
+        assert!(finder.detect_fast_data(&data, usize::MAX, 2, 1).is_err());
+        for bayer_pattern in [BayerPattern::None, BayerPattern::Rggb] {
+            let meta = ImageMetadata {
+                width: 64,
+                height: 64,
+                channels: 1,
+                dtype: crate::types::DataType::Float32,
+                bayer_pattern,
+                flip_vertical: false,
+            };
+            assert!(finder.detect_fast_raw(&meta, &PixelData::Float32(data.clone())).is_err());
+            assert!(finder.detect_fast_raw(&meta, &PixelData::Uint16(vec![1; 10])).is_err());
+        }
+    }
+
+    /// Any count is a count: as many stars as asked for, and no limit is no limit.
+    #[test]
+    fn the_star_count_is_the_one_asked_for() {
+        let data = four_stars();
+        let count = |n| ImageAnalyzer::new().with_max_stars(n).detect_fast_data(&data, 192, 192, 1).unwrap().stars;
+        let all = count(8);
+        assert_eq!(all.len(), 4);
+        for n in 1..=4 {
+            let some = count(n);
+            assert_eq!(some.len(), n);
+            assert!(some.iter().zip(&all).all(|(a, b)| (a.x, a.y) == (b.x, b.y)), "the brightest {n}");
+        }
+        for n in [usize::MAX, usize::MAX / 100, usize::MAX / 6] {
+            assert_eq!(count(n).len(), 4, "{n}");
+        }
+    }
+
+    /// A pixel without a value near a star is left out of its fit.
+    #[test]
+    fn a_nan_near_a_star_does_not_stop_its_fit() {
+        let clean = four_stars();
+        let mut holed = clean.clone();
+        holed[46 * 192 + 46] = f32::NAN;
+        let refined = |data: &[f32]| ImageAnalyzer::new().with_centroid_refine(true).detect_fast_data(data, 192, 192, 1).unwrap().stars;
+        let (clean, holed) = (refined(&clean), refined(&holed));
+        assert_eq!((clean.len(), holed.len()), (4, 4));
+        for (a, b) in clean.iter().zip(&holed) {
+            assert!((a.fwhm - b.fwhm).abs() < 0.05 && (a.x - b.x).abs() < 0.05, "{a:?} {b:?}");
+        }
+    }
+
+    /// The fit starts at the star's own height, also where that is far under the sky's: every star is fitted, with its width.
+    #[test]
+    fn a_star_fainter_than_the_sky_is_refined() {
+        for (sigma, sky, peak) in [(0.5, 30_000.0, 600.0), (1.8, 2000.0, 2000.0), (1.8, 30_000.0, 600.0)] {
+            let stars: Vec<_> = (0..25).map(|k| (40.0 + (k % 5) as f32 * 45.13, 40.0 + (k / 5) as f32 * 45.27, peak)).collect();
+            let data = make_synthetic_field(270, 270, &stars, sigma, sky);
+            let refined = ImageAnalyzer::new().with_centroid_refine(true).detect_fast_data(&data, 270, 270, 1).unwrap().stars;
+            assert_eq!(refined.len(), 25);
+            for s in &refined {
+                assert!(s.fwhm > 0.0 && (s.fwhm - 2.3548 * sigma).abs() < 0.7, "sigma {sigma}, sky {sky}, peak {peak}: {s:?}");
+            }
+        }
+    }
+
+    /// A fit that never left its start says nothing of the star: it is refused, not returned with the start's width.
+    #[test]
+    fn a_fit_that_never_moved_is_no_fit() {
+        let data = make_synthetic_field(100, 100, &[(50.3, 49.8, 5000.0)], 1.8, 2000.0);
+        let star = |peak| FastStar {
+            x: 50.3, y: 49.8, raw_x: 50.3, raw_y: 49.8, peak, flux: 1e5, snr: 300.0, eccentricity: 0.0, sx: 0.0, sy: 0.0, fwhm: 0.0,
+        };
+        let refine = |peak| refine_centroid_moffat(&data, 100, 100, &star(peak), 2000.0, 3.0);
+        assert!((refine(5000.0).expect("a fit").4 - 2.3548 * 1.8).abs() < 0.5);
+        // from a height of nothing no step makes the fit better
+        assert_eq!(refine(1e-6), None);
     }
 }

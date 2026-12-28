@@ -51,7 +51,7 @@ use rayon::prelude::*;
 use tracing::debug;
 
 use super::{
-    knot_bounds, knot_metrics, knot_verdict, KnotVerdict, GAUSSIAN_FWHM_PER_SIGMA, KERNEL_REACH_SIGMAS,
+    knot_bounds, knot_metrics, knot_verdict, Hit, KnotVerdict, GAUSSIAN_FWHM_PER_SIGMA, KERNEL_REACH_SIGMAS,
 };
 use crate::star_measure::fit::Seed;
 
@@ -331,9 +331,9 @@ struct KeptGrid {
 }
 
 impl KeptGrid {
-    fn new(seeds: &[(Seed, f64)], verdicts: &[KnotVerdict]) -> KeptGrid {
+    fn new(seeds: &[Hit], verdicts: &[KnotVerdict]) -> KeptGrid {
         let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-        for (i, (s, _)) in seeds.iter().enumerate() {
+        for (i, (s, _, _)) in seeds.iter().enumerate() {
             if verdicts[i] != KnotVerdict::Structure {
                 let cell = ((s.x / KEPT_CELL_PX).floor() as i64, (s.y / KEPT_CELL_PX).floor() as i64);
                 cells.entry(cell).or_default().push(i);
@@ -343,7 +343,7 @@ impl KeptGrid {
     }
 
     /// The record's kept seeds within `reach` of `(x, y)`.
-    fn near(&self, seeds: &[(Seed, f64)], x: f64, y: f64, reach: f64) -> Vec<usize> {
+    fn near(&self, seeds: &[Hit], x: f64, y: f64, reach: f64) -> Vec<usize> {
         let mut out = Vec::new();
         let cell = |v: f64| (v / KEPT_CELL_PX).floor() as i64;
         for gy in cell(y - reach)..=cell(y + reach) {
@@ -371,7 +371,7 @@ enum Found {
 
 /// Steps 1, 2 and step 4's compact test for one structure seed. They read the record's seeds and verdicts only (no
 /// other rescue), so every structure seed runs in parallel.
-fn find(c: &Ctx, py: Option<&Pyramid>, grid: &KeptGrid, seeds: &[(Seed, f64)], s: &Seed) -> Found {
+fn find(c: &Ctx, py: Option<&Pyramid>, grid: &KeptGrid, seeds: &[Hit], s: &Seed) -> Found {
     let Some(f) = own_scale(c, py, s.x, s.y) else {
         return Found::NoScale;
     };
@@ -413,7 +413,7 @@ fn knot_at(c: &Ctx, x: f64, y: f64, f: f64) -> Option<(Seed, KnotVerdict)> {
 
 /// The rescue on pass 2's seeds and their knot verdicts (steps 1-4). The seeds' order and filter SNRs are kept; only
 /// verdicts flip, and a rescued seed's position, peak and flux change.
-pub(super) fn rescue(c: &Ctx, seeds: &mut [(Seed, f64)], verdicts: &mut [KnotVerdict]) -> Counts {
+pub(super) fn rescue(c: &Ctx, seeds: &mut [Hit], verdicts: &mut [KnotVerdict]) -> Counts {
     let mut counts = Counts::default();
     let structure: Vec<usize> = (0..seeds.len()).filter(|&i| verdicts[i] == KnotVerdict::Structure).collect();
     counts.structure = structure.len();
@@ -424,7 +424,7 @@ pub(super) fn rescue(c: &Ctx, seeds: &mut [(Seed, f64)], verdicts: &mut [KnotVer
     let py = Some(&pyramid);
     let grid = KeptGrid::new(seeds, verdicts);
     let found: Vec<Found> = {
-        let record: &[(Seed, f64)] = seeds;
+        let record: &[Hit] = seeds;
         structure.par_iter().map(|&i| find(c, py, &grid, record, &record[i].0)).collect()
     };
     // In the seeds' order: a seed inside an earlier rescued seed's half scale is a fragment; step 3 runs on the rest.
@@ -488,8 +488,8 @@ mod tests {
             .collect()
     }
 
-    fn seed(x: f64, y: f64) -> (Seed, f64) {
-        (Seed { x, y, peak: 1.0, flux: 1.0 }, 10.0)
+    fn seed(x: f64, y: f64) -> Hit {
+        (Seed { x, y, peak: 1.0, flux: 1.0 }, 10.0, 0)
     }
 
     const SIGMA: &(dyn Fn(&Seed, f64) -> f64 + Sync) = &|_, _| 0.001;

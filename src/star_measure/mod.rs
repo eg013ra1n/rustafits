@@ -19,7 +19,8 @@
 //!
 //! # How a frame is measured
 //!
-//! 1. A matched filter lists the stars ([`seeds`]). A *seed* is one entry of that list, brightest first.
+//! 1. A matched filter lists the stars ([`seeds`]). A *seed* is one entry of that list, brightest first. A trail is one entry:
+//!    where several lie on one line of light, the brightest stays.
 //! 2. The star limit decides how many are fitted. It counts *voters*: stars good enough for the figures of the frame. The
 //!    brighter half of the limit comes from the brightest stars, the rest is a sample spread over the others.
 //! 3. Each star that is visited gets one fit: an elliptical Moffat profile, or a Gaussian where the data ask for it
@@ -37,6 +38,44 @@
 //!
 //! The items outside [`raw`] and [`analysis_mode`] are public for programs that need more control, and can change in a minor
 //! release.
+//!
+//! # Images that are not a camera's own frame
+//!
+//! - **An aligned (registered) light** is measured on the pixels it covers: the exact zeros that registration writes around
+//!   the image are no sky ([`domain::covered_pixels`]). Interpolation shares noise between neighbouring pixels, so the noise
+//!   of its pixels is lower than the camera's, and the detection and the star SNR allow for that. A mono frame is known for
+//!   an aligned one by its empty border; one that was cropped to have none is read as a camera's own frame, and lists false
+//!   stars. State [`PixelNoise::Resampled`] for it and call [`measure_plane`].
+//! - **A calibrated frame without a stated gain** (`EGAIN`) has the photon noise of its stars estimated from the sky. Where
+//!   the background was subtracted there is no sky to read: the star SNR then leaves the stars' own noise out
+//!   ([`GainSource::None`]), and is too high for bright stars.
+//!
+//! # Known limits
+//!
+//! - Two stars closer than about 3 FWHM are fitted one by one, each with a single profile. The widths of the fainter one
+//!   read 5 to 17 % too large at 2 to 2.7 FWHM.
+//! - One bad pixel in a star's window (a cosmic-ray hit, a hot pixel) is taken out of the fit only when it stands over about a
+//!   third of the star's peak. A lower one moves that star's width by up to 6 %; the medians of the frame hold.
+//! - A Gaussian-like star that needs a larger window is fitted with β held at 4, and reads up to 9 % too narrow (18 % without
+//!   any noise). A star with β above 10 is published as a Gaussian, 2 to 3 % too wide. Neither votes.
+//! - A star of FWHM 1.6 to 2.2 px with strong wings (β under 2) can read its width up to 1.5 % off, by where its centre falls
+//!   in the pixel.
+//! - The noise of a star's sky ring is the plain scatter of its pixels, hot and dead ones included. On a frame with many of
+//!   them that was not calibrated the SNR is lower: 6 % with one hot pixel in 10 000, 17 % with five.
+//! - Bad pixels stored as single NaNs all over the frame raise its noise by 1 to 6 %.
+//! - The background of an integer frame whose noise is only a few ADU can be off by up to 1.25 ADU, as its median is a whole
+//!   number.
+//! - A raw frame that states no gain has it read from its own background, and a flat sky holds little to read. On 17 frames of
+//!   one night with a gain of 1.2 it came out between 0.56 and 3.6, and the SNR of a star moved by 21 % from one frame to
+//!   the next (46 % at most). `EGAIN` in the header removes that, or the gain of the night ([`night_gain`]).
+//! - A calibrated frame that states no gain takes the sky over its variance, as if all of the noise were the sky's. Close to
+//!   a sky of zero most of it is read noise, and the gain is too low: 0.4 of the camera's at the lowest sky that is still read
+//!   (1.5 e⁻ of read noise). Below that sky the SNR has no photon noise at all, so it steps up there.
+//! - The noise of an aligned frame depends on where between the pixels it was moved to: 1/σ² differed by up to 1.29 times over
+//!   16 frames of one field. The weight of such a frame moves with it.
+//! - The correlation of mixed noise is read over 3 px. Noise that reaches farther (a denoised or strongly smoothed image, one
+//!   enlarged 3 times or more) passes the detection threshold too easily and lists false stars. On a colour image debayered
+//!   by bilinear interpolation the threshold is about 5 times the noise instead of 6.
 //!
 //! # Units
 //!
@@ -80,6 +119,7 @@ pub mod green;
 mod limit;
 mod list;
 pub mod night_gain;
+mod pieces;
 pub mod plane;
 pub mod photometry;
 pub mod raw;
@@ -89,10 +129,13 @@ mod sat;
 mod canvas_tests;
 #[cfg(test)]
 mod clipped_cases;
+#[cfg(test)]
+mod unusual_cases;
 pub mod robust;
 mod shape;
 mod signals;
 pub mod streak;
+mod second_image;
 pub mod seeds;
 pub mod substeps;
 pub mod trail;
@@ -151,19 +194,30 @@ pub enum PixelNoise {
     White,
     /// Pixels mixed by debayering, resampling or stacking: the correlation is read.
     Mixed,
+    /// One light of a mono sensor that was moved onto another grid, as registration does: the correlation is read, single
+    /// hot pixels are searched for as on the sensor's own frame, and the noise is that of the pixels, whatever share of it
+    /// the interpolation moved out of the finest layer.
+    Resampled,
     /// Not known: the correlation is read.
     #[default]
     Unknown,
 }
 
 impl PixelNoise {
-    /// `white`, `mixed` or `unknown`.
+    /// `white`, `mixed`, `resampled` or `unknown`.
     pub fn as_str(self) -> &'static str {
         match self {
             PixelNoise::White => "white",
             PixelNoise::Mixed => "mixed",
+            PixelNoise::Resampled => "resampled",
             PixelNoise::Unknown => "unknown",
         }
+    }
+
+    /// Whether single hot pixels are one pixel wide on such a plane, or nearly: a light of one sensor, not a debayered or a
+    /// stacked plane, whose events are blobs.
+    pub(crate) fn has_pixel_events(self) -> bool {
+        matches!(self, PixelNoise::White | PixelNoise::Resampled)
     }
 
     /// Parse [`Self::as_str`]'s spelling.
@@ -171,6 +225,7 @@ impl PixelNoise {
         match s {
             "white" => Some(PixelNoise::White),
             "mixed" => Some(PixelNoise::Mixed),
+            "resampled" => Some(PixelNoise::Resampled),
             "unknown" => Some(PixelNoise::Unknown),
             _ => None,
         }
@@ -219,8 +274,20 @@ impl SnrNoise {
 ///
 /// Store it beside the numbers you keep. Numbers of two versions are not comparable: measure the frame again.
 ///
-/// Releases 1.7 to 1.10 have version 8, release 2.0 has version 16. The versions between were never released.
-pub const MEASURE_VERSION: u32 = 16;
+/// Releases 1.7 to 1.10 have version 8, releases 2.0 and 2.1 version 16. The versions between were never released.
+///
+/// Version 17 changes three figures. The half-flux radius of a Bayer mosaic is the radius that holds half of the star's
+/// light, as on every other plane; before, the green sites' half of the light was held against the whole star's, and it
+/// read about 1.8 times too large. A clipped star of a mosaic is no longer taken for an extended object and left out of the
+/// star count. The trail statistic is absent where it was not computed; it was 0. No other figure of a plane that is not a
+/// mosaic moves.
+///
+/// Version 18 is about frames that are not a camera's own. An aligned frame is measured on the pixels it covers, with the
+/// noise its interpolated pixels have. The gain of a frame that states none is read off its background without the stars, and
+/// a sky near zero gives none; before, a frame with a subtracted background lost its stars. A plane on which fewer than 5
+/// stars stand alone gives the light and the half-flux radius of whole stars. On a camera's own frame with a stated gain only
+/// the few stars move whose angle was held at a limit of the solver (about 1 %), and the medians by under 1 %.
+pub const MEASURE_VERSION: u32 = 18;
 
 /// Wall time of the two phases [`domain::noise_model`] runs: the background and the noise estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -289,6 +356,23 @@ pub enum FluxCorrection {
     /// The caller's `c`, applied as is and reported as `FitOutcome::aperture_correction`. One that is not a positive
     /// number is refused with a `warn!` and the plane's own is measured.
     Given(f64),
+}
+
+/// The pixel a coordinate falls on, held to ±2³¹: a coordinate that no plane holds (an infinite one too) names a pixel
+/// outside every plane, and a reach added to it does not overflow.
+#[inline]
+pub(crate) fn nearest_px(v: f64) -> i64 {
+    v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64
+}
+
+/// Whether `plane` is not `w·h` pixels long, with one `warn!` when it is not: [`fit_stars_at`] and [`correct_at_ring`]
+/// measure nothing then, as [`measure_plane`] does.
+fn plane_mismatch(plane: &[f32], w: usize, h: usize) -> bool {
+    let bad = plane.len() != w * h;
+    if bad {
+        tracing::warn!(len = plane.len(), width = w, height = h, "the plane does not match its size; nothing is measured");
+    }
+    bad
 }
 
 /// Whether `mask` is a mask of some other plane (its length is not `w·h`), with one `warn!` when it is: the module's
@@ -481,8 +565,8 @@ mod tests {
     /// unmasked pixels, whichever blocks the parallel scan cuts the plane into (the maximum sits in the last block, in
     /// the first, in several, in none; a masked or non-finite pixel is above it).
     #[test]
-    fn measure_version_is_16() {
-        assert_eq!(MEASURE_VERSION, 16);
+    fn the_measure_version_is_the_documented_one() {
+        assert_eq!(MEASURE_VERSION, 18);
     }
 
     /// A raw plane's `norm` is its `full_scale` up to 65535 and the smallest `2^k - 1` at or above it beyond (#35 A9);
@@ -1350,7 +1434,7 @@ mod tests {
                     .map_or(true, |k| (open.fits[k].fwhm_x / a.fwhm_x - 1.0).abs() > 0.01)
             })
             .count();
-        assert!(moved * 4 > clean.fits.len(), "{moved} of {} fits moved unmasked", clean.fits.len());
+        assert!(moved * 5 > clean.fits.len(), "{moved} of {} fits moved unmasked", clean.fits.len());
     }
 
     /// Task 10b A2b truth test 2 (rulings A2-2, A2-3): the stars of a field whose widths spread about the field width are

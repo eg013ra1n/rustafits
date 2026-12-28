@@ -69,6 +69,9 @@ cargo build --release
 | FITS | `.fits`, `.fit`, `.fts`; gzipped `.fits.gz`; tile-compressed `.fz` (RICE_1, GZIP_1, GZIP_2, HCOMPRESS_1, PLIO_1) | 8, 16 and 32-bit integer, 32 and 64-bit float |
 | XISF | `.xisf`, plain or compressed with zlib, LZ4, LZ4-HC or Zstandard | UInt8, UInt16, UInt32, Float32, Float64 |
 
+A damaged file is an error with its reason. One case has no check: an HCOMPRESS_1 image may compress to a few bytes whatever its
+size, so a damaged header that states a huge one makes the reader ask for that much memory first.
+
 ## The command line
 
 ### Convert
@@ -97,12 +100,12 @@ rustafits osc.fits full.jpg --vng             # colour at the full size of the s
 ```
 
 Inputs are `.fits`, `.fit`, `.fts`, `.fz` and `.xisf` files, or folders holding them. A `.fits.gz` is read when you name
-it, but not picked up from a folder. With exactly two paths, the second is the output if it is `-`, ends in `.jpg`,
+it, but not picked up from a folder, and neither are the `._name.fits` files macOS leaves beside a frame. With exactly two paths, the second is the output if it is `-`, ends in `.jpg`,
 `.jpeg` or `.png`, or does not exist yet.
 
-A batch shows a progress bar and a summary on stderr. A file that fails is reported and the others carry on; the exit
-code is 1 if any failed. Output names are checked before any work starts: an unsupported extension, two inputs with the
-same output, or `-` with several inputs is an error. Each output is written under a temporary name and renamed, so an
+A batch shows a progress bar and a summary on stderr. A file that fails, or a subfolder that cannot be read, is reported
+and the others carry on; the exit code is 1 if any failed. Output names are checked before any work starts: an unsupported
+extension, two inputs with the same output, an output that is one of the inputs, or `-` with several inputs is an error. Each output is written under a temporary name and renamed, so an
 interrupted run leaves no half-written image under the final name.
 
 | Option | Default | Meaning |
@@ -115,7 +118,7 @@ interrupted run leaves no half-written image under the final name.
 | `--threads <N>` | all cores | Threads for pixel work, shared by all jobs |
 | `-q, --quality <Q>` | 95 | JPEG quality, 1 to 100 |
 | `--png-compression <LEVEL>` | fast | `none`, `fast`, `balanced` or `high`. `balanced` makes files less than half the size of `fast`, but takes many times longer |
-| `-d, --downscale <N>` | 1 | Whole-number factor. For a Bayer image the 2x2 debayer already counts as 2: `2` is the debayer only, `4` the debayer and another 2 |
+| `-d, --downscale <N>` | 1 | Whole-number factor. For a Bayer image the 2x2 debayer already counts as 2: `1` and `2` are the debayer only, `4` the debayer and another 2 |
 | `-p, --preview` | off | 2x2 binning for mono images |
 | `--no-debayer` | off | Keep the raw Bayer mosaic, as a grey image |
 | `--vng` | off | Debayer at full resolution (VNG) instead of 2x2 blocks; slower |
@@ -444,7 +447,7 @@ elsewhere.
 ## When something looks wrong
 
 - **The image is all black or all white.** The stretch is computed from the median and the scatter of the frame. A blank
-  or fully saturated frame has nothing to stretch.
+  or fully saturated frame has nothing to stretch. When more than half of a frame is empty (0), the rest sets the stretch.
 - **`--downscale 2` changes nothing on a colour camera's file.** The 2x2 debayer already halves the image. Use `4` or
   more.
 - **`analyze` shows `-` for a frame.** Fewer than 10 good stars were found. Look at the image; a lower

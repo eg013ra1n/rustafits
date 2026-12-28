@@ -45,7 +45,8 @@ Pipeline flow for u16 data:
    folded in (column / row swap of the 2×2 cell: `formats::shift_bayer_pattern`),
    so it addresses the stored pixels as read — in file row order, whatever
    `flip_vertical` says. FITS folds them onto `BAYERPAT`; XISF folds them onto
-   whatever pattern its scan found (`BAYERPAT` or `<ColorFilterArray>`, both
+   whatever pattern its scan found (`BAYERPAT`, else `<ColorFilterArray>`, else,
+   for a one-channel image, the property `PCL:CFASourcePattern`; all with the
    `<FITSKeyword>` offsets). Each reader reads an offset by the catalog's own rule
    (`header`, the rule of Athenaeum's `frames.xbayroff` / `ybayroff` columns, so the
    render, the Analysis and the catalog agree): FITS `FitsHeader::get_i32` on the key
@@ -65,7 +66,9 @@ Pipeline flow for u16 data:
 3. Downscale (integer factor, operates on raw u16 before float conversion when possible)
 4. u16→f32 conversion (SIMD-accelerated)
 5. Preview binning (optional 2x2)
-6. Auto-stretch (median-based STF: `((m-1)*x) / ((2m-1)*x - m)`, max_input always 65536.0)
+6. Auto-stretch (median-based STF: `((m-1)*x) / ((2m-1)*x - m)`, on the range 0..65536, `max_input`; for data outside it
+   the black point goes below 0 and the white point is the highest sample; a frame whose median is its empty value is
+   stretched by the other samples)
 7. Color conversion to interleaved u8 RGB/RGBA
 
 ### Internal Pixel Format
@@ -117,12 +120,11 @@ Pipeline flow for u16 data:
 ### Downstream Users
 
 **Athenaeum** (`athenaeum-core`, through its `rustafits` submodule): `default-features = false, features = ["serde"]`, plus `lm-counters` when its own optional `lm-counters` feature is on (for its probe), and `test-support` as a dev-dependency. It uses:
-- the readers (`ImageConverter::read_raw` throughout);
+- the readers (`ImageConverter::read_raw` throughout), `stored` (the file's own samples), `scale`, `header` and `stats`;
 - `star_measure` (`pub use astroimage::star_measure`): its stacking and LN measure through the module, and, since port plan phase 4, its Analysis tab, Blink and plate-solve gate measure through `analysis_mode` (`raw::read_raw_frame`, `measure_raw_frame`, `FrameSummary`), keeping only the row mapping, the ids and `config_hash`;
 - the render pipeline and `encode_jpeg`;
-- `processing::vng` (calibrated-lights export) and `processing::cfa` (the Analysis tab's green-site path);
-- the `platesolving` types (`WcsSolution`, `SipCoefficients`, `SolveHints`, `ProperMotionCorrector`);
-- `ImageAnalyzer::detect_fast_data`, for its registration detector and its `Peak` seed source.
+- `processing::vng` (calibrated-lights export and the stacker's debayer);
+- the `platesolving` types (`WcsSolution`, `SipCoefficients`, `SolveHints`).
 
 Athenaeum re-exports this crate's `star_measure` (port plan phase 3; its own copy is gone), which since phase 4 also carries `raw`, `green`, `trail` and `analysis_mode`. The module measures stars for its stacking, LN, the Analysis tab, Blink and the plate-solve gate. It is built on `analysis::fitting` (`fit_moffat_2d_bounded`, `PixelSample`), a de facto public API even though `analysis` is private: a change that moves one bit of its output moves Athenaeum's stacking weights and Analysis numbers (its `MEASURE_VERSION` cache key), which the bit pins in `analysis::fitting`'s tests guard. Since 4a1d12f the background mesh and the MRS noise that those weights depend on live in `star_measure/domain/{mesh,mrs}.rs` (pinned in `domain/mod.rs`).
 

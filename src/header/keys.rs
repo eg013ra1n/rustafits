@@ -20,8 +20,8 @@
 
 use std::collections::HashMap;
 
-use super::fits_header_reader::{parse_fits_f64, FitsHeader};
-use super::text::xisf_keyword_pairs;
+use super::fits_header_reader::{parse_fits_f64, whole_part, FitsHeader};
+use super::text::{xisf_keyword_pairs, xisf_value};
 use super::HeaderFormat;
 
 /// First line of the XISF keyword dump `xisf_header_text` writes: title, rule and a blank line.
@@ -72,7 +72,7 @@ impl HeaderKeyMap {
     }
 
     /// A keyword's value as an integer; a fraction is cut off (`0.6` is 0). `None` for an absent keyword or a value that is not a
-    /// number. FITS values may have a Fortran `D` exponent, XISF values may not.
+    /// number that an integer can hold. FITS values may have a Fortran `D` exponent, XISF values may not.
     ///
     /// For the Bayer offsets use [`FrameFacts::xbayroff`](super::FrameFacts::xbayroff) and
     /// [`FrameFacts::ybayroff`](super::FrameFacts::ybayroff): they ask for the keyword exactly as written, this method does not.
@@ -83,9 +83,9 @@ impl HeaderKeyMap {
                 .parse::<i64>()
                 .ok()
                 .map(|n| n as i32)
-                .or_else(|| parse_fits_f64(s).map(|f| f as i32))
+                .or_else(|| parse_fits_f64(s).and_then(whole_part).map(|n| n as i32))
                 .map(i64::from),
-            HeaderFormat::Xisf => s.parse::<i64>().ok().or_else(|| s.parse::<f64>().ok().map(|f| f as i64)),
+            HeaderFormat::Xisf => s.parse::<i64>().ok().or_else(|| s.parse::<f64>().ok().and_then(whole_part)),
         }
     }
 
@@ -116,13 +116,14 @@ impl HeaderKeyMap {
         Self::from_first_wins(h.keywords_in_order().map(|(k, v)| (k.to_string(), v.to_string())))
     }
 
-    /// Later pairs replace earlier ones (XISF `FITSKeyword` elements and dump lines). The map reads as FITS until
+    /// Later pairs replace earlier ones (XISF `FITSKeyword` elements and dump lines, their entities decoded here). The map
+    /// reads as FITS until
     /// [`HeaderKeyMap::with_format`] says otherwise.
     pub(crate) fn from_last_wins(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
         let mut map = HashMap::new();
         for (k, v) in pairs {
             if let Some(k) = normalize_keyword(&k) {
-                map.insert(k, v);
+                map.insert(k, xisf_value(&v));
             }
         }
         Self { map, format: HeaderFormat::Fits }

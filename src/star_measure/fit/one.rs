@@ -91,7 +91,7 @@ const WIDTH_LO: f64 = 0.5;
 /// The upper bound of a width, as a share of the window's half-size.
 const FIT_BOUND: f64 = 0.5;
 /// A minor / major axis ratio under this is a line.
-const LINE_RATIO: f64 = 0.3;
+pub(crate) const LINE_RATIO: f64 = 0.3;
 /// The seed's floor on the half-maximum ellipse's axes, px: `2 × centre_floor`.
 const CENTRE_FLOOR: f64 = 1.0;
 /// A window grown for a fit reaches `GROW` × its major FWHM (at least `GROW_BOUND` × the window, at most the half cap).
@@ -123,6 +123,16 @@ const MIN_RING: usize = 8;
 /// (2^(1/2) − 1))`).
 const FWHM_PER_RHALF_B3: f64 = 1.584_3;
 const LN2: f64 = std::f64::consts::LN_2;
+
+/// The box of the solution `[b, A, x, y, Fx, Fy, θ, ln β]` in a window of half-size `hw`: the acceptance limits. The angle
+/// has none: it is periodic, and a solve held at a bound of it keeps the widths of the wrong axis.
+fn bounds(hw: f64) -> ([f64; 8], [f64; 8]) {
+    let free = f64::INFINITY;
+    (
+        [-free, 1e-12, -(hw - 1.0), -(hw - 1.0), WIDTH_LO, WIDTH_LO, -free, ln_beta_lo()],
+        [free, free, hw - 1.0, hw - 1.0, FIT_BOUND * hw, FIT_BOUND * hw, free, ln_beta_hi()],
+    )
+}
 
 /// Why an accepted fit does not vote (the first that holds, in this order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,8 +535,7 @@ fn fit_in(
         let exact = notes.glim;
         s = if exact { Samples::exact(&pos, &d, fwhm0) } else { Samples::loose(&pos, &d, (off_x, off_y), fwhm0) };
         // the acceptance limits are the bounds: a width at most half the window, the centre inside its rim
-        let lo = [-f64::INFINITY, 1e-12, -(hw - 1.0), -(hw - 1.0), WIDTH_LO, WIDTH_LO, -10.0, lo_ln];
-        let hi = [f64::INFINITY, f64::INFINITY, hw - 1.0, hw - 1.0, FIT_BOUND * hw, FIT_BOUND * hw, 10.0, hi_ln];
+        let (lo, hi) = bounds(hw);
         if let Some(wp) = warm {
             // the refit starts where the first fit ended (the bounds only widened)
             par = wp;
@@ -816,8 +825,7 @@ fn fit_in(
                 dchi = sum(&moffat) - sum(&model);
             } else {
                 // the bounds of the window the loop ended in, as it built them
-                let lo = [-f64::INFINITY, 1e-12, -(hw - 1.0), -(hw - 1.0), WIDTH_LO, WIDTH_LO, -10.0, lo_ln];
-                let hi = [f64::INFINITY, f64::INFINITY, hw - 1.0, hw - 1.0, FIT_BOUND * hw, FIT_BOUND * hw, 10.0, hi_ln];
+                let (lo, hi) = bounds(hw);
                 let mut pb = pm;
                 for q in 0..8 {
                     pb[q] = pb[q].clamp(lo[q], hi[q]);

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -53,6 +53,22 @@ pub fn encode_jpeg(
         libjpeg_turbo_rs::Subsampling::S420,
     )
     .map_err(|e| anyhow::anyhow!("JPEG encoding failed: {e}"))
+}
+
+/// Whether two paths name one existing file: by another spelling, a link, or another letter case on a volume that ignores
+/// it. Windows does not tell two hard links of one file from two files; [`write_file`] keeps the other name's file whole.
+/// Shared with the `rustafits` program; not covered by semantic versioning.
+#[doc(hidden)]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// Output file format, chosen from the output path's extension.
@@ -165,49 +181,45 @@ pub fn save_image_with(
     quality: u8,
     png_compression: PngCompression,
 ) -> Result<()> {
-    match OutputFormat::from_path(path)? {
-        OutputFormat::Png => {
-            let file = File::create(path).context("Failed to create output file")?;
-            let writer = BufWriter::new(file);
-            let color_type = if image.channels == 4 {
-                ColorType::Rgba8
-            } else {
-                ColorType::Rgb8
-            };
-            let (compression, filter) = png_compression.encoder_settings();
-            let encoder = PngEncoder::new_with_quality(writer, compression, filter);
-            encoder
-                .write_image(
-                    &image.data,
-                    image.width as u32,
-                    image.height as u32,
-                    color_type.into(),
-                )
-                .context("PNG encoding failed")?;
-        }
-        OutputFormat::Jpeg => {
-            // RGBA is handed to the encoder as-is — it reads 4 bytes per pixel
-            // and discards alpha itself, so the old de-interleaving Vec
-            // allocation (W*H*3 bytes per frame) is gone. Byte-equality of the
-            // two paths is pinned by
-            // `tests/jpeg_encoder.rs::rgba_input_encodes_identically_to_hand_stripped_rgb`.
-            let jpeg_data = encode_jpeg(
-                &image.data,
-                image.width,
-                image.height,
-                image.channels as usize,
-                quality,
-            )?;
+    let (width, height, channels) = (image.width, image.height, image.channels as usize);
+    // Encoded in memory first: an image the encoder refuses leaves no file.
+    let bytes = match OutputFormat::from_path(path)? {
+        OutputFormat::Png => encode_png(&image.data, width, height, channels, png_compression)?,
+        // RGBA is handed to the encoder as-is: it reads 4 bytes per pixel and discards alpha itself. Byte-equality with
+        // the RGB buffer is pinned by `tests/jpeg_encoder.rs::rgba_input_encodes_identically_to_hand_stripped_rgb`.
+        OutputFormat::Jpeg => encode_jpeg(&image.data, width, height, channels, quality)?,
+    };
+    write_file(path, &bytes).context("Failed to write the output file")
+}
 
-            let file = File::create(path).context("Failed to create output file")?;
-            let mut writer = BufWriter::new(file);
-            writer
-                .write_all(&jpeg_data)
-                .context("Failed to write JPEG data")?;
+/// Write `bytes` as the file `path`: into a new file beside it that then takes its name, so an interrupted or failed write
+/// leaves no part of a picture, and a file that has `path` as one of its names (a hard link, a symbolic link) stays whole
+/// under the others. A device or a pipe is written directly. Shared with the `rustafits` program; not covered by semantic
+/// versioning.
+#[doc(hidden)]
+pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return File::create(path)?.write_all(bytes);
+    }
+    let mut n = 0u32;
+    let (temporary, mut file) = loop {
+        let name = path.with_file_name(format!(".rustafits-{}-{n}.tmp", std::process::id()));
+        // `create_new`: never a file that is there already, nor through a link of that name
+        match File::options().write(true).create_new(true).open(&name) {
+            Ok(file) => break (name, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        if let Err(e) = std::fs::remove_file(&temporary) {
+            tracing::warn!(path = %temporary.display(), error = %e, "unfinished output file not removed");
         }
     }
-
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -355,5 +367,69 @@ mod tests {
         let rgb = synth_rgb(8, 8);
         assert!(encode_jpeg(&rgb, 8, 8, 2, 90).is_err());
         assert!(encode_jpeg(&rgb[..10], 8, 8, 3, 90).is_err());
+    }
+
+    /// A picture that cannot be encoded, or written to the end, leaves no file and is an error in both formats.
+    #[test]
+    fn a_failed_save_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = |width, height| ProcessedImage {
+            data: synth_rgb(width, height),
+            width,
+            height,
+            is_color: true,
+            channels: 3,
+            flip_vertical: false,
+        };
+        for name in ["empty.png", "empty.jpg"] {
+            let path = dir.path().join(name);
+            assert!(save_image(&image(4, 0), &path, 90).is_err(), "{name}");
+            assert!(!path.exists(), "{name}");
+        }
+        #[cfg(target_os = "linux")]
+        for name in ["full.png", "full.jpg"] {
+            let path = dir.path().join(name);
+            std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+            assert!(save_image(&image(8, 8), &path, 90).is_err(), "{name}: no room on the disk");
+            assert!(std::fs::symlink_metadata(&path).is_ok(), "{name}: only a plain file is taken away");
+        }
+    }
+
+    /// Another name of the frame (a hard link: no system tells the two apart by path) is replaced, not written into.
+    #[test]
+    fn a_save_does_not_write_into_another_name_of_the_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("frame.fits");
+        std::fs::write(&frame, "the frame").unwrap();
+        for name in ["hard.jpg", "hard.png"] {
+            let path = dir.path().join(name);
+            std::fs::hard_link(&frame, &path).unwrap();
+            save_image(&synth_image(8, 8), &path, 90).unwrap();
+            assert_eq!(std::fs::read(&frame).unwrap(), b"the frame", "{name}");
+            assert!(std::fs::read(&path).unwrap().len() > 100, "{name}: the picture");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3, "nothing is left beside them");
+    }
+
+    /// A file or a link that has the name of the temporary file is left alone.
+    #[test]
+    fn the_temporary_file_is_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = dir.path().join("frame.fits");
+        std::fs::write(&frame, "the frame").unwrap();
+        let name = |n: u32| dir.path().join(format!(".rustafits-{}-{n}.tmp", std::process::id()));
+        std::fs::hard_link(&frame, name(0)).unwrap();
+        std::fs::write(name(1), "not ours").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&frame, name(2)).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), name(3)).unwrap();
+        }
+        let path = dir.path().join("out.jpg");
+        write_file(&path, b"picture").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"picture");
+        assert_eq!(std::fs::read(&frame).unwrap(), b"the frame");
+        assert_eq!(std::fs::read(name(1)).unwrap(), b"not ours");
+        assert!(!dir.path().join("nowhere").exists());
     }
 }

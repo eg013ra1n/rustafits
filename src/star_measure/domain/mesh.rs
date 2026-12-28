@@ -247,8 +247,9 @@ pub(super) fn interpolate_grid_to_map(
 ) -> Vec<f32> {
     let mut map = vec![0.0_f32; width * height];
 
-    if nx < 2 || ny < 2 {
-        map.fill(grid[0]);
+    // a grid one cell wide or tall still varies along its other axis: the kernel's columns are then all that cell
+    if nx < 2 && ny < 2 {
+        map.fill(grid.first().copied().unwrap_or(0.0));
         return map;
     }
 

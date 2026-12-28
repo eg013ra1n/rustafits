@@ -21,11 +21,20 @@
 //! # Rules
 //!
 //! - **A repeated keyword**: the first FITS card wins; in an XISF file the last `<FITSKeyword>` wins.
+//! - **An XISF file with several images**: the keywords are those of the whole file, `BAYERPAT` among them; the size, the
+//!   sample format and `<ColorFilterArray>` are of the image that is read (the largest). The pixel reader takes `BAYERPAT`
+//!   from that image alone.
 //! - **Bayer offsets** (`XBAYROFF`, `YBAYROFF`) are read by these rules everywhere in the crate, so the picture and the
-//!   measurement agree on the pattern.
+//!   measurement agree on the pattern. In an XISF file they count wherever their `<FITSKeyword>` stands, and shift every
+//!   pattern, one of a `<ColorFilterArray>` too.
 //! - **A gzipped or tile-compressed FITS file, or one whose image is in an extension**, is read by the header of the image
 //!   itself. For a tile-compressed image that is the header the image had before compression (`ZBITPIX` as `BITPIX` and so
 //!   on; the cards of the table that holds the tiles are left out).
+//!
+//! - **Text outside ASCII**: a FITS card is UTF-8 when its bytes are, else Latin-1. The XML entities of an XISF value are
+//!   decoded; [`header_text`] keeps them as written.
+//! - **Smart telescopes**: a DWARF light, whose header has no type, is a `Light` by the name the telescope gave the file (its
+//!   darks, flats, biases and stacks have no type). A Seestar without `INSTRUME` is named by its `CREATOR`.
 //!
 //! [`crate::ImageConverter::read_header`] is another reader: it lists every keyword in file order, as the pixel decoder
 //! sees them.
@@ -42,12 +51,14 @@ mod chains;
 mod facts;
 mod fits_header_reader;
 mod keys;
+mod smart_scopes;
 #[cfg(test)]
 mod tests;
 mod text;
 
 pub use chains::{resolve_default, HeaderField, HeaderValue};
 pub(crate) use facts::{fits_bayer_offsets_of_blocks, xisf_bayer_offsets};
+pub(crate) use fits_header_reader::card_text;
 pub(crate) use text::fits_header;
 pub use facts::{read_frame_facts, FrameFacts};
 pub use keys::{header_key_map, normalize_keyword, HeaderKeyMap};

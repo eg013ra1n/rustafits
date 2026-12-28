@@ -927,3 +927,153 @@ fn convert_subcommand_and_completions() {
         assert!(script.contains("rustafits") && script.contains("analyze") && script.contains("png-compression"), "{shell}");
     }
 }
+
+/// A FITS file under a picture's name must not be replaced by its own picture, however the output reaches it.
+#[test]
+fn the_output_is_never_an_input() {
+    let dir = scratch("output-is-input");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let frame = dir.join("frame.jpg");
+    write_fits(&frame, 64, 48, None);
+    write_fits(&dir.join("x.png"), 64, 48, None);
+    write_fits(&dir.join("frame.fits"), 64, 48, None);
+    write_fits(&dir.join("other.fits"), 64, 48, None);
+    let before = std::fs::read(&frame).unwrap();
+
+    let mut cases: Vec<Vec<&str>> = vec![
+        vec!["frame.jpg"],
+        vec!["x.png", "-f", "png"],
+        vec!["frame.jpg", "-o", "frame.jpg"],
+        vec!["frame.jpg", "sub/../frame.jpg"],
+        vec!["frame.jpg", "-o", "."],
+        // the output of one input is another input
+        vec!["frame.fits", "frame.jpg", "other.fits"],
+    ];
+    // letter case, on a volume that folds it
+    if dir.join("FRAME.JPG").exists() {
+        cases.push(vec!["frame.jpg", "FRAME.JPG"]);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&frame, dir.join("link.jpg")).unwrap();
+        std::fs::hard_link(&frame, dir.join("hard.jpg")).unwrap();
+        cases.push(vec!["frame.jpg", "link.jpg"]);
+        cases.push(vec!["link.jpg", "frame.jpg"]);
+        cases.push(vec!["frame.jpg", "hard.jpg"]);
+    }
+    for args in &cases {
+        let o = run(&dir, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(stderr(&o).contains("would replace the input"), "{args:?}: {}", stderr(&o));
+        assert!(std::fs::read(&frame).unwrap() == before, "{args:?} replaced the frame");
+    }
+    assert!(!dir.join("other.jpg").exists(), "nothing may be written");
+
+    // the library refuses it too
+    let e = ImageConverter::new().convert(&frame, dir.join("sub/../frame.jpg")).unwrap_err();
+    assert!(format!("{e:#}").contains("would replace the input"), "{e:#}");
+    assert!(std::fs::read(&frame).unwrap() == before);
+
+    // an old picture is still replaced
+    std::fs::write(dir.join("other.jpg"), "old").unwrap();
+    assert!(run(&dir, &["other.fits"]).status.success());
+    assert_eq!(jpeg_size(&dir.join("other.jpg")), (64, 48));
+}
+
+/// Two names that are one file on a volume that ignores letter case, and two spellings of one path.
+#[test]
+fn outputs_that_are_one_file_are_refused() {
+    let dir = scratch("one-output");
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    write_fits(&dir.join("a/x.fits"), 64, 48, None);
+    write_fits(&dir.join("a/x.fit"), 64, 48, None);
+    let o = run(&dir, &["a/x.fits", "a/../a/x.fit"]);
+    assert!(!o.status.success() && stderr(&o).contains("would both be written"), "{}", stderr(&o));
+
+    write_fits(&dir.join("M31.fits"), 64, 48, None);
+    write_fits(&dir.join("m31.fit"), 64, 48, None);
+    let o = run(&dir, &["M31.fits", "m31.fit"]);
+    if cfg!(any(windows, target_os = "macos")) {
+        assert!(!o.status.success() && stderr(&o).contains("would both be written"), "{}", stderr(&o));
+    } else {
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert!(dir.join("M31.jpg").is_file() && dir.join("m31.jpg").is_file());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_does_not_stop_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("unreadable");
+    std::fs::create_dir_all(dir.join("in/closed")).unwrap();
+    write_fits(&dir.join("in/a.fits"), 64, 48, None);
+    let closed = dir.join("in/closed");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&closed).is_ok() {
+        return; // root reads everything
+    }
+    let runs = [vec!["in", "-r", "-o", "out/"], vec!["info", "in", "-r"], vec!["info", "--facts", "in", "-r"], vec!["analyze", "in", "-r"]]
+        .map(|args| (run(&dir, &args), args));
+    let named = run(&dir, &["in/closed"]);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (o, args) in &runs {
+        assert_eq!(o.status.code(), Some(1), "{args:?}: the run is not clean");
+        assert!(stderr(o).contains("cannot read directory"), "{args:?}: {}", stderr(o));
+        assert!(args[0] == "in" || stdout(o).contains("a.fits"), "{args:?}: {}", stdout(o));
+    }
+    assert!(dir.join("out/a.jpg").is_file());
+    assert!(!named.status.success() && stderr(&named).contains("cannot read directory"));
+}
+
+/// A link back to a parent folder does not list the tree again, and a link to a folder elsewhere is followed.
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_parent_folder_is_not_walked_again() {
+    use std::os::unix::fs::symlink;
+    let dir = scratch("link-loop");
+    std::fs::create_dir_all(dir.join("in/sub")).unwrap();
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    write_fits(&dir.join("in/a.fits"), 64, 48, None);
+    write_fits(&dir.join("elsewhere/b.fits"), 64, 48, None);
+    symlink("..", dir.join("in/sub/up1")).unwrap();
+    symlink("..", dir.join("in/sub/up2")).unwrap();
+    symlink(dir.join("elsewhere"), dir.join("in/sub/other")).unwrap();
+    let o = run(&dir, &["info", "in", "-r", "--csv"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert_eq!(out.lines().count(), 3, "{out}");
+    assert!(out.contains("a.fits") && out.contains("b.fits"), "{out}");
+}
+
+/// macOS writes `._name.fits` beside `name.fits` on a volume that is not its own; it is no image.
+#[test]
+fn a_folder_is_read_without_the_companions_of_macos() {
+    let dir = scratch("appledouble");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    write_fits(&dir.join("in/a.fits"), 64, 48, None);
+    std::fs::write(dir.join("in/._a.fits"), [0u8, 5, 22, 7]).unwrap();
+    let o = run(&dir, &["in", "-o", "out/", "-v"]);
+    assert!(o.status.success() && stderr(&o).contains("1 converted"), "{}", stderr(&o));
+}
+
+#[test]
+fn info_passes_over_a_blank_keyword_to_its_alternative() {
+    let dir = scratch("info-blank");
+    let extra = ["EXPTIME = '        '".to_string(), "EXPOSURE=                 12.5".to_string()];
+    write_star_field(&dir.join("a.fits"), 1.5, &extra);
+    let o = run(&dir, &["info", "a.fits", "--csv"]);
+    assert_eq!(stdout(&o).lines().nth(1).unwrap(), "a.fits,320x240,u16,-,12.5,-,-,-,-,-");
+}
+
+/// An odd factor shrinks a debayered mosaic by that factor, as it does a mono frame.
+#[test]
+fn an_odd_downscale_factor_holds_for_a_mosaic() {
+    let dir = scratch("odd-downscale");
+    write_fits(&dir.join("osc.fits"), 48, 48, Some("RGGB"));
+    for (d, side) in [("1", 24), ("2", 24), ("3", 16), ("4", 12), ("5", 9), ("6", 8), ("7", 6)] {
+        let o = run(&dir, &["osc.fits", "out.jpg", "-d", d]);
+        assert!(o.status.success(), "-d {d}: {}", stderr(&o));
+        assert_eq!(jpeg_size(&dir.join("out.jpg")), (side, side), "-d {d}");
+    }
+}

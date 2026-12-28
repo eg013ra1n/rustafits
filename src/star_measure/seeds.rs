@@ -24,6 +24,8 @@ use event_mask::{build_d, event_overlay, EventOverlay};
 mod osc_plane;
 pub(crate) use osc_plane::detect_osc;
 mod rescue;
+mod lines;
+pub(crate) use lines::Line;
 #[cfg(test)]
 pub(crate) use osc_plane::super_sum;
 
@@ -32,7 +34,7 @@ use super::domain::{self, BackgroundMesh, NoiseModel, NoiseSource};
 use super::fit::{Seed, WIDTH_START_MIN_PEAK_SNR};
 use super::photometry::SaturationPlane;
 use super::robust::median_f64;
-use super::PixelNoise;
+use super::{nearest_px, PixelNoise};
 use crate::stats::{for_each_stratified, mad_about, median_in_place, MAD_TO_SIGMA};
 
 /// `2√(2 ln 2)`: a Gaussian's FWHM per σ.
@@ -127,7 +129,7 @@ impl FieldWidth {
 const FIELD_WIDTH_FLOOR_READ_PX: f64 = 1.607042;
 
 /// The autocovariance of the 3×3 median of unit white noise, normalised to the pixel variance, by lag class
-/// `(0,0) (1,0) (1,1) (2,0) (2,1) (2,2)` (`|dx|, |dy|` sorted; zero beyond lag 2 = `NOISE_CORR_REACH`): a Monte Carlo of
+/// `(0,0) (1,0) (1,1) (2,0) (2,1) (2,2)` (`|dx|, |dy|` sorted; zero beyond lag 2): a Monte Carlo of
 /// 2.5·10⁸ windows (E2, M1). Derived — nothing is read from the plane (C-10).
 const MEDIAN3_WHITE_COV: [f64; 6] = [0.16612, 0.09492, 0.06085, 0.04497, 0.02959, 0.01463];
 
@@ -150,7 +152,8 @@ fn median_gain(fwhm: f64, step: usize) -> f64 {
                 (1, 1) => 2,
                 (2, 0) => 3,
                 (2, 1) => 4,
-                _ => 5,
+                (2, 2) => 5,
+                _ => continue,
             };
             c[(dy + rr) as usize][(dx + rr) as usize] = MEDIAN3_WHITE_COV[class];
         }
@@ -725,11 +728,16 @@ impl Detection<'_> {
     }
 }
 
+/// A seed of a pass: the seed, its filtered SNR (the maximum's `f` over the σ_f the pass thresholded it at) and the cell
+/// of the pass's grid that holds the maximum.
+type Hit = (Seed, f64, usize);
+
 /// What one pass found: its seeds (unsorted, unmerged) and the numbers the debug line and the
 /// [`DetectionReport`] carry.
 struct PassOutcome {
-    /// Each with its filtered SNR: the maximum's `f` over the σ_f the pass thresholded it at.
-    seeds: Vec<(Seed, f64)>,
+    seeds: Vec<Hit>,
+    /// The filtered plane the maxima are of: what the lines among the maxima are read on ([`lines`]).
+    out: Filtered,
     /// 1.4826·MAD of the filtered plane over the stratified sample: the threshold's σ through Task 10, reported.
     sigma_f_measured: f64,
     /// The σ_f the pass thresholded at: the median of the propagated map over the stratified sample, or
@@ -791,6 +799,14 @@ impl GainSource {
             GainSource::Unmixed
         } else {
             read().map_or(GainSource::None, GainSource::Read)
+        }
+    }
+
+    /// The same source without the stars' part of what was read ([`NoiseCorrelation::without_stars`]).
+    fn without_stars(self, fwhm: f64) -> GainSource {
+        match self {
+            GainSource::Read(c) => GainSource::Read(c.without_stars(fwhm)),
+            other => other,
         }
     }
 
@@ -950,10 +966,11 @@ fn run_pass(
         let den = out.den.at(i, gw) as f64;
         let flux = ratio * out.f[i] as f64 / den.sqrt();
         let snr = out.f[i] as f64 / sigma_at(cx, cy).unwrap_or(sigma_f_measured);
-        seeds.push((Seed { x, y, peak, flux }, snr));
+        seeds.push((Seed { x, y, peak, flux }, snr, i));
     }
     Some(PassOutcome {
         seeds,
+        out,
         sigma_f_measured,
         sigma_f,
         gain,
@@ -963,7 +980,7 @@ fn run_pass(
 
 /// Sorted by `flux` descending (stable), a seed whose centroid lies within [`SAME_STAR_PX`] of a brighter kept one is
 /// the same star and dropped. Each seed carries its filtered SNR (the pass's `f / σ_f` at its maximum) along.
-fn sort_and_merge(mut seeds: Vec<(Seed, f64)>) -> Vec<(Seed, f64)> {
+fn sort_and_merge(mut seeds: Vec<Hit>) -> Vec<Hit> {
     seeds.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
     let mut grid: HashMap<(i64, i64), Vec<(f64, f64)>> = HashMap::new();
     let mut kept = Vec::with_capacity(seeds.len());
@@ -1087,8 +1104,9 @@ pub(crate) fn detect(
 
 /// [`detect`] on the plane's one background mesh when the caller already computed it ([`super::measure_plane`],
 /// ruling Q4: [`domain::background_mesh`] over the same present pixels, with its noise map; moved in, so its
-/// background map is freed once the plane is background-subtracted) and with the plane's saturation inputs (the knot
-/// tests' near-clip exemption); `None` = the mesh computed here, no exemption.
+/// background map is freed once the plane is background-subtracted) and with the knot tests' near-clip exemption
+/// (`near_clip` says whether a seed, in this plane's pixels, stands near the clip); `None` = the mesh computed here, no
+/// exemption.
 ///
 /// `event_mask` (spec §4.2, rule M): the plane is a mono plane, so its single-pixel events (a hot pixel, one pixel of a
 /// hot pair, a cosmic-ray hit) are in-painted before pass 2, the width reads, the centroids and the knot tests read it
@@ -1107,7 +1125,7 @@ pub(crate) fn detect_with(
     pool: Option<&Arc<rayon::ThreadPool>>,
     pixel_noise: PixelNoise,
     mesh: Option<BackgroundMesh>,
-    saturation: Option<&SaturationPlane>,
+    near_clip: Option<&NearClip<'_>>,
     event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
     if plane.len() != w * h || mask.is_some_and(|m| m.len() != w * h) || w < 3 || h < 3 {
@@ -1159,7 +1177,7 @@ pub(crate) fn detect_with(
             mask,
             pixel_noise,
             mesh,
-            saturation,
+            near_clip,
             event_mask,
         )
     };
@@ -1177,7 +1195,7 @@ fn detect_on(
     mask: Option<&[bool]>,
     pixel_noise: PixelNoise,
     mesh: BackgroundMesh,
-    saturation: Option<&SaturationPlane>,
+    near_clip: Option<&NearClip<'_>>,
     event_mask: bool,
 ) -> (Vec<Seed>, FieldWidth, DetectionReport) {
     let present_at = |i: usize| plane[i].is_finite() && mask.map_or(true, |m| m[i]);
@@ -1192,7 +1210,7 @@ fn detect_on(
     } = mesh;
     let bg = background(plane, w, h, mask, model.as_deref());
     // the event mask's pre-test candidates are scanned as each row of `d` is built (the record's fused build)
-    let median_on = pixel_noise == PixelNoise::White;
+    let median_on = pixel_noise.has_pixel_events();
     let scan = (event_mask && median_on).then_some((noise_map.as_deref(), sigma_plane));
     let (mut d, mut cands) = build_d(plane, &bg, mask, w, h, scan);
     drop(bg);
@@ -1224,7 +1242,8 @@ fn detect_on(
     };
     let pass_noise = |fwhm: f64, step: usize| PassNoise::of(map, corr, fwhm, step);
     // The median plane's noise: the same map × the gain of the median's white-noise covariance at this kernel and
-    // grid (a White plane's read gain is 1, `GainSource::Unmixed`, so the `gain_read × G_M` composition never occurs).
+    // grid (a White plane's read gain is 1; on a Resampled one the product stands for the median's own correlation,
+    // which only pass 1, the search for stars to read the width from, sees).
     let pass_noise_m = |fwhm: f64, step: usize| match pass_noise(fwhm, step) {
         PassNoise::Propagated { map, median, gain } => PassNoise::Propagated {
             map,
@@ -1234,8 +1253,8 @@ fn detect_on(
         m => m,
     };
     let none = |field: FieldWidth| (Vec::new(), field, DetectionReport::none());
-    // The 3×3 median of the detection plane (route E): only on a plane its caller states White (a debayered plane's
-    // events are blobs the median keeps, and its correlated noise has no derived median gain).
+    // The 3×3 median of the detection plane (route E): only on a plane of one sensor's light, as it was or resampled (a
+    // debayered plane's events are blobs the median keeps).
     let med: Option<MedianPlane> = median_on
         .then(|| {
             let started = std::time::Instant::now();
@@ -1325,7 +1344,7 @@ fn detect_on(
         return none(FieldWidth::unmeasured());
     };
     let first_seeds = sort_and_merge(first.seeds);
-    let at: Vec<(f64, f64)> = first_seeds.iter().map(|(s, _)| (s.x, s.y)).collect();
+    let at: Vec<(f64, f64)> = first_seeds.iter().map(|(s, ..)| (s.x, s.y)).collect();
     let reads = match &overlay {
         Some(o) => readable_widths_ov(plane, o, w, h, &at, mask),
         None => readable_widths(plane, w, h, &at, mask),
@@ -1370,6 +1389,10 @@ fn detect_on(
     };
     drop(reads);
 
+    // The stars' width is known now: their part of the correlation is taken off for everything after pass 1.
+    let corr = if field.from_stars > 0 { corr.without_stars(field.fwhm_px) } else { corr };
+    let pass_noise = |fwhm: f64, step: usize| PassNoise::of(map, corr, fwhm, step);
+
     // Pass 2: at the field width, on the 2×2 super-pixel plane from 6 px on.
     let filter = MatchedFilter {
         fwhm_px: field.fwhm_px,
@@ -1410,6 +1433,7 @@ fn detect_on(
                 sigma_f: first.sigma_f,
                 gain: first.gain,
                 spikes: first.spikes,
+                out: first.out,
             },
             first_seeds,
         )
@@ -1432,14 +1456,14 @@ fn detect_on(
     let bounds = knot_bounds(field.fwhm_px, envelope.fwhm_px);
     let mut verdicts: Vec<KnotVerdict> = seeds
         .par_iter()
-        .map(|(s, _)| {
+        .map(|(s, ..)| {
             let sigma = knot_sigma.at(s, w, h, second.sigma_f_measured);
             let m = knot_metrics(&d, present.as_deref(), w, h, s.x, s.y, field.fwhm_px, sigma);
             knot_verdict(
                 &m,
                 bounds,
                 threshold,
-                near_clip(plane, mask, w, h, s, saturation),
+                near_clip.is_some_and(|near| near(s)),
             )
         })
         .collect();
@@ -1466,24 +1490,45 @@ fn detect_on(
         };
         rescue::rescue(&ctx, &mut seeds, &mut verdicts)
     };
-    let mut survivors: Vec<(Seed, f64, bool)> = Vec::with_capacity(seeds.len());
+    let mut survivors: Vec<(Hit, bool)> = Vec::with_capacity(seeds.len());
     let mut structure_dropped = 0usize;
-    for ((s, snr), v) in seeds.into_iter().zip(verdicts) {
+    for (s, v) in seeds.into_iter().zip(verdicts) {
         match v {
             KnotVerdict::Structure => structure_dropped += 1,
-            v => survivors.push((s, snr, v == KnotVerdict::Extended)),
+            v => survivors.push((s, v == KnotVerdict::Extended)),
         }
     }
     // A rescued seed took its own scale's flux, which can stand above seeds that sorted before it: the list is put back
     // in flux order (stable; the order a list without a rescue already has), the one order rule D's block, the star
     // limit and every reader of the list rely on.
     if rescued.rescued > 0 {
-        survivors.sort_by(|a, b| b.0.flux.total_cmp(&a.0.flux));
+        survivors.sort_by(|a, b| b.0 .0.flux.total_cmp(&a.0 .0.flux));
     }
     let mut kept = Vec::with_capacity(survivors.len());
     let mut extended = Vec::with_capacity(survivors.len());
     let mut filter_snr = Vec::with_capacity(survivors.len());
-    for (s, snr, e) in survivors {
+    let lines = {
+        let step = if super_pixel { 2 } else { 1 };
+        let gw = w.div_ceil(step);
+        let on = lines::Plane {
+            f: &second.out.f,
+            w: gw,
+            h: h.div_ceil(step),
+            fwhm: field.fwhm_px / step as f64,
+            widest: (field.from_stars > 0).then(|| envelope.fwhm_px / step as f64),
+        };
+        let noise = pass_noise(field.fwhm_px, step);
+        let level = |i: usize| match noise {
+            PassNoise::Propagated { map, gain, .. } => {
+                let (x, y) = (((i % gw) * step).min(w - 1), ((i / gw) * step).min(h - 1));
+                threshold * f64::from(map[y * w + x]) * gain
+            }
+            PassNoise::Measured => threshold * second.sigma_f_measured,
+        };
+        let cells: Vec<usize> = survivors.iter().take(max_stars).map(|((_, _, cell), _)| *cell).collect();
+        lines::lines(&on, &cells, level)
+    };
+    for ((s, snr, _), e) in survivors {
         kept.push(s);
         extended.push(e);
         filter_snr.push(snr);
@@ -1504,6 +1549,7 @@ fn detect_on(
             GainSource::Read(c) => Some(c),
             GainSource::Unmixed | GainSource::None => None,
         },
+        lines,
     };
     debug!(
         width = w,
@@ -1553,21 +1599,21 @@ impl KnotSigma<'_> {
     }
 }
 
+/// Whether a seed of the plane under detection stands near the clip ([`near_clip`] on the plane that carries the clip).
+pub(super) type NearClip<'a> = dyn Fn(&Seed) -> bool + Sync + 'a;
+
 /// The knot exemption (ruling A3; Task 8's owned range, never a new maximum): the brightest present pixel of the 3×3
 /// about the seed stands within the plateau band of the clip ([`SaturationPlane::near_clip`], the same function the
-/// saturation verdict's near-clip clause calls). No saturation plane (a standalone [`detect`]): no seed is near the clip.
+/// saturation verdict's near-clip clause calls).
 pub(super) fn near_clip(
     plane: &[f32],
     mask: Option<&[bool]>,
     w: usize,
     h: usize,
     s: &Seed,
-    saturation: Option<&SaturationPlane>,
+    sat: &SaturationPlane,
 ) -> bool {
-    let Some(sat) = saturation else {
-        return false;
-    };
-    let (cx, cy) = (s.x.round() as i64, s.y.round() as i64);
+    let (cx, cy) = (nearest_px(s.x), nearest_px(s.y));
     let mut vals = [f64::NAN; 9];
     let mut k = 0;
     for yy in cy - 1..=cy + 1 {
@@ -1590,7 +1636,8 @@ pub(super) fn near_clip(
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct DetectionReport {
-    /// The filtered noise the threshold was applied to, in working units: its median over a sample of the plane.
+    /// The filtered noise the threshold was applied to, in working units: its median over a sample of the plane. A mosaic's
+    /// is that of the sums of 2 x 2 pixels its stars are searched on.
     pub sigma_f: f64,
     /// The scatter of the filtered plane itself (1.4826 · MAD over a sample), for comparison with the noise the threshold used.
     pub sigma_f_measured: f64,
@@ -1610,6 +1657,9 @@ pub struct DetectionReport {
     /// SNR's `kappa(A)` reuses. `None` where nothing was read: a plane stated white (gain 1 by derivation, `kappa`
     /// 1), or a mixed / unknown one whose correlation could not be measured.
     pub(crate) noise_correlation: Option<NoiseCorrelation>,
+    /// The groups of seeds that may be one trail ([`lines`]). Read, and emptied, when the plane is assembled.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) lines: Vec<Line>,
 }
 
 impl DetectionReport {
@@ -1627,6 +1677,7 @@ impl DetectionReport {
                 fwhm_px: f64::NAN,
             },
             noise_correlation: None,
+            lines: Vec::new(),
         }
     }
 }
@@ -1761,9 +1812,10 @@ pub fn read_noise_correlation(
 /// keeps a few per cent of anything smooth over a few px (a gradient, a nebula, a star's far wing), so what the read
 /// sees is the noise.
 const NOISE_HP_HALF: usize = 2;
-/// The reach of the noise's own autocovariance (px, Chebyshev): `C(L) = 0` beyond it (calibration, debayering and
-/// resampling correlate pixels within two of each other).
-const NOISE_CORR_REACH: usize = 2;
+/// The reach of the noise's own autocovariance (px, Chebyshev): `C(L) = 0` beyond it. Debayering and a cubic resampling
+/// correlate pixels within two of each other; Lanczos-3 reaches five, with under 1 % of the
+/// variance past the third at any shift.
+const NOISE_CORR_REACH: usize = 3;
 /// The residual's autocovariance reaches `NOISE_CORR_REACH + 2·NOISE_HP_HALF`: every lag up to it is read.
 const NOISE_LAG_REACH: usize = NOISE_CORR_REACH + 2 * NOISE_HP_HALF;
 /// A residual farther than this many robust σ from the residual median is a source, not noise …
@@ -1893,6 +1945,68 @@ impl NoiseCorrelation {
         Self::solve(&lags, &sums, &counts)
     }
 
+    /// The correlation of the noise alone, on a plane whose stars have the width `fwhm`.
+    ///
+    /// The stars too faint to be left out of the read share light between neighbours as mixed noise does, over their whole
+    /// width: on a crowded raw light, whose noise is independent, the read finds a correlation of 0.2. The two are told
+    /// apart by their form. A resampling kernel is the product of one along x and one along y, so the noise's correlation
+    /// is one too: `n(1, 1) = n(1, 0) n(0, 1)`. A Gaussian star's is `g(L) = s^(L^2)` with `s = 4^(-1 / fwhm^2)`. With the
+    /// share `f` of the variance the stars', the read is `r = (1 - f) n + f g`, and
+    ///
+    /// `r(1, 1) - r(1, 0) r(0, 1) = f / (1 - f) (s - r(1, 0)) (s - r(0, 1))`
+    ///
+    /// gives `f`. Nothing is taken off where that is not positive, or the noise is correlated as widely as the stars are.
+    pub(super) fn without_stars(self, fwhm: f64) -> NoiseCorrelation {
+        let at = |dx: usize, dy: usize| (NOISE_CORR_REACH + dy, NOISE_CORR_REACH + dx);
+        let c0 = self.c[NOISE_CORR_REACH][NOISE_CORR_REACH];
+        let r = |dx: usize, dy: usize| {
+            // the two diagonals: a kernel that is a product has them equal, and so has a round star
+            let (y, x) = at(dx, dy);
+            let mirrored = self.c[y][2 * NOISE_CORR_REACH - x];
+            0.5 * (self.c[y][x] + mirrored) / c0
+        };
+        let s = 0.25f64.powf(1.0 / (fwhm * fwhm));
+        let (across, down) = (s - r(1, 0), s - r(0, 1));
+        let excess = r(1, 1) - r(1, 0) * r(0, 1);
+        if !(across > 0.0 && down > 0.0 && excess > 0.0) {
+            return self;
+        }
+        let odds = excess / (across * down);
+        let stars = c0 * odds / (1.0 + odds);
+        let mut c = self.c;
+        for (y, row) in c.iter_mut().enumerate() {
+            for (x, v) in row.iter_mut().enumerate() {
+                let l2 = y.abs_diff(NOISE_CORR_REACH).pow(2) + x.abs_diff(NOISE_CORR_REACH).pow(2);
+                *v -= stars * s.powi(l2 as i32);
+            }
+        }
+        NoiseCorrelation { c }
+    }
+
+    /// The share of this noise that the finest layer of [`domain::noise_mrs`]' transform holds, over the share it holds of
+    /// independent noise ([`domain::MRS_LAYER1_GAIN`]): mixed neighbours move noise to the coarser layers, and the
+    /// estimate reads the pixel noise times this. 1 for independent pixels.
+    ///
+    /// The layer is `d - B * d` with the B3 kernel `B`, so its variance is `sum_L C(L) (delta(L) - 2 B(L) + (B * B)(L))`.
+    pub(super) fn finest_layer_share(&self) -> f64 {
+        const B3: [f64; 5] = [1.0 / 16.0, 0.25, 0.375, 0.25, 1.0 / 16.0];
+        let b = |l: usize| B3.get(2 + l).copied().unwrap_or(0.0);
+        let bb = |l: usize| -> f64 { B3.iter().zip(B3.iter().skip(l)).map(|(p, q)| p * q).sum() };
+        let layer = |dx: usize, dy: usize| f64::from(u8::from(dx + dy == 0)) - 2.0 * b(dx) * b(dy) + bb(dx) * bb(dy);
+        let mut held = 0.0;
+        for (y, row) in self.rho().iter().enumerate() {
+            for (x, v) in row.iter().enumerate() {
+                held += v * layer(x.abs_diff(NOISE_CORR_REACH), y.abs_diff(NOISE_CORR_REACH));
+            }
+        }
+        let share = (held / layer(0, 0)).sqrt();
+        if share.is_finite() && share > 0.0 {
+            share
+        } else {
+            1.0
+        }
+    }
+
     /// The least-squares `C` from the residual's autocovariance at `lags` (see [`NoiseCorrelation`]).
     fn solve(lags: &[(i64, i64)], sums: &[f64], counts: &[u64]) -> Option<NoiseCorrelation> {
         let rr = NOISE_CORR_REACH as i64;
@@ -1953,7 +2067,7 @@ impl NoiseCorrelation {
     /// Σk·sum/√(Σk²·count)`, every cell full): `G² = Σ_L C(L)·A(L) / (A(0)·C(0))`, `A` the autocorrelation of the
     /// kernel's pixel weights (each cell's tap on its `step × step` pixels). 1 on white noise; NaN when not a
     /// positive number.
-    fn gain(&self, fwhm: f64, step: usize) -> f64 {
+    pub(super) fn gain(&self, fwhm: f64, step: usize) -> f64 {
         let taps = MatchedFilter { fwhm_px: fwhm }.taps(step);
         let reach = taps.len() - 1;
         let weights: Vec<f64> = (0..2 * reach + 1)
@@ -2274,7 +2388,7 @@ pub fn knot_metrics(
     let s2 = 2.0 * s1;
     let r1 = (KERNEL_REACH_SIGMAS * s1).ceil() as i64;
     let r2 = (KERNEL_REACH_SIGMAS * s2).ceil() as i64;
-    let (px, py) = (x.round() as i64, y.round() as i64);
+    let (px, py) = (nearest_px(x), nearest_px(y));
     // The separable kernels' factors along each axis, centred on the sub-pixel position.
     let axis = |c: i64, at: f64, s: f64| -> Vec<f64> {
         (-r2..=r2)
@@ -2398,7 +2512,7 @@ pub fn knot_verdict(
 ///
 /// The profile is read in rings of 0.5 px about the brightest pixel within 2 px of `(x, y)`, over the median of the rim of a
 /// box of half-width `box_r`. Absent pixels are left out. `None` when the profile never falls to half inside the box, or the
-/// box leaves the image or its rim has no present pixel.
+/// box leaves the image or its rim has no present pixel, or the plane or the mask is not `w * h` long.
 pub fn halfmax_width(
     plane: &[f32],
     w: usize,
@@ -2430,7 +2544,7 @@ fn halfmax_read(
     box_r: usize,
     mask: Option<&[bool]>,
 ) -> Option<HalfmaxRead> {
-    if plane.len() != w * h {
+    if plane.len() != w * h || super::mask_mismatch(mask, w, h) {
         return None;
     }
     halfmax_read_g(&|i| plane[i], w, h, x, y, box_r, mask)
@@ -2452,7 +2566,7 @@ fn halfmax_read_g<G: Fn(usize) -> f32>(
         return None;
     }
     let present = |i: usize| get(i).is_finite() && mask.map_or(true, |m| m[i]);
-    let (sx, sy) = (x.round() as i64, y.round() as i64);
+    let (sx, sy) = (nearest_px(x), nearest_px(y));
     let mut best: Option<(i64, i64, f32)> = None;
     for yy in sy - HALFMAX_PEAK_SEARCH_PX..=sy + HALFMAX_PEAK_SEARCH_PX {
         for xx in sx - HALFMAX_PEAK_SEARCH_PX..=sx + HALFMAX_PEAK_SEARCH_PX {
@@ -3425,8 +3539,9 @@ mod tests {
         .at_floor());
     }
 
-    /// The digest of the detector at 69b4710b on a plane stated Mixed or Unknown (recorded there before the port).
-    const OLD_NOT_WHITE_DIGEST: u64 = 0xed7d_a725_b74c_8634;
+    /// The digest of the detector on a plane stated Mixed or Unknown, at `MEASURE_VERSION` 18 (the correlation is read over
+    /// 3 px, without the stars' part).
+    const NOT_WHITE_DIGEST: u64 = 0x8f28_dc0b_eb38_d032;
     /// The digest of the detector at 69b4710b on a White plane, `fixture_field(7, 1.0, 0.002)`.
     const OLD_WHITE_DIGEST: u64 = 0x6546_30f1_e236_762b;
     /// The digest of route E's detector on the same plane, stated White (I1 (a)): equal to the old one, the fixture has
@@ -3588,12 +3703,12 @@ mod tests {
     }
 
     #[test]
-    fn a_plane_not_stated_white_detects_as_before() {
+    fn a_plane_not_stated_white_detects_as_recorded() {
         let (data, w, h) = fixture_field(7, 1.0, 0.002);
         let scaled = working(&data);
         for noise in [PixelNoise::Mixed, PixelNoise::Unknown] {
             let digest = detect_digest(&detect_plane(&scaled, w, h, None, noise));
-            assert_eq!(digest, OLD_NOT_WHITE_DIGEST, "{noise:?}: {digest:#018x}");
+            assert_eq!(digest, NOT_WHITE_DIGEST, "{noise:?}: {digest:#018x}");
         }
     }
 
@@ -4531,7 +4646,7 @@ mod tests {
                 .expect("a verdict")
             };
             let v = verdict(&at_band);
-            let seeds_says = near_clip(&data, None, w, h, &seed, Some(&plane));
+            let seeds_says = near_clip(&data, None, w, h, &seed, &plane);
             assert_eq!(v.by_near_clip, seeds_says && !v.plateau, "top {top}: {v:?}");
             let v = verdict(&at_clip);
             assert!(

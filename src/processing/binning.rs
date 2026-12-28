@@ -4,12 +4,13 @@ use rayon::prelude::*;
 
 /// Average each 2x2 block of a one-channel image. Returns the pixels and the new width and height (halved, rounded down).
 pub fn bin_2x2_float(input: &[f32], width: usize, height: usize) -> (Vec<f32>, usize, usize) {
+    super::check_len(input.len(), width, height, 1);
     let out_w = width / 2;
     let out_h = height / 2;
     let mut output = vec![0f32; out_w * out_h];
 
     output
-        .par_chunks_mut(out_w)
+        .par_chunks_mut(out_w.max(1))
         .enumerate()
         .for_each(|(y, out_row)| {
             bin_row(input, width, y, out_row);
@@ -196,5 +197,24 @@ fn bin_row_neon(input: &[f32], width: usize, y: usize, out_row: &mut [f32]) {
             + input[row1 + in_x]
             + input[row1 + in_x + 1])
             * 0.25;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rows are read through raw pointers: a slice shorter than the image must stop here, not be read past its end.
+    #[test]
+    #[should_panic(expected = "samples")]
+    fn a_short_slice_is_refused() {
+        // the slice lies in a larger buffer, so that the test itself reads nothing foreign
+        let buffer = [7.0f32; 256];
+        bin_2x2_float(&buffer[..32], 16, 4);
+    }
+
+    #[test]
+    fn a_one_pixel_wide_image_bins_to_nothing() {
+        assert_eq!(bin_2x2_float(&[1.0; 6], 1, 6), (vec![], 0, 3));
     }
 }

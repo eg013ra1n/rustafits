@@ -1,9 +1,18 @@
 //! Least-squares transforms from matched pairs.
+//!
+//! # References
+//!
+//! - M. R. Calabretta and E. W. Greisen, "Representations of celestial coordinates in FITS", *Astronomy & Astrophysics* 395
+//!   (2002), 1077-1122: the CD matrix and the TAN projection.
+//! - D. L. Shupe, M. Moshir, J. Li, D. Makovoz, R. Narron and R. N. Hook, "The SIP Convention for Representing Distortion in
+//!   FITS Image Headers", *Astronomical Data Analysis Software and Systems XIV*, ASP Conference Series 347 (2005), 491-495.
+//! - G. H. Golub and C. F. Van Loan, *Matrix Computations*, 4th edition (2013), section 5.5: least squares and rank by the
+//!   singular value decomposition, columns brought to unit length first.
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, Dyn, SVD};
 
 use crate::platesolving::projection::GnomonicProjection;
-use crate::platesolving::types::{FitModel, SipCoefficients};
+use crate::platesolving::types::{sip_terms, FitModel, SipCoefficients};
 use crate::platesolving::wcs::WcsSolution;
 
 /// Fits coordinate transforms from matched star pairs.
@@ -46,7 +55,15 @@ impl TransformFitter {
     ///
     /// `pairs`: (pixel_x, pixel_y) → (ra_deg, dec_deg)
     /// `model`: which transform model to fit
-    /// `image_center`: (cx, cy) pixel coords of image center (used as CRPIX)
+    /// `image_center`: (cx, cy) pixel coords of image center (used as CRPIX), 0-based like the positions
+    ///
+    /// The stars may stand anywhere in the frame: `CRVAL` is fitted with the rest. A WCS has no projective model, so
+    /// [`FitModel::Projective`] gives the affine one. The order of [`FitModel::Sip`] is brought to 2..=5, and with fewer pairs
+    /// than its terms from order 2 up and four more (7, 11, 16, 22 pairs for the orders 2 to 5) the solution is the affine
+    /// one: `sip_forward` is then `None`.
+    ///
+    /// An error for fewer than 3 pairs, for a coordinate that is not finite, for a pair 90 degrees or more from the others,
+    /// and for stars that fix no transform (all on one line).
     pub fn fit_wcs(
         pairs: &[((f64, f64), (f64, f64))],
         model: FitModel,
@@ -55,33 +72,39 @@ impl TransformFitter {
         if pairs.len() < 3 {
             return Err("Need at least 3 matched pairs for WCS fit".to_string());
         }
-
-        // Estimate field center from the median of sky positions
-        let mut ras: Vec<f64> = pairs.iter().map(|(_, (ra, _))| *ra).collect();
-        let mut decs: Vec<f64> = pairs.iter().map(|(_, (_, dec))| *dec).collect();
-        ras.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        decs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let ra0 = ras[ras.len() / 2];
-        let dec0 = decs[decs.len() / 2];
-
-        // Project all sky positions onto tangent plane centered at (ra0, dec0)
-        let projected: Vec<((f64, f64), (f64, f64))> = pairs
-            .iter()
-            .map(|((px, py), (ra, dec))| {
-                let (xi, eta) = GnomonicProjection::sky_to_tangent(*ra, *dec, ra0, dec0);
-                // Convert tangent plane from radians to degrees for CD matrix
-                ((*px, *py), (xi.to_degrees(), eta.to_degrees()))
-            })
-            .collect();
-
-        match model {
-            FitModel::Affine | FitModel::Projective => {
-                fit_affine_wcs(&projected, image_center, ra0, dec0)
-            }
+        let order = match model {
+            FitModel::Affine | FitModel::Projective => 1,
             FitModel::Sip { order } => {
-                fit_sip_wcs(&projected, image_center, ra0, dec0, order)
+                let order = usize::from(order.clamp(2, 5));
+                let distortion_terms = sip_terms(order).count() - 3;
+                if pairs.len() < distortion_terms + 4 { 1 } else { order }
             }
+        };
+
+        // Tangent-plane coordinates as one polynomial of the pixel offsets, linear and higher terms fitted together: a
+        // distortion has a linear part of its own, so a CD matrix fitted first and kept would spoil the rest.
+        let offsets: Vec<(f64, f64)> =
+            pairs.iter().map(|&((x, y), _)| (x - image_center.0, y - image_center.1)).collect();
+        let fit = LeastSquares::polynomial(&offsets, order).ok_or("The stars do not fix a transform (all on one line?)")?;
+
+        // CRVAL is the sky at the image centre: the constant term says how far the tangent point is from it. Each round
+        // moves the tangent point there; the first starts at the mean direction of the stars.
+        let mut crval = mean_direction(pairs).ok_or("The sky positions have no common direction")?;
+        for _ in 0..20 {
+            let mut xi = DVector::zeros(pairs.len());
+            let mut eta = DVector::zeros(pairs.len());
+            for (i, &(_, (ra, dec))) in pairs.iter().enumerate() {
+                (xi[i], eta[i]) = GnomonicProjection::project(ra, dec, crval.0, crval.1)
+                    .ok_or("A sky position is 90 degrees or more from the others")?;
+            }
+            let (xi, eta) = (fit.solve(&xi)?, fit.solve(&eta)?);
+            // 1e-12 radian is 0.0000002 arcsec
+            if xi[0].hypot(eta[0]) < 1e-12 {
+                return solution(&xi, &eta, &offsets, order, image_center, crval);
+            }
+            crval = GnomonicProjection::tangent_to_sky(xi[0], eta[0], crval.0, crval.1);
         }
+        Err("The WCS fit did not settle".to_string())
     }
 
     /// Fit a pixel-to-pixel transform from matched pairs (for registration).
@@ -99,222 +122,131 @@ impl TransformFitter {
     }
 }
 
-/// Fit an affine WCS: solve for CD matrix using least squares.
-///
-/// Model: xi_deg  = CD1_1 * u + CD1_2 * v
-///        eta_deg = CD2_1 * u + CD2_2 * v
-/// where u = x - crpix_x, v = y - crpix_y
-fn fit_affine_wcs(
-    pairs: &[((f64, f64), (f64, f64))],
-    image_center: (f64, f64),
-    ra0: f64,
-    dec0: f64,
-) -> Result<WcsSolution, String> {
-    let n = pairs.len();
-
-    // Build system: A * [CD1_1, CD1_2, CD2_1, CD2_2]^T = b
-    // Two equations per pair:
-    //   u * CD1_1 + v * CD1_2 = xi_deg
-    //   u * CD2_1 + v * CD2_2 = eta_deg
-    let mut a_mat = DMatrix::zeros(2 * n, 4);
-    let mut b_vec = DVector::zeros(2 * n);
-
-    for (i, ((px, py), (xi_deg, eta_deg))) in pairs.iter().enumerate() {
-        let u = px - image_center.0;
-        let v = py - image_center.1;
-
-        a_mat[(2 * i, 0)] = u;
-        a_mat[(2 * i, 1)] = v;
-        b_vec[2 * i] = *xi_deg;
-
-        a_mat[(2 * i + 1, 2)] = u;
-        a_mat[(2 * i + 1, 3)] = v;
-        b_vec[2 * i + 1] = *eta_deg;
-    }
-
-    // Solve via normal equations: A^T A x = A^T b
-    let ata = a_mat.transpose() * &a_mat;
-    let atb = a_mat.transpose() * &b_vec;
-
-    let decomp = ata.lu();
-    let x = decomp
-        .solve(&atb)
-        .ok_or("Singular matrix in WCS fit")?;
-
-    Ok(WcsSolution {
-        crpix: image_center,
-        crval: (ra0, dec0),
-        cd: [[x[0], x[1]], [x[2], x[3]]],
-        sip_forward: None,
-        sip_reverse: None,
-    })
+/// A least-squares problem ready to be solved for several right-hand sides.
+pub(super) struct LeastSquares {
+    svd: SVD<f64, Dyn, Dyn>,
+    /// The length each column had.
+    lengths: Vec<f64>,
 }
 
-/// Fit a WCS with SIP distortion correction.
-///
-/// 1. Fit the linear CD matrix (affine)
-/// 2. Compute residuals in pixel space (difference between where CD predicts and actual)
-/// 3. Fit SIP polynomial A/B coefficients to these residuals
-/// 4. Compute reverse SIP polynomials AP/BP
-fn fit_sip_wcs(
-    pairs: &[((f64, f64), (f64, f64))],
-    image_center: (f64, f64),
-    ra0: f64,
-    dec0: f64,
-    order: u8,
-) -> Result<WcsSolution, String> {
-    let order = order.clamp(2, 5) as usize;
-
-    // Step 1: Fit the linear CD matrix
-    let linear = fit_affine_wcs(pairs, image_center, ra0, dec0)?;
-    let cd = linear.cd;
-
-    // Invert CD matrix for sky→pixel direction
-    let det = cd[0][0] * cd[1][1] - cd[0][1] * cd[1][0];
-    if det.abs() < 1e-30 {
-        return Err("Singular CD matrix, cannot fit SIP".to_string());
-    }
-    let cd_inv = [
-        [cd[1][1] / det, -cd[0][1] / det],
-        [-cd[1][0] / det, cd[0][0] / det],
-    ];
-
-    // Step 2: SIP convention: xi_deg = CD * (u + A(u,v), v + B(u,v))
-    // where u = x - crpix (detected/distorted pixel offset).
-    // So: (u + A(u,v)) = CD^-1 * xi_deg = u_undistorted
-    // Therefore: A(u,v) = u_undistorted - u
-    //
-    // The polynomial is a function of the detected pixel offsets (u, v).
-
-    let n = pairs.len();
-    let mut u_detected = Vec::with_capacity(n);
-    let mut v_detected = Vec::with_capacity(n);
-    let mut du = Vec::with_capacity(n);
-    let mut dv = Vec::with_capacity(n);
-
-    for ((px, py), (xi_deg, eta_deg)) in pairs {
-        let u = px - image_center.0;
-        let v = py - image_center.1;
-
-        let u_undist = cd_inv[0][0] * xi_deg + cd_inv[0][1] * eta_deg;
-        let v_undist = cd_inv[1][0] * xi_deg + cd_inv[1][1] * eta_deg;
-
-        u_detected.push(u);
-        v_detected.push(v);
-        du.push(u_undist - u);
-        dv.push(v_undist - v);
-    }
-
-    // Step 3: Fit SIP polynomials A and B
-    let num_terms = count_sip_terms(order);
-
-    if n < num_terms + 4 {
-        return Ok(linear);
-    }
-
-    let sip_a = fit_sip_polynomial(&u_detected, &v_detected, &du, order)?;
-    let sip_b = fit_sip_polynomial(&u_detected, &v_detected, &dv, order)?;
-
-    // Step 4: Compute reverse SIP polynomials AP/BP
-    // For sky_to_pixel: CD^-1 gives u_undistorted, then we need to find u_detected.
-    // u_detected = u_undistorted + AP(u_undistorted, v_undistorted)
-    // So: AP(u_undist, v_undist) = u_detected - u_undistorted = -A(u_detected, v_detected)
-    // We approximate by fitting a polynomial on the undistorted coords.
-    let mut u_undist_all = Vec::with_capacity(n);
-    let mut v_undist_all = Vec::with_capacity(n);
-    let mut du_rev = Vec::with_capacity(n);
-    let mut dv_rev = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let u_undist = u_detected[i] + du[i];
-        let v_undist = v_detected[i] + dv[i];
-        u_undist_all.push(u_undist);
-        v_undist_all.push(v_undist);
-        du_rev.push(u_detected[i] - u_undist);
-        dv_rev.push(v_detected[i] - v_undist);
-    }
-
-    let sip_ap = fit_sip_polynomial(&u_undist_all, &v_undist_all, &du_rev, order)
-        .unwrap_or_else(|_| SipCoefficients::new(order as u8));
-    let sip_bp = fit_sip_polynomial(&u_undist_all, &v_undist_all, &dv_rev, order)
-        .unwrap_or_else(|_| SipCoefficients::new(order as u8));
-
-    Ok(WcsSolution {
-        crpix: image_center,
-        crval: (ra0, dec0),
-        cd,
-        sip_forward: Some((sip_a, sip_b)),
-        sip_reverse: Some((sip_ap, sip_bp)),
-    })
-}
-
-/// Count the number of SIP polynomial terms for a given order.
-/// Terms are those where 2 <= i+j <= order.
-fn count_sip_terms(order: usize) -> usize {
-    let mut count = 0;
-    for i in 0..=order {
-        for j in 0..=order {
-            if i + j >= 2 && i + j <= order {
-                count += 1;
+impl LeastSquares {
+    /// `None` when the columns do not fix a solution: fewer rows than columns, a value that is not finite, or columns that
+    /// depend on each other to 1e-10 of their size. Over a frame of 10000 pixels that is stars within a millionth of a pixel
+    /// of one line, which no measured positions are.
+    pub(super) fn new(mut a: DMatrix<f64>) -> Option<Self> {
+        if a.nrows() < a.ncols() {
+            return None;
+        }
+        let mut lengths = Vec::with_capacity(a.ncols());
+        for mut column in a.column_iter_mut() {
+            let length = column.norm();
+            if !(length.is_finite() && length > 0.0) {
+                return None;
             }
+            column /= length;
+            lengths.push(length);
+        }
+        let svd = a.svd(true, true);
+        (svd.singular_values.min() > 1e-10 * svd.singular_values.max()).then_some(LeastSquares { svd, lengths })
+    }
+
+    /// A polynomial of all powers up to `order` in the points, its coefficients in the order of [`sip_terms`].
+    fn polynomial(points: &[(f64, f64)], order: usize) -> Option<Self> {
+        let terms: Vec<_> = sip_terms(order).collect();
+        Self::new(DMatrix::from_fn(points.len(), terms.len(), |row, col| {
+            let ((u, v), (i, j)) = (points[row], terms[col]);
+            u.powi(i as i32) * v.powi(j as i32)
+        }))
+    }
+
+    fn solve(&self, b: &DVector<f64>) -> Result<Vec<f64>, String> {
+        if b.iter().any(|v| !v.is_finite()) {
+            return Err("A coordinate is not finite".to_string());
+        }
+        let x = self.svd.solve(b, 0.0)?;
+        Ok(x.iter().zip(&self.lengths).map(|(x, length)| x / length).collect())
+    }
+}
+
+/// The mean direction of the sky positions, RA and Dec in degrees. Medians of RA and of Dec would be two stars' coordinates,
+/// and nowhere near the field over RA 0 or at a pole.
+fn mean_direction(pairs: &[((f64, f64), (f64, f64))]) -> Option<(f64, f64)> {
+    let mut sum = [0.0f64; 3];
+    for &(_, (ra, dec)) in pairs {
+        let ((sin_ra, cos_ra), (sin_dec, cos_dec)) = (ra.to_radians().sin_cos(), dec.to_radians().sin_cos());
+        for (s, v) in sum.iter_mut().zip([cos_dec * cos_ra, cos_dec * sin_ra, sin_dec]) {
+            *s += v;
         }
     }
-    count
+    let [x, y, z] = sum;
+    let length = x.hypot(y).hypot(z);
+    (length > 1e-6 * pairs.len() as f64).then(|| (y.atan2(x).to_degrees(), z.atan2(x.hypot(y)).to_degrees()))
 }
 
-/// Fit a single SIP polynomial (A or B) via least squares.
-///
-/// Model: correction(u, v) = sum_{2 <= i+j <= order} c_ij * u^i * v^j
-fn fit_sip_polynomial(
-    u: &[f64],
-    v: &[f64],
-    corrections: &[f64],
+/// The WCS of a fitted polynomial, `xi` and `eta` in radians in the order of [`sip_terms`]: its linear part is the CD matrix,
+/// and the higher terms brought back through the inverse of that matrix are `A` and `B`.
+fn solution(
+    xi: &[f64],
+    eta: &[f64],
+    offsets: &[(f64, f64)],
     order: usize,
-) -> Result<SipCoefficients, String> {
-    let n = u.len();
-    let num_terms = count_sip_terms(order);
-
-    if n < num_terms {
-        return Err(format!(
-            "Need at least {num_terms} points for SIP order {order}, have {n}"
-        ));
+    crpix: (f64, f64),
+    crval: (f64, f64),
+) -> Result<WcsSolution, String> {
+    let mut cd = [[0.0; 2]; 2];
+    for ((_, j), (xi, eta)) in sip_terms(order).zip(xi.iter().zip(eta)).filter(|((i, j), _)| i + j == 1) {
+        // (1, 0) is the column of u, (0, 1) that of v
+        (cd[0][j], cd[1][j]) = (xi.to_degrees(), eta.to_degrees());
+    }
+    let det = cd[0][0] * cd[1][1] - cd[0][1] * cd[1][0];
+    let size: f64 = cd.iter().flatten().map(|v| v * v).sum();
+    if !(det.abs() > 1e-10 * size) {
+        return Err("Singular CD matrix: the sky positions lie on one line".to_string());
+    }
+    let mut wcs = WcsSolution { crpix, crval, cd, sip_forward: None, sip_reverse: None };
+    if order < 2 {
+        return Ok(wcs);
     }
 
-    // Build mapping from flat index to (i, j) pairs
-    let mut term_indices: Vec<(usize, usize)> = Vec::with_capacity(num_terms);
-    for i in 0..=order {
-        for j in 0..=order {
-            if i + j >= 2 && i + j <= order {
-                term_indices.push((i, j));
-            }
+    let mut a = SipCoefficients::new(order as u8);
+    let mut b = SipCoefficients::new(order as u8);
+    for ((i, j), (xi, eta)) in sip_terms(order).zip(xi.iter().zip(eta)).filter(|((i, j), _)| i + j >= 2) {
+        let (xi, eta) = (xi.to_degrees(), eta.to_degrees());
+        a.coeffs[i][j] = (cd[1][1] * xi - cd[0][1] * eta) / det;
+        b.coeffs[i][j] = (cd[0][0] * eta - cd[1][0] * xi) / det;
+    }
+    wcs.sip_reverse = Some(reverse_sip(&a, &b, offsets, order)?);
+    wcs.sip_forward = Some((a, b));
+    Ok(wcs)
+}
+
+/// `AP` and `BP`, the way back: fitted on a grid over the area of the stars taken through `A` and `B`.
+fn reverse_sip(
+    a: &SipCoefficients,
+    b: &SipCoefficients,
+    offsets: &[(f64, f64)],
+    order: usize,
+) -> Result<(SipCoefficients, SipCoefficients), String> {
+    const SIDE: usize = 20;
+    let range = |of: fn(&(f64, f64)) -> f64| {
+        let values = offsets.iter().map(of);
+        (values.clone().fold(f64::INFINITY, f64::min), values.fold(f64::NEG_INFINITY, f64::max))
+    };
+    let (us, vs) = (range(|p| p.0), range(|p| p.1));
+    let at = |(low, high): (f64, f64), k: usize| low + (high - low) * k as f64 / (SIDE - 1) as f64;
+    let detected: Vec<(f64, f64)> = (0..SIDE * SIDE).map(|k| (at(us, k % SIDE), at(vs, k / SIDE))).collect();
+    let ideal: Vec<(f64, f64)> = detected.iter().map(|&(u, v)| (u + a.evaluate(u, v), v + b.evaluate(u, v))).collect();
+
+    let fit = LeastSquares::polynomial(&ideal, order).ok_or("Singular matrix in the reverse SIP fit")?;
+    let table = |of: fn(&(f64, f64)) -> f64| -> Result<SipCoefficients, String> {
+        let shifts = DVector::from_iterator(ideal.len(), detected.iter().zip(&ideal).map(|(d, i)| of(d) - of(i)));
+        let mut sip = SipCoefficients::new(order as u8);
+        for ((i, j), c) in sip_terms(order).zip(fit.solve(&shifts)?) {
+            sip.coeffs[i][j] = c;
         }
-    }
-
-    // Build design matrix
-    let mut a_mat = DMatrix::zeros(n, num_terms);
-    let mut b_vec = DVector::zeros(n);
-
-    for row in 0..n {
-        for (col, &(i, j)) in term_indices.iter().enumerate() {
-            a_mat[(row, col)] = u[row].powi(i as i32) * v[row].powi(j as i32);
-        }
-        b_vec[row] = corrections[row];
-    }
-
-    let ata = a_mat.transpose() * &a_mat;
-    let atb = a_mat.transpose() * &b_vec;
-
-    let decomp = ata.lu();
-    let x = decomp
-        .solve(&atb)
-        .ok_or("Singular matrix in SIP polynomial fit")?;
-
-    let mut coeffs = SipCoefficients::new(order as u8);
-    for (col, &(i, j)) in term_indices.iter().enumerate() {
-        coeffs.coeffs[i][j] = x[col];
-    }
-
-    Ok(coeffs)
+        Ok(sip)
+    };
+    Ok((table(|p| p.0)?, table(|p| p.1)?))
 }
 
 /// Fit an affine pixel-to-pixel transform.
@@ -341,17 +273,11 @@ fn fit_affine_pixel(
         b_vec[2 * i + 1] = *ty;
     }
 
-    let ata = a_mat.transpose() * &a_mat;
-    let atb = a_mat.transpose() * &b_vec;
-
-    let decomp = ata.lu();
-    let x = decomp
-        .solve(&atb)
-        .ok_or("Singular matrix in affine pixel fit")?;
+    let x = LeastSquares::new(a_mat).ok_or("Singular matrix in affine pixel fit")?.solve(&b_vec)?;
 
     Ok(PixelTransform {
         model: FitModel::Affine,
-        params: x.iter().copied().collect(),
+        params: x,
     })
 }
 
@@ -390,17 +316,11 @@ fn fit_projective_pixel(
         b_vec[2 * i + 1] = *ty;
     }
 
-    let ata = a_mat.transpose() * &a_mat;
-    let atb = a_mat.transpose() * &b_vec;
-
-    let decomp = ata.lu();
-    let x = decomp
-        .solve(&atb)
-        .ok_or("Singular matrix in projective fit")?;
+    let x = LeastSquares::new(a_mat).ok_or("Singular matrix in projective fit")?.solve(&b_vec)?;
 
     Ok(PixelTransform {
         model: FitModel::Projective,
-        params: x.iter().copied().collect(),
+        params: x,
     })
 }
 
@@ -627,5 +547,128 @@ mod tests {
             rms_sip < rms_affine,
             "SIP should reduce corner residuals: affine={rms_affine:.4}\" vs sip={rms_sip:.4}\""
         );
+    }
+
+    type Pairs = Vec<((f64, f64), (f64, f64))>;
+
+    /// The sky position of a tangent-plane point (degrees), by unit vectors: the truth, not this crate's projection.
+    fn sky_of(xi: f64, eta: f64, (ra0, dec0): (f64, f64)) -> (f64, f64) {
+        let ((sa, ca), (sd, cd)) = (ra0.to_radians().sin_cos(), dec0.to_radians().sin_cos());
+        let (xi, eta) = (xi.to_radians(), eta.to_radians());
+        let p = [cd * ca - xi * sa - eta * sd * ca, cd * sa + xi * ca - eta * sd * sa, sd + eta * cd];
+        (p[1].atan2(p[0]).to_degrees().rem_euclid(360.0), p[2].atan2(p[0].hypot(p[1])).to_degrees())
+    }
+
+    /// The angle between two sky positions, arcseconds.
+    fn apart(a: (f64, f64), b: (f64, f64)) -> f64 {
+        let v = |(ra, dec): (f64, f64)| {
+            let ((sa, ca), (sd, cd)) = (ra.to_radians().sin_cos(), dec.to_radians().sin_cos());
+            [cd * ca, cd * sa, sd]
+        };
+        let (a, b) = (v(a), v(b));
+        (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt().to_degrees() * 3600.0
+    }
+
+    /// 1.5 arcsec per pixel, turned by 20 degrees, east to the left.
+    const CD: [[f64; 2]; 2] = {
+        let (s, sin, cos) = (1.5 / 3600.0, 0.342_020_143_325_668_7, 0.939_692_620_785_908_4);
+        [[-s * cos, s * sin], [s * sin, s * cos]]
+    };
+    const CENTRE: (f64, f64) = (2047.5, 2047.5);
+
+    /// `n` random stars in the part `x_to` of a 4096 px frame; `bend` moves the offsets before the CD matrix.
+    fn field(n: usize, crval: (f64, f64), x_to: f64, bend: impl Fn(f64, f64) -> (f64, f64)) -> Pairs {
+        let mut seed = 7u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        (0..n)
+            .map(|_| {
+                let (x, y) = (random() * x_to, random() * 4096.0);
+                let (u, v) = bend(x - CENTRE.0, y - CENTRE.1);
+                ((x, y), sky_of(CD[0][0] * u + CD[0][1] * v, CD[1][0] * u + CD[1][1] * v, crval))
+            })
+            .collect()
+    }
+
+    fn worst(wcs: &WcsSolution, pairs: &Pairs) -> (f64, f64) {
+        pairs.iter().fold((0.0f64, 0.0f64), |(sky, px), &((x, y), s)| {
+            let (bx, by) = wcs.sky_to_pixel(s.0, s.1);
+            (sky.max(apart(wcs.pixel_to_sky(x, y), s)), px.max((bx - x).hypot(by - y)))
+        })
+    }
+
+    /// Stars that stand anywhere give back the solution they were made with, over RA 0 and beside the pole too.
+    #[test]
+    fn exact_pairs_give_their_own_solution_wherever_the_stars_stand() {
+        for crval in [(150.0, 30.0), (0.01, -5.0), (359.99, 60.0), (40.0, 89.95), (200.0, -90.0)] {
+            for (n, x_to) in [(3, 4096.0), (30, 4096.0), (300, 4096.0), (40, 2000.0)] {
+                let pairs = field(n, crval, x_to, |u, v| (u, v));
+                let wcs = TransformFitter::fit_wcs(&pairs, FitModel::Affine, CENTRE).unwrap();
+                let (sky, px) = worst(&wcs, &pairs);
+                assert!(sky < 1e-5 && px < 1e-5, "{crval:?} n {n}: {sky} arcsec, {px} px");
+                assert_eq!(wcs.crpix, CENTRE);
+                assert!(apart(wcs.crval, crval) < 1e-4, "{crval:?} n {n}: {:?}", wcs.crval);
+                assert!((wcs.pixel_scale_arcsec() - 1.5).abs() < 1e-7, "{crval:?} n {n}");
+            }
+        }
+    }
+
+    /// A distortion that is a SIP polynomial of the fitted order is recovered whole, and the way back holds.
+    #[test]
+    fn a_sip_fit_recovers_a_distortion_of_its_order() {
+        let k = 6.0 / (2048.0f64 * 2048.0 * 2048.0);
+        let bend = |u: f64, v: f64| {
+            let r2 = u * u + v * v;
+            (u + k * u * r2 + 2e-7 * u * v, v + k * v * r2 - 1e-7 * u * u)
+        };
+        for crval in [(150.0, 30.0), (0.0, 89.5)] {
+            for order in [3, 4, 5] {
+                let pairs = field(400, crval, 4096.0, bend);
+                let wcs = TransformFitter::fit_wcs(&pairs, FitModel::Sip { order }, CENTRE).unwrap();
+                let (sky, px) = worst(&wcs, &pairs);
+                assert!(sky < 1e-4, "{crval:?} order {order}: {sky} arcsec");
+                assert!(px < 0.05, "{crval:?} order {order}: {px} px on the way back");
+                let (a, b) = wcs.sip_forward.unwrap();
+                assert!((a.coeffs[3][0] / k - 1.0).abs() < 1e-3 && (b.coeffs[2][1] / k - 1.0).abs() < 1e-3, "{a:?}");
+                assert_eq!((a.coeffs[0][0], a.coeffs[1][0], a.coeffs[0][1]), (0.0, 0.0, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn pairs_that_fix_no_solution_are_an_error() {
+        let good = field(12, (150.0, 30.0), 4096.0, |u, v| (u, v));
+        let fit = |pairs: &Pairs| TransformFitter::fit_wcs(pairs, FitModel::Affine, CENTRE);
+        assert!(fit(&good).is_ok());
+        for bad in [(f64::NAN, 30.0), (150.0, f64::NAN), (330.0, -30.0)] {
+            let mut pairs = good.clone();
+            pairs[5].1 = bad;
+            assert!(fit(&pairs).is_err(), "{bad:?}");
+        }
+        let mut pairs = good.clone();
+        pairs[5].0 .0 = f64::INFINITY;
+        assert!(fit(&pairs).is_err());
+        // stars on one line, and stars that are all one star
+        let line: Pairs = field(200, (150.0, 30.0), 4096.0, |u, _| (u, 0.4 * u + 11.0))
+            .iter()
+            .map(|&((x, _), sky)| ((x, 0.4 * (x - CENTRE.0) + 11.0 + CENTRE.1), sky))
+            .collect();
+        assert!(fit(&line).is_err());
+        assert!(fit(&vec![good[0]; 5]).is_err());
+        for model in [FitModel::Affine, FitModel::Projective] {
+            let row: Pairs = (0..5).map(|i| f64::from(i) * 100.0).map(|x| ((x, 0.7 * x + 3.0), (x + 3.0, 0.7 * x + 1.0))).collect();
+            assert!(TransformFitter::fit_pixel(&row, model).is_err());
+        }
+    }
+
+    /// What the document says of a model that `fit_wcs` does not fit.
+    #[test]
+    fn a_model_that_cannot_be_fitted_becomes_a_linear_one() {
+        let pairs = field(10, (150.0, 30.0), 4096.0, |u, v| (u, v));
+        for model in [FitModel::Projective, FitModel::Sip { order: 3 }] {
+            assert!(TransformFitter::fit_wcs(&pairs, model, CENTRE).unwrap().sip_forward.is_none());
+        }
     }
 }

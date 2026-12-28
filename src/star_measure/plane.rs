@@ -45,7 +45,7 @@ use super::ring;
 use super::shape;
 use super::streak;
 use super::photometry::{self, PLATEAU_RANGE};
-use super::{figures, signals};
+use super::{figures, pieces, second_image, signals};
 use super::FitParams;
 use super::limit::BlockFloor;
 use super::{install_in_span, limit, saturation_plane, seeds, PixelNoise, DEFAULT_THRESHOLD};
@@ -159,6 +159,8 @@ pub struct SeedOutcome {
     /// The level from which a pixel of the seed's windows is saturated (its floor): the local clip on a tie, else the
     /// local clip less the clip's own pixel scatter; infinite when there is no clip.
     pub sat_floor: f64,
+    /// The maxima the detection found on the object: 1, and on a trail its pieces too, which are not in the list.
+    pub maxima: u32,
 }
 
 impl SeedOutcome {
@@ -197,6 +199,7 @@ impl SeedOutcome {
             dchi2: f64::NAN,
             sat_clip: f64::INFINITY,
             sat_floor: f64::INFINITY,
+            maxima: 1,
         }
     }
 }
@@ -238,7 +241,8 @@ pub struct PlaneMeasurement {
     pub lm_iters: usize,
     pub lm_evals: usize,
     /// The aperture correction `c` of the plane: the median ratio of measured to modelled light over its isolated, unsaturated
-    /// stars. `None` when fewer than 5 stars qualified (1 was used), on a mosaic (see
+    /// stars. `None` when fewer than 5 stars qualified (the frame's flux and half-flux radius then take the one the fitted
+    /// profiles state; a star's own [`StarFit::signal`] takes none), on a mosaic (see
     /// [`Self::reported_aperture_correction`]), and under [`MIN_VOTERS`] voters.
     pub aperture_correction: Option<f64>,
     /// The standard error of [`Self::aperture_correction`], `1.2533 · 1.4826 · MAD / sqrt(n)` of its ratios; `Some`
@@ -267,7 +271,7 @@ pub struct PlaneMeasurement {
     pub sat_evidence: usize,
     /// The correlation of the plane's pixel noise, as the star SNR reads it ([`photometry::ApertureNoise::rho`]). `None` on a
     /// plane of independent pixels and where it could not be read.
-    pub rho: Option<[[f64; 5]; 5]>,
+    pub rho: Option<[[f64; 7]; 7]>,
     /// The plane's noise by position ([`domain::noise_by_position`], Athenaeum issue #42), what every fit, window and
     /// screen of the measurement read, and what the list entry's refits at given positions read; `None` on a plane the gate
     /// leaves out (a raw plane) and where the plane has no shape. A mosaic's is its green phase's.
@@ -465,7 +469,7 @@ fn prescreen(
 
 /// Seed `i`'s outcome, a candidate the limit visits: its window, then the screen, then the fit. Its weight and BLOCK bit
 /// are the limit's to set.
-fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
+pub(crate) fn outcome_of(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
     let seed = inp.seeds[i];
     let mut out = SeedOutcome::unvisited(seed, true);
     let noise = inp.noise_at(i);
@@ -565,7 +569,7 @@ pub(crate) fn outcome_given(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut Ri
 /// for the list without its pixels at or above its own level ([`fit_one_flagged`]: β held at 4, no vote), flagged
 /// SATURATED, at weight 1. A verdict that refused the core (`MostlySaturated`) is that refusal, flagged; a window that
 /// could not be made ends it, flagged. It is never a candidate, never visited and never a voter.
-fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
+pub(crate) fn outcome_flagged(inp: &Inputs, grid: &SeedGrid, i: usize, sc: &mut RingScratch) -> SeedOutcome {
     let mut out = SeedOutcome::unvisited(inp.seeds[i], false);
     out.fit.flags |= StarFlags::SATURATED;
     out.fit.weight = 1.0;
@@ -748,9 +752,9 @@ pub(crate) fn fit_at(
     pool: Option<&Arc<rayon::ThreadPool>>,
     next: &mut dyn FnMut(&[StarFit]) -> Vec<usize>,
 ) -> super::FitOutcome {
-    let mask_bad = super::mask_mismatch(opts.mask.as_deref(), w, h);
-    let mask = if mask_bad { None } else { opts.mask.as_deref() };
-    let seeds: &[Seed] = if mask_bad { &[] } else { seeds };
+    let bad = super::plane_mismatch(plane, w, h) || super::mask_mismatch(opts.mask.as_deref(), w, h);
+    let mask = opts.mask.as_deref();
+    let seeds: &[Seed] = if bad { &[] } else { seeds };
     if seeds.is_empty() {
         return figures::blank_outcome(Vec::new(), Vec::new(), 0, f64::NAN);
     }
@@ -829,7 +833,7 @@ pub(crate) fn correct_at(
     opts: &super::FitStarsOptions,
     pool: Option<&Arc<rayon::ThreadPool>>,
 ) {
-    if super::mask_mismatch(opts.mask.as_deref(), w, h) {
+    if super::plane_mismatch(plane, w, h) || super::mask_mismatch(opts.mask.as_deref(), w, h) {
         return;
     }
     let mask = opts.mask.as_deref();
@@ -985,9 +989,42 @@ pub(crate) fn frame_of(stars: &[SeedOutcome], extended: &[bool]) -> FrameAggrega
     let chi_shape: Vec<(&StarFit, f64)> =
         shape::shape_voters(&chi_fits).into_iter().map(|i| (chi_fits[i], chi_voters[i].theta_solved)).collect();
     (f.chi, f.chi_n) = signals::mean_chi(&chi_shape);
-    // a flagged star's fit is not a seed the screen read (the tie rule left it `Unfitted`, #35)
-    (f.top_axis, f.top_n) = signals::top_axis(stars.iter().filter(|s| !s.clip_flagged()));
+    (f.top_axis, f.top_n) = top_axis_of(stars);
     f
+}
+
+/// [`signals::top_axis`] of a list. A flagged star's fit is not a seed the screen read (the tie rule left it `Unfitted`, #35).
+fn top_axis_of(stars: &[SeedOutcome]) -> (Option<f64>, usize) {
+    signals::top_axis(stars.iter().filter(|s| !s.clip_flagged()))
+}
+
+/// The seed list without the pieces of trails, and what goes with each seed.
+struct WithoutPieces {
+    /// Each seed's [`SeedOutcome::maxima`].
+    maxima: Vec<u32>,
+    seeds: Vec<Seed>,
+    extended: Vec<bool>,
+    sat: Option<StarSat>,
+}
+
+impl WithoutPieces {
+    /// `inp`'s list without the seeds that have no `maxima` of their own ([`pieces::of_trails`]); the detection's own
+    /// entries go with them.
+    fn of(inp: &Inputs, detection: Option<&mut DetectionReport>, maxima: &[u32]) -> WithoutPieces {
+        fn left<T: Clone>(v: &[T], maxima: &[u32]) -> Vec<T> {
+            v.iter().zip(maxima).filter(|(_, &n)| n > 0).map(|(v, _)| v.clone()).collect()
+        }
+        if let Some(d) = detection {
+            d.extended = left(&d.extended, maxima);
+            d.filter_snr = left(&d.filter_snr, maxima);
+        }
+        WithoutPieces {
+            maxima: left(maxima, maxima),
+            seeds: left(inp.seeds, maxima),
+            extended: left(inp.extended, maxima),
+            sat: inp.sat.map(|s| StarSat { seeds: left(&s.seeds, maxima), ..s.clone() }),
+        }
+    }
 }
 
 /// The plane's gain, the fits and the result's plane-level fields: the part of a plane's measurement the mono and the
@@ -1009,14 +1046,29 @@ pub(crate) fn assemble(
     let rho = aperture_rho(figures_ctx.pixel_noise, detection.as_ref());
     let snr_noise = ApertureNoise { rho, shot_spread: shot_spread(figures_ctx.cfa_site_share) };
     let inp = &Inputs { snr_noise, ..*inp };
+    // the seeds along one trail are one seed
+    let mut detection = detection;
+    let lines = detection.as_mut().map(|d| std::mem::take(&mut d.lines)).unwrap_or_default();
+    let whole = pieces::of_trails(inp, &lines, pool).map(|maxima| WithoutPieces::of(inp, detection.as_mut(), &maxima));
+    let inp = &match &whole {
+        Some(l) => Inputs { seeds: &l.seeds, extended: &l.extended, sat: l.sat.as_ref(), ..*inp },
+        None => Inputs { ..*inp },
+    };
     let fitted = fit_seeds(inp, pool);
     let seed_extended: Vec<bool> = (0..inp.seeds.len()).map(|i| inp.extended.get(i).copied().unwrap_or(false)).collect();
     let mut frame = fitted.frame;
     let mut stars = fitted.stars;
+    if let Some(l) = &whole {
+        for (s, &n) in stars.iter_mut().zip(&l.maxima) {
+            s.maxima = n;
+        }
+        (frame.top_axis, frame.top_n) = top_axis_of(&stars);
+    }
     // the voters' HFR, SNR, flux and peak, and the frame's snr_weight and psf_signal (Task 7v)
     let figures::Filled { aperture, accepted } = figures::fill(&mut frame, inp, figures_ctx, &stars, sky.median, pool);
     // and the ring pass's own fields onto every accepted fit of the list (Task 8y: the list's fits carry `signal`)
     figures::keep_ring_fields(&mut stars, accepted);
+    frame.second_image_light = frame.fwhm_px.and_then(|fwhm| second_image::second_image(inp, &stars, fwhm, pool));
     let extended_seeds = frame.extended_seeds;
     let clip = inp.sat.and_then(|s| s.own_floor).unwrap_or_else(|| clip_floor_of(inp, figures_ctx, pool));
     // the census reads each star at its own floor, flagged or not: its own clip test (a core pixel at the floor makes a
@@ -1121,7 +1173,7 @@ fn clip_floor_on(
 }
 
 /// The noise correlation the aperture SNR sums: none on a plane stated white, else the matched filter's own read.
-fn aperture_rho(noise: PixelNoise, detection: Option<&DetectionReport>) -> Option<[[f64; 5]; 5]> {
+fn aperture_rho(noise: PixelNoise, detection: Option<&DetectionReport>) -> Option<[[f64; 7]; 7]> {
     if noise == PixelNoise::White {
         return None;
     }
@@ -1173,7 +1225,7 @@ pub(crate) fn measure_plane_by(
     let mut mesh = (!mask_bad).then(|| {
         install_in_span(pool, || domain::background_mesh(&working, w, h, mask, true))
     });
-    let noise = domain::noise_model_with(&working, w, h, mesh.as_ref(), mask, pool).0;
+    let mut noise = domain::noise_model_with(&working, w, h, mesh.as_ref(), mask, pool).0;
     let sky = install_in_span(pool, || domain::sky_level(plane, w, h, mask, &opts.domain, opts.scale_estimator));
     let saturation = install_in_span(pool, || saturation_plane(&working, mask, &noise, &sky, &opts.domain, opts.colour));
     let (found, field_fwhm, extended, detection) = if mask_bad {
@@ -1191,14 +1243,20 @@ pub(crate) fn measure_plane_by(
             pool,
             pixel_noise,
             mesh.take(),
-            Some(&saturation),
-            pixel_noise == PixelNoise::White,
+            Some(&|s: &Seed| seeds::near_clip(&working, mask, w, h, s, &saturation)),
+            pixel_noise.has_pixel_events(),
         );
         let extended = report.extended.clone();
         (found, width.fwhm_px, extended, Some(report))
     };
     if noise.source == NoiseSource::None && !found.is_empty() {
         tracing::warn!(count = found.len(), "measure: no noise estimate; the saturation test's threshold is the sky median");
+    }
+    // interpolation moves noise out of the finest layer, which the estimate reads
+    if pixel_noise == PixelNoise::Resampled && noise.source == NoiseSource::Mrs {
+        if let Some(c) = detection.as_ref().and_then(|d| d.noise_correlation.as_ref()) {
+            noise.sigma /= c.finest_layer_share();
+        }
     }
     // the per-star clipped-star test (Athenaeum #35), after the detection and before the fits
     let star_sat = level_of(
@@ -1885,10 +1943,11 @@ mod tests {
             dchi2,
             sat_clip: _,
             sat_floor: _,
+            maxima,
         } = o;
         let Seed { x, y, peak, flux } = *seed;
         let mut out: Vec<String> = [x, y, peak, flux, *s_half, *theta_solved, *chi2, *chi2_pearson, *dchi2].into_iter().map(bits).collect();
-        out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals}"));
+        out.push(format!("{reason:?} {candidate} {visited} {fitted} {half} {n_pix} {n_clipped} {lm_iters} {lm_evals} {maxima}"));
         out.extend(fit_bits(fit));
         out
     }
@@ -1916,8 +1975,9 @@ mod tests {
             chi_n,
             top_axis,
             top_n,
+            second_image_light,
         } = f;
-        let mut out: Vec<String> = [fwhm_px, fwhm_prepixel_px, beta, eccentricity, elongation_px, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis]
+        let mut out: Vec<String> = [fwhm_px, fwhm_prepixel_px, beta, eccentricity, elongation_px, hfr_median, snr_median, flux_median, peak_median, snr_weight, psf_signal, chi, top_axis, second_image_light]
             .into_iter()
             .map(|v| opt_bits(*v))
             .collect();
