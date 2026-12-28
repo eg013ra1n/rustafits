@@ -112,11 +112,9 @@ pub(crate) fn xisf_xml_slice(content: &[u8]) -> Result<&[u8]> {
         .position(|w| w == b"<?xml")
         .ok_or_else(|| anyhow::anyhow!("No XML header found in XISF file"))?;
 
-    // The root may carry a namespace prefix (`</x:xisf>`): then its closing tag is the last one of that name.
     let xml_end = content.windows(7)
         .skip(xml_start)
         .position(|w| w == b"</xisf>")
-        .or_else(|| content[xml_start..].windows(6).rposition(|w| w == b":xisf>").map(|at| at - 1))
         .ok_or_else(|| anyhow::anyhow!("No closing </xisf> tag found"))?;
     let xml_end = xml_start + xml_end + 7; // +7 for the length of "</xisf>"
 
@@ -183,7 +181,7 @@ pub(crate) fn xisf_keyword_pairs(content: &[u8], label: Option<&Path>) -> Result
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e) | Event::Empty(ref e)) if e.local_name().as_ref() == b"FITSKeyword" => {
+            Ok(Event::Start(ref e) | Event::Empty(ref e)) if e.name().as_ref() == b"FITSKeyword" => {
                 if let Some(pair) = xisf_keyword_element(e) {
                     pairs.push(pair);
                 }

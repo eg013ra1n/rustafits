@@ -102,7 +102,7 @@ colour frames (HFR), of aligned frames, and of frames without a stated gain. On 
 - `ImageHeader::keywords` lists a FITS string of several cards (`CONTINUE`) as one keyword, and the `header` module keeps
   the blank between the pieces. A repeated keyword no longer adds to the first, and a `HIERARCH` string continues too.
 - An XISF image whose data stands in the header is read from its own `<Data>`, in base64 or hexadecimal, or inline. The
-  first data of the whole header was taken. XISF elements under a namespace prefix are read.
+  first data of the whole header was taken.
 - `FrameFacts` of an XISF file with several images states the size, the sample format and the `ColorFilterArray` of the
   image that is read. A `<Property>` with an end tag is read.
 - An integer keyword that is `NaN`, infinite or over 64 bits is absent. It read as 0 or as the largest integer.

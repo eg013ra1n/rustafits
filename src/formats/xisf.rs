@@ -328,7 +328,7 @@ fn read_image_content(reader: &mut Reader<&[u8]>, image: &mut XisfImageInfo) -> 
         let event = reader.read_event()?;
         match &event {
             Event::Start(e) | Event::Empty(e) => {
-                match e.local_name().as_ref() {
+                match e.name().as_ref() {
                     b"FITSKeyword" if xisf_attr(e, b"name").as_deref() == Some("BAYERPAT") => {
                         bayerpat = xisf_attr(e, b"value");
                     }
@@ -407,7 +407,7 @@ fn parse_xisf_xml(xml: &str, path: Option<&Path>) -> Result<XisfImageInfo> {
     loop {
         let event = reader.read_event().map_err(|e| anyhow::anyhow!("XML parse error: {e}"))?;
         match &event {
-            Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == b"Image" => {
+            Event::Empty(e) | Event::Start(e) if e.name().as_ref() == b"Image" => {
                 let mut candidate = match parse_image_attrs(e) {
                     Ok(c) => c,
                     Err(err) => {
@@ -807,7 +807,7 @@ fn parse_xisf_keywords(xml: &str) -> Result<Vec<HeaderKeyword>> {
         match &event {
             Event::Start(e) | Event::Empty(e) => {
                 let attr = |name: &[u8]| xisf_attr(e, name);
-                match e.local_name().as_ref() {
+                match e.name().as_ref() {
                     b"FITSKeyword" => {
                         let value = attr(b"value").unwrap_or_default();
                         let value = value.trim();
@@ -841,7 +841,7 @@ fn parse_xisf_keywords(xml: &str) -> Result<Vec<HeaderKeyword>> {
                     kw.value.push_str(&t.xml10_content().unwrap_or_default());
                 }
             }
-            Event::End(e) if e.local_name().as_ref() == b"Property" => {
+            Event::End(e) if e.name().as_ref() == b"Property" => {
                 if let Some(mut kw) = open_property.take() {
                     kw.value = kw.value.trim().to_string();
                     out.push(kw);
@@ -1815,28 +1815,6 @@ mod tests {
             assert!(read_xisf_image(&path).is_err(), "{tag}");
         }
         std::fs::remove_file(&path).ok();
-    }
-
-    /// Elements of the XISF namespace under a prefix are the same elements.
-    #[test]
-    fn a_namespace_prefix_is_read() {
-        let path = scratch_path("prefix");
-        let xml = concat!(
-            r#"<?xml version="1.0"?><x:xisf version="1.0" xmlns:x="http://www.pixinsight.com/xisf">"#,
-            r#"<x:Image geometry="2:1:1" sampleFormat="UInt16" location="attachment:4096:4">"#,
-            r#"<x:FITSKeyword name="BAYERPAT" value="'RGGB'" comment=""/><x:FITSKeyword name="GAIN" value="100" comment=""/>"#,
-            r#"</x:Image></x:xisf>"#,
-        );
-        let mut bytes = [&XISF_SIGNATURE[..], &(xml.len() as u32).to_le_bytes(), &[0; 4], xml.as_bytes()].concat();
-        bytes.resize(4096, 0);
-        bytes.extend([1, 0, 2, 0]);
-        std::fs::write(&path, bytes).unwrap();
-        let (meta, pixels) = read_xisf_image(&path).unwrap();
-        let facts = crate::header::read_frame_facts(&path).unwrap();
-        std::fs::remove_file(&path).ok();
-        let PixelData::Float32(v) = pixels else { panic!() };
-        assert_eq!((v, meta.bayer_pattern), (vec![1.0, 2.0], BayerPattern::Rggb));
-        assert_eq!((facts.width, facts.gain, facts.bayerpat.as_deref()), (Some(2), Some(100.0), Some("RGGB")));
     }
 
     /// The facts describe the image the pixels come from, as the listing does.

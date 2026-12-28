@@ -314,7 +314,7 @@ fn image_size(geometry: &str) -> (u64, u64) {
 
 /// `<Property id="PCL:CFASourcePattern">`: PixInsight's note of the mosaic an image came from.
 fn is_cfa_source_property(e: &quick_xml::events::BytesStart) -> bool {
-    e.local_name().as_ref() == b"Property"
+    e.name().as_ref() == b"Property"
         && e.try_get_attribute("id").ok().flatten().is_some_and(|id| id.value.as_ref() == b"PCL:CFASourcePattern")
 }
 
@@ -359,7 +359,7 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
         // an `<Image/>` holds nothing: what follows it is outside
         let empty = matches!(event, Ok(Event::Empty(_)));
         match event {
-            Ok(Event::Start(ref e) | Event::Empty(ref e)) if e.local_name().as_ref() == b"FITSKeyword" => {
+            Ok(Event::Start(ref e) | Event::Empty(ref e)) if e.name().as_ref() == b"FITSKeyword" => {
                 if let Some((name, value)) = xisf_keyword_element(e) {
                     fits_keywords.insert(name.clone(), xisf_value(&value));
                     keyword_pairs.push((name, value));
@@ -367,7 +367,7 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
             }
             // Parse <Image geometry="w:h:c"> for NAXIS1/NAXIS2 fallback: the size of the image the pixel reader takes
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == b"Image" =>
+                if e.name().as_ref() == b"Image" =>
             {
                 let mut sample_format = None;
                 let mut geometry = None;
@@ -400,7 +400,7 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
                     xisf_cfa_pattern = None;
                 }
             }
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"Image" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"Image" => {
                 in_image = false;
                 in_mosaic_image = false;
             }
@@ -413,9 +413,9 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
             Ok(Event::Text(ref t)) if in_cfa_source => {
                 cfa_source_pattern = t.xml10_content().ok().map(|text| text.into_owned());
             }
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"Property" => in_cfa_source = false,
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"Property" => in_cfa_source = false,
             // Parse <Property> elements for native XISF metadata
-            Ok(Event::Start(ref e) | Event::Empty(ref e)) if e.local_name().as_ref() == b"Property" => {
+            Ok(Event::Start(ref e) | Event::Empty(ref e)) if e.name().as_ref() == b"Property" => {
                 let mut prop_id = String::new();
                 let mut prop_value = String::new();
                 for attr in e.attributes().flatten() {
@@ -438,7 +438,7 @@ pub(crate) fn facts_from_xisf_xml(content: &[u8], path: &Path) -> Result<FrameFa
             // pixel reader takes; validated and adopted below, only when no
             // BAYERPAT keyword is present.
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if in_image && e.local_name().as_ref() == b"ColorFilterArray" =>
+                if in_image && e.name().as_ref() == b"ColorFilterArray" =>
             {
                 for attr in e.attributes().flatten() {
                     if attr.key.as_ref() == b"pattern" {
