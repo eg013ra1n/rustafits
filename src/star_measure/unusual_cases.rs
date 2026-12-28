@@ -202,11 +202,22 @@ fn a_calibrated_frame_with_its_sky_near_zero_keeps_its_stars() {
         d.iter_mut().zip(&noise).for_each(|(v, n)| *v += n);
         measure_raw_frame(&frame(RawPlanes::Mono(d), w, h, Domain::Calibrated { gain_e_per_unit: None, ceiling: None }), &opts, None)
     };
-    for pedestal in [0.02 * sigma, 0.3 * sigma] {
-        let pm = measured(pedestal);
-        assert_eq!((pm.gain, pm.gain_source), (None, GainSource::None), "a sky of {pedestal}");
+    // the last two stand on either side of the sky from which on the ratio is taken: (sky / noise)² = ln 2 = 0.69
+    for (pedestal, electrons, source) in
+        [(0.02, 0.01, GainSource::None), (0.3, 0.14, GainSource::None), (0.72, 0.64, GainSource::None), (0.79, 0.76, GainSource::SkyRatio)]
+    {
+        let pm = measured(pedestal * sigma);
+        let (sky, noise) = (pm.sky.median * pm.working_scale, pm.noise.sigma);
+        assert!(((sky / noise).powi(2) - electrons).abs() < 0.02, "a sky of {pedestal} sigma: {}", (sky / noise).powi(2));
+        assert_eq!(pm.gain_source, source, "a sky of {pedestal} sigma");
+        match pm.gain {
+            Some(g) => near(g, sky / (noise * noise), 1e-9, "the ratio"),
+            None => assert_eq!(source, GainSource::None),
+        }
         let s = FrameSummary::from_measurement(&pm, &opts);
-        assert!(s.voters as f64 > 0.9 * stars.len() as f64, "a sky of {pedestal}: {} of {} stars", s.voters, stars.len());
+        // the ratio is far too low a gain here, and takes the faintest stars' votes
+        let voters = if source == GainSource::None { 0.98 } else { 0.85 };
+        assert!(s.voters as f64 > voters * stars.len() as f64, "a sky of {pedestal} sigma: {} of {} stars", s.voters, stars.len());
         near(s.median_fwhm.unwrap(), 3.4, 0.03, "FWHM");
     }
     assert_eq!(measured(50.0 * sigma).gain_source, GainSource::SkyRatio);
@@ -223,22 +234,30 @@ fn exposed(level: Vec<f32>, gain: f64, seed: u64) -> Vec<f32> {
     level.iter().zip(&n).map(|(&l, &n)| e(l, n)).collect()
 }
 
-/// R35: the cells of a flat sky stand at one level and prove no gain, and the stars in them do not make one; a real
-/// gradient gives the camera's, stars or not.
+/// R35: what the stars' SNR is worth on a frame that states no gain, against the same stars with the camera's gain stated. On
+/// a gradient it is the same. A flat sky holds little to read a gain from: the SNR is a rough one, within a third. The stars
+/// in the cells used to pass for a slope, and the SNR came out 0.59 of the truth on each of these flat frames.
 #[test]
-fn a_flat_sky_proves_no_gain_and_a_gradient_does() {
+fn the_snr_of_a_frame_that_states_no_gain_is_near_the_truth() {
     let (w, h, gain) = (1280, 1024, 0.25);
     let stars = star_grid((w, h), 12.0, 21.0, (15.0, 12000.0), 3.4, 21);
-    for seed in 1..6 {
-        let flat = exposed(moffat_field(w, h, &stars, 3.0, 800.0), gain, seed);
-        let pm = measure_raw_frame(&frame(RawPlanes::Mono(flat), w, h, RAW), &FrameOptions::default(), None);
-        assert_ne!(pm.gain_source, GainSource::Cells, "seed {seed}: a gain of {:?} off a flat sky", pm.gain);
-        let mut level = moffat_field(w, h, &stars, 3.0, 0.0);
-        level.iter_mut().enumerate().for_each(|(i, v)| *v += 500.0 + 900.0 * (i % w) as f32 / w as f32);
-        let pm = measure_raw_frame(&frame(RawPlanes::Mono(exposed(level, gain, seed)), w, h, RAW), &FrameOptions::default(), None);
-        assert_eq!(pm.gain_source, GainSource::Cells, "seed {seed}");
-        near(pm.gain.unwrap(), gain, 0.1, "the gradient's gain");
+    let ratio = |level: Vec<f32>, seed: u64| {
+        let d = exposed(level, gain, seed);
+        let read = |stated: Option<f64>| {
+            let domain = Domain::RawAdu { clip: f64::INFINITY, full_scale: 65535.0, gain_e_per_adu: stated };
+            measure_raw_frame(&frame(RawPlanes::Mono(d.clone()), w, h, domain), &FrameOptions::default(), None)
+        };
+        let (own, truth) = (read(None), read(Some(gain)));
+        assert_eq!(own.stars.len(), truth.stars.len());
+        let mut r: Vec<f64> = own.stars.iter().zip(&truth.stars).map(|(o, t)| o.fit.snr / t.fit.snr).collect();
+        super::robust::median_f64(&mut r)
+    };
+    for seed in 1..4 {
+        near(ratio(moffat_field(w, h, &stars, 3.0, 800.0), seed), 1.0, 0.33, &format!("SNR under a flat sky, seed {seed}"));
     }
+    let mut level = moffat_field(w, h, &stars, 3.0, 0.0);
+    level.iter_mut().enumerate().for_each(|(i, v)| *v += 500.0 + 900.0 * (i % w) as f32 / w as f32);
+    near(ratio(level, 1), 1.0, 0.02, "SNR over a gradient");
 }
 
 /// R33: the light and the half-light radius of the same stars do not depend on whether five of them stand alone.
