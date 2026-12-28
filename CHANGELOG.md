@@ -95,6 +95,8 @@ colour frames (HFR), of aligned frames, and of frames without a stated gain. On 
   with values below 0 or above 255 (`BZERO` -128) keeps them, as `Float32`.
 - The first of a repeated FITS card counts for the pixels too, as in the `header` module. `BAYERPAT` is read in any letter
   case.
+- A FITS string that ends in `&` keeps it when no `CONTINUE` card follows (a filter named `L&`), and a `<FITSKeyword>` of an XISF
+  that has an end tag is read.
 - `ImageHeader::keywords` lists a FITS string of several cards (`CONTINUE`) as one keyword, and the `header` module keeps
   the blank between the pieces. A repeated keyword no longer adds to the first, and a `HIERARCH` string continues too.
 - An XISF image whose data stands in the header is read from its own `<Data>`, in base64 or hexadecimal, or inline. The

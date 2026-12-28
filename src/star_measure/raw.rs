@@ -1377,8 +1377,8 @@ mod tests {
         assert_eq!(facts(&["HIERARCH DATAMAX = 30000"]).0, 30000.0);
         // Blanks in front of the key are trimmed (no gain).
         assert_eq!(facts(&[" EGAIN  = 1.5"]).2, Some(1.5));
-        // A string ending in `&` continues; the marker is dropped (no gain), and CONTINUE cards join on (gain 1.).
-        assert_eq!(facts(&["EGAIN   = '1.5&'"]).2, Some(1.5));
+        // A string ending in `&` goes on in CONTINUE cards (gain 1.); without one the `&` is part of the value.
+        assert_eq!(facts(&["EGAIN   = '1.5&'"]).2, None);
         assert_eq!(facts(&["EGAIN   = '1.&'", "CONTINUE  '5'"]).2, Some(1.5));
         // The first card of a keyword wins.
         assert_eq!(facts(&["EGAIN   = 1.5", "EGAIN   = 2.5"]).2, Some(1.5));
@@ -1437,9 +1437,9 @@ mod tests {
         // The name is trimmed and upper-cased; a character reference is the character (gain 1.5).
         assert_eq!(gain(keyword(" egain", "1.5")), Some(1.5));
         assert_eq!(gain(keyword("EGAIN", "1&#46;5")), Some(1.5));
-        // A `<Property>` is not a keyword (gain 1.5), and neither is a start / end pair (gain 1.5).
+        // A `<Property>` is not a keyword (gain 1.5); a start / end pair is one.
         assert_eq!(gain(r#"<Property id="EGAIN" type="Float32" value="1.5"/>"#.to_string()), None);
-        assert_eq!(gain(r#"<FITSKeyword name="EGAIN" value="1.5"></FITSKeyword>"#.to_string()), None);
+        assert_eq!(gain(r#"<FITSKeyword name="EGAIN" value="1.5"></FITSKeyword>"#.to_string()), Some(1.5));
         // DATAMAX goes the same way (the clip is 0.9 x 65535 when read, else the full scale).
         let read_clip = 0.9 * 65535.0;
         assert!((clip(format!("{}{}", keyword("DATAMAX", ""), keyword("DATAMAX", "0.9"))) - read_clip).abs() < 1e-6);

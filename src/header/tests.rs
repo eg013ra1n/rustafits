@@ -328,8 +328,8 @@ fn xisf_rule_pins_the_catalogs_results() {
     // The last element of a name wins. Changed: was 0 (the first non-empty value won): sk-x10, xv-15; xv-14 (1 then 0).
     assert_eq!(xisf_x(&format!("{}{}", kw("XBAYROFF", "0"), kw("XBAYROFF", "1"))), Some(1));
     assert_eq!(xisf_x(&format!("{}{}", kw("XBAYROFF", "1"), kw("XBAYROFF", "0"))), Some(0));
-    // Empty elements only: a start / end pair is not read.
-    assert_eq!(xisf_x(r#"<FITSKeyword name="XBAYROFF" value="1"></FITSKeyword>"#), None);
+    // A start / end pair is the same element.
+    assert_eq!(xisf_x(r#"<FITSKeyword name="XBAYROFF" value="1"></FITSKeyword>"#), Some(1));
     // A `<Property>` is not a keyword.
     assert_eq!(xisf_x(r#"<Property id="XBAYROFF" type="Int32" value="1"/>"#), None);
     // A lone quote is no pair of quotes; `'1'0'` has its outer pair stripped and `1'0` is no number.
@@ -440,7 +440,7 @@ fn fits_rule_pins_the_catalogs_results() {
     assert_eq!(egain(&["EGAIN", "EGAIN   = 1.5"]), Some(1.5));
     assert_eq!(egain(&["HIERARCH EGAIN = 1.5"]), Some(1.5));
     assert_eq!(egain(&[" EGAIN  = 1.5"]), Some(1.5));
-    assert_eq!(egain(&["EGAIN   = '1.5&'"]), Some(1.5));
+    assert_eq!(egain(&["EGAIN   = '1.5&'"]), None);
     assert_eq!(egain(&["EGAIN   = '1.&'", "CONTINUE  '5'"]), Some(1.5));
     assert_eq!(egain(&["EGAIN   = 1.5D0 / e-/ADU"]), Some(1.5));
     assert_eq!(egain(&["EGAIN   = 1.5", "EGAIN   = 2.5"]), Some(1.5));

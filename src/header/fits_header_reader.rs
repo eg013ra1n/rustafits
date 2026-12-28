@@ -67,6 +67,7 @@ impl CardAccumulator {
                     let value_area = card.get(8..).unwrap_or("").trim();
                     let (continued_value, has_amp) = parse_quoted_string(value_area);
                     if let Some(existing) = self.keywords.get_mut(&key) {
+                        existing.pop(); // the '&' that this card answers
                         existing.push_str(&continued_value);
                     }
                     self.last_had_continuation = has_amp;
@@ -259,7 +260,8 @@ pub(crate) fn card_text(bytes: &[u8]) -> Cow<'_, str> {
 }
 
 /// Parse a quoted string value from FITS card value area.
-/// Returns (value, has_continuation_marker).
+/// Returns (value, has_continuation_marker). The '&' stays in the value: it is a marker only when a CONTINUE card
+/// follows ('L&' is a name).
 fn parse_quoted_string(s: &str) -> (String, bool) {
     let Some(text) = s.strip_prefix('\'') else {
         return (String::new(), false);
@@ -277,14 +279,10 @@ fn parse_quoted_string(s: &str) -> (String, bool) {
 
     // Check for continuation marker '&' at end (before trimming)
     let has_continuation = result.ends_with('&');
-    if has_continuation {
-        result.pop(); // strip '&'; a space before it belongs to the text
-        return (result, true);
-    }
 
-    // Trim trailing spaces (FITS convention)
+    // Trim trailing spaces (FITS convention); one before the '&' belongs to the text
     let trimmed = result.trim_end().to_string();
-    (trimmed, false)
+    (trimmed, has_continuation)
 }
 
 /// Extract value portion before the comment delimiter '/'.
@@ -346,7 +344,7 @@ mod tests {
             "LONGSTR = 'over more cards &'",
             "CONTINUE  'than one, &'",
             "CONTINUE  'really'",
-            "FILTER  = 'Ha'",
+            "FILTER  = 'L&'",
             "HIERARCH ESO OBS NAME = 'one &' / a comment",
             "CONTINUE  'two'",
             "FILTER  = 'other &'",
@@ -355,7 +353,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(h.get_str("LONGSTR").as_deref(), Some("over more cards than one, really"));
-        assert_eq!(h.get_str("FILTER").as_deref(), Some("Ha"));
+        assert_eq!(h.get_str("FILTER").as_deref(), Some("L&"));
         assert_eq!(h.get_str("ESO OBS NAME").as_deref(), Some("one two"));
     }
 
@@ -409,7 +407,7 @@ mod tests {
     #[test]
     fn test_parse_quoted_string_continuation() {
         let (val, cont) = parse_quoted_string("'This is a long string &'");
-        assert_eq!(val, "This is a long string ");
+        assert_eq!(val, "This is a long string &");
         assert!(cont);
     }
 

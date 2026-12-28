@@ -183,7 +183,7 @@ pub(crate) fn xisf_keyword_pairs(content: &[u8], label: Option<&Path>) -> Result
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Empty(ref e)) if e.local_name().as_ref() == b"FITSKeyword" => {
+            Ok(Event::Start(ref e) | Event::Empty(ref e)) if e.local_name().as_ref() == b"FITSKeyword" => {
                 if let Some(pair) = xisf_keyword_element(e) {
                     pairs.push(pair);
                 }

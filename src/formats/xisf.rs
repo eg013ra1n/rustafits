@@ -1576,11 +1576,11 @@ mod tests {
             ("leading blank in the name", kw(" XBAYROFF", "1"), Rggb),
             // A character reference is the character (was Rggb: the raw attribute was read).
             ("character reference", kw("XBAYROFF", "&#49;"), Grbg),
-            // Empty elements only.
+            // The same element, spelled in two tags.
             (
                 "start and end tag",
                 r#"<FITSKeyword name="XBAYROFF" value="1"></FITSKeyword>"#.to_string(),
-                Rggb,
+                Grbg,
             ),
         ];
         for (label, children, want) in cases {
